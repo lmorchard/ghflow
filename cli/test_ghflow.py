@@ -5922,7 +5922,7 @@ class BuildCompleteTests(unittest.TestCase):
     def _fake_pr(self, existing=None):
         state = {"pr": existing, "creates": 0, "calls": []}
 
-        def gh(args, cwd=None):
+        def gh(args):
             state["calls"].append(list(args))
             if args[0:2] == ["pr", "list"]:
                 return [state["pr"]] if state["pr"] else []
