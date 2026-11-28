@@ -3583,6 +3583,198 @@ class StaleFactsDirectiveTests(unittest.TestCase):
         self.assertIn("do not rely on the stale facts sections", extra)
 
 
+class RemoteWorkerTests(unittest.TestCase):
+    """A worker with its own filesystem runs both deterministic bookends itself."""
+
+    def _write_worker(self, root):
+        script = Path(root) / "fake-worker"
+        script.write_text(textwrap.dedent('''\
+            #!/usr/bin/env python3
+            import json
+            import os
+            import sys
+            from pathlib import Path
+
+            record = Path(__file__).with_suffix(".record")
+            record.write_text(json.dumps({"argv": sys.argv, "ghflow_cli": os.environ.get("GHFLOW_CLI")}))
+            print(json.dumps({"type": "step_start"}))
+        '''), encoding="utf-8")
+        script.chmod(0o755)
+        return script
+
+    class _FakeStdout:
+        def fileno(self):
+            return 0
+
+        def __iter__(self):
+            return iter(())
+
+        def readline(self):
+            return ""
+
+        def close(self):
+            pass
+
+    def _run_session_env(self, options):
+        captured = {}
+
+        def fake_popen(cmd, **kwargs):
+            captured["cmd"] = cmd
+            captured["kwargs"] = kwargs
+            return SimpleNamespace(stdout=self._FakeStdout(), poll=MagicMock(return_value=0),
+                                   wait=MagicMock(return_value=0), returncode=0)
+
+        def fake_cli(*args, cwd=None):
+            return {"dispatch_prompt": "do it"}, 0
+
+        with tempfile.TemporaryDirectory() as tmp:
+            notes = Path(tmp)
+            options = dict(options, cwd=str(notes))
+            with patch("run_queue.worker_major", return_value=1), \
+                 patch("run_queue.git_output", return_value=None), \
+                 patch("run_queue.subprocess.Popen", side_effect=fake_popen), \
+                 patch("run_queue.subprocess.run"):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    run_queue.run_session("implement-issue", "https://github.com/o/r/issues/1",
+                                          notes, options, cli_fn=fake_cli)
+        return captured
+
+    def test_worker_skill_dir_sets_ghflow_cli_inside_the_worker(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            controller_skill = Path(tmp) / "controller-skill"
+            controller_skill.mkdir()
+            captured = self._run_session_env({
+                "session_cwd": "/controller/worktree",
+                "skill_dir": str(controller_skill),
+                "worker_skill_dir": "/worker/skill",
+                "model": None, "standalone": False,
+            })
+        self.assertEqual(captured["kwargs"]["env"]["GHFLOW_CLI"],
+                         "/worker/skill/cli/ghflow.py")
+        self.assertEqual(captured["kwargs"]["cwd"], str(Path(captured["kwargs"]["cwd"])))
+        self.assertFalse(captured["kwargs"]["cwd"].endswith("/controller/worktree"))
+
+    def test_skill_dir_sets_ghflow_cli_in_local_mode(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            controller_skill = Path(tmp) / "controller-skill"
+            controller_skill.mkdir()
+            captured = self._run_session_env({
+                "session_cwd": str(Path(tmp) / "notes"),
+                "skill_dir": str(controller_skill),
+                "model": None, "standalone": False,
+            })
+        self.assertEqual(captured["kwargs"]["env"]["GHFLOW_CLI"],
+                         str((controller_skill / "cli" / "ghflow.py").resolve()))
+
+    def test_remote_implement_issue_runs_bookends_and_skips_local_worktree(self):
+        state = {"issue": "https://github.com/o/r/issues/77", "number": 77,
+                 "title": "Own the workspace", "repo": "o/r",
+                 "labels": ["triage:ready"], "pr": None}
+        parks = []
+
+        def fake_cli(*args, cwd=None):
+            if args and args[0] == "handoff":
+                # A real runner handoff tells the session the runner publishes
+                # and points at the task reference. Neither may reach a remote
+                # worker that owns its own workspace.
+                return {"dispatch_prompt": "HANDOFF_LEAK gate build finish build publish pr body"}, 0
+            if args and args[0] == "exec" and "gh" in args and "pr" in args:
+                return [], 0
+            return {}, 0
+
+        def fake_park(issue_url, pr_url, kind, text, notes_dir, cli_fn=None):
+            parks.append(text)
+            return {}, 0
+
+        real_run_session = run_queue.run_session
+
+        def session_with_fake_cli(*args, **kwargs):
+            kwargs.setdefault("cli_fn", fake_cli)
+            return real_run_session(*args, **kwargs)
+
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch("run_queue.discover_project", return_value=("o", 6)), \
+             patch("run_queue.check_active_runs"), \
+             patch("run_queue.acquire_run_lock"), \
+             patch("run_queue.observe_issue", return_value=state), \
+             patch("run_queue.narrative.post_issue_checkpoint"), \
+             patch("run_queue.prepare_worktree", side_effect=AssertionError("local worktree prepared")), \
+             patch("run_queue.worktree_status", side_effect=AssertionError("local worktree read")), \
+             patch("run_queue.run_precomputed_gate", side_effect=AssertionError("local gate")), \
+             patch("run_queue.refresh_tags", side_effect=AssertionError("local tag index")), \
+             patch("run_queue.worker_major", return_value=1), \
+             patch("run_queue.park_issue", side_effect=fake_park), \
+             patch("run_queue.run_session", side_effect=session_with_fake_cli), \
+             patch("run_queue.run_cli", side_effect=fake_cli):
+            worker = self._write_worker(tmp)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                ret = run_queue.main([
+                    "--model", "lmstudio/test", "--review-model", "lmstudio/review",
+                    "--owner", "o", "--project", "6", "--issue", state["issue"],
+                    "--once", "--no-notebook", "--no-symbol-indexing",
+                    "--worker-cmd", str(worker),
+                    "--worker-skill-dir", "/worker/skill",
+                    "--notes-dir", tmp,
+                ])
+            record = json.loads(worker.with_suffix(".record").read_text(encoding="utf-8"))
+
+        self.assertEqual(ret, 0)
+        self.assertEqual(record["ghflow_cli"], "/worker/skill/cli/ghflow.py")
+        prompt = record["argv"][-1]
+        self.assertIn("ghflow worktree ensure", prompt)
+        self.assertIn(state["issue"], prompt)
+        self.assertIn("issue-77-own-the-workspace", prompt)
+        self.assertIn("ghflow build complete", prompt)
+        self.assertNotIn("HANDOFF_LEAK", prompt)
+        for token in ("gate", "build finish", "build publish", "pr body"):
+            self.assertNotIn(token, prompt)
+        self.assertTrue(parks)
+        self.assertIn("remote-outcome-unknown", parks[-1])
+        self.assertIn("issue-77-own-the-workspace", parks[-1])
+        self.assertIn("remote-outcome-unknown", out.getvalue())
+
+    def test_environment_variable_enables_remote_mode(self):
+        captured = {}
+
+        def fake_run_session(step, issue_url, notes_dir, options, cli_fn=None, log_hook=None):
+            captured.update(options)
+            return False, "stopped"
+
+        state = {"issue": "https://github.com/o/r/issues/8", "number": 8,
+                 "title": "Env mode", "repo": "o/r", "labels": ["triage:ready"], "pr": None}
+
+        def fake_cli(*args, cwd=None):
+            if args and args[0] == "exec" and "gh" in args and "pr" in args:
+                return [], 0
+            return {}, 0
+
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch.dict(os.environ, {"GHFLOW_WORKER_SKILL_DIR": "/worker/skill"}), \
+             patch("run_queue.discover_project", return_value=("o", 6)), \
+             patch("run_queue.check_active_runs"), \
+             patch("run_queue.acquire_run_lock"), \
+             patch("run_queue.observe_issue", return_value=state), \
+             patch("run_queue.narrative.post_issue_checkpoint"), \
+             patch("run_queue.prepare_worktree", side_effect=AssertionError("local worktree prepared")), \
+             patch("run_queue.worktree_status", side_effect=AssertionError("local worktree read")), \
+             patch("run_queue.refresh_tags", side_effect=AssertionError("local tag index")), \
+             patch("run_queue.park_issue", return_value=({}, 0)), \
+             patch("run_queue.run_session", side_effect=fake_run_session), \
+             patch("run_queue.run_cli", side_effect=fake_cli):
+            with contextlib.redirect_stdout(io.StringIO()):
+                ret = run_queue.main([
+                    "--model", "lmstudio/test", "--review-model", "lmstudio/review",
+                    "--owner", "o", "--project", "6", "--issue", state["issue"],
+                    "--once", "--no-notebook", "--no-symbol-indexing",
+                    "--notes-dir", tmp,
+                ])
+
+        self.assertEqual(ret, 0)
+        self.assertEqual(captured.get("worker_workspace"), "remote")
+        self.assertEqual(captured.get("worker_skill_dir"), "/worker/skill")
+
+
 class MonitorIntegrationTests(unittest.TestCase):
     def test_main_writes_monitor_reports_and_status_line(self):
         facts = {

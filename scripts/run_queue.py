@@ -63,6 +63,20 @@ def resolve_worker_cmd(options=None):
     )
 
 
+def worker_owns_workspace(options=None):
+    """Return whether the worker backend has its own filesystem workspace.
+
+    ``worker_workspace`` selects the mode explicitly. When it is absent, a
+    ``worker_skill_dir`` means the worker runs where the controller cannot see
+    its files, so the worker must prepare and publish its own workspace.
+    """
+    opts = options or {}
+    mode = opts.get("worker_workspace")
+    if mode:
+        return mode == "remote"
+    return bool(opts.get("worker_skill_dir"))
+
+
 def find_cli():
     """Locate cli/ghflow.py."""
     env_cli = os.environ.get("GHFLOW_CLI")
@@ -775,12 +789,18 @@ def set_board_status(issue_ref, status, owner=None, project=None, cli_fn=run_cli
     except Exception:
         pass
 
-def compose_prompt(skill_dir, handoff_prompt, step=None):
+def compose_prompt(skill_dir, handoff_prompt, step=None, remote=False):
     """Compose the session prompt.
 
     When a specific worker step is given (e.g. implement-issue, review-changes),
     generates a focused, minimal worker directive, omitting the 21-operation table
     and high-level coordinator rules. Falls back to SKILL.md body if step is None.
+
+    ``remote`` marks a worker whose filesystem the controller cannot see. The
+    local builder rules name a worktree path, a gate command, and a finish
+    command on the controller, so they would contradict the worker-owned
+    bookends. Remote build steps get a neutral preamble and the handoff
+    directive instead.
     """
     if step:
         role_map = {
@@ -794,6 +814,17 @@ def compose_prompt(skill_dir, handoff_prompt, step=None):
                                       "references/tasks/prepare-project-facts.md"),
         }
         role_name, role_skill = role_map.get(step, (f"ghflow:{step}", "SKILL.md"))
+        if remote:
+            return (
+                f"# {role_name}: {step}\n\n"
+                f"You are executing the `{step}` operation for an assigned issue on a worker "
+                "that owns its workspace.\n"
+                "Execution mode: Local-model single session. Stay in this session; do not spawn subagents.\n\n"
+                "Tools:\n"
+                'GHFLOW_CLI is set in the environment; use `python3 "$GHFLOW_CLI"` and do not re-export it.\n'
+                'python3 "$GHFLOW_CLI" --help\n\n'
+                f"{handoff_prompt}"
+            )
         cli_py = Path(skill_dir) / "cli" / "ghflow.py"
         task_ref = Path(skill_dir) / "references" / "tasks" / f"{step}.md"
         slim_file = Path(skill_dir) / role_skill
@@ -1063,7 +1094,16 @@ def run_session(step, issue_url, notes_dir, options, cli_fn=run_cli, log_hook=No
     if session_monitor is not None:
         session_monitor.handoff_model(step, handoff_file, options.get("model"))
 
-    prompt_text = compose_prompt(options["skill_dir"], h_out.get("dispatch_prompt", ""), step=step)
+    remote_worker = worker_owns_workspace(options)
+    if remote_worker and step == "implement-issue":
+        # The generic handoff prompt says the runner publishes and points at the
+        # task reference, which names the individual check and publish steps.
+        # Both contradict the worker-owned bookends, so the remote prompt carries
+        # the directive directly and does not point at the handoff file.
+        prompt_text = compose_prompt(options["skill_dir"], options.get("extra_text", ""),
+                                     step=step, remote=True)
+    else:
+        prompt_text = compose_prompt(options["skill_dir"], h_out.get("dispatch_prompt", ""), step=step)
     worker_cmd = resolve_worker_cmd(options)
     cmd = [worker_cmd, "run", "--auto", "--format", "json",
            "--title", f"Queue runner {step} {stamp}"]
@@ -1076,17 +1116,22 @@ def run_session(step, issue_url, notes_dir, options, cli_fn=run_cli, log_hook=No
         cmd = ["caffeinate", "-i", *cmd]
 
     env = dict(os.environ, OPENCODE_DISABLE_AUTOUPDATE="1")
-    if options.get("skill_dir"):
+    if remote_worker and options.get("worker_skill_dir"):
+        # This path must not be resolved on the controller: it names the skill
+        # copy inside the worker's filesystem, which the controller cannot see.
+        env["GHFLOW_CLI"] = str(Path(options["worker_skill_dir"]) / "cli" / "ghflow.py")
+    elif options.get("skill_dir"):
         env["GHFLOW_CLI"] = str((Path(options["skill_dir"]) / "cli" / "ghflow.py").resolve())
-    session_cwd = options.get("session_cwd") or options.get("cwd")
+    session_cwd = options.get("cwd") if remote_worker else (options.get("session_cwd") or options.get("cwd"))
     primary_cwd = options.get("cwd")
     primary_before = None
     if primary_cwd and session_cwd and Path(session_cwd).resolve() != Path(primary_cwd).resolve():
         primary_before = git_output(["status", "--porcelain"], cwd=primary_cwd)
     session_log = notes_dir / f"session-{step}-{stamp}.log"
-    env.update(session_git_environment(notes_dir, session_log, session_cwd))
+    if not remote_worker:
+        env.update(session_git_environment(notes_dir, session_log, session_cwd))
     print(f"[{time.strftime('%X')}] Logging session output to {session_log}")
-    if options.get("session_cwd"):
+    if options.get("session_cwd") and not remote_worker:
         print(f"[{time.strftime('%X')}] Session cwd: {options['session_cwd']}", flush=True)
     if options.get("standalone"):
         major = worker_major(worker_cmd)
@@ -1291,6 +1336,13 @@ def run_session(step, issue_url, notes_dir, options, cli_fn=run_cli, log_hook=No
     return success, session_id or ""
 
 
+def issue_branch_name(issue_url, title):
+    """Return the deterministic task branch for an issue."""
+    number = str(issue_url).rstrip("/").split("/")[-1]
+    slug = re.sub(r"[^a-z0-9]+", "-", str(title or "").lower()).strip("-")[:40].strip("-")
+    return f"issue-{number}-{slug}" if slug else f"issue-{number}"
+
+
 def prepare_worktree(issue_url, title, owner, project, options, cli_fn=run_cli, base_branch=None):
     """Create the task worktree from origin before the session starts.
 
@@ -1299,9 +1351,7 @@ def prepare_worktree(issue_url, title, owner, project, options, cli_fn=run_cli, 
     stacked child from the base PR branch. Exit 3 means the branch or path already
     exists, which is a resumption; reuse it.
     """
-    number = str(issue_url).rstrip("/").split("/")[-1]
-    slug = re.sub(r"[^a-z0-9]+", "-", str(title or "").lower()).strip("-")[:40].strip("-")
-    branch = f"issue-{number}-{slug}" if slug else f"issue-{number}"
+    branch = issue_branch_name(issue_url, title)
     args = ["worktree", "create", issue_url, "--branch", branch]
     if base_branch:
         args += ["--base", base_branch]
@@ -1329,6 +1379,46 @@ def prepare_worktree(issue_url, title, owner, project, options, cli_fn=run_cli, 
               f"setup: {', '.join(setup.get('setup') or []) or 'none'})", flush=True)
     return {"branch": branch, "path": path, "created": code == 0,
             "base": (out or {}).get("base") if isinstance(out, dict) else None, "setup": setup}
+
+
+def remote_implement_directive(issue_url, branch, base_branch=None, stack_base=None):
+    """Build the worker directive when the worker owns its own workspace.
+
+    The worker runs both deterministic bookends itself: ``worktree ensure``
+    before the model work and ``build complete`` after it. The directive does
+    not name the individual check, finish, publish, or PR-description
+    operations, so the model cannot substitute one of them for a bookend.
+    """
+    base_note = f"`{base_branch}`" if base_branch else "the repository default branch"
+    ensure = f'python3 "$GHFLOW_CLI" worktree ensure {issue_url} --branch {branch}'
+    if base_branch:
+        ensure += f" --base {base_branch}"
+    text = (
+        "Workspace: you own your workspace in this run. Your first action MUST be the "
+        f"ghflow worktree ensure command: `{ensure}`. It creates or confirms the task "
+        "worktree, applies the project facts "
+        "worktree declaration, and prints the worktree path and `cd_command`. Change to "
+        "that directory before you read or edit files; never edit the primary checkout. "
+        f"Issue: {issue_url}. Branch: `{branch}`. Base: {base_note}. "
+        "Read the issue, edit files in the worktree, and iterate until the issue's focused "
+        "verification tests pass. While you iterate, run only those focused tests. "
+        "`GHFLOW_CLI` is already set in the environment; use `python3 \"$GHFLOW_CLI\"` and "
+        "do not re-export it. For symbol lookups, run "
+        "`python3 \"$GHFLOW_CLI\" tags brief SYMBOL...` before `grep` or a full read. "
+        "When the focused tests pass, run the ghflow build complete command as your "
+        "final action: `python3 \"$GHFLOW_CLI\" build complete`. It runs the full project "
+        "checks, commits, pushes, and opens "
+        "or updates the pull request in one step. Do not compose the pull request description "
+        "yourself. If it fails, report the failing step and the error instead of retrying its "
+        "steps separately."
+    )
+    if stack_base:
+        text += (
+            f" Stacked pull request: base child #{stack_base['number']} has an open pull request "
+            f"#{stack_base['pr']} on branch `{stack_base['branch']}`. The base for this branch is "
+            f"`{stack_base['branch']}`. Name the stack and pull request #{stack_base['pr']} in your work."
+        )
+    return text
 
 
 def git_output(args, cwd=None):
@@ -1545,6 +1635,26 @@ def find_open_pr(repo, branch, cwd, cli_fn=run_cli):
     if code == 0 and isinstance(out, list) and out:
         return out[0]
     return None
+
+
+def remote_worker_publish(repo, branch, cwd, cli_fn=run_cli):
+    """Return the PR the worker's after step opened, discovered by branch."""
+    if not repo or not branch:
+        return None
+    pr = find_open_pr(repo, branch, cwd, cli_fn=cli_fn)
+    if not pr:
+        return None
+    return {"number": pr.get("number"), "url": pr.get("url"), "head": pr.get("headRefOid"),
+            "head_branch": branch, "is_draft": pr.get("isDraft"),
+            "base": pr.get("baseRefName"), "state": "OPEN"}
+
+
+def remote_outcome_unknown(step, branch):
+    """Name a remote outcome the controller cannot read from the worker filesystem."""
+    return (f"remote-outcome-unknown: the worker's `{step}` session finished but the runner "
+            f"found no open pull request for branch `{branch or 'unknown'}`. The controller "
+            "cannot read the worker's filesystem, so it cannot confirm the checks, commit, "
+            "or push that the after step reports.")
 
 
 def dispatch_facts_refresh(facts_out, options, notes_dir, cli_fn=run_cli, session_fn=None):
@@ -1986,6 +2096,18 @@ def worktree_status(issue_ref, cwd=None):
     return {"path": None, "dirty": None}
 
 
+def worktree_snapshot(issue_ref, options, cwd=None):
+    """Return the local worktree state, or an empty snapshot for a remote worker.
+
+    A remote worker's filesystem is not visible to the controller, so its
+    uncommitted state cannot be read. Reporting ``None`` keeps the runner from
+    claiming a local worktree it never created.
+    """
+    if worker_owns_workspace(options):
+        return {"path": None, "dirty": None}
+    return worktree_status(issue_ref, cwd=cwd)
+
+
 def review_independence_note(model, review_model):
     """Warn when the reviewer is the implementing model, or say the review is independent.
 
@@ -2048,7 +2170,7 @@ def guard_touching_paths(state, options, cli_fn=run_cli, cwd=None, git=None):
 
 
 def format_run_summary(records, park_failures, notes_dir, start_time, cwd=None, facts_refresh=None,
-                       session_monitor=None, model_note=None):
+                       session_monitor=None, model_note=None, remote_workspace=False):
     """Render the run's deliveries, parked items, worktree state, and token totals."""
     lines = ["", "## Run summary", ""]
     if model_note:
@@ -2074,7 +2196,7 @@ def format_run_summary(records, park_failures, notes_dir, start_time, cwd=None, 
         lines += ["| Issue | PR | Endpoint | Models (impl / review) | Worktree dirty |",
                   "| --- | --- | --- | --- | --- |"]
         for record in records:
-            status = worktree_status(record.get("issue"), cwd)
+            status = {"dirty": None} if remote_workspace else worktree_status(record.get("issue"), cwd)
             dirty = "n/a" if status.get("dirty") is None else str(status["dirty"])
             lines.append(f"| {record.get('issue')} | {record.get('pr') or 'none'} | "
                          f"{record.get('endpoint')} | {format_models(record.get('models'))} | {dirty} |")
@@ -2133,6 +2255,11 @@ def main(argv=None):
     parser.add_argument("--once", action="store_true", help="drive exactly one item to desired state and exit")
     parser.add_argument("--allow-concurrent", action="store_true", help="bypass active session check")
     parser.add_argument("--skill-dir", default=str(Path(__file__).resolve().parent.parent), help="path to ghflow skill root")
+    parser.add_argument("--worker-skill-dir",
+                        default=os.environ.get("GHFLOW_WORKER_SKILL_DIR"),
+                        help="path to ghflow skill root inside the worker's filesystem; "
+                             "enables remote worker mode where the worker owns its workspace "
+                             "(default: GHFLOW_WORKER_SKILL_DIR)")
     parser.add_argument("--notes-dir", help="custom task notes directory")
     parser.add_argument("--max-turns", type=int, default=None,
                         help="maximum turns per session (default 150)")
@@ -2222,6 +2349,8 @@ def main(argv=None):
     options = {
         "model": model, "review_model": review_model,
         "skill_dir": args.skill_dir, "notes_dir": notes_dir,
+        "worker_skill_dir": args.worker_skill_dir,
+        "worker_workspace": "remote" if args.worker_skill_dir else "local",
         "worker_cmd": resolved_cmd,
         "opencode_cmd": resolved_cmd,
         "deadline": deadline_str, "cwd": os.getcwd(), "standalone": True,
@@ -2264,7 +2393,7 @@ def main(argv=None):
         lock_info = read_run_lock_holder()
     else:
         lock_info = read_run_lock_holder()
-    if not args.no_symbol_indexing:
+    if not args.no_symbol_indexing and not worker_owns_workspace(options):
         refresh_tags(options["cwd"])
     facts_out = {}
     try:
@@ -2559,7 +2688,8 @@ def main(argv=None):
                         pr["url"] = pr.get("url") or info["url"]
                 pending["entry"] = {"step": "submit-pr", "success": success, "info": info,
                                     "published": info if isinstance(info, dict) else None,
-                                    "worktree": worktree_status(state["issue"], cwd=options.get("cwd"))}
+                                    "worktree": worktree_snapshot(state["issue"], step_options,
+                                                                  cwd=options.get("cwd"))}
                 if not success:
                     pr_url = parked_pr_url(state, published_pr, cli_fn=run_cli, cwd=options.get("cwd"))
                     record_park(state["issue"], pr_url, f"Deterministic PR submission failed: {info}")
@@ -2580,11 +2710,11 @@ def main(argv=None):
                     break
                 continue
             elif step == "address-pr-review":
-                existing = worktree_status(state["issue"], cwd=options.get("cwd"))
+                existing = worktree_snapshot(state["issue"], step_options, cwd=options.get("cwd"))
                 if existing.get("path"):
                     step_options["session_cwd"] = existing["path"]
             elif step == "repair-conflict":
-                existing = worktree_status(state["issue"], cwd=options.get("cwd"))
+                existing = worktree_snapshot(state["issue"], step_options, cwd=options.get("cwd"))
                 path = existing.get("path")
                 branch = git_output(["rev-parse", "--abbrev-ref", "HEAD"], cwd=path) if path else None
                 pr_url = (state.get("pr") or {}).get("url")
@@ -2640,7 +2770,7 @@ def main(argv=None):
                         "any remaining change, and push to the same branch."
                     )
             elif step == "submit-pr":
-                existing = worktree_status(state["issue"], cwd=options.get("cwd"))
+                existing = worktree_snapshot(state["issue"], step_options, cwd=options.get("cwd"))
                 if existing.get("path"):
                     step_options["session_cwd"] = existing["path"]
                 target_base = f"Target base branch `{stack_base['branch']}`. " if stack_base else ""
@@ -2650,7 +2780,7 @@ def main(argv=None):
                     "Be direct and concise."
                 )
             elif step == "review-changes":
-                existing = worktree_status(state["issue"], cwd=options.get("cwd"))
+                existing = worktree_snapshot(state["issue"], step_options, cwd=options.get("cwd"))
                 if existing.get("path"):
                     step_options["session_cwd"] = existing["path"]
                 base_ref = review_base
@@ -2659,7 +2789,7 @@ def main(argv=None):
                 verdict_rule = " Verdict rules: if '## Blocking findings' is empty or None, verdict MUST be 'clean', even if non-blocking notes or follow-up ideas appear under '## Notes'. Use 'findings' only for actionable blocking defects."
 
                 gate_note = ""
-                if not options.get("no_precompute_gates", False):
+                if not options.get("no_precompute_gates", False) and not worker_owns_workspace(step_options):
                     review_wt = prepare_worktree(state["issue"], state.get("title"), owner, project, step_options,
                                                  cli_fn=run_cli,
                                                  base_branch=worktree_base)
@@ -2681,10 +2811,16 @@ def main(argv=None):
                     "Run `review inspect`; run the project gates once with "
                     "`gate --summary --cmd \"make check\" --cmd \"make test\"` (use the project facts gate commands)."
                 )
-                workspace_note = (
-                    " The OpenCode shell starts in the project checkout; cd to the task worktree or use absolute paths."
-                    + (f" Worktree: {step_options['session_cwd']}." if step_options.get("session_cwd") else "")
-                )
+                if worker_owns_workspace(step_options):
+                    workspace_note = (
+                        " The worker owns its workspace; work in the task worktree that"
+                        " `worktree ensure` printed and use absolute paths."
+                    )
+                else:
+                    workspace_note = (
+                        " The OpenCode shell starts in the project checkout; cd to the task worktree or use absolute paths."
+                        + (f" Worktree: {step_options['session_cwd']}." if step_options.get("session_cwd") else "")
+                    )
                 model_note = (f" Post the verdict with `review verdict ... --model {step_options['model']}` or include `model={step_options['model']}` in a `pr comment` marker."
                               if step_options.get("model") else "")
                 guard_note = ""
@@ -2707,6 +2843,18 @@ def main(argv=None):
                         f"Post the verdict comment directly with `pr comment`. "
                         f"Do not write new end-to-end integration test suites, browser harnesses, or query session databases.{workspace_note}{model_note}{stacked_note}{verdict_rule}{gate_note}{guard_note}{verification_note}"
                     )
+            elif step == "implement-issue" and worker_owns_workspace(step_options):
+                worktree = None
+                branch = issue_branch_name(state["issue"], state.get("title"))
+                step_options["branch"] = branch
+                directive = remote_implement_directive(state["issue"], branch, worktree_base, stack_base)
+                checkpoint = (f"**Work started** — `{step}` for {state['issue']}. "
+                              f"Branch `{branch}` in the worker's workspace.")
+                if notebook.discussion and notebook.discussion.get("url"):
+                    checkpoint += f" Run narrative: {notebook.discussion['url']}"
+                narrative.post_issue_checkpoint(run_cli, state["issue"], checkpoint,
+                                                cwd=options.get("cwd"))
+                step_options["extra_text"] = directive
             elif step == "implement-issue":
                 worktree = prepare_worktree(state["issue"], state.get("title"), owner, project, step_options,
                                             cli_fn=run_cli,
@@ -2802,6 +2950,11 @@ def main(argv=None):
             def publish_step_work():
                 """Publish committed implementation work that the session left unpublished."""
                 if step in ("implement-issue", "repair-conflict"):
+                    if worker_owns_workspace(step_options):
+                        branch = (step_options.get("branch")
+                                  or (state.get("pr") or {}).get("head_branch"))
+                        return remote_worker_publish(state.get("repo"), branch,
+                                                     options.get("cwd"), cli_fn=run_cli)
                     session_ref = None
                     if captured.get("log"):
                         session_ref = session_reference(notes_dir, Path(captured["log"]))
@@ -2810,6 +2963,26 @@ def main(argv=None):
                                              base_branch=stack_base["branch"] if stack_base else None,
                                              stack=stack_base, session_ref=session_ref, cli_fn=run_cli)
                 return None
+
+            def park_if_remote_outcome_unknown(step, success):
+                """Fail with a named reason when a remote worker's publish is unreadable."""
+                if not (success and worker_owns_workspace(step_options)
+                        and step in ("implement-issue", "repair-conflict")):
+                    return False
+                if published_pr:
+                    return False
+                branch = (step_options.get("branch")
+                          or (state.get("pr") or {}).get("head_branch"))
+                reason = remote_outcome_unknown(step, branch)
+                pr_url = parked_pr_url(state, published_pr, cli_fn=run_cli, cwd=options.get("cwd"))
+                print(f"[{time.strftime('%X')}] {reason}", flush=True)
+                record_park(state["issue"], pr_url, reason)
+                delivered.append(issue_ref)
+                delivery_records.append({"issue": state.get("issue") or issue_ref, "pr": pr_url,
+                                         "endpoint": "parked", "models": selected_models})
+                final_states.append(dict(state))
+                flush_monitor(state, step, phase_end=True)
+                return True
 
             session_monitor.phase_start("session", issue=state["issue"], step=step,
                                         remaining_minutes=remaining_minutes)
@@ -2829,7 +3002,10 @@ def main(argv=None):
             published_pr = publish_step_work() or published_pr
             pending["entry"] = {"step": step, "success": success, "info": info,
                                 "published": published_pr,
-                                "worktree": worktree_status(state["issue"], cwd=options.get("cwd"))}
+                                "worktree": worktree_snapshot(state["issue"], step_options,
+                                                              cwd=options.get("cwd"))}
+            if park_if_remote_outcome_unknown(step, success):
+                break
             if not success:
                 print(f"[{time.strftime('%X')}] Session failed, retrying once in fresh session...")
                 prior_actions = recent_session_actions(captured.get("log"))
@@ -2843,7 +3019,10 @@ def main(argv=None):
                 published_pr = publish_step_work() or published_pr
                 pending["entry"] = {"step": step, "success": success, "info": info,
                                     "published": published_pr,
-                                    "worktree": worktree_status(state["issue"], cwd=options.get("cwd"))}
+                                    "worktree": worktree_snapshot(state["issue"], step_options,
+                                                                  cwd=options.get("cwd"))}
+                if park_if_remote_outcome_unknown(step, success):
+                    break
                 if not success:
                     pr_url = parked_pr_url(state, published_pr, cli_fn=run_cli, cwd=options.get("cwd"))
                     record_park(state["issue"], pr_url, f"Session failed repeatedly: {info}")
@@ -2879,7 +3058,8 @@ def main(argv=None):
     model_note = f"implementation `{model}`, review `{review_model}`"
     print(format_run_summary(delivery_records, park_failures, notes_dir, start_time,
                              options.get("cwd"), facts_refresh=facts_refresh,
-                             session_monitor=session_monitor, model_note=model_note), flush=True)
+                             session_monitor=session_monitor, model_note=model_note,
+                             remote_workspace=worker_owns_workspace(options)), flush=True)
     notebook.finish(delivered, park_failures, toil_report=toil_report)
     summary_rows = None
     if delivered and owner and project:

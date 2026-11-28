@@ -3699,6 +3699,21 @@ class WorktreeCreateTests(unittest.TestCase):
         self.assertTrue(res2["ready"])
         self.assertEqual(res2["action"], "reused")
 
+    def test_prepare_accepts_a_base_branch(self):
+        git(["checkout", "-q", "-b", "base-feature"], self.clone)
+        git(["commit", "-q", "--allow-empty", "-m", "base"], self.clone)
+        git(["push", "-q", "-u", "origin", "base-feature"], self.clone)
+        base_head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=self.clone,
+                                   capture_output=True, text=True, check=True).stdout.strip()
+        git(["checkout", "-q", "main"], self.clone)
+        result, status = worktree_prepare("https://github.com/o/r/issues/5", branch="issue-5-stacked",
+                                          cwd=self.clone, base="base-feature")
+        self.assertEqual(status, 0, result.get("errors"))
+        self.assertEqual(result["base"], "origin/base-feature")
+        head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=result["path"],
+                              capture_output=True, text=True, check=True).stdout.strip()
+        self.assertEqual(head, base_head)
+
     def test_prepare_confirms_when_already_inside(self):
         self.create()
         wt_path = Path(self.clone).resolve() / ".claude" / "worktrees" / "issue-5-fix"
