@@ -3,12 +3,14 @@
 import argparse
 import json
 import os
+import queue
 import re
 import select
 import shlex
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -943,6 +945,11 @@ def step_context_tokens(tokens):
             + int(cache.get("write") or 0))
 
 
+def is_token_count(value):
+    """Return True when value is an actual numeric token count."""
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
 SESSION_TRAILER_KEY = "Ghflow-Session"
 SESSION_HOOK = "prepare-commit-msg"
 SESSION_HOOK_SCRIPT = """#!/bin/sh
@@ -1154,8 +1161,8 @@ def run_session(step, issue_url, notes_dir, options, cli_fn=run_cli, log_hook=No
         elif ev_type == "step_finish" or part.get("type") == "step-finish":
             tokens = part.get("tokens") or {}
             in_tok = tokens.get("input", 0)
-            out_tok = tokens.get("output", 0)
-            reason_tok = tokens.get("reasoning", 0)
+            out_tok = tokens.get("output")
+            reason_tok = tokens.get("reasoning")
             reason = part.get("reason") or event.get("reason")
             context_tokens = step_context_tokens(tokens)
             last_context_tokens = context_tokens
@@ -1171,57 +1178,73 @@ def run_session(step, issue_url, notes_dir, options, cli_fn=run_cli, log_hook=No
             cap_reason = context_cap_reason(context_tokens, max_context_tokens)
             if cap_reason:
                 abort_reason = cap_reason
-            if out_tok == 0 and (reason_tok >= MAX_DEGENERATE_REASONING or reason == "length"):
-                abort_reason = f"Session stalled in reasoning loop ({reason_tok} reasoning tokens, 0 output)"
+            if not is_token_count(out_tok) or not is_token_count(reason_tok):
+                warning = (f"Step finish has no numeric token counts "
+                           f"(output={out_tok!r}, reasoning={reason_tok!r}); "
+                           f"skipping the reasoning-loop check.")
+                print(f"[{time.strftime('%X')}] Warning: {warning}", flush=True)
+                log_fp.write(json.dumps({"type": "runner_warning", "reason": warning,
+                                         "timestamp": int(time.time() * 1000)}) + "\n")
+                log_fp.flush()
+            elif out_tok == 0 and (reason_tok >= MAX_DEGENERATE_REASONING or reason == "length"):
+                abort_reason = (f"Session stalled in reasoning loop "
+                                f"(output={out_tok}, reasoning={reason_tok}, reason={reason})")
         elif ev_type == "error":
             err = event.get("error") or part.get("error") or {}
             if isinstance(err, dict) and err.get("type") == "output-limit":
                 abort_reason = f"Session output limit exceeded: {err.get('message', 'output truncated')}"
 
     sample_session()
+    event_queue = queue.Queue()
+
+    def read_output():
+        try:
+            if hasattr(proc.stdout, "readline"):
+                while True:
+                    line = proc.stdout.readline()
+                    if not line:
+                        break
+                    event_queue.put(line)
+            else:
+                for line in proc.stdout:
+                    event_queue.put(line)
+        finally:
+            event_queue.put(None)
+
+    reader = threading.Thread(target=read_output, daemon=True)
+    reader.start()
+    has_fd = hasattr(proc.stdout, "fileno")
     try:
-        has_fd = hasattr(proc.stdout, "fileno")
-        if has_fd:
-            while True:
-                now = time.time()
-                if now - last_sample >= monitor_interval:
-                    last_sample = now
-                    sample_session()
-                if now - start_ts > timeout_sec:
-                    abort_reason = f"Session exceeded timeout ({timeout_sec}s)"
-                    break
-                if now - last_event_ts > step_idle_timeout:
-                    abort_reason = f"Session idle timeout ({step_idle_timeout}s without events)"
-                    break
-                message = slow_step_warning(now, last_event_ts, step_idle_timeout, slow_step_warned)
-                if message:
-                    print(f"[{time.strftime('%X')}] {message}", flush=True)
-                    slow_step_warned = True
-                if abort_reason:
-                    break
+        while True:
+            now = time.time()
+            if now - last_sample >= monitor_interval:
+                last_sample = now
+                sample_session()
+            if now - start_ts > timeout_sec:
+                abort_reason = (f"Session exceeded timeout ({timeout_sec}s; "
+                                f"last event {int(now - last_event_ts)}s ago)")
+                break
+            if now - last_event_ts > step_idle_timeout:
+                abort_reason = (f"Session idle timeout ({step_idle_timeout}s without stream events; "
+                                f"last event {int(now - last_event_ts)}s ago)")
+                break
+            message = slow_step_warning(now, last_event_ts, step_idle_timeout, slow_step_warned)
+            if message:
+                print(f"[{time.strftime('%X')}] {message}", flush=True)
+                slow_step_warned = True
+            if abort_reason:
+                break
+            try:
+                line = event_queue.get(timeout=1.0)
+            except queue.Empty:
                 if proc.poll() is not None:
-                    for line in proc.stdout:
-                        process_line(line)
-                        if abort_reason:
-                            break
                     break
-                rlist, _, _ = select.select([proc.stdout], [], [], 1.0)
-                if not rlist:
-                    continue
-                line = proc.stdout.readline()
-                if not line:
+                continue
+            if line is None:
+                if proc.poll() is not None:
                     break
-                process_line(line)
-        else:
-            for line in proc.stdout:
-                if time.time() - start_ts > timeout_sec:
-                    abort_reason = f"Session exceeded timeout ({timeout_sec}s)"
-                    break
-                process_line(line)
-                if abort_reason:
-                    break
-            if not abort_reason and time.time() - start_ts > timeout_sec:
-                abort_reason = f"Session exceeded timeout ({timeout_sec}s)"
+                continue
+            process_line(line)
         if abort_reason:
             print(f"[{time.strftime('%X')}] {abort_reason}. Terminating session...", flush=True)
             proc.terminate()
