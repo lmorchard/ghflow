@@ -4000,7 +4000,7 @@ def build_publish(issue=None, cwd=None, repo=None, draft=False, title=None, body
     if push_proc.returncode != 0:
         return {"success": False, "error": f"git push failed: {push_proc.stderr.strip()}"}, 1
 
-    existing = gh(["pr", "list", "--repo", repo, "--head", branch, "--json", "number,url,state", "--limit", "1"], target)
+    existing = gh(["pr", "list", "--repo", repo, "--head", branch, "--json", "number,url,state", "--limit", "1"])
     pr_url = None
     pr_number = None
     action = "reused"
