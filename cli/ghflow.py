@@ -2252,17 +2252,18 @@ def worktree_create(issue_url, branch, cwd=None, path=None, copy=(), setup=(), n
 
 
 def worktree_prepare(issue_url, branch=None, cwd=None, path=None, copy=(), setup=(), notes=False, board=None,
-                     git=run_git, gh=run_gh, shell=None, board_write=None, now=None):
+                     base=None, git=run_git, gh=run_gh, shell=None, board_write=None, now=None):
     """Ensure the task worktree exists and is prepared, or confirm if already inside.
 
     Idempotent: exits 0 if already inside the worktree, if reusing an existing worktree,
-    or after creating and preparing a fresh worktree. Feeds the agent all needful details:
+    or after creating and preparing a fresh worktree. ``base`` starts a fresh worktree
+    from a named branch instead of the default branch. Feeds the agent all needful details:
     path, branch, base, cd_command, gates, instructions, and target symbol locations.
     """
     start = Path.cwd() if cwd is None else Path(cwd)
     try:
         root = primary_checkout(start, git)
-        base_name = default_branch(root, git)
+        base_name = base or default_branch(root, git)
     except (GhError, OSError, ValueError) as error:
         return {"issue": issue_url, "ready": False, "errors": [{"part": "checkout", "error": str(error)}]}, 1
 
@@ -2369,7 +2370,7 @@ def worktree_prepare(issue_url, branch=None, cwd=None, path=None, copy=(), setup
     # 4. Create and prepare fresh worktree
     res, code = worktree_create(
         issue_url, branch, cwd=str(root), path=str(target), copy=copy, setup=setup,
-        notes=notes, board=board, git=git, shell=shell, board_write=board_write, now=now
+        notes=notes, board=board, base=base, git=git, shell=shell, board_write=board_write, now=now
     )
     if code in (0, 3):
         return {
@@ -5617,12 +5618,14 @@ def main(argv=None):
     wt_prepare.add_argument("issue", help="issue URL, or issue number from the subject checkout")
     wt_prepare.add_argument("--branch", help="branch name (default: auto-derived from issue title)")
     wt_prepare.add_argument("--path", help="worktree path (default: .claude/worktrees/BRANCH in primary checkout)")
+    wt_prepare.add_argument("--base", help="branch to start from instead of the repository default branch")
     wt_prepare.add_argument("--owner", help="board owner, with --project, to move the issue In progress")
     wt_prepare.add_argument("--project", type=int, help="board number")
     wt_ensure = wt_commands.add_parser("ensure", help="Idempotently create or confirm the issue worktree; the first build step.")
     wt_ensure.add_argument("issue", help="issue URL, or issue number from the subject checkout")
     wt_ensure.add_argument("--branch", help="branch name (default: auto-derived from issue title)")
     wt_ensure.add_argument("--path", help="worktree path (default: .claude/worktrees/BRANCH in primary checkout)")
+    wt_ensure.add_argument("--base", help="branch to start from instead of the repository default branch")
     wt_ensure.add_argument("--owner", help="board owner, with --project, to move the issue In progress")
     wt_ensure.add_argument("--project", type=int, help="board number")
     wt_prune = wt_commands.add_parser(
@@ -5951,7 +5954,8 @@ def main(argv=None):
         if args.worktree_command == "prune-merged":
             result, status = worktree_prune_merged(apply=args.apply)
         elif args.worktree_command in ("prepare", "ensure"):
-            result, status = worktree_prepare(args.issue, branch=args.branch, path=args.path, board=board)
+            result, status = worktree_prepare(args.issue, branch=args.branch, path=args.path,
+                                              board=board, base=args.base)
         else:
             result, status = worktree_create(args.issue, args.branch, path=args.path, copy=args.copy, setup=args.setup,
                                              notes=args.notes, board=board, base=args.base)
