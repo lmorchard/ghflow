@@ -1251,6 +1251,27 @@ class ParentSubIssueTests(unittest.TestCase):
         self.assertEqual(res["path"], "/repo/.claude/worktrees/issue-42-add-a-thing")
         self.assertIn("non-fatal board error", out.getvalue())
 
+    def test_prepare_worktree_logs_a_copy_warning(self):
+        """An absent copy target is reported but must not look like a failure.
+
+        ghflow records a missing .env as a warning rather than an error, so the
+        worktree still succeeds. The runner should surface it so the absence is
+        visible instead of silently skipped.
+        """
+        def fake_cli(*args, cwd=None):
+            return {"path": "/repo/.claude/worktrees/issue-42-add-a-thing",
+                    "base": "origin/main",
+                    "errors": [],
+                    "warnings": [{"part": "copy",
+                                  "warning": ".env is not in the primary checkout; skipped."}]}, 0
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            res = run_queue.prepare_worktree("https://github.com/o/r/issues/42", "Add a Thing", "o", 12,
+                                             {"cwd": "/repo"}, cli_fn=fake_cli)
+        self.assertIsNotNone(res)
+        self.assertIn("Worktree warning: .env is not in the primary checkout", out.getvalue())
+
     def test_prepare_worktree_still_fails_on_a_non_board_error(self):
         def fake_cli(*args, cwd=None):
             return {"path": "/repo/.claude/worktrees/issue-42-add-a-thing",

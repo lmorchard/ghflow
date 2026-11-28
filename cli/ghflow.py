@@ -2219,7 +2219,13 @@ def worktree_create(issue_url, branch, cwd=None, path=None, copy=(), setup=(), n
             shutil.copyfile(source, destination)
             result["copied"].append(name)
         else:
-            result["errors"].append({"part": "copy", "error": f"{name} is not a file in the primary checkout."})
+            # A declared copy target that is absent is a warning, not a failure.
+            # These are almost always gitignored secrets files (.env), which by
+            # definition never exist in a fresh clone -- so treating them as fatal
+            # failed every worktree created on a clean checkout, and a failed
+            # worktree left the runner nothing to publish from (#1989).
+            result.setdefault("warnings", []).append(
+                {"part": "copy", "warning": f"{name} is not in the primary checkout; skipped."})
     result["setup"] = []
     for command in setup:
         run = shell(command, target)
@@ -2387,6 +2393,7 @@ def worktree_prepare(issue_url, branch=None, cwd=None, path=None, copy=(), setup
             "gates": gates or ["make check"],
             "symbols": target_symbols,
             "errors": res.get("errors", []),
+            "warnings": res.get("warnings", []),
         }, 0
     return {
         "issue": issue_url,
@@ -3721,7 +3728,13 @@ def review_prepare(repo, number, cwd=None, path=None, copy=(), setup=(), no_setu
             shutil.copyfile(source, destination)
             result["copied"].append(name)
         else:
-            result["errors"].append({"part": "copy", "error": f"{name} is not a file in the primary checkout."})
+            # A declared copy target that is absent is a warning, not a failure.
+            # These are almost always gitignored secrets files (.env), which by
+            # definition never exist in a fresh clone -- so treating them as fatal
+            # failed every worktree created on a clean checkout, and a failed
+            # worktree left the runner nothing to publish from (#1989).
+            result.setdefault("warnings", []).append(
+                {"part": "copy", "warning": f"{name} is not in the primary checkout; skipped."})
     result["setup"] = []
     for command in setup:
         run = shell(command, target)
