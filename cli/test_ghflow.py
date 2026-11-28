@@ -14,7 +14,7 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import ghflow
-from ghflow import discussion_post, issue_comment, GhError, guard_primary_checkout, git_subcommand, is_git_write_command, audit_issue, cited_paths, pr_merge_train, review_covers_head, merge_hold_reason, worktree_prune_merged, board_set_status_guarded, budget, estimate_tokens, preamble_text, queue_items, queue_select, queue_summary, review_summary, park_delivery, review_cleanup, review_prepare, review_inspect, review_verdict, build_finish, build_publish, run_gate, pr_body, pr_review_post, pr_comment, pr_merge, pr_merge_batch, merge_block_reason, pr_create, worktree_create, worktree_prepare, write_handoff, board_set_field, read_runtime, read_skill_source, strip_jsonc, board_set_status, identity_env, IdentityError, main, parse_facts_sources, parse_facts_worktree, parse_issue, parse_remote, parse_review_verdicts, pr_ready, pr_state, project_facts, PREAMBLE_TOKEN_BUDGET, resolve_identity, run_gh, verify_commit, triage_list, triage_status, triage_bucket, triage_open_children, triage_citations, triage_verify_citations, triage_edit_edge
+from ghflow import discussion_post, issue_comment, GhError, guard_primary_checkout, git_subcommand, is_git_write_command, audit_issue, cited_paths, pr_merge_train, review_covers_head, merge_hold_reason, worktree_prune_merged, board_set_status_guarded, budget, estimate_tokens, preamble_text, queue_items, queue_select, queue_summary, review_summary, park_delivery, review_cleanup, review_prepare, review_inspect, review_verdict, build_finish, build_publish, build_complete, run_gate, pr_body, pr_review_post, pr_comment, pr_merge, pr_merge_batch, merge_block_reason, pr_create, worktree_create, worktree_prepare, write_handoff, board_set_field, read_runtime, read_skill_source, strip_jsonc, board_set_status, identity_env, IdentityError, main, parse_facts_sources, parse_facts_worktree, parse_issue, parse_remote, parse_review_verdicts, pr_ready, pr_state, project_facts, PREAMBLE_TOKEN_BUDGET, resolve_identity, run_gh, verify_commit, triage_list, triage_status, triage_bucket, triage_open_children, triage_citations, triage_verify_citations, triage_edit_edge
 
 HEAD = "a" * 40
 OLD = "b" * 40
@@ -5852,6 +5852,255 @@ class BuildPublishTests(unittest.TestCase):
         self.assertTrue(res["success"])
         self.assertEqual(res["action"], "created")
         self.assertEqual(res["pr"], "https://github.com/o/r/pull/1")
+
+
+class BuildCompleteTests(unittest.TestCase):
+    PR_URL = "https://github.com/o/r/pull/1"
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.repo = Path(self.tmp) / "repo"
+        self.repo.mkdir()
+        self.git_env = dict(os.environ, GIT_AUTHOR_NAME="Test", GIT_AUTHOR_EMAIL="test@example.com",
+                            GIT_COMMITTER_NAME="Test", GIT_COMMITTER_EMAIL="test@example.com")
+        subprocess.run(["git", "init", "-b", "main", str(self.repo)], check=True, capture_output=True)
+        subprocess.run(["git", "config", "user.name", "Test"], cwd=self.repo, check=True)
+        subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=self.repo, check=True)
+        (self.repo / "README.md").write_text("# Test Repo\n")
+        subprocess.run(["git", "add", "README.md"], cwd=self.repo, check=True)
+        subprocess.run(["git", "commit", "-m", "init"], cwd=self.repo, env=self.git_env,
+                       check=True, capture_output=True)
+
+        # A local bare remote whose path contains github.com so checkout_repo
+        # resolves OWNER/NAME while push stays on the filesystem.
+        self.origin = Path(self.tmp) / "github.com" / "o" / "r.git"
+        self.origin.parent.mkdir(parents=True)
+        subprocess.run(["git", "init", "--bare", "-b", "main", str(self.origin)],
+                       check=True, capture_output=True)
+        subprocess.run(["git", "remote", "add", "origin", str(self.origin)], cwd=self.repo, check=True)
+        subprocess.run(["git", "push", "-u", "origin", "main"], cwd=self.repo,
+                       check=True, capture_output=True)
+
+        self.wt = Path(self.tmp) / "wt"
+        subprocess.run(["git", "worktree", "add", "-b", "issue-42-test", str(self.wt)],
+                       cwd=self.repo, check=True, capture_output=True)
+
+    def _head(self):
+        return subprocess.run(["git", "rev-parse", "HEAD"], cwd=self.wt,
+                              capture_output=True, text=True, check=True).stdout.strip()
+
+    def _commit(self, name="code.txt", text="hello"):
+        (self.wt / name).write_text(text)
+        subprocess.run(["git", "add", name], cwd=self.wt, check=True)
+        subprocess.run(["git", "commit", "-m", "fix: code"], cwd=self.wt, env=self.git_env,
+                       check=True, capture_output=True)
+
+    @staticmethod
+    def _gate_ok(command, cwd, timeout):
+        return {"success": True, "summary": "make check passed (exit 0)"}, 0
+
+    @staticmethod
+    def _gate_fail(command, cwd, timeout):
+        return {"success": False, "summary": "make check failed (exit 2)"}, 2
+
+    def _fake_pr(self, existing=None):
+        state = {"pr": existing, "creates": 0, "calls": []}
+
+        def gh(args, cwd=None):
+            state["calls"].append(list(args))
+            if args[0:2] == ["pr", "list"]:
+                return [state["pr"]] if state["pr"] else []
+            if args[0:2] == ["pr", "view"]:
+                return {
+                    "url": self.PR_URL,
+                    "state": "OPEN",
+                    "isDraft": False,
+                    "headRefName": "issue-42-test",
+                    "baseRefName": "main",
+                    "headRefOid": self._head(),
+                    "title": "Deliver issue #42",
+                    "body": "Closes #42\n\nAutomated delivery.",
+                }
+            raise AssertionError(f"unexpected gh call: {args}")
+
+        def gh_text(args, cwd=None):
+            state["calls"].append(list(args))
+            if args[0:2] == ["pr", "create"]:
+                state["creates"] += 1
+                state["pr"] = {"number": 1, "url": self.PR_URL, "state": "OPEN"}
+                return self.PR_URL + "\n"
+            raise AssertionError(f"unexpected gh write: {args}")
+
+        return gh, gh_text, state
+
+    def _run(self, gh, gh_text, gate=None, **kwargs):
+        with patch("ghflow.resolve_identity", return_value={"name": "MokaGnome", "email": "moka@example.com"}), \
+             patch("ghflow.identity_env", return_value={}), \
+             patch("ghflow.confirm_write_identity", return_value=None), \
+             patch("ghflow.confirm_authenticated_login", return_value=None):
+            return build_complete(cwd=self.wt, gate_fn=gate or self._gate_ok,
+                                  gh=gh, gh_text=gh_text, **kwargs)
+
+    def test_runs_gate_commit_push_and_publish_in_order(self):
+        (self.wt / "code.txt").write_text("hello")
+        gate_calls = []
+
+        def gate(command, cwd, timeout):
+            status = subprocess.run(["git", "status", "--porcelain"], cwd=cwd,
+                                    capture_output=True, text=True, check=True).stdout
+            gate_calls.append((command, status))
+            return {"success": True, "summary": "make check passed (exit 0)"}, 0
+
+        gh, gh_text, state = self._fake_pr()
+        res, code = self._run(gh, gh_text, gate)
+
+        self.assertEqual(code, 0)
+        self.assertTrue(res["ok"])
+        self.assertEqual([step["step"] for step in res["steps"]],
+                         ["gate", "commit", "push", "publish"])
+        self.assertTrue(all(step["ok"] for step in res["steps"]))
+        self.assertIn("code.txt", gate_calls[0][1])
+        head = self._head()
+        self.assertEqual(res["steps"][1]["commit"], head)
+        self.assertEqual(res["steps"][2]["branch"], "issue-42-test")
+        self.assertEqual(res["steps"][3]["pr"], self.PR_URL)
+        self.assertEqual(res["pr"], self.PR_URL)
+        self.assertEqual(res["outcome"], "published")
+        self.assertEqual(state["creates"], 1)
+        origin_head = subprocess.run(
+            ["git", "--git-dir", str(self.origin), "rev-parse", "issue-42-test"],
+            capture_output=True, text=True, check=True).stdout.strip()
+        self.assertEqual(origin_head, head)
+
+    def test_failing_gate_stops_before_commit(self):
+        (self.wt / "code.txt").write_text("hello")
+        before = self._head()
+
+        def exploding(*args, **kwargs):
+            raise AssertionError("a later step must not run after a gate failure")
+
+        res, code = self._run(exploding, exploding, self._gate_fail)
+
+        self.assertNotEqual(code, 0)
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["failed_step"], "gate")
+        self.assertEqual([step["step"] for step in res["steps"]], ["gate"])
+        self.assertFalse(res["steps"][0]["ok"])
+        self.assertEqual(self._head(), before)
+        status = subprocess.run(["git", "status", "--porcelain"], cwd=self.wt,
+                                capture_output=True, text=True, check=True).stdout
+        self.assertIn("code.txt", status)
+
+    def test_failing_push_stops_before_publish(self):
+        (self.wt / "code.txt").write_text("hello")
+        subprocess.run(
+            ["git", "remote", "set-url", "origin",
+             str(Path(self.tmp) / "missing" / "github.com" / "o" / "r.git")],
+            cwd=self.repo, check=True)
+
+        def exploding(*args, **kwargs):
+            raise AssertionError("publish must not run after a push failure")
+
+        res, code = self._run(exploding, exploding, self._gate_ok)
+
+        self.assertNotEqual(code, 0)
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["failed_step"], "push")
+        self.assertEqual([step["step"] for step in res["steps"]],
+                         ["gate", "commit", "push"])
+        self.assertFalse(res["steps"][-1]["ok"])
+        self.assertEqual(res["steps"][1]["commit"], self._head())
+
+    def test_already_pushed_branch_with_open_pr_reuses_it(self):
+        self._commit("code.txt")
+        subprocess.run(["git", "push", "-u", "origin", "issue-42-test"], cwd=self.wt,
+                       check=True, capture_output=True)
+        gh, gh_text, state = self._fake_pr(
+            existing={"number": 1, "url": self.PR_URL, "state": "OPEN"})
+
+        res, code = self._run(gh, gh_text, self._gate_ok)
+
+        self.assertEqual(code, 0)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["steps"][3]["action"], "reused")
+        self.assertEqual(res["pr"], self.PR_URL)
+        self.assertEqual(state["creates"], 0)
+
+    def test_running_twice_reuses_pr_without_new_commit(self):
+        (self.wt / "code.txt").write_text("hello")
+        gh, gh_text, state = self._fake_pr()
+
+        first, first_code = self._run(gh, gh_text, self._gate_ok)
+        head = self._head()
+        commits = subprocess.run(["git", "rev-list", "--count", "HEAD"], cwd=self.wt,
+                                 capture_output=True, text=True, check=True).stdout.strip()
+        second, second_code = self._run(gh, gh_text, self._gate_ok)
+
+        self.assertEqual((first_code, second_code), (0, 0))
+        self.assertEqual(first["pr"], second["pr"])
+        self.assertEqual(second["steps"][1]["action"], "no_changes")
+        self.assertEqual(second["steps"][3]["action"], "reused")
+        self.assertEqual(self._head(), head)
+        self.assertEqual(
+            subprocess.run(["git", "rev-list", "--count", "HEAD"], cwd=self.wt,
+                           capture_output=True, text=True, check=True).stdout.strip(),
+            commits)
+        self.assertEqual(state["creates"], 1)
+
+    def test_no_changes_reports_a_distinct_outcome(self):
+        self._commit("code.txt")
+        subprocess.run(["git", "push", "-u", "origin", "issue-42-test"], cwd=self.wt,
+                       check=True, capture_output=True)
+        gh, gh_text, _ = self._fake_pr(
+            existing={"number": 1, "url": self.PR_URL, "state": "OPEN"})
+
+        res, code = self._run(gh, gh_text, self._gate_ok)
+
+        self.assertEqual(code, 0)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["outcome"], "no_changes")
+        self.assertEqual(res["steps"][1]["action"], "no_changes")
+        self.assertNotIn("failed_step", res)
+        self.assertEqual(res["pr"], self.PR_URL)
+
+    def test_publish_failure_names_publish(self):
+        (self.wt / "code.txt").write_text("hello")
+
+        def gh(args, cwd=None):
+            if args[0:2] == ["pr", "list"]:
+                return []
+            return {}
+
+        def gh_text(args, cwd=None):
+            raise GhError("gh pr create failed")
+
+        res, code = self._run(gh, gh_text, self._gate_ok)
+
+        self.assertNotEqual(code, 0)
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["failed_step"], "publish")
+        self.assertEqual([step["step"] for step in res["steps"]],
+                         ["gate", "commit", "push", "publish"])
+        self.assertTrue(res["steps"][2]["ok"])
+        self.assertFalse(res["steps"][3]["ok"])
+
+    def test_no_gate_bypasses_the_gate_and_records_it(self):
+        called = []
+
+        def failing_gate(command, cwd, timeout):
+            called.append(command)
+            return self._gate_fail(command, cwd, timeout)
+
+        (self.wt / "code.txt").write_text("hello")
+        gh, gh_text, _ = self._fake_pr()
+
+        res, code = self._run(gh, gh_text, failing_gate, no_gate=True)
+
+        self.assertEqual(code, 0)
+        self.assertTrue(res["ok"])
+        self.assertEqual(called, [])
+        self.assertEqual(res["steps"][0]["summary"], "bypassed")
 
 
 class ReviewVerdictTests(unittest.TestCase):
