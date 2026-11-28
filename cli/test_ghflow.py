@@ -4238,9 +4238,10 @@ class FakeParkGitHub:
     def gh_text(self, args):
         self.writes.append(args[:2])
         if args[:2] == ["issue", "edit"]:
+            if "--add-label" in args:
+                self.labels.append(args[args.index("--add-label") + 1])
             if "--remove-label" in args:
                 self.labels.remove(args[args.index("--remove-label") + 1])
-            self.labels.append(args[args.index("--add-label") + 1])
         elif args[:2] == ["issue", "comment"]:
             self.comments.append(Path(args[args.index("--body-file") + 1]).read_text())
         elif args[:2] == ["pr", "edit"]:
@@ -4287,8 +4288,24 @@ class ParkTests(unittest.TestCase):
         self.assertIn("triage:needs-input", fake.labels)
         self.assertNotIn("triage:ready", fake.labels)
         self.assertIn("**Parked (blocker)**", fake.comments[-1])
-        self.assertEqual(fake.writes, [["issue", "edit"], ["issue", "comment"]])
+        self.assertEqual(fake.writes, [["issue", "edit"], ["issue", "edit"], ["issue", "comment"]])
         self.assertEqual(result["readback"], {"labels": True, "comment": True})
+
+    def test_label_add_failure_keeps_ready_and_skips_remove(self):
+        fake = FakeParkGitHub()
+
+        def gh_text(args):
+            if "--add-label" in args:
+                raise GhError("label update failed")
+            return fake.gh_text(args)
+
+        result, status = park_delivery("o/r", 5, "o/r", 7, "time", self.text,
+                                       gh=fake.gh, gh_text=gh_text, confirm=lambda: None)
+
+        self.assertNotEqual(status, 0)
+        self.assertIn("triage:ready", fake.labels)
+        self.assertNotIn("triage:needs-input", fake.labels)
+        self.assertEqual(fake.writes, [])
 
     def test_park_command_accepts_no_pr(self):
         calls = []
@@ -5841,6 +5858,27 @@ class MergeTrainTests(unittest.TestCase):
         observed = self._state(self.HEAD_A, review_state="none",
                                verdicts=[{"verdict": "clean", "head": self.HEAD_A[:7]}])
         self.assertTrue(review_covers_head(observed, self.HEAD_A))
+
+    def test_review_covers_head_accepts_non_blocking_findings(self):
+        observed = self._state(self.HEAD_A, review_state="none", verdicts=[{
+            "verdict": "findings", "head": self.HEAD_A[:7],
+            "body": "## Blocking findings\n\n## Notes\n\n1. A note.",
+        }])
+        self.assertTrue(review_covers_head(observed, self.HEAD_A))
+
+    def test_merge_block_reason_accepts_non_blocking_findings(self):
+        observed = self._state(self.HEAD_A, review_state="none", verdicts=[{
+            "verdict": "findings", "head": self.HEAD_A,
+            "body": "## Blocking findings\n\n## Notes\n\n1. A note.",
+        }])
+        self.assertIsNone(merge_block_reason(observed, self.HEAD_A))
+
+    def test_merge_block_reason_refuses_blocking_findings(self):
+        observed = self._state(self.HEAD_A, review_state="none", verdicts=[{
+            "verdict": "findings", "head": self.HEAD_A,
+            "body": "## Blocking findings\n- Real defect\n",
+        }])
+        self.assertIsNotNone(merge_block_reason(observed, self.HEAD_A))
 
 
 class WorktreePruneTests(unittest.TestCase):
