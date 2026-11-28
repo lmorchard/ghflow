@@ -6,6 +6,7 @@ import json
 import os
 import subprocess
 import tempfile
+import textwrap
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -1047,6 +1048,138 @@ class ProgressRuleAndLoopTests(unittest.TestCase):
             self.assertIn("head123", ready_call)
             self.assertIn("--status", ready_call)
             self.assertIn("In review", ready_call)
+
+
+class RealStreamReaderTests(unittest.TestCase):
+    """Run sessions against a real worker process and a real stdout pipe."""
+
+    def _setup(self, tmp):
+        notes = Path(tmp)
+        skill = notes / "skill"
+        skill.mkdir()
+        (skill / "SKILL.md").write_text("# skill\n", encoding="utf-8")
+        return notes, skill
+
+    def _write_worker(self, notes, body):
+        worker = notes / "worker.py"
+        worker.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json\n"
+            "import sys\n"
+            "import time\n"
+            "if len(sys.argv) > 1 and sys.argv[1] == 'session':\n"
+            "    sys.exit(0)\n"
+            + textwrap.dedent(body),
+            encoding="utf-8")
+        worker.chmod(0o755)
+        return str(worker)
+
+    def _run(self, notes, skill, worker, **settings):
+        options = {"skill_dir": str(skill), "worker_cmd": worker,
+                   "model": None, "standalone": False}
+        options.update(settings)
+
+        def fake_cli(*args, cwd=None):
+            return {"dispatch_prompt": "do it"}, 0
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            result = run_queue.run_session(
+                "implement-issue", "https://github.com/o/r/issues/1", notes,
+                options, cli_fn=fake_cli)
+        return result, out.getvalue()
+
+    def test_burst_of_lines_with_live_process_delivers_every_event(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            notes, skill = self._setup(tmp)
+            worker = self._write_worker(notes, """
+                lines = [json.dumps({"type": "step_start", "n": i}) + "\\n"
+                         for i in range(50)]
+                sys.stdout.write("".join(lines))
+                sys.stdout.flush()
+                time.sleep(2.5)
+                """)
+
+            (_, reason), _ = self._run(notes, skill, worker, step_idle_timeout=1)
+
+            self.assertIn("idle timeout", reason)
+            log_text = next(notes.glob("session-*.log")).read_text(encoding="utf-8")
+            self.assertEqual(log_text.count('"type": "step_start"'), 50)
+
+    def test_idle_watchdog_still_aborts_a_silent_session(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            notes, skill = self._setup(tmp)
+            worker = self._write_worker(notes, """
+                time.sleep(30)
+                """)
+
+            (ok, reason), _ = self._run(notes, skill, worker,
+                                        step_idle_timeout=0.3, session_timeout=30)
+
+            self.assertFalse(ok)
+            self.assertIn("idle timeout", reason)
+            self.assertIn("without stream events", reason)
+            log_text = next(notes.glob("session-*.log")).read_text(encoding="utf-8")
+            self.assertIn('"type": "runner_abort"', log_text)
+            self.assertIn("without stream events", log_text)
+
+    def test_quiet_gaps_under_the_idle_timeout_do_not_abort(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            notes, skill = self._setup(tmp)
+            worker = self._write_worker(notes, """
+                for i in range(4):
+                    print(json.dumps({"type": "step_start", "n": i}), flush=True)
+                    time.sleep(0.3)
+                """)
+
+            (ok, _), _ = self._run(notes, skill, worker, step_idle_timeout=1)
+
+            self.assertTrue(ok)
+            log_text = next(notes.glob("session-*.log")).read_text(encoding="utf-8")
+            self.assertEqual(log_text.count('"type": "step_start"'), 4)
+            self.assertNotIn('"type": "runner_abort"', log_text)
+
+    def test_missing_or_null_output_tokens_do_not_abort(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            notes, skill = self._setup(tmp)
+            worker = self._write_worker(notes, """
+                print(json.dumps({"type": "step_start", "sessionID": "ses_missing"}),
+                      flush=True)
+                print(json.dumps({"type": "step_finish",
+                                  "part": {"tokens": {"input": 100}}}), flush=True)
+                print(json.dumps({"type": "step_finish",
+                                  "part": {"tokens": {"input": 100, "output": None,
+                                                      "reasoning": 50}}}), flush=True)
+                """)
+
+            (ok, _), _ = self._run(notes, skill, worker)
+
+            self.assertTrue(ok)
+            log_text = next(notes.glob("session-*.log")).read_text(encoding="utf-8")
+            self.assertEqual(log_text.count("runner_warning"), 2)
+            self.assertNotIn('"type": "runner_abort"', log_text)
+            self.assertNotIn("stalled in reasoning loop", log_text)
+
+    def test_numeric_degenerate_reasoning_still_aborts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            notes, skill = self._setup(tmp)
+            worker = self._write_worker(notes, """
+                print(json.dumps({"type": "step_start", "sessionID": "ses_loop"}),
+                      flush=True)
+                print(json.dumps({"type": "step_finish",
+                                  "part": {"tokens": {"input": 50000, "output": 0,
+                                                      "reasoning": 32000}},
+                                  "reason": "length"}), flush=True)
+                time.sleep(30)
+                """)
+
+            (ok, reason), _ = self._run(notes, skill, worker)
+
+            self.assertFalse(ok)
+            self.assertIn("stalled in reasoning loop", reason)
+            log_text = next(notes.glob("session-*.log")).read_text(encoding="utf-8")
+            self.assertIn('"type": "runner_abort"', log_text)
+            self.assertIn("reasoning=32000", log_text)
 
 
 class ParentSubIssueTests(unittest.TestCase):
