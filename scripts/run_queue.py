@@ -1373,6 +1373,8 @@ def prepare_worktree(issue_url, title, owner, project, options, cli_fn=run_cli, 
         return None
     setup = (out or {}).get("worktree_setup") if isinstance(out, dict) else None
     print(f"[{time.strftime('%X')}] Worktree {'created' if code == 0 else 'reused'} at {path}", flush=True)
+    for warning in ((out or {}).get("warnings") or []) if isinstance(out, dict) else []:
+        print(f"[{time.strftime('%X')}] Worktree warning: {warning.get('warning')}", flush=True)
     if setup and setup.get("source") == "project_facts":
         print(f"[{time.strftime('%X')}] Applied the project facts worktree declaration "
               f"(copy: {', '.join(setup.get('copy') or []) or 'none'}; "

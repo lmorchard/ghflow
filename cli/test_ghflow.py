@@ -3723,6 +3723,29 @@ class WorktreeCreateTests(unittest.TestCase):
         self.assertEqual(res["action"], "already_inside")
         self.assertNotIn("cd_command", res)
 
+    def test_missing_copy_target_warns_and_still_succeeds(self):
+        """A declared copy target absent from the checkout must not fail the worktree.
+
+        These are gitignored secrets files (.env), which never exist in a fresh
+        clone. Treating the absence as fatal made every worktree on a clean
+        checkout fail, and a failed worktree left the runner nothing to publish
+        from, so completed work parked as "no progress" (#1989).
+        """
+        result, status = self.create(copy=[".env", ".env.absent"])
+        self.assertEqual(status, 0, result.get("errors"))
+        self.assertEqual(result["errors"], [])
+        self.assertEqual(result["copied"], [".env"])
+        self.assertEqual([w["part"] for w in result["warnings"]], ["copy"])
+        self.assertIn(".env.absent", result["warnings"][0]["warning"])
+
+    def test_prepare_surfaces_copy_warnings_without_failing(self):
+        result, status = worktree_prepare("https://github.com/o/r/issues/5", cwd=self.clone,
+                                          copy=[".env.absent"])
+        self.assertEqual(status, 0)
+        self.assertTrue(result["ready"])
+        self.assertEqual(result["errors"], [])
+        self.assertEqual(result["warnings"][0]["part"], "copy")
+
 class PrBodyTests(unittest.TestCase):
     def test_body_wraps_model_sections_around_commits_checks_and_closes(self):
         tmp = Path(tempfile.mkdtemp())
