@@ -4070,6 +4070,112 @@ def build_publish(issue=None, cwd=None, repo=None, draft=False, title=None, body
     }, 0
 
 
+def _step_error(result):
+    """Return one error string from a result that uses ``error`` or ``errors``."""
+    if result.get("error"):
+        return result["error"]
+    errors = result.get("errors")
+    if isinstance(errors, list):
+        messages = [item.get("error") for item in errors
+                    if isinstance(item, dict) and item.get("error")]
+        if messages:
+            return "; ".join(messages)
+    return None
+
+
+def build_complete(message=None, cwd=None, no_gate=False, gate_command="make check", timeout=300,
+                   git=run_git, gh=run_gh, gh_text=run_gh_text, gate_fn=None):
+    """Run gate, commit, push, and publish in a fixed order and return one envelope.
+
+    ``build_finish`` supplies the gate and commit steps. ``build_publish`` pushes
+    the branch and opens or reuses the PR. The command stops at the first failing
+    step and names it in ``failed_step``. A clean gate with nothing to commit is a
+    successful ``no_changes`` outcome, not a publish failure.
+    """
+    gate_fn = gate_fn or run_gate
+    target = Path.cwd() if cwd is None else Path(cwd)
+    gate_command = gate_command or "make check"
+    steps = []
+    result = {"steps": steps, "ok": False, "worktree": str(target)}
+    try:
+        root = primary_checkout(target, git)
+    except (GhError, OSError, ValueError) as error:
+        result.update(failed_step="checkout", error=str(error))
+        return result, 1
+
+    if target.resolve() == root.resolve():
+        result.update(
+            failed_step="checkout",
+            error="Refusing to build complete in primary repository checkout. Perform all work inside a task worktree.",
+        )
+        return result, 1
+
+    finish, finish_status = build_finish(
+        message=message, cwd=target, no_gate=no_gate, gate_command=gate_command,
+        timeout=timeout, git=git, gate_fn=gate_fn,
+    )
+    gate_result = finish.get("gate")
+    gate_failed = (not finish.get("success") and isinstance(gate_result, dict)
+                   and not gate_result.get("success"))
+    if gate_failed:
+        summary = gate_result.get("summary") or finish.get("error") or "gate failed"
+        steps.append({"step": "gate", "ok": False, "summary": summary, "gate": gate_result})
+        result.update(ok=False, failed_step="gate", error=finish.get("error") or summary,
+                      gate=gate_result)
+        return result, finish_status or 2
+
+    gate_summary = gate_result if isinstance(gate_result, str) else ("bypassed" if no_gate else "passed")
+    steps.append({"step": "gate", "ok": True, "summary": gate_summary})
+    if not finish.get("success"):
+        error = finish.get("error")
+        if not error:
+            errors = finish.get("errors") or []
+            error = "; ".join(item.get("error", "") for item in errors
+                              if isinstance(item, dict) and item.get("error")) or "commit failed"
+        steps.append({"step": "commit", "ok": False, "error": error})
+        result.update(ok=False, failed_step="commit", error=error)
+        return result, finish_status or 1
+
+    action = finish.get("action")
+    if action == "no_changes":
+        steps.append({"step": "commit", "ok": True, "action": "no_changes",
+                      "head": finish.get("head")})
+        outcome = "no_changes"
+    else:
+        steps.append({"step": "commit", "ok": True, "commit": finish.get("head"),
+                      "action": action or "committed"})
+        outcome = "published"
+
+    try:
+        branch = git(["rev-parse", "--abbrev-ref", "HEAD"], target).strip()
+    except (GhError, OSError):
+        branch = ""
+
+    publish, publish_status = build_publish(cwd=target, git=git, gh=gh, gh_text=gh_text)
+    # build_publish pushes before it opens the PR. A failure before it reaches
+    # pr_create has no head_branch; a PR-creation failure does.
+    push_ok = bool(publish.get("success")) or "head_branch" in publish
+    if not push_ok:
+        error = _step_error(publish) or "push failed"
+        steps.append({"step": "push", "ok": False, "branch": branch or None, "error": error})
+        result.update(ok=False, failed_step="push", error=error, branch=branch or None)
+        return result, publish_status or 1
+
+    steps.append({"step": "push", "ok": True, "branch": publish.get("branch") or branch})
+    if publish_status != 0 or not publish.get("success"):
+        error = _step_error(publish) or "publish failed"
+        pr = publish.get("pr") or publish.get("url")
+        steps.append({"step": "publish", "ok": False, "pr": pr, "error": error})
+        result.update(ok=False, failed_step="publish", error=error, pr=pr)
+        return result, publish_status or 1
+
+    pr = publish.get("pr")
+    steps.append({"step": "publish", "ok": True, "pr": pr, "action": publish.get("action")})
+    result.update(ok=True, outcome=outcome, pr=pr, head=publish.get("head"),
+                  branch=publish.get("branch") or branch)
+    return result, 0
+
+
 def run_gate(command="make check", cwd=None, timeout=300, shell=None):
     """Run local project test gates with compact, bounded output.
 
@@ -5540,6 +5646,13 @@ def main(argv=None):
     build_publish_cmd.add_argument("--owner", help="board owner")
     build_publish_cmd.add_argument("--project", type=int, help="board project number")
 
+    build_complete_cmd = build_commands.add_parser("complete", help="Run gate, commit, push, and publish in order, stopping at the first failure.")
+    build_complete_cmd.add_argument("--message", "-m", help="commit message (default: auto-derived from branch)")
+    build_complete_cmd.add_argument("--path", help="worktree path (default: current directory)")
+    build_complete_cmd.add_argument("--gate", dest="gate_command", action="append", metavar="CMD",
+                                    help="gate command to execute; repeat to run a sequence in order (default: make check)")
+    build_complete_cmd.add_argument("--no-gate", action="store_true", help="bypass local gate check")
+
     body = pr_commands.add_parser("body", help="Write a PR description: your summary, review, and decisions files around commits, checks, and the closing line.")
     body.add_argument("pr", help="PR URL, or PR number with --repo")
     body.add_argument("--repo", help="OWNER/NAME when giving a PR number")
@@ -5859,6 +5972,9 @@ def main(argv=None):
         elif args.build_command == "publish":
             result, status = build_publish(issue=args.issue, cwd=args.path, repo=args.repo, draft=args.draft,
                                            title=args.title, body=args.body, owner=args.owner, project=args.project)
+        elif args.build_command == "complete":
+            result, status = build_complete(message=args.message, cwd=args.path, no_gate=args.no_gate,
+                                            gate_command=args.gate_command)
     elif args.command == "discussion":
         repo = args.repo or checkout_repo()
         if not repo:
