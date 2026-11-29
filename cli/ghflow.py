@@ -470,30 +470,51 @@ def review_summary(reviews, latest_requests, pending_requests):
         state = "none"
     return {"state": state, "requested": requested, "pending": pending,
             "changes_requested": changes_requested, "completed": completed}
-def parse_review_verdicts(comments):
-    """Extract review verdict markers from PR top-level comments."""
-    if not isinstance(comments, list):
+REVIEW_VERDICT_HEADING = re.compile(
+    r"^#{1,6}\s*Verdict\s*:\s*(clean|findings|blocked)\s*$",
+    re.IGNORECASE | re.MULTILINE,
+)
+REVIEW_MODEL_LINE = re.compile(r"^model=(\S+)\s*$", re.MULTILINE)
+
+
+def parse_review_verdicts(reviews, head=None):
+    """Derive review verdicts from the PR's native review objects.
+
+    A ghflow verdict is a native review whose body opens with a
+    ``## Verdict: clean|findings|blocked`` heading, which puts the verdict and
+    its model in the visible review body instead of a hidden HTML comment. The
+    reviewed commit comes from the review's own ``commit_id``, so a verdict
+    covers only the head it was submitted against.
+
+    The review event is deliberately not the verdict. Authors cannot approve
+    their own pull requests, and ghflow commonly submits PRs as the user, so an
+    approval review is often impossible to post at all. ``COMMENT`` reviews are
+    permitted on your own PR and carry ``commit_id``, which is the only
+    property the runner actually needs.
+    """
+    if not isinstance(reviews, list):
         return None
-    pattern = re.compile(r"<!--\s*ghflow-review\s+head=([0-9a-fA-F]+)\s+verdict=([a-zA-Z_-]+)(?:\s+model=([^\s]+))?\s*-->")
     verdicts = []
-    for comment in comments:
-        if not isinstance(comment, dict):
+    for review in reviews:
+        if not isinstance(review, dict):
             continue
-        body = comment.get("body") or ""
-        match = pattern.search(body)
-        if match:
-            head, verdict = match.group(1), match.group(2).lower()
-            verdicts.append({
-                "head": head,
-                "verdict": verdict,
-                "model": match.group(3),
-                "author": comment.get("author"),
-                "created_at": comment.get("created_at"),
-                "comment_id": comment.get("id"),
-                "url": comment.get("url"),
-                "body": body,
-            })
+        body = review.get("body") or ""
+        heading = REVIEW_VERDICT_HEADING.search(body)
+        if not heading:
+            continue
+        model = REVIEW_MODEL_LINE.search(body)
+        verdicts.append({
+            "head": review.get("commit") or review.get("commit_id"),
+            "verdict": heading.group(1).lower(),
+            "model": model.group(1) if model else None,
+            "author": review.get("author"),
+            "created_at": review.get("submitted_at"),
+            "review_id": review.get("id"),
+            "url": review.get("url"),
+            "body": body,
+        })
     return verdicts
+
 
 
 
@@ -740,7 +761,7 @@ def pr_state(repo, number, gh=run_gh, gh_paginated=run_gh_paginated, bare_login=
         "reviews": reviews,
         "comments": comments,
         "review_summary": review_summary(reviews, latest_requests, [r.get("login") or r.get("slug") or r.get("name") for r in pr.get("reviewRequests") or []]),
-        "review_verdicts": parse_review_verdicts(comments),
+        "review_verdicts": parse_review_verdicts(reviews),
         "errors": errors,
     }
     if bare_login is not None:
@@ -1443,6 +1464,77 @@ def parse_remote(url):
     return f"{match.group(1)}/{match.group(2)}" if match else None
 
 
+def refresh_facts_sources(root, git=run_git, now=None):
+    """Rewrite recorded source hashes in .ghflow/project.md to the files on disk.
+
+    A facts refresh changes only the frontmatter: the ``written`` date and one hash
+    per listed source. The body is prose that a source-change does not affect, so
+    recomputing hashes is a deterministic edit rather than a writing task. Delegating
+    it to a model session produced a pull request per run, because nothing merged
+    them and the staleness therefore never cleared (ghflow#301).
+
+    Returns a dict with ``changed``, ``written``, ``updated`` and ``missing``. Raises
+    Nothing for an absent or unparseable file: ``changed`` is False and the reason is
+    in ``error``.
+    """
+    path = Path(root) / PROJECT_FACTS_PATH
+    if not path.is_file():
+        return {"changed": False, "error": f"{PROJECT_FACTS_PATH} is not present."}
+    text = path.read_text(encoding="utf-8")
+    start = text.find("\n---", 4)
+    if not text.startswith("---\n") or start < 0:
+        return {"changed": False, "error": f"{PROJECT_FACTS_PATH} has no frontmatter block."}
+    front = text[4:start]
+    body = text[start:]
+
+    updated, missing, changed = [], [], False
+    lines = front.splitlines()
+    out, in_sources = [], False
+    for line in lines:
+        if line.startswith("written:"):
+            in_sources = False
+            out.append(line)
+        elif line.strip() == "sources:":
+            in_sources = True
+            out.append(line)
+        elif in_sources and line.lstrip().startswith("- "):
+            indent = line[: len(line) - len(line.lstrip())]
+            parts = line.lstrip()[2:].split()
+            if len(parts) != 2:
+                out.append(line)
+                continue
+            source, recorded = parts
+            source_path = Path(root) / source
+            if not source_path.is_file():
+                missing.append(source)
+                out.append(line)
+                continue
+            current = git(["hash-object", "--", source], root).strip()
+            if current and current != recorded:
+                changed = True
+                updated.append(source)
+                out.append(f"{indent}- {source} {current}")
+            else:
+                out.append(line)
+        else:
+            if line and not line.startswith(" "):
+                in_sources = False
+            out.append(line)
+
+    if not changed:
+        return {"changed": False, "updated": [], "missing": missing,
+                "path": str(PROJECT_FACTS_PATH)}
+
+    stamp = (now or (lambda: datetime.now().strftime("%Y-%m-%d")))()
+    for index, line in enumerate(out):
+        if line.startswith("written:"):
+            out[index] = f"written: {stamp}"
+            break
+    path.write_text("---\n" + "\n".join(out) + "\n" + body.lstrip("\n"), encoding="utf-8")
+    return {"changed": True, "updated": updated, "missing": missing, "written": stamp,
+            "path": str(PROJECT_FACTS_PATH)}
+
+
 def parse_facts_sources(text):
     """Return (written, [(path, blob_hash)]) from a project facts file's frontmatter."""
     if not text.startswith("---\n"):
@@ -1859,8 +1951,13 @@ def project_facts(cwd=None, issue=None, gh=run_gh, git=run_git, gh_paginated=run
         linked_pr_numbers = set()
 
         def read_issue():
+            # `blockedBy` and `blocking` are not `gh issue view --json` fields, so
+            # requesting them fails the whole read and silently strips labels,
+            # title, and body from the facts payload. They come from one GraphQL
+            # call instead, and a failure there degrades only the relationship
+            # fields.
             data = gh(["issue", "view", str(number), "--repo", issue_repo, "--json",
-                       "url,title,state,labels,projectItems,closedByPullRequestsReferences,body,blockedBy,blocking"])
+                       "url,title,state,labels,projectItems,closedByPullRequestsReferences,body"])
             response_type(data, dict, "The issue response")
             items = []
             for item in response_type(data.get("projectItems") or [], list, "The issue project items"):
@@ -1875,20 +1972,39 @@ def project_facts(cwd=None, issue=None, gh=run_gh, git=run_git, gh_paginated=run
                     if isinstance(p, dict) and p.get("number") is not None:
                         linked_pr_numbers.add(p["number"])
 
-            def issue_refs(key):
-                refs = data.get(key) or []
-                if isinstance(refs, dict):
-                    refs = refs.get("nodes") or []
-                return [{"number": r.get("number"), "state": r.get("state"), "url": r.get("url")}
-                        for r in refs if isinstance(r, dict) and r.get("number") is not None]
-
             return {"url": response_string(data["url"], "The issue url"), "title": data.get("title"), "state": data.get("state"),
                     "body": data.get("body"),
                     "labels": [label.get("name") for label in data.get("labels") or [] if isinstance(label, dict)],
-                    "blocked_by": issue_refs("blockedBy"), "blocking": issue_refs("blocking"),
                     "board_items": items}
 
+        def read_relationships():
+            owner_name, name = issue_repo.split("/", 1)
+            query = ('query($owner: String!, $name: String!, $number: Int!) {'
+                     ' repository(owner: $owner, name: $name) {'
+                     ' issue(number: $number) {'
+                     ' blockedBy(first: 50) { nodes { number state url } }'
+                     ' blocking(first: 50) { nodes { number state url } }'
+                     ' } } }')
+            data = response_type(gh(["api", "graphql", "-f", f"query={query}",
+                                     "-f", f"owner={owner_name}", "-f", f"name={name}",
+                                     "-F", f"number={number}"]), dict, "The relationships response")
+            if data.get("errors"):
+                raise ValueError(f"The relationships query has GraphQL errors: {data['errors']}")
+            repository = response_type(response_type(data.get("data"), dict, "The relationships data")
+                                       .get("repository"), dict, "The repository")
+            issue = response_type(repository.get("issue"), dict, "The issue")
+
+            def issue_refs(key):
+                refs = (issue.get(key) or {}).get("nodes") or []
+                return [{"number": r.get("number"), "state": r.get("state"), "url": r.get("url")}
+                        for r in refs if isinstance(r, dict) and r.get("number") is not None]
+
+            return {"blocked_by": issue_refs("blockedBy"), "blocking": issue_refs("blocking")}
+
         issue_facts = part("issue", read_issue) or {}
+        relationships = part("issue_relationships", read_relationships) or {}
+        issue_facts["blocked_by"] = relationships.get("blocked_by") or []
+        issue_facts["blocking"] = relationships.get("blocking") or []
         pattern = str(number)
 
         def read_branches():
@@ -2174,7 +2290,13 @@ def worktree_create(issue_url, branch, cwd=None, path=None, copy=(), setup=(), n
             shutil.copyfile(source, destination)
             result["copied"].append(name)
         else:
-            result["errors"].append({"part": "copy", "error": f"{name} is not a file in the primary checkout."})
+            # A declared copy target that is absent is a warning, not a failure.
+            # These are almost always gitignored secrets files (.env), which by
+            # definition never exist in a fresh clone -- so treating them as fatal
+            # failed every worktree created on a clean checkout, and a failed
+            # worktree left the runner nothing to publish from (#1989).
+            result.setdefault("warnings", []).append(
+                {"part": "copy", "warning": f"{name} is not in the primary checkout; skipped."})
     result["setup"] = []
     for command in setup:
         run = shell(command, target)
@@ -2197,23 +2319,28 @@ def worktree_create(issue_url, branch, cwd=None, path=None, copy=(), setup=(), n
         board_result, board_status = board_write(repo, number, board[0], board[1], "In progress")
         result["board"] = {key: board_result.get(key) for key in ("before", "after", "readback_matches", "action")}
         if board_status != 0:
+            # The worktree is created and prepared by now. A board move that fails,
+            # such as a token without the ``project`` scope, is bookkeeping: report
+            # it as an error but keep the exit code off 2 so the caller does not
+            # discard the usable worktree (#272).
             result["errors"].append({"part": "board", "error": f"board set-status exited {board_status}."})
-            return result, 2
+            return result, 0
     return result, 2 if result["errors"] else 0
 
 
 def worktree_prepare(issue_url, branch=None, cwd=None, path=None, copy=(), setup=(), notes=False, board=None,
-                     git=run_git, gh=run_gh, shell=None, board_write=None, now=None):
+                     base=None, git=run_git, gh=run_gh, shell=None, board_write=None, now=None):
     """Ensure the task worktree exists and is prepared, or confirm if already inside.
 
     Idempotent: exits 0 if already inside the worktree, if reusing an existing worktree,
-    or after creating and preparing a fresh worktree. Feeds the agent all needful details:
+    or after creating and preparing a fresh worktree. ``base`` starts a fresh worktree
+    from a named branch instead of the default branch. Feeds the agent all needful details:
     path, branch, base, cd_command, gates, instructions, and target symbol locations.
     """
     start = Path.cwd() if cwd is None else Path(cwd)
     try:
         root = primary_checkout(start, git)
-        base_name = default_branch(root, git)
+        base_name = base or default_branch(root, git)
     except (GhError, OSError, ValueError) as error:
         return {"issue": issue_url, "ready": False, "errors": [{"part": "checkout", "error": str(error)}]}, 1
 
@@ -2320,7 +2447,7 @@ def worktree_prepare(issue_url, branch=None, cwd=None, path=None, copy=(), setup
     # 4. Create and prepare fresh worktree
     res, code = worktree_create(
         issue_url, branch, cwd=str(root), path=str(target), copy=copy, setup=setup,
-        notes=notes, board=board, git=git, shell=shell, board_write=board_write, now=now
+        notes=notes, board=board, base=base, git=git, shell=shell, board_write=board_write, now=now
     )
     if code in (0, 3):
         return {
@@ -2337,6 +2464,7 @@ def worktree_prepare(issue_url, branch=None, cwd=None, path=None, copy=(), setup
             "gates": gates or ["make check"],
             "symbols": target_symbols,
             "errors": res.get("errors", []),
+            "warnings": res.get("warnings", []),
         }, 0
     return {
         "issue": issue_url,
@@ -3573,9 +3701,10 @@ def write_handoff(operation, issue_url, out, decisions=None, review_plan=None, l
         lines.append(f"This handoff: {HANDOFF_SCOPE[operation]}")
     if operation == "review-changes" and verdict:
         lines.append(
-            "Verdict comment: post your review verdict as a PR comment with `python3 "
-            f"{skill_dir / 'cli' / 'ghflow.py'} pr comment PR_URL --body-file FILE`. "
-            "The comment must start with `<!-- ghflow-review head=SHA verdict=clean|findings|blocked -->`. "
+            "Verdict: publish your review verdict as a native PR review with `python3 "
+            f"{skill_dir / 'cli' / 'ghflow.py'} review verdict PR_URL --verdict clean|findings|blocked "
+            "--body-file FILE --model MODEL_ID`. "
+            "The tool writes a visible `## Verdict: ...` heading and records the reviewed head. "
             "List blocking findings under `## Blocking findings` and non-blocking notes under `## Notes`."
         )
     if deadline and operation in ("implement-issue", "address-pr-review"):
@@ -3670,7 +3799,13 @@ def review_prepare(repo, number, cwd=None, path=None, copy=(), setup=(), no_setu
             shutil.copyfile(source, destination)
             result["copied"].append(name)
         else:
-            result["errors"].append({"part": "copy", "error": f"{name} is not a file in the primary checkout."})
+            # A declared copy target that is absent is a warning, not a failure.
+            # These are almost always gitignored secrets files (.env), which by
+            # definition never exist in a fresh clone -- so treating them as fatal
+            # failed every worktree created on a clean checkout, and a failed
+            # worktree left the runner nothing to publish from (#1989).
+            result.setdefault("warnings", []).append(
+                {"part": "copy", "warning": f"{name} is not in the primary checkout; skipped."})
     result["setup"] = []
     for command in setup:
         run = shell(command, target)
@@ -3713,6 +3848,13 @@ def review_inspect(repo, number, path=None, cwd=None, git=run_git, gh=run_gh, ga
 
     diff_output = git(["diff", f"{base}..{head}"], wt_path) or ""
     files_changed = [f for f in (git(["diff", "--name-only", f"{base}..{head}"], wt_path) or "").splitlines() if f.strip()]
+    # Include the commit list here rather than making the reviewer fetch it.
+    # The toil audit flagged `review inspect` followed by a separate
+    # `cd <worktree> && git log --oneline origin/main...HEAD` as a repeated
+    # three-strike sequence: every review session spent a turn on it, and the
+    # cd/quoting is where reviewer turns got wasted. The history belongs in the
+    # payload the reviewer already requested.
+    commits_output = git(["log", "--oneline", f"{base}..{head}"], wt_path) or ""
 
     gate_result = None
     if not no_gate:
@@ -3727,6 +3869,7 @@ def review_inspect(repo, number, path=None, cwd=None, git=run_git, gh=run_gh, ga
         "worktree": str(wt_path),
         "files_changed": files_changed,
         "diff_stat": prep_res.get("stat") or "",
+        "commits": [line for line in commits_output.splitlines() if line.strip()],
         "diff": diff_output[:12000],
         "gate": "skipped" if no_gate else (gate_result.get("summary") if gate_result else "none"),
         "gate_success": None if no_gate else (gate_result.get("success") if gate_result else None),
@@ -3744,7 +3887,13 @@ def review_inspect(repo, number, path=None, cwd=None, git=run_git, gh=run_gh, ga
 
 
 def review_verdict(repo, number, verdict, body=None, body_file=None, identity=None, model=None):
-    """Format and publish a structured review verdict comment with automated head verification."""
+    """Publish a review verdict as a native PR review with a visible heading.
+
+    The verdict and model appear as ordinary markdown in the review body, so a
+    reader can see them in the web UI without inspecting raw markup. The review
+    object supplies the reviewed commit, which is what binds a verdict to a
+    head.
+    """
     pr_info, code = pr_state(repo, number)
     if code != 0 or not pr_info.get("head"):
         return {"error": f"Failed to retrieve PR head for {repo}#{number}"}, 1
@@ -3759,49 +3908,57 @@ def review_verdict(repo, number, verdict, body=None, body_file=None, identity=No
     elif body:
         content = body.strip()
     else:
-        content = f"## Verdict: {verdict}\n\nReview completed."
+        content = "Review completed."
 
-    marker = re.search(r"<!--\s*ghflow-review\s+head=[0-9a-fA-F]+\s+verdict=[a-zA-Z_-]+(?:\s+model=([^\s]+))?\s*-->", content)
-    selected_model = model or (marker.group(1) if marker else None)
-    clean_content = re.sub(r"<!--\s*ghflow-review\s+head=[0-9a-fA-F]+\s+verdict=[a-zA-Z_-]+(?:\s+model=[^\s]+)?\s*-->", "", content).strip()
+    # A caller may already have written the verdict and model into the body.
+    # Strip those so the canonical heading below is the only one present.
+    initial_heading = REVIEW_VERDICT_HEADING.search(content)
+    selected_model = model or (REVIEW_MODEL_LINE.search(content).group(1)
+                               if REVIEW_MODEL_LINE.search(content) else None)
+    if initial_heading:
+        verdict = initial_heading.group(1).lower()
+    content = REVIEW_VERDICT_HEADING.sub("", content)
+    content = REVIEW_MODEL_LINE.sub("", content).strip()
 
+    # A "findings" verdict whose blocking section is empty or absent is clean.
+    # The runner applies the same rule, so resolve it here where the body is.
     if verdict == "findings":
-        m = re.search(r"##\s*Blocking findings\s*\n+([^\n#]+)", clean_content, re.IGNORECASE)
+        m = re.search(r"##\s*Blocking findings\s*\n+([^\n#]+)", content, re.IGNORECASE)
         if m:
             val = m.group(1).strip().lower().rstrip(".")
             if val in ("none", "no blocking findings", "no blockers", "none —", "none -"):
                 verdict = "clean"
-        elif "## Blocking findings" not in clean_content:
+        elif "## Blocking findings" not in content:
             verdict = "clean"
 
-    final_marker = f"<!-- ghflow-review head={head} verdict={verdict}"
+    final_body = f"## Verdict: {verdict}\n"
     if selected_model:
-        final_marker += f" model={selected_model}"
-    final_marker += " -->"
-    final_body = f"{final_marker}\n\n{clean_content}\n"
+        final_body += f"model={selected_model}\n"
+    final_body += f"\n{content}\n"
 
     with tempfile.NamedTemporaryFile("w", encoding="utf-8", delete=False) as tf:
         tf.write(final_body)
         temp_path = tf.name
 
     try:
-        comment_res, comment_status = pr_comment(repo, number, temp_path, identity=identity)
+        review_res, review_status = pr_review_post(
+            repo, number, "comment", temp_path, identity=identity)
     finally:
         try:
             os.unlink(temp_path)
         except OSError:
             pass
 
-    if comment_status != 0:
-        return comment_res, comment_status
+    if review_status != 0:
+        return review_res, review_status
 
     return {
         "success": True,
         "pr": f"{repo}#{number}",
         "head": head,
         "verdict": verdict,
-        "comment_id": comment_res.get("comment_id"),
-        "comment_url": comment_res.get("comment_url"),
+        "review_url": review_res.get("url"),
+        "review": review_res,
     }, 0
 
 
@@ -3927,7 +4084,7 @@ def build_publish(issue=None, cwd=None, repo=None, draft=False, title=None, body
     if push_proc.returncode != 0:
         return {"success": False, "error": f"git push failed: {push_proc.stderr.strip()}"}, 1
 
-    existing = gh(["pr", "list", "--repo", repo, "--head", branch, "--json", "number,url,state", "--limit", "1"], target)
+    existing = gh(["pr", "list", "--repo", repo, "--head", branch, "--json", "number,url,state", "--limit", "1"])
     pr_url = None
     pr_number = None
     action = "reused"
@@ -3996,6 +4153,112 @@ def build_publish(issue=None, cwd=None, repo=None, draft=False, title=None, body
         "board": "In review" if board_res else None,
         "worktree": str(target),
     }, 0
+
+
+def _step_error(result):
+    """Return one error string from a result that uses ``error`` or ``errors``."""
+    if result.get("error"):
+        return result["error"]
+    errors = result.get("errors")
+    if isinstance(errors, list):
+        messages = [item.get("error") for item in errors
+                    if isinstance(item, dict) and item.get("error")]
+        if messages:
+            return "; ".join(messages)
+    return None
+
+
+def build_complete(message=None, cwd=None, no_gate=False, gate_command="make check", timeout=300,
+                   git=run_git, gh=run_gh, gh_text=run_gh_text, gate_fn=None):
+    """Run gate, commit, push, and publish in a fixed order and return one envelope.
+
+    ``build_finish`` supplies the gate and commit steps. ``build_publish`` pushes
+    the branch and opens or reuses the PR. The command stops at the first failing
+    step and names it in ``failed_step``. A clean gate with nothing to commit is a
+    successful ``no_changes`` outcome, not a publish failure.
+    """
+    gate_fn = gate_fn or run_gate
+    target = Path.cwd() if cwd is None else Path(cwd)
+    gate_command = gate_command or "make check"
+    steps = []
+    result = {"steps": steps, "ok": False, "worktree": str(target)}
+    try:
+        root = primary_checkout(target, git)
+    except (GhError, OSError, ValueError) as error:
+        result.update(failed_step="checkout", error=str(error))
+        return result, 1
+
+    if target.resolve() == root.resolve():
+        result.update(
+            failed_step="checkout",
+            error="Refusing to build complete in primary repository checkout. Perform all work inside a task worktree.",
+        )
+        return result, 1
+
+    finish, finish_status = build_finish(
+        message=message, cwd=target, no_gate=no_gate, gate_command=gate_command,
+        timeout=timeout, git=git, gate_fn=gate_fn,
+    )
+    gate_result = finish.get("gate")
+    gate_failed = (not finish.get("success") and isinstance(gate_result, dict)
+                   and not gate_result.get("success"))
+    if gate_failed:
+        summary = gate_result.get("summary") or finish.get("error") or "gate failed"
+        steps.append({"step": "gate", "ok": False, "summary": summary, "gate": gate_result})
+        result.update(ok=False, failed_step="gate", error=finish.get("error") or summary,
+                      gate=gate_result)
+        return result, finish_status or 2
+
+    gate_summary = gate_result if isinstance(gate_result, str) else ("bypassed" if no_gate else "passed")
+    steps.append({"step": "gate", "ok": True, "summary": gate_summary})
+    if not finish.get("success"):
+        error = finish.get("error")
+        if not error:
+            errors = finish.get("errors") or []
+            error = "; ".join(item.get("error", "") for item in errors
+                              if isinstance(item, dict) and item.get("error")) or "commit failed"
+        steps.append({"step": "commit", "ok": False, "error": error})
+        result.update(ok=False, failed_step="commit", error=error)
+        return result, finish_status or 1
+
+    action = finish.get("action")
+    if action == "no_changes":
+        steps.append({"step": "commit", "ok": True, "action": "no_changes",
+                      "head": finish.get("head")})
+        outcome = "no_changes"
+    else:
+        steps.append({"step": "commit", "ok": True, "commit": finish.get("head"),
+                      "action": action or "committed"})
+        outcome = "published"
+
+    try:
+        branch = git(["rev-parse", "--abbrev-ref", "HEAD"], target).strip()
+    except (GhError, OSError):
+        branch = ""
+
+    publish, publish_status = build_publish(cwd=target, git=git, gh=gh, gh_text=gh_text)
+    # build_publish pushes before it opens the PR. A failure before it reaches
+    # pr_create has no head_branch; a PR-creation failure does.
+    push_ok = bool(publish.get("success")) or "head_branch" in publish
+    if not push_ok:
+        error = _step_error(publish) or "push failed"
+        steps.append({"step": "push", "ok": False, "branch": branch or None, "error": error})
+        result.update(ok=False, failed_step="push", error=error, branch=branch or None)
+        return result, publish_status or 1
+
+    steps.append({"step": "push", "ok": True, "branch": publish.get("branch") or branch})
+    if publish_status != 0 or not publish.get("success"):
+        error = _step_error(publish) or "publish failed"
+        pr = publish.get("pr") or publish.get("url")
+        steps.append({"step": "publish", "ok": False, "pr": pr, "error": error})
+        result.update(ok=False, failed_step="publish", error=error, pr=pr)
+        return result, publish_status or 1
+
+    pr = publish.get("pr")
+    steps.append({"step": "publish", "ok": True, "pr": pr, "action": publish.get("action")})
+    result.update(ok=True, outcome=outcome, pr=pr, head=publish.get("head"),
+                  branch=publish.get("branch") or branch)
+    return result, 0
 
 
 def run_gate(command="make check", cwd=None, timeout=300, shell=None):
@@ -4081,7 +4344,7 @@ PARK_MARKER = "## Parked"
 
 def park_delivery(issue_repo, issue_number, pr_repo, pr_number, kind, text_file, gh=run_gh, gh_text=run_gh_text,
                   confirm=confirm_write_identity):
-    """Record a parked unattended delivery: swap triage:ready for triage:needs-input, post the
+    """Record a parked unattended delivery: swap triage:ready for triage:needs-attention, post the
     question or remaining steps on the issue, and, when the delivery has a PR, add a Parked
     section to it. Each write is read back.
 
@@ -4122,12 +4385,13 @@ def park_delivery(issue_repo, issue_number, pr_repo, pr_number, kind, text_file,
     section = f"{heading}\n\n{text}\n"
     tmp = Path(tempfile.mkdtemp(prefix="ghflow-park-"))
     try:
-        if "triage:needs-input" not in labels:
+        if "triage:needs-attention" not in labels:
             gh_text(["issue", "edit", str(issue_number), "--repo", issue_repo,
-                     "--add-label", "triage:needs-input"])
-            if "triage:ready" in labels:
-                gh_text(["issue", "edit", str(issue_number), "--repo", issue_repo,
-                         "--remove-label", "triage:ready"])
+                     "--add-label", "triage:needs-attention"])
+        if "triage:ready" in labels:
+            gh_text(["issue", "edit", str(issue_number), "--repo", issue_repo,
+                     "--remove-label", "triage:ready"])
+        if "triage:needs-attention" not in labels or "triage:ready" in labels:
             result["writes"].append("labels")
         comment_file = tmp / "comment.md"
         comment_file.write_text(f"**{titles[kind]}**\n\n{text}\n", encoding="utf-8")
@@ -4149,7 +4413,7 @@ def park_delivery(issue_repo, issue_number, pr_repo, pr_number, kind, text_file,
         last = (issue_after.get("comments") or [{}])[-1]
         result["after"] = {"labels": after_labels}
         result["readback"] = {
-            "labels": "triage:needs-input" in after_labels and "triage:ready" not in after_labels,
+            "labels": "triage:needs-attention" in after_labels and "triage:ready" not in after_labels,
             "comment": titles[kind] in str(last.get("body", "")),
         }
         if pr is not None:
@@ -4168,15 +4432,15 @@ PRIORITY_ORDER = ("P0", "P1")
 SIZE_ORDER = ("XS", "S", "M", "L", "XL")
 TRIAGE_LABEL_PREFIX = "triage:"
 NULL_PRIORITY = "P-null"
-TRIAGE_BOARD_CATEGORIES = ("untriaged", "ready")
+TRIAGE_BOARD_CATEGORIES = ("untriaged", "blocked", "ready")
 TRIAGE_LABELS = {
     "ready": "triage:ready",
-    "needs-input": "triage:needs-input",
-    "needs-definition": "triage:needs-definition",
-    "blocked": "triage:blocked",
+    "needs-attention": "triage:needs-attention",
     "agent-closed": "triage:agent-closed",
 }
-TRIAGE_REPO_CATEGORIES = ("needs-input", "needs-definition", "blocked", "agent-closed")
+# Categories selected by label. ``blocked`` is not one: it is derived from
+# native blocked-by edges and shares the board query with ``untriaged``.
+TRIAGE_REPO_CATEGORIES = ("needs-attention", "agent-closed")
 
 BOARD_ITEMS_QUERY = """query($project_id: ID!, $page: String) {
   node(id: $project_id) {
@@ -4189,7 +4453,8 @@ BOARD_ITEMS_QUERY = """query($project_id: ID!, $page: String) {
             __typename
             ... on Issue { url number title state repository { nameWithOwner }
               labels(first: 50) { nodes { name } }
-              subIssues(first: 1) { totalCount } }
+              blockedBy(first: 20) { nodes { number state } }
+              subIssues(first: 100) { totalCount nodes { state } } }
             ... on PullRequest { url repository { nameWithOwner } }
           }
           status: fieldValueByName(name: "Status") { ... on ProjectV2ItemFieldSingleSelectValue { name } }
@@ -4374,12 +4639,62 @@ def triage_labels(content):
     return [label.get("name") for label in nodes if isinstance(label, dict) and label.get("name")]
 
 
+def triage_open_children(content):
+    """Return the number of OPEN sub-issues, or None when the count is unknown.
+
+    ``totalCount`` includes closed children, so a parent whose children all
+    closed still reports a positive total. That made every completed epic
+    invisible to the ``untriaged`` queue forever: the filter below excluded it on
+    a number that never drops. Counting open children is what lets a finished
+    parent surface for the "is the goal met?" question.
+
+    Returns None when the issue has no sub-issue data at all, so callers can
+    distinguish "no children" from "could not tell".
+    """
+    sub_issues = content.get("subIssues")
+    if not isinstance(sub_issues, dict):
+        return None
+    total = sub_issues.get("totalCount")
+    if not isinstance(total, int):
+        return None
+    if total == 0:
+        return 0
+    nodes = sub_issues.get("nodes")
+    if not isinstance(nodes, list):
+        # The count is positive but the states did not come back; callers must
+        # treat an unknown child state as "still has children" rather than
+        # letting a parent slip into the untriaged queue.
+        return None
+    return sum(1 for node in nodes if isinstance(node, dict) and node.get("state") == "OPEN")
+
+
+def triage_board_blocked(content):
+    """Whether a board item has an open blocked-by edge."""
+    nodes = (content.get("blockedBy") or {}).get("nodes") or []
+    return any((node.get("state") or "").upper() == "OPEN" for node in nodes if isinstance(node, dict))
+
+
 def triage_select_board(items, category):
     """Filter whole-board items to one board-based triage category.
 
-    ``untriaged`` selects open issues with no triage label, a real Priority (not the
-    ``P-null`` marker), and no open sub-issues. ``ready`` selects open issues carrying
-    ``triage:ready`` that still lack a Priority.
+    Three categories share this one board read, because they are three answers
+    to the same question about the same issues:
+
+    ``untriaged`` selects open issues with no triage label, a real Priority (not
+    the ``P-null`` marker), no open sub-issues, and **no open blocked-by edge**.
+
+    ``blocked`` selects open issues with an open blocked-by edge, whatever label
+    they carry. It is deliberately not restricted to unlabelled issues: a
+    ``triage:ready`` issue with an open edge is a contradiction worth seeing, and
+    the alternative — a label-scoped query — would hide exactly the case that
+    proves the label approach was unsafe.
+
+    ``ready`` selects open issues carrying ``triage:ready`` that still lack a
+    Priority.
+
+    Blocking was a ``triage:blocked`` label, and deriving it here instead removes
+    the class of bug where the label and the edge disagree. Nothing records
+    blocking now, so nothing can record it wrongly.
     """
     selection = []
     for item in items:
@@ -4392,8 +4707,12 @@ def triage_select_board(items, category):
             continue
         labels = triage_labels(content)
         priority = field_name(item, "priority")
-        sub_issues = (content.get("subIssues") or {}).get("totalCount")
-        if category == "untriaged":
+        open_children = triage_open_children(content)
+        blocked = triage_board_blocked(content)
+        if category == "blocked":
+            if not blocked:
+                continue
+        elif category == "untriaged":
             if any(label.startswith(TRIAGE_LABEL_PREFIX) for label in labels):
                 continue
             # A literal ``P-null`` Priority marks an epic or tracking issue; an
@@ -4401,7 +4720,12 @@ def triage_select_board(items, category):
             # prioritized yet, so it stays in the selection.
             if priority == NULL_PRIORITY:
                 continue
-            if isinstance(sub_issues, int) and sub_issues > 0:
+            # A parent is exempt only while it still has open children. Once they
+            # all close, the parent's own goal needs the "are we done?" question,
+            # which only this queue asks. Unknown counts stay exempt.
+            if open_children is None or open_children > 0:
+                continue
+            if blocked:
                 continue
         else:  # ready
             if TRIAGE_LABELS["ready"] not in labels:
@@ -4457,12 +4781,487 @@ def triage_issues_by_label(repo, label, state, gh):
             raise ValueError("An issues page claims a next page without a cursor.")
 
 
+TRIAGE_STATUS_QUERY = """query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    issue(number: $number) {
+      number url title state updatedAt
+      labels(first: 50) { nodes { name } }
+      comments(last: 50) { nodes { url body createdAt author { login } } }
+      blockedBy(first: 20) { nodes { number state url } }
+      blocking(first: 20) { nodes { number state url } }
+      subIssues(first: 100) { totalCount nodes { number state url } }
+    }
+  }
+}"""
+
+# The blocked-by edge is a native GitHub relationship, so it is the fact. These
+# two mutations are the only supported write path: `gh issue edit` has no
+# blocked-by flag, and inventing one in a label was the shadow this replaced.
+TRIAGE_EDGE_QUERY = """query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    issue(number: $number) { id number }
+  }
+}"""
+
+TRIAGE_ADD_BLOCKED_BY = """mutation($issueId: ID!, $blockingIssueId: ID!) {
+  addBlockedBy(input: {issueId: $issueId, blockingIssueId: $blockingIssueId}) {
+    issue { number }
+  }
+}"""
+
+TRIAGE_REMOVE_BLOCKED_BY = """mutation($issueId: ID!, $blockingIssueId: ID!) {
+  removeBlockedBy(input: {issueId: $issueId, blockingIssueId: $blockingIssueId}) {
+    issue { number }
+  }
+}"""
+
+
+def triage_issue_node(repo, number, gh=run_gh):
+    """Return an issue's node id and number, raising when it cannot be read."""
+    owner, name = repo.split("/", 1)
+    data = response_type(gh(["api", "graphql", "-f", f"query={TRIAGE_EDGE_QUERY}",
+                             "-f", f"owner={owner}", "-f", f"name={name}",
+                             "-F", f"number={number}"]), dict, "The issue lookup response")
+    if data.get("errors"):
+        raise ValueError(f"The issue lookup has GraphQL errors: {data['errors']}")
+    repository = response_type(response_type(data.get("data"), dict, "The issue lookup data").get("repository"),
+                               dict, "The repository")
+    issue = response_type(repository.get("issue"), dict, "The issue")
+    node_id = response_string(issue.get("id"), "The issue node id")
+    return {"id": node_id, "number": response_type(issue.get("number"), int, "The issue number")}
+
+
+def triage_edit_edge(action, issue_repo, number, blocker_repo, blocker_number,
+                     gh=run_gh, confirm=confirm_write_identity):
+    """Add or remove one native blocked-by edge between two issues.
+
+    ``action`` is ``add`` or ``remove``. The edge is written through GitHub's
+    ``addBlockedBy``/``removeBlockedBy`` mutations, then the issue is re-read and
+    the post-write edges are reported, so a caller sees the result rather than a
+    success message. Blocking is a fact about relationships, not a triage label:
+    nothing here applies or clears ``triage:*``.
+
+    Both actions are idempotent. GitHub rejects a duplicate add and a remove of a
+    missing edge with a validation error; that is reported as ``already_present``
+    or ``already_absent`` with exit 0, because the caller asked for a state and
+    got it. A sweep re-running over the same issues must not fail on its own
+    earlier work.
+    """
+    result = {"action": action, "issue": f"{issue_repo}#{number}",
+              "blocker": f"{blocker_repo}#{blocker_number}", "writes": [], "errors": []}
+    if action not in ("add", "remove"):
+        result["errors"].append({"part": "action", "error": f"Unknown action {action!r}."})
+        return result, 1
+    try:
+        issue_node = triage_issue_node(issue_repo, number, gh=gh)
+        blocker_node = triage_issue_node(blocker_repo, blocker_number, gh=gh)
+        if issue_node["id"] == blocker_node["id"]:
+            result["errors"].append({"part": "edge", "error": "An issue cannot block itself."})
+            return result, 1
+        confirm()
+        mutation = TRIAGE_ADD_BLOCKED_BY if action == "add" else TRIAGE_REMOVE_BLOCKED_BY
+        written = response_type(gh(["api", "graphql", "-f", f"query={mutation}",
+                                    "-f", f"issueId={issue_node['id']}",
+                                    "-f", f"blockingIssueId={blocker_node['id']}"]),
+                                dict, "The blocked-by mutation response")
+        if written.get("errors"):
+            raise ValueError(f"The blocked-by mutation has GraphQL errors: {written['errors']}")
+        result["writes"].append(action)
+    except GhError as error:
+        message = str(error).lower()
+        duplicate = action == "add" and "already been taken" in message
+        missing = action == "remove" and ("does not have" in message or "not found" in message)
+        if not (duplicate or missing):
+            result["errors"].append({"part": "write", "error": str(error)})
+            return result, 1
+        result["unchanged"] = "already_present" if duplicate else "already_absent"
+    except (IdentityError, OSError, KeyError, TypeError, ValueError) as error:
+        result["errors"].append({"part": "write", "error": str(error)})
+        return result, 1
+    try:
+        after, _ = triage_status(issue_repo, number, gh=gh)
+        edges = [edge["issue"] for edge in (after.get("blockers") or {}).get("blockers") or []]
+        result["after"] = {"blocked_by": edges,
+                           "open": [edge["issue"] for edge in (after.get("blockers") or {}).get("open") or []]}
+        present = blocker_node["number"] in edges
+        result["readback"] = {"edge_present": present} if action == "add" else {"edge_absent": not present}
+        if not (present if action == "add" else not present):
+            result["errors"].append({"part": "readback",
+                                     "error": f"the edge did not reach the requested state after {action}"})
+            return result, 2
+    except (GhError, OSError, KeyError, TypeError, ValueError) as error:
+        result["errors"].append({"part": "readback", "error": str(error)})
+        return result, 2
+    return result, 0
+
+# Comment headings that carry triage state. They are ordinary markdown, so a
+# reader sees them in the issue timeline. Nothing is hidden in an HTML comment:
+# that is the pattern this project moved away from for review verdicts, and the
+# same legibility argument applies here.
+TRIAGE_ASSESSMENT_HEADING = re.compile(r"^#{1,6}\s*Triage assessment\s*$", re.IGNORECASE | re.MULTILINE)
+TRIAGE_DEFINITION_HEADING = re.compile(r"^#{1,6}\s*Triage definition\s*$", re.IGNORECASE | re.MULTILINE)
+TRIAGE_MODEL_LINE = re.compile(r"^model=(\S+)\s*$", re.MULTILINE)
+TRIAGE_PROMPT_LINE = re.compile(r"^prompt=(.+?)\s*$", re.MULTILINE)
+TRIAGE_ATTEMPT_LABEL = re.compile(r"^triage:attempt-(\d+)$")
+
+# Ordered refinement states. `none` means no triage label at all.
+#
+# ``blocked`` is deliberately absent. Blocking is a native blocked-by
+# relationship, and a label recording it was a cache of that fact that needed
+# continuous auditing (`triage_label_stale`) to stay honest. The state is now
+# derived: an open edge makes an issue blocked whatever its label says.
+TRIAGE_REFINEMENT_STATES = ("needs-attention", "ready", "parked", "agent-closed")
+
+
+def triage_bucket(labels):
+    """Return the single triage refinement bucket from an issue's labels, or None.
+
+    Exactly one refinement label is expected. When several are present the first
+    in ``TRIAGE_REFINEMENT_STATES`` wins, so an issue mid-transition still reports
+    one definite state rather than an ambiguous set.
+    """
+    present = set()
+    for label in labels or []:
+        if not isinstance(label, str) or not label.startswith(TRIAGE_LABEL_PREFIX):
+            continue
+        name = label[len(TRIAGE_LABEL_PREFIX):]
+        if name in TRIAGE_REFINEMENT_STATES:
+            present.add(name)
+    for state in TRIAGE_REFINEMENT_STATES:
+        if state in present:
+            return state
+    return None
+
+
+def triage_attempts(labels):
+    """Return the highest attempt number recorded on the issue, or 0."""
+    highest = 0
+    for label in labels or []:
+        match = TRIAGE_ATTEMPT_LABEL.match(label) if isinstance(label, str) else None
+        if match:
+            highest = max(highest, int(match.group(1)))
+    return highest
+
+
+def triage_latest_comment(comments, heading):
+    """Return the newest comment whose body contains the given heading, or None."""
+    found = None
+    for comment in comments or []:
+        if not isinstance(comment, dict):
+            continue
+        body = comment.get("body") or ""
+        if heading.search(body):
+            found = comment
+    return found
+
+
+def triage_comment_fields(body):
+    """Extract the visible metadata lines from a triage comment body."""
+    model = TRIAGE_MODEL_LINE.search(body or "")
+    prompt = TRIAGE_PROMPT_LINE.search(body or "")
+    return {
+        "model": model.group(1) if model else None,
+        "prompt_version": prompt.group(1) if prompt else None,
+    }
+
+
+def triage_stage(bucket, assessment, definition, blocked=False):
+    """Derive the refinement stage from observable issue state.
+
+    The stage is never stored. It follows from the bucket, whether an assessment
+    and definition comment are present, and whether an open blocked-by edge
+    exists. Staleness is reported separately by ``triage_assessment_stale``
+    rather than folded in here, because a stale assessment still tells you which
+    stage the issue reached.
+
+    ``blocked`` outranks the label because the relationship is the fact and the
+    label is a claim. An issue with an open edge is blocked regardless of what
+    triage label it carries, which is the whole reason no label records it.
+    """
+    if blocked:
+        return "blocked"
+    if bucket is None:
+        return "untriaged"
+    if bucket == "ready":
+        return "ready"
+    if bucket == "parked":
+        return "parked"
+    if bucket == "agent-closed":
+        return "closed"
+    if bucket == "needs-attention":
+        return "defined" if definition else "assessed"
+    return "assessed"
+
+
+def triage_assessment_stale(assessment, updated_at, comments):
+    """Whether the issue changed after its last assessment.
+
+    ``updatedAt`` moves for label changes as well as comments, so a stale flag is
+    a prompt to look rather than proof of new content. The comparison is against
+    the assessment comment's own timestamp, which GitHub supplies.
+    """
+    if not assessment:
+        return False
+    assessed_at = assessment.get("createdAt") or ""
+    if not assessed_at:
+        return False
+    if updated_at and updated_at > assessed_at:
+        return True
+    for comment in comments or []:
+        if not isinstance(comment, dict):
+            continue
+        if (comment.get("createdAt") or "") > assessed_at and comment.get("url") != assessment.get("url"):
+            return True
+    return False
+
+
+def triage_blockers(blocked_by):
+    """Summarise the blocked-by edges, separating cleared blockers from open ones."""
+    edges = []
+    for node in blocked_by or []:
+        if not isinstance(node, dict):
+            continue
+        edges.append({"issue": node.get("number"), "url": node.get("url"), "state": node.get("state")})
+    open_edges = [edge for edge in edges if (edge.get("state") or "").upper() == "OPEN"]
+    return {"blockers": edges, "open": open_edges, "cleared": len(open_edges) == 0}
+
+
+def triage_children(sub_issues):
+    """Summarise an issue's sub-issues into the counts a parent judgement needs.
+
+    A parent is a container, not a shelf. Its state derives from this rollup
+    rather than from a triage label, so the counts are what a parent judgement
+    reads: a parent whose children have all closed needs the "is the goal met?"
+    question, and the board selection surfaces it for exactly that.
+    """
+    nodes = (sub_issues or {}).get("nodes") or []
+    children = [{"issue": node.get("number"), "url": node.get("url"), "state": node.get("state")}
+                for node in nodes if isinstance(node, dict) and node.get("number") is not None]
+    open_children = [child for child in children if (child.get("state") or "").upper() == "OPEN"]
+    total = (sub_issues or {}).get("totalCount")
+    if not isinstance(total, int):
+        total = len(children)
+    return {"total": total, "open": open_children, "closed_count": total - len(open_children),
+            "all_closed": total > 0 and len(open_children) == 0}
+
+
+def triage_label_stale(bucket, blockers, children=None):
+    """Whether a triage label no longer matches what the relationships say.
+
+    With ``triage:blocked`` gone, the label/relationship disagreement that this
+    function existed to report has no way to arise for blocking: an open edge is
+    read directly, and no label claims otherwise. What remains is the park on a
+    parent — the one label that still contradicts a relationship.
+
+    - ``triage:parked`` on a parent. A parent is a container, not a shelf: its
+      state derives from the children rollup, and parking one was a way to keep
+      it out of triage loops. The label does not belong there, whatever the
+      children are doing.
+
+    A non-parent park cannot be stale. ``triage:parked`` now means "needs more
+    discussion or consideration, set aside for the user's review", which is a
+    decision that does not expire on its own.
+    """
+    if bucket == "parked" and children and children.get("total", 0) > 0:
+        return "triage:parked on a parent; a parent's state derives from its children"
+    return None
+
+
+def triage_eligibility(stage, bucket, blockers, evidence, children=None):
+    """Return whether an autonomous pass can act, with a stated reason when it cannot.
+
+    An open blocked-by edge dominates every other consideration, whatever the
+    label says. The label is a claim; the relationship is the fact. Checking the
+    edge only inside the ``blocked`` bucket would report an issue at
+    ``triage:ready`` or ``triage:needs-attention`` as eligible while it still
+    waits on open work, and a pass that acts on it produces a definition written
+    against code that is about to change.
+
+    A parked issue is left alone. ``triage:parked`` means "needs more discussion
+    or consideration, set aside for the user's review", which is a judgement an
+    autonomous pass must not make or unmake. A parked parent is the one case a
+    pass should refuse loudly rather than defer: its state derives from the
+    children rollup, so the label is a loop-escape that must come off first.
+
+    ``evidence`` is None when verification was not requested; an unverified
+    citation only blocks eligibility when verification actually ran and failed.
+    """
+    open_edges = blockers.get("open") or []
+    if open_edges:
+        open_numbers = ", ".join(f"#{edge['issue']}" for edge in open_edges)
+        return {"eligible": False, "reason": f"blocked by open issue(s): {open_numbers}"}
+    children = children or {}
+    if bucket == "parked":
+        if children.get("total", 0) > 0:
+            return {"eligible": True,
+                    "reason": "parked parent; a parent's state derives from its children, so remove the label"}
+        return {"eligible": False, "reason": "parked; revisit only on request"}
+    if stage == "ready":
+        return {"eligible": False, "reason": "already at triage:ready; nothing to refine"}
+    if bucket == "needs-attention":
+        return {"eligible": False, "reason": "waiting on a decision from the user"}
+    if bucket == "agent-closed":
+        return {"eligible": False, "reason": "closed by an agent; audit only"}
+    if evidence is not None and not evidence.get("verified", True):
+        failed = [item for item in evidence.get("citations") or [] if not item.get("ok")]
+        detail = "; ".join(f"{item['citation']} ({item['detail']})" for item in failed[:3])
+        return {"eligible": False, "reason": f"cited evidence does not verify: {detail}"}
+    if stage == "untriaged":
+        return {"eligible": True, "reason": "no triage label; needs an assessment"}
+    if stage == "assessed":
+        return {"eligible": True, "reason": f"assessed but not at {bucket or 'a bucket'}; refine further"}
+    if stage == "defined":
+        return {"eligible": True, "reason": "definition present; verify evidence and advance"}
+    return {"eligible": False, "reason": f"stage {stage} has no autonomous next step"}
+
+
+CITATION_SHA = re.compile(r"\b([0-9a-f]{7,40})\b")
+CITATION_PATH = re.compile(r"\b((?:src|tests|docs|scripts|contrib|references|skills|evals)/[\w./-]+\.\w+)\b")
+CITATION_ISSUE = re.compile(r"(?:^|\s)#(\d+)\b")
+
+
+def triage_citations(body):
+    """Extract the verifiable citations from an assessment body.
+
+    Only three citation kinds are checked, because only those three can be
+    resolved mechanically: a commit SHA, a repository path, and an issue number.
+    Prose claims are left to the reviewer.
+    """
+    body = body or ""
+    found = []
+    for match in CITATION_SHA.finditer(body):
+        found.append({"citation": match.group(1), "kind": "commit"})
+    for match in CITATION_PATH.finditer(body):
+        found.append({"citation": match.group(1), "kind": "path"})
+    for match in CITATION_ISSUE.finditer(body):
+        found.append({"citation": f"#{match.group(1)}", "kind": "issue"})
+    seen, unique = set(), []
+    for item in found:
+        key = (item["kind"], item["citation"])
+        if key not in seen:
+            seen.add(key)
+            unique.append(item)
+    return unique
+
+
+def triage_verify_citations(citations, repo, gh=run_gh, git=None):
+    """Check each citation resolves, without a model and without guessing.
+
+    A hallucinated citation is worse than no citation: an assessment that names a
+    commit which does not exist looks exactly like one that names a real commit,
+    so an unverified claim passes review silently. This resolves each citation
+    against the repository and reports per-item detail.
+    """
+    git = git or run_git
+    results = []
+    for item in citations:
+        kind, value = item["kind"], item["citation"]
+        ok, detail = False, ""
+        try:
+            if kind == "commit":
+                out = git(["cat-file", "-t", value], None)
+                ok = (out or "").strip() == "commit"
+                detail = "commit exists" if ok else "no such commit in this checkout"
+            elif kind == "path":
+                ok = Path(value).exists()
+                detail = "path exists" if ok else "no such path in this checkout"
+            elif kind == "issue":
+                number = value.lstrip("#")
+                data = gh(["issue", "view", number, "--repo", repo, "--json", "number,state"])
+                ok = isinstance(data, dict) and data.get("number") is not None
+                detail = f"issue is {data.get('state')}" if ok else "no such issue"
+        except (GhError, OSError, ValueError, json.JSONDecodeError, TypeError) as error:
+            ok, detail = False, str(error)
+        results.append({"citation": value, "kind": kind, "ok": ok, "detail": detail})
+    return {"verified": all(item["ok"] for item in results) and bool(results), "citations": results}
+
+
+def triage_status(repo, number, verify_evidence=False, gh=run_gh, git=None):
+    """Derive one issue's triage state from labels, comments, and relationships.
+
+    Nothing here is stored: the bucket comes from labels, the stage from the
+    bucket, the visible comment headings, and the open blocked-by edges, and
+    evidence verification is recomputed every call. That is what lets a
+    reconciliation loop re-read state instead of bookkeeping it locally.
+    """
+    result = {"issue": f"{repo}#{number}", "repo": repo, "number": number, "complete": False, "errors": []}
+    try:
+        owner, name = repo.split("/", 1)
+        data = response_type(gh(["api", "graphql", "-f", f"query={TRIAGE_STATUS_QUERY}",
+                                 "-f", f"owner={owner}", "-f", f"name={name}",
+                                 "-F", f"number={number}"]), dict, "The triage status response")
+        if data.get("errors"):
+            raise ValueError(f"The triage query has GraphQL errors: {data['errors']}")
+        repository = response_type(response_type(data.get("data"), dict, "The triage data").get("repository"),
+                                   dict, "The repository")
+        issue = response_type(repository.get("issue"), dict, "The issue")
+        labels = [label.get("name") for label in (issue.get("labels") or {}).get("nodes") or []
+                  if isinstance(label, dict) and label.get("name")]
+        comments = [comment for comment in (issue.get("comments") or {}).get("nodes") or []
+                    if isinstance(comment, dict)]
+        updated_at = issue.get("updatedAt")
+
+        assessment = triage_latest_comment(comments, TRIAGE_ASSESSMENT_HEADING)
+        definition = triage_latest_comment(comments, TRIAGE_DEFINITION_HEADING)
+        bucket = triage_bucket(labels)
+        blockers = triage_blockers((issue.get("blockedBy") or {}).get("nodes"))
+        children = triage_children(issue.get("subIssues"))
+        # An open blocked-by edge is the fact; no label records it.
+        is_blocked = bool(blockers.get("open"))
+
+        evidence = None
+        if verify_evidence and assessment:
+            citations = triage_citations(assessment.get("body"))
+            evidence = triage_verify_citations(citations, repo, gh=gh, git=git) if citations else {
+                "verified": False, "citations": [],
+                "detail": "the assessment cites no commit, path, or issue to verify"}
+
+        stage = triage_stage(bucket, assessment, definition, blocked=is_blocked)
+        result.update(
+            url=issue.get("url"),
+            title=issue.get("title"),
+            state=issue.get("state"),
+            updated_at=updated_at,
+            labels=labels,
+            bucket=bucket,
+            stage=stage,
+            attempts=triage_attempts(labels),
+            assessment=({
+                "url": assessment.get("url"),
+                "created_at": assessment.get("createdAt"),
+                "author": (assessment.get("author") or {}).get("login"),
+                "stale": triage_assessment_stale(assessment, updated_at, comments),
+                **triage_comment_fields(assessment.get("body")),
+            } if assessment else None),
+            definition=({"url": definition.get("url"),
+                         "created_at": definition.get("createdAt")} if definition else None),
+            blockers=blockers,
+            children=children,
+        )
+        if evidence is not None:
+            result["evidence"] = evidence
+        stale_label = triage_label_stale(bucket, blockers, children)
+        if stale_label:
+            result["label_stale"] = stale_label
+        result["next_step"] = triage_eligibility(stage, bucket, blockers, evidence, children)
+    except (GhError, json.JSONDecodeError, KeyError, TypeError, ValueError) as error:
+        result["errors"].append({"part": "triage_status", "error": str(error)})
+        return result, 2
+    result["complete"] = True
+    return result, 0
+
+
 def triage_list(category, repo=None, owner=None, project=None, gh=run_gh):
     """Return the deterministic issue selection for one triage sweep category.
 
-    Board categories (``untriaged``, ``ready``) read the whole board and need ``owner``
-    and ``project``. Repo categories read one label from one repository and need
-    ``repo``. Exits 2 on an incomplete read and returns no selection then.
+    Board categories (``untriaged``, ``blocked``, ``ready``) read the whole board
+    and need ``owner`` and ``project``. ``blocked`` is not a label: it is the
+    subset of unlabelled issues carrying an open blocked-by edge, so it comes out
+    of the same board read as ``untriaged``.
+
+    Repo categories (``needs-attention``, ``agent-closed``) read one label from
+    one repository and need ``repo``. Exits 2 on an incomplete read and returns
+    no selection then.
     """
     result = {"category": category, "complete": False, "errors": []}
     try:
@@ -4576,7 +5375,7 @@ def queue_summary(issues, owner, project, gh=run_gh, gh_paginated=run_gh_paginat
             if str(proj.get("number")) == str(project) and (proj.get("owner") or {}).get("login") == owner:
                 board_status = field_name({"s": item.get("fieldValueByName")}, "s")
         row.update(title=issue.get("title"), state=issue.get("state"), labels=labels, board_status=board_status,
-                   parked="triage:needs-input" in labels,
+                   parked="triage:needs-attention" in labels,
                    pr=pr and {"url": pr.get("url"), "state": pr.get("state"), "draft": pr.get("isDraft"),
                               "head": pr.get("headRefOid")},
                    other_prs=[p.get("url") for p in prs if p is not pr])
@@ -4605,7 +5404,7 @@ def queue_summary(issues, owner, project, gh=run_gh, gh_paginated=run_gh_paginat
             continue
         pr = row["pr"] or {}
         pr_state_text = ("draft" if pr.get("draft") else (pr.get("state") or "").lower()) if pr else "none"
-        board_text = (row["board_status"] or "not on board") + (", parked (triage:needs-input)" if row["parked"] else "")
+        board_text = (row["board_status"] or "not on board") + (", parked (triage:needs-attention)" if row["parked"] else "")
         review_text = review_cell(row["review"])
         verdict_text = verdict_cell(row.get("verdict"))
         if verdict_text:
@@ -4905,12 +5704,14 @@ def main(argv=None):
     wt_prepare.add_argument("issue", help="issue URL, or issue number from the subject checkout")
     wt_prepare.add_argument("--branch", help="branch name (default: auto-derived from issue title)")
     wt_prepare.add_argument("--path", help="worktree path (default: .claude/worktrees/BRANCH in primary checkout)")
+    wt_prepare.add_argument("--base", help="branch to start from instead of the repository default branch")
     wt_prepare.add_argument("--owner", help="board owner, with --project, to move the issue In progress")
     wt_prepare.add_argument("--project", type=int, help="board number")
     wt_ensure = wt_commands.add_parser("ensure", help="Idempotently create or confirm the issue worktree; the first build step.")
     wt_ensure.add_argument("issue", help="issue URL, or issue number from the subject checkout")
     wt_ensure.add_argument("--branch", help="branch name (default: auto-derived from issue title)")
     wt_ensure.add_argument("--path", help="worktree path (default: .claude/worktrees/BRANCH in primary checkout)")
+    wt_ensure.add_argument("--base", help="branch to start from instead of the repository default branch")
     wt_ensure.add_argument("--owner", help="board owner, with --project, to move the issue In progress")
     wt_ensure.add_argument("--project", type=int, help="board number")
     wt_prune = wt_commands.add_parser(
@@ -4933,6 +5734,13 @@ def main(argv=None):
     build_publish_cmd.add_argument("--body", help="custom PR body")
     build_publish_cmd.add_argument("--owner", help="board owner")
     build_publish_cmd.add_argument("--project", type=int, help="board project number")
+
+    build_complete_cmd = build_commands.add_parser("complete", help="Run gate, commit, push, and publish in order, stopping at the first failure.")
+    build_complete_cmd.add_argument("--message", "-m", help="commit message (default: auto-derived from branch)")
+    build_complete_cmd.add_argument("--path", help="worktree path (default: current directory)")
+    build_complete_cmd.add_argument("--gate", dest="gate_command", action="append", metavar="CMD",
+                                    help="gate command to execute; repeat to run a sequence in order (default: make check)")
+    build_complete_cmd.add_argument("--no-gate", action="store_true", help="bypass local gate check")
 
     body = pr_commands.add_parser("body", help="Write a PR description: your summary, review, and decisions files around commits, checks, and the closing line.")
     body.add_argument("pr", help="PR URL, or PR number with --repo")
@@ -5062,12 +5870,32 @@ def main(argv=None):
     q_summary.add_argument("--repo", help="OWNER/NAME when giving issue numbers")
     q_summary.add_argument("--owner", required=True, help="project owner login")
     q_summary.add_argument("--project", required=True, type=int, help="project number")
-    triage_cmd = commands.add_parser("triage", help="Deterministic issue selection for a triage sweep.")
-    triage_cmd.add_argument("category", choices=sorted(set(TRIAGE_BOARD_CATEGORIES) | set(TRIAGE_REPO_CATEGORIES)),
-                            help="sweep category: untriaged and ready read the board; needs-input, needs-definition, blocked, and agent-closed read one label")
-    triage_cmd.add_argument("--repo", help="OWNER/NAME for a label-based category")
-    triage_cmd.add_argument("--owner", help="project owner login for a board-based category")
-    triage_cmd.add_argument("--project", type=int, help="project number for a board-based category")
+    triage_cmd = commands.add_parser("triage", help="Deterministic issue selection and per-issue state for a triage sweep.")
+    triage_commands = triage_cmd.add_subparsers(dest="triage_command")
+    triage_list_cmd = triage_commands.add_parser("list", help="List the issue selection for one sweep category.")
+    triage_list_cmd.add_argument("category", choices=sorted(set(TRIAGE_BOARD_CATEGORIES) | set(TRIAGE_REPO_CATEGORIES)),
+                                 help="sweep category: untriaged and ready read the board; needs-attention, blocked, and agent-closed read one label")
+    triage_list_cmd.add_argument("--repo", help="OWNER/NAME for a label-based category")
+    triage_list_cmd.add_argument("--owner", help="project owner login for a board-based category")
+    triage_list_cmd.add_argument("--project", type=int, help="project number for a board-based category")
+    triage_status_cmd = triage_commands.add_parser(
+        "status", help="Derive one issue's bucket, stage, blockers, and eligibility without storing anything.")
+    triage_status_cmd.add_argument("issue", help="issue URL, or a number with --repo")
+    triage_status_cmd.add_argument("--repo", help="OWNER/NAME when giving an issue number")
+    triage_status_cmd.add_argument("--verify-evidence", action="store_true",
+                                   help="resolve each commit, path, and issue cited by the latest assessment")
+    triage_block_cmd = triage_commands.add_parser(
+        "block", help="Record a native blocked-by edge: ISSUE waits on BLOCKER.")
+    triage_block_cmd.add_argument("issue", help="the blocked issue: URL, or a number with --repo")
+    triage_block_cmd.add_argument("blocker", help="the blocking issue: URL, or a number with --blocker-repo")
+    triage_block_cmd.add_argument("--repo", help="OWNER/NAME for the blocked issue when giving a number")
+    triage_block_cmd.add_argument("--blocker-repo", help="OWNER/NAME for the blocker when giving a number")
+    triage_unblock_cmd = triage_commands.add_parser(
+        "unblock", help="Remove a native blocked-by edge: ISSUE no longer waits on BLOCKER.")
+    triage_unblock_cmd.add_argument("issue", help="the blocked issue: URL, or a number with --repo")
+    triage_unblock_cmd.add_argument("blocker", help="the blocking issue: URL, or a number with --blocker-repo")
+    triage_unblock_cmd.add_argument("--repo", help="OWNER/NAME for the blocked issue when giving a number")
+    triage_unblock_cmd.add_argument("--blocker-repo", help="OWNER/NAME for the blocker when giving a number")
     budget_cmd = commands.add_parser("budget", help="Read the clock, mark task starts and ends in a log, and report time left and measured durations.")
     budget_cmd.add_argument("--log", required=True, metavar="FILE", help="JSON-lines log, such as budget.jsonl in the coordinator notes directory")
     budget_cmd.add_argument("--deadline", help="record the deadline: ISO 8601 or YYYY-MM-DD HH:MM [ZONE], read as local time")
@@ -5078,6 +5906,10 @@ def main(argv=None):
     facts = commands.add_parser("facts", help="Report live checkout, repository, tooling, identity, and issue facts for a handoff; reads only.")
     facts.add_argument("--issue", help="issue URL, or issue number from the subject checkout or with --repo, to include its branches, worktrees, PRs, and board items")
     facts.add_argument("--repo", help="OWNER/NAME when giving an issue number")
+    facts_refresh = facts.add_subparsers(dest="facts_command")
+    facts_refresh_cmd = facts_refresh.add_parser(
+        "refresh", help="Rewrite the recorded source hashes in .ghflow/project.md; deterministic, no model.")
+    facts_refresh_cmd.add_argument("--path", help="checkout to refresh (default: current directory)")
     preamble_cmd = commands.add_parser("preamble", help="Print a compact session-start block from live facts and the task context; a view, never a stored file.")
     preamble_cmd.add_argument("issue", nargs="?", help="issue URL, or issue number from the subject checkout or with --repo, for the task block")
     preamble_cmd.add_argument("--repo", help="OWNER/NAME when giving an issue number")
@@ -5212,7 +6044,8 @@ def main(argv=None):
         if args.worktree_command == "prune-merged":
             result, status = worktree_prune_merged(apply=args.apply)
         elif args.worktree_command in ("prepare", "ensure"):
-            result, status = worktree_prepare(args.issue, branch=args.branch, path=args.path, board=board)
+            result, status = worktree_prepare(args.issue, branch=args.branch, path=args.path,
+                                              board=board, base=args.base)
         else:
             result, status = worktree_create(args.issue, args.branch, path=args.path, copy=args.copy, setup=args.setup,
                                              notes=args.notes, board=board, base=args.base)
@@ -5233,6 +6066,9 @@ def main(argv=None):
         elif args.build_command == "publish":
             result, status = build_publish(issue=args.issue, cwd=args.path, repo=args.repo, draft=args.draft,
                                            title=args.title, body=args.body, owner=args.owner, project=args.project)
+        elif args.build_command == "complete":
+            result, status = build_complete(message=args.message, cwd=args.path, no_gate=args.no_gate,
+                                            gate_command=args.gate_command)
     elif args.command == "discussion":
         repo = args.repo or checkout_repo()
         if not repo:
@@ -5253,11 +6089,29 @@ def main(argv=None):
     elif args.command == "queue":
         result, status = queue_summary([parse_issue(ref, args.repo) for ref in args.issues], args.owner, args.project)
     elif args.command == "triage":
-        if args.category in TRIAGE_BOARD_CATEGORIES and (not args.owner or args.project is None):
-            parser.error(f"triage {args.category} needs --owner and --project.")
-        if args.category in TRIAGE_REPO_CATEGORIES and not args.repo:
-            parser.error(f"triage {args.category} needs --repo OWNER/NAME.")
-        result, status = triage_list(args.category, repo=args.repo, owner=args.owner, project=args.project)
+        if args.triage_command in ("block", "unblock"):
+            issue_repo = args.repo or checkout_repo()
+            blocker_repo = args.blocker_repo or issue_repo
+            if not issue_repo:
+                parser.error(f"triage {args.triage_command} needs --repo OWNER/NAME outside a checkout.")
+            issue_repo, number = parse_issue(args.issue, issue_repo)
+            blocker_repo, blocker_number = parse_issue(args.blocker, blocker_repo)
+            result, status = triage_edit_edge("add" if args.triage_command == "block" else "remove",
+                                              issue_repo, number, blocker_repo, blocker_number)
+        elif args.triage_command == "status":
+            repo = args.repo or checkout_repo()
+            if not repo:
+                parser.error("triage status needs --repo OWNER/NAME outside a checkout.")
+            issue_repo, number = parse_issue(args.issue, repo)
+            result, status = triage_status(issue_repo, number, verify_evidence=args.verify_evidence)
+        else:
+            if not getattr(args, "category", None):
+                parser.error("triage needs a subcommand: list or status.")
+            if args.category in TRIAGE_BOARD_CATEGORIES and (not args.owner or args.project is None):
+                parser.error(f"triage list {args.category} needs --owner and --project.")
+            if args.category in TRIAGE_REPO_CATEGORIES and not args.repo:
+                parser.error(f"triage list {args.category} needs --repo OWNER/NAME.")
+            result, status = triage_list(args.category, repo=args.repo, owner=args.owner, project=args.project)
     elif args.command == "budget":
         need = tuple(k.strip() for k in args.need.split(",") if k.strip()) if args.need else ()
         try:
@@ -5354,8 +6208,13 @@ def main(argv=None):
             result = {"out": str(out), "issue": result.get("issue", {}).get("url", args.issue)}
         text_output = None
     elif args.command == "facts":
-        issue = parse_issue(args.issue, args.repo) if args.issue else None
-        result, status = project_facts(issue=issue, bare_login=bare_gh_login)
+        if getattr(args, "facts_command", None) == "refresh":
+            target = Path(args.path).resolve() if getattr(args, "path", None) else Path.cwd()
+            result, status = refresh_facts_sources(target)
+            status = 0 if not result.get("error") else 1
+        else:
+            issue = parse_issue(args.issue, args.repo) if args.issue else None
+            result, status = project_facts(issue=issue, bare_login=bare_gh_login)
     elif args.command == "preamble":
         issue = parse_issue(args.issue, args.repo) if args.issue else None
         info, _ = project_facts(issue=issue, bare_login=bare_gh_login)

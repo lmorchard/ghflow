@@ -7,10 +7,8 @@ Each operation links to its task procedure.
 ## Backlog and project boards
 
 - [bundle-issues](../references/tasks/bundle-issues.md) groups related issues into thematic initiatives under native GitHub parent issues labeled `theme`.
-- [triage-issues](../references/tasks/triage-issues.md) evaluates open issues against code and git history, applying triage labels and closing completed or obsolete items.
-- [sweep-needs-input](../references/tasks/sweep-needs-input.md) interactively resolves blocking product and architectural decisions with the user.
-- [sweep-needs-definition](../references/tasks/sweep-needs-definition.md) develops accepted issues into bounded, actionable specifications with concrete file targets and test criteria.
-- [sweep-blocked](../references/tasks/sweep-blocked.md) returns `triage:blocked` issues to definition when all of their native blockers close.
+- [sweep-triage](../references/tasks/sweep-triage.md) reconciles a queue's triage state against current code: assesses untriaged issues, defines and promotes what it can, reconciles native blocked-by edges, and revisits parks.
+- [sweep-needs-attention](../references/tasks/sweep-needs-attention.md) interactively resolves blocking product and architectural decisions with the user, one issue at a time.
 - [sweep-audit-closed](../references/tasks/sweep-audit-closed.md) reviews and confirms autonomously closed issues with cited evidence.
 - [sweep-prioritize](../references/tasks/sweep-prioritize.md) assigns Priority (`P0`–`P3`) and Size (`XS`–`XL`) fields on the project board and re-sweeps deferred items.
 - [curate-ready-queue](../references/tasks/curate-ready-queue.md) examines limits on work in progress (WIP) and stages high-priority Backlog items into the `Ready` column.
@@ -37,7 +35,7 @@ Each operation links to its task procedure.
 
 - [express-issue](../references/tasks/express-issue.md) coordinates one selected issue through delivery to an agreed endpoint.
 - [deliver-parent-issue](../references/tasks/deliver-parent-issue.md) coordinates a bounded parent through child delivery and completion checks.
-- [burndown-ready-queue](../references/tasks/burndown-ready-queue.md) coordinates the sequential delivery of issues staged in the project board's `Ready` column. An unattended request parks an issue it cannot settle under `triage:needs-input` and continues; `scripts/unattended-burndown.sh` composes and launches such a run.
+- [burndown-ready-queue](../references/tasks/burndown-ready-queue.md) coordinates the sequential delivery of issues staged in the project board's `Ready` column. An unattended request parks an issue it cannot settle under `triage:needs-attention` and continues; `scripts/unattended-burndown.sh` composes and launches such a run.
 
 Each operation accepts an ordinary issue or PR. References share [authorization](../references/shared/authorization.md), [coordination](../references/shared/coordination.md), [decisions](../references/shared/decisions.md), and [evidence](../references/shared/evidence.md).
 Delivery through review follow-up leaves the PR open. Merge requires explicit authorization and the existing review policy.

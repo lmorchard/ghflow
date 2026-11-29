@@ -21,10 +21,10 @@ The [GitHub filter reference](https://docs.github.com/en/issues/planning-and-tra
 ### Needs attention
 
 ```text
-label:triage:needs-input,triage:needs-definition -status:Done
+label:triage:needs-attention -status:Done
 ```
 
-This view shows issues that someone can refine now. Use [sweep-needs-input](../references/tasks/sweep-needs-input.md) for `triage:needs-input`. Use [sweep-needs-definition](../references/tasks/sweep-needs-definition.md) for `triage:needs-definition`. Blocked and parked issues have other labels, so they do not appear.
+This view shows issues that are waiting on the user. Use [sweep-needs-attention](../references/tasks/sweep-needs-attention.md) to work through them one at a time in a live session. Blocked and parked issues have other labels, so they do not appear.
 
 ### Untriaged
 
@@ -32,7 +32,7 @@ This view shows issues that someone can refine now. Use [sweep-needs-input](../r
 -label:triage:* status:Backlog -priority:P-null
 ```
 
-This view shows backlog issues that have no triage label. Use [triage-issues](../references/tasks/triage-issues.md) on them in batches.
+This view shows backlog issues that have no triage label. Run [sweep-triage](../references/tasks/sweep-triage.md) on them in batches.
 
 The term `-label:triage:*` removes every issue with a label that starts with `triage:`. A new triage label therefore needs no change to this filter.
 
@@ -40,19 +40,26 @@ On board 6, `P-null` is a literal Priority value for theme and epic issues. The 
 
 ### Blocked
 
-```text
-label:triage:blocked -status:Done
-```
+There is no board view for blocked issues. Blocking is a native blocked-by relationship and the project board has no documented dependency filter, so the label that used to stand in for it is gone rather than approximated.
 
-This view shows issues that wait for other open issues. The board cannot show whether the blockers closed, because no dependency filter is documented. Use [sweep-blocked](../references/tasks/sweep-blocked.md) to read the native blocked-by relationships and return unblocked issues to `triage:needs-definition`.
+Run `python3 "$GHFLOW_CLI" triage list blocked --owner OWNER --project NUMBER` to enumerate them: it derives the set from the edges, including issues that carry a triage label. Use it with [sweep-triage](../references/tasks/sweep-triage.md) `--queue blocked` to reconcile — a cleared edge returns the issue to untriaged rather than advancing it, because a cleared dependency is not a readiness judgment.
 
-### Parked
+### Parked — needs more discussion
 
 ```text
-label:triage:parked
+label:triage:parked -status:Done
 ```
 
-This view shows parking lots and parent issues whose children carry the work. No task acts on these issues automatically. Examine the view when project direction changes.
+This is the shelf: issues deliberately set aside that need more discussion or consideration. Nothing in triage acts on them, and they never reach Ready. Review this view on your own schedule.
+
+Two reasons the set exists, and the view is only useful if it holds both:
+
+- **Routing parks** clear themselves when the named condition changes.
+- **Decision parks** wait for you.
+
+Keep the view small enough to read in one sitting. If it grows without you remembering what is in it, that is the signal that the label has drifted back into being a place work goes to be forgotten.
+
+An epic should never appear here. A parent is a container, not a shelf; the board selection already exempts it while its children are open. Run [sweep-triage](../references/tasks/sweep-triage.md) with `--queue parked` to reconcile: it removes the label from any parent and checks whether each remaining park reason still holds.
 
 ## Planning views
 

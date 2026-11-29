@@ -6,6 +6,7 @@ import json
 import os
 import subprocess
 import tempfile
+import textwrap
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -91,7 +92,7 @@ class NextStepTableTests(unittest.TestCase):
     """Table tests for next_step pure function covering each observed state."""
 
     def test_needs_input_is_parked(self):
-        state = {"labels": ["triage:needs-input"], "pr": None}
+        state = {"labels": ["triage:needs-attention"], "pr": None}
         self.assertEqual(run_queue.next_step(state), "PARKED")
 
     def test_no_pr_is_implement(self):
@@ -217,6 +218,20 @@ class NextStepTableTests(unittest.TestCase):
         }
         self.assertEqual(run_queue.next_step(state), "DONE")
 
+    def test_findings_with_empty_blocking_is_not_blocking(self):
+        state = {
+            "pr": {"url": "https://github.com/o/r/pull/1", "head": "abc", "is_draft": True},
+            "review_verdicts": [{
+                "head": "abc", "verdict": "findings",
+                "body": "## Blocking findings\n\n## Notes\n\n1. A note.",
+            }],
+        }
+        self.assertEqual(run_queue.next_step(state), "submit-pr")
+        self.assertFalse(run_queue.is_verdict_blocking(state["review_verdicts"][0]))
+        self.assertTrue(run_queue.is_verdict_blocking({
+            "verdict": "findings", "body": "## Blocking findings\n- Real defect\n",
+        }))
+
     def test_conflicting_pr_is_repair(self):
         state = {
             "pr": {"url": "https://github.com/o/r/pull/1", "head": "abc", "is_draft": False,
@@ -274,6 +289,64 @@ class NextStepTableTests(unittest.TestCase):
         self.assertEqual(run_queue.step_context_tokens({"input": 10}), 10)
         self.assertEqual(run_queue.step_context_tokens({}), 0)
 
+    def test_guard_touching_paths_flags_guard_files(self):
+        """A reviewer must be told when the diff reaches a permission boundary."""
+        seen = {}
+
+        def fake_git(args, cwd=None):
+            seen["args"] = args
+            return "\n".join([
+                "src/decafclaw/tools/prompt_tools.py",
+                "src/decafclaw/web/static/styles/host-gauges.css",
+                "src/decafclaw/prompts/SOUL.md",
+            ])
+
+        paths = run_queue.guard_touching_paths(
+            {}, {"session_cwd": str(run_queue.Path(__file__).parent), "review_base": "origin/main"},
+            git=fake_git)
+
+        self.assertIn("src/decafclaw/tools/prompt_tools.py", paths)
+        self.assertIn("src/decafclaw/prompts/SOUL.md", paths)
+        self.assertNotIn("src/decafclaw/web/static/styles/host-gauges.css", paths)
+
+    def test_guard_touching_paths_is_empty_without_a_worktree(self):
+        """Missing worktree must yield no note, not an exception or a false guard hit."""
+        self.assertEqual(run_queue.guard_touching_paths({}, {}), [])
+
+    def test_review_independence_note(self):
+        """A run must say out loud whether its review can disagree."""
+        same = run_queue.review_independence_note("otari/x", "otari/x")
+        self.assertIn("implementation model", same)
+        self.assertIn("weak independence", same)
+
+        distinct = run_queue.review_independence_note("otari/a", "otari/b")
+        self.assertIn("independent", distinct)
+
+        self.assertIsNone(run_queue.review_independence_note("", "otari/b"))
+
+    def test_context_breakdown_shows_the_split(self):
+        """The warning must name the input/cache split, not just a total.
+
+        A bare total cannot distinguish a genuinely large prompt from cache
+        traffic, so an operator reading the alert cannot tell whether to act.
+        """
+        text = run_queue.context_warning(
+            150000, 100000, False,
+            {"input": 9000, "cache": {"read": 140000, "write": 1000}})
+        self.assertIn("input=9000", text)
+        self.assertIn("cache_read=140000", text)
+        self.assertIn("cache_write=1000", text)
+
+    def test_context_warn_default_does_not_fire_on_ordinary_sessions(self):
+        """The 2026-11-27 burndown peaked near 131k on every step and stayed silent-worthy.
+
+        A warning that fires on every long session is noise; the default must
+        sit above ordinary cache-inflated totals.
+        """
+        self.assertGreater(run_queue.DEFAULT_CONTEXT_WARN_TOKENS, 131000)
+        self.assertIsNone(run_queue.context_warning(
+            131000, run_queue.DEFAULT_CONTEXT_WARN_TOKENS, False))
+
     def test_negative_context_limits_are_rejected(self):
         with self.assertRaises(SystemExit):
             run_queue.main(["--model", "lmstudio/test", "--review-model", "lmstudio/review", "--context-warn-tokens", "-1", "--no-notebook"])
@@ -320,10 +393,10 @@ class NextItemSelectionTests(unittest.TestCase):
 
     def test_skips_attempted_and_needs_input(self):
         board = {
-            "in_flight": [{"number": 1, "labels": ["triage:needs-input"]}],
+            "in_flight": [{"number": 1, "labels": ["triage:needs-attention"]}],
             "parked": [{"number": 3, "park_kind": "question"}],
             "selection": [
-                {"number": 4, "labels": ["triage:needs-input"]},
+                {"number": 4, "labels": ["triage:needs-attention"]},
                 {"number": 5, "issue": "o/r#5"},
             ],
         }
@@ -489,6 +562,35 @@ class ActiveRunCheckTests(unittest.TestCase):
         # Should not raise
         run_queue.check_active_runs()
 
+    def test_resolve_worker_cmd_hierarchy(self):
+        # 1. options["worker_cmd"] wins
+        self.assertEqual(
+            run_queue.resolve_worker_cmd({"worker_cmd": "custom-agent", "opencode_cmd": "legacy"}),
+            "custom-agent",
+        )
+        # 2. options["opencode_cmd"] fallback
+        self.assertEqual(
+            run_queue.resolve_worker_cmd({"opencode_cmd": "legacy"}),
+            "legacy",
+        )
+        # 3. GHFLOW_WORKER_CMD env var
+        with patch.dict(os.environ, {"GHFLOW_WORKER_CMD": "env-agent", "GHFLOW_OPENCODE_CMD": "env-legacy"}):
+            self.assertEqual(run_queue.resolve_worker_cmd({}), "env-agent")
+        # 4. GHFLOW_OPENCODE_CMD env var
+        with patch.dict(os.environ, {"GHFLOW_OPENCODE_CMD": "env-legacy"}, clear=True):
+            self.assertEqual(run_queue.resolve_worker_cmd({}), "env-legacy")
+        # 5. default opencode
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(run_queue.resolve_worker_cmd({}), "opencode")
+
+    @patch("shutil.which", return_value="/usr/local/bin/custom-worker")
+    @patch("subprocess.run")
+    def test_check_active_runs_uses_custom_worker_cmd(self, mock_run, mock_which):
+        mock_run.return_value = MagicMock(returncode=0, stdout="[]")
+        run_queue.check_active_runs(worker_cmd="custom-worker")
+        mock_which.assert_called_with("custom-worker")
+        self.assertEqual(mock_run.call_args[0][0][0], "custom-worker")
+
 class ComposePromptTests(unittest.TestCase):
     """Tests for prompt composition."""
 
@@ -630,6 +732,36 @@ class ProgressRuleAndLoopTests(unittest.TestCase):
             self.assertFalse(any(arg is None for arg in handoff))
             self.assertIn("--facts-path", handoff)
             self.assertIn("/wt/.ghflow/project.md", handoff)
+
+    def test_run_session_uses_worker_cmd_over_opencode_cmd(self):
+        subproc_calls = []
+        mock_proc = MagicMock()
+        mock_proc.stdout = ['{"type": "step_start", "sessionID": "ses_test123"}\n', '{"type": "step_finish"}\n']
+        mock_proc.returncode = 0
+        mock_proc.wait.return_value = 0
+
+        def fake_subproc_run(*args, **kwargs):
+            subproc_calls.append(args[0])
+            return MagicMock(returncode=0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            notes_dir = Path(tmp)
+            skill_dir = notes_dir / "skill"
+            skill_dir.mkdir()
+            (skill_dir / "SKILL.md").write_text("# Skill", encoding="utf-8")
+            options = {"skill_dir": str(skill_dir), "worker_cmd": "my_custom_worker", "opencode_cmd": "ignored"}
+
+            with patch("subprocess.Popen", return_value=mock_proc) as popen, \
+                 patch("subprocess.run", side_effect=fake_subproc_run):
+                ok, ses_id = run_queue.run_session("implement-issue", "https://github.com/o/r/issues/1",
+                                                   notes_dir, options, cli_fn=lambda *a, **k: ({}, 0))
+            self.assertTrue(ok)
+            # Popen invocation uses worker_cmd
+            popen_cmd = popen.call_args[0][0]
+            self.assertEqual(popen_cmd[0], "my_custom_worker")
+            # Cleanup uses worker_cmd
+            delete_calls = [c for c in subproc_calls if "delete" in c]
+            self.assertEqual(delete_calls[0][0], "my_custom_worker")
 
     def test_run_session_uses_worktree_cwd_and_sets_cli_env(self):
         mock_proc = MagicMock()
@@ -918,6 +1050,138 @@ class ProgressRuleAndLoopTests(unittest.TestCase):
             self.assertIn("In review", ready_call)
 
 
+class RealStreamReaderTests(unittest.TestCase):
+    """Run sessions against a real worker process and a real stdout pipe."""
+
+    def _setup(self, tmp):
+        notes = Path(tmp)
+        skill = notes / "skill"
+        skill.mkdir()
+        (skill / "SKILL.md").write_text("# skill\n", encoding="utf-8")
+        return notes, skill
+
+    def _write_worker(self, notes, body):
+        worker = notes / "worker.py"
+        worker.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json\n"
+            "import sys\n"
+            "import time\n"
+            "if len(sys.argv) > 1 and sys.argv[1] == 'session':\n"
+            "    sys.exit(0)\n"
+            + textwrap.dedent(body),
+            encoding="utf-8")
+        worker.chmod(0o755)
+        return str(worker)
+
+    def _run(self, notes, skill, worker, **settings):
+        options = {"skill_dir": str(skill), "worker_cmd": worker,
+                   "model": None, "standalone": False}
+        options.update(settings)
+
+        def fake_cli(*args, cwd=None):
+            return {"dispatch_prompt": "do it"}, 0
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            result = run_queue.run_session(
+                "implement-issue", "https://github.com/o/r/issues/1", notes,
+                options, cli_fn=fake_cli)
+        return result, out.getvalue()
+
+    def test_burst_of_lines_with_live_process_delivers_every_event(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            notes, skill = self._setup(tmp)
+            worker = self._write_worker(notes, """
+                lines = [json.dumps({"type": "step_start", "n": i}) + "\\n"
+                         for i in range(50)]
+                sys.stdout.write("".join(lines))
+                sys.stdout.flush()
+                time.sleep(2.5)
+                """)
+
+            (_, reason), _ = self._run(notes, skill, worker, step_idle_timeout=1)
+
+            self.assertIn("idle timeout", reason)
+            log_text = next(notes.glob("session-*.log")).read_text(encoding="utf-8")
+            self.assertEqual(log_text.count('"type": "step_start"'), 50)
+
+    def test_idle_watchdog_still_aborts_a_silent_session(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            notes, skill = self._setup(tmp)
+            worker = self._write_worker(notes, """
+                time.sleep(30)
+                """)
+
+            (ok, reason), _ = self._run(notes, skill, worker,
+                                        step_idle_timeout=0.3, session_timeout=30)
+
+            self.assertFalse(ok)
+            self.assertIn("idle timeout", reason)
+            self.assertIn("without stream events", reason)
+            log_text = next(notes.glob("session-*.log")).read_text(encoding="utf-8")
+            self.assertIn('"type": "runner_abort"', log_text)
+            self.assertIn("without stream events", log_text)
+
+    def test_quiet_gaps_under_the_idle_timeout_do_not_abort(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            notes, skill = self._setup(tmp)
+            worker = self._write_worker(notes, """
+                for i in range(4):
+                    print(json.dumps({"type": "step_start", "n": i}), flush=True)
+                    time.sleep(0.3)
+                """)
+
+            (ok, _), _ = self._run(notes, skill, worker, step_idle_timeout=1)
+
+            self.assertTrue(ok)
+            log_text = next(notes.glob("session-*.log")).read_text(encoding="utf-8")
+            self.assertEqual(log_text.count('"type": "step_start"'), 4)
+            self.assertNotIn('"type": "runner_abort"', log_text)
+
+    def test_missing_or_null_output_tokens_do_not_abort(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            notes, skill = self._setup(tmp)
+            worker = self._write_worker(notes, """
+                print(json.dumps({"type": "step_start", "sessionID": "ses_missing"}),
+                      flush=True)
+                print(json.dumps({"type": "step_finish",
+                                  "part": {"tokens": {"input": 100}}}), flush=True)
+                print(json.dumps({"type": "step_finish",
+                                  "part": {"tokens": {"input": 100, "output": None,
+                                                      "reasoning": 50}}}), flush=True)
+                """)
+
+            (ok, _), _ = self._run(notes, skill, worker)
+
+            self.assertTrue(ok)
+            log_text = next(notes.glob("session-*.log")).read_text(encoding="utf-8")
+            self.assertEqual(log_text.count("runner_warning"), 2)
+            self.assertNotIn('"type": "runner_abort"', log_text)
+            self.assertNotIn("stalled in reasoning loop", log_text)
+
+    def test_numeric_degenerate_reasoning_still_aborts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            notes, skill = self._setup(tmp)
+            worker = self._write_worker(notes, """
+                print(json.dumps({"type": "step_start", "sessionID": "ses_loop"}),
+                      flush=True)
+                print(json.dumps({"type": "step_finish",
+                                  "part": {"tokens": {"input": 50000, "output": 0,
+                                                      "reasoning": 32000}},
+                                  "reason": "length"}), flush=True)
+                time.sleep(30)
+                """)
+
+            (ok, reason), _ = self._run(notes, skill, worker)
+
+            self.assertFalse(ok)
+            self.assertIn("stalled in reasoning loop", reason)
+            log_text = next(notes.glob("session-*.log")).read_text(encoding="utf-8")
+            self.assertIn('"type": "runner_abort"', log_text)
+            self.assertIn("reasoning=32000", log_text)
+
+
 class ParentSubIssueTests(unittest.TestCase):
     """Unit tests for parent issue burndown, sub-issue discovery, stacked PRs, and board visibility."""
 
@@ -967,6 +1231,70 @@ class ParentSubIssueTests(unittest.TestCase):
 
         self.assertIsNone(run_queue.prepare_worktree("https://github.com/o/r/issues/9", "t", "o", 1,
                                                     {"cwd": "/repo"}, cli_fn=fake_cli))
+
+    def test_prepare_worktree_keeps_worktree_when_only_the_board_failed(self):
+        """A board write failure must not discard a prepared worktree (#272).
+
+        Dropping it leaves publish_committed without a worktree, so the session's
+        commits never reach a PR and the issue parks as "no progress".
+        """
+        def fake_cli(*args, cwd=None):
+            return {"path": "/repo/.claude/worktrees/issue-42-add-a-thing",
+                    "base": "origin/main",
+                    "errors": [{"part": "board", "error": "board set-status exited 1."}]}, 2
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            res = run_queue.prepare_worktree("https://github.com/o/r/issues/42", "Add a Thing", "o", 12,
+                                             {"cwd": "/repo"}, cli_fn=fake_cli)
+        self.assertIsNotNone(res)
+        self.assertEqual(res["path"], "/repo/.claude/worktrees/issue-42-add-a-thing")
+        self.assertIn("non-fatal board error", out.getvalue())
+
+    def test_prepare_worktree_logs_a_copy_warning(self):
+        """An absent copy target is reported but must not look like a failure.
+
+        ghflow records a missing .env as a warning rather than an error, so the
+        worktree still succeeds. The runner should surface it so the absence is
+        visible instead of silently skipped.
+        """
+        def fake_cli(*args, cwd=None):
+            return {"path": "/repo/.claude/worktrees/issue-42-add-a-thing",
+                    "base": "origin/main",
+                    "errors": [],
+                    "warnings": [{"part": "copy",
+                                  "warning": ".env is not in the primary checkout; skipped."}]}, 0
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            res = run_queue.prepare_worktree("https://github.com/o/r/issues/42", "Add a Thing", "o", 12,
+                                             {"cwd": "/repo"}, cli_fn=fake_cli)
+        self.assertIsNotNone(res)
+        self.assertIn("Worktree warning: .env is not in the primary checkout", out.getvalue())
+
+    def test_prepare_worktree_still_fails_on_a_non_board_error(self):
+        def fake_cli(*args, cwd=None):
+            return {"path": "/repo/.claude/worktrees/issue-42-add-a-thing",
+                    "errors": [{"part": "setup", "error": "'uv sync' exited 1."}]}, 2
+
+        self.assertIsNone(run_queue.prepare_worktree("https://github.com/o/r/issues/42", "Add a Thing",
+                                                     "o", 12, {"cwd": "/repo"}, cli_fn=fake_cli))
+
+    def test_stall_reason_names_unpublished_commits(self):
+        with patch("run_queue.committed_count", return_value=2):
+            reason = run_queue.stall_reason({"path": "/wt", "branch": "issue-42-x"}, "implement-issue")
+        self.assertIn("2 commit(s)", reason)
+        self.assertIn("issue-42-x", reason)
+        self.assertIn("unpublished", reason)
+        self.assertNotIn("No progress", reason)
+
+    def test_stall_reason_falls_back_when_nothing_was_committed(self):
+        with patch("run_queue.committed_count", return_value=0):
+            self.assertEqual(run_queue.stall_reason({"path": "/wt", "branch": "b"}, "implement-issue"),
+                             "No progress made in session.")
+
+    def test_stall_reason_falls_back_without_a_worktree(self):
+        self.assertEqual(run_queue.stall_reason(None, "implement-issue"), "No progress made in session.")
 
     def test_park_issue_omits_pr_when_none(self):
         calls = []
@@ -1040,6 +1368,56 @@ class ParentSubIssueTests(unittest.TestCase):
                 run_queue.observe_parent("999")
             self.assertIn("Failed to query parent issue", str(ctx.exception))
 
+    def test_next_item_honors_exclude_on_the_board_path(self):
+        """`--exclude` must apply to in-flight, parked, and Ready selection.
+
+        Regression: before this was threaded through, the board path called
+        next_item(board, attempted) with no exclude, so `--exclude 1344` on a
+        board run still selected #1344. The flag silently did nothing.
+        """
+        board = {
+            "in_flight": [
+                {"number": 101, "url": "https://github.com/o/r/issues/101", "step": "implement-issue"},
+                {"number": 102, "url": "https://github.com/o/r/issues/102", "step": "implement-issue"},
+            ],
+            "parked": [{"number": 201, "url": "https://github.com/o/r/issues/201"}],
+            "selection": [
+                {"number": 301, "url": "https://github.com/o/r/issues/301", "labels": []},
+                {"number": 302, "url": "https://github.com/o/r/issues/302", "labels": []},
+            ],
+        }
+
+        # No denylist: in-flight wins.
+        self.assertEqual(run_queue.next_item(board)["number"], 101)
+
+        # Excluding an in-flight issue falls through to the next in-flight one.
+        self.assertEqual(run_queue.next_item(board, exclude={101})["number"], 102)
+
+        # Excluding every in-flight issue falls through to parked.
+        self.assertEqual(run_queue.next_item(board, exclude={101, 102})["number"], 201)
+
+        # Excluding in-flight and parked falls through to Ready selection.
+        self.assertEqual(run_queue.next_item(board, exclude={101, 102, 201})["number"], 301)
+
+        # Excluding everything returns None rather than running a denied issue.
+        self.assertIsNone(
+            run_queue.next_item(board, exclude={101, 102, 201, 301, 302})
+        )
+
+    def test_next_item_exclude_matches_issue_ref_forms(self):
+        """A denylist entry must match whether the item carries a number or a ref."""
+        board = {
+            "in_flight": [],
+            "parked": [],
+            "selection": [
+                {"number": 301, "url": "https://github.com/o/r/issues/301", "labels": []},
+                {"issue": "https://github.com/o/r/issues/302", "url": "https://github.com/o/r/issues/302",
+                 "labels": []},
+            ],
+        }
+        self.assertEqual(run_queue.next_item(board, exclude={301})["url"],
+                         "https://github.com/o/r/issues/302")
+
     def test_next_item_for_parent_prioritizes_inflight(self):
         children = [
             {"number": 101, "state": "OPEN", "url": "https://github.com/o/r/issues/101"},
@@ -1100,7 +1478,7 @@ class ParentSubIssueTests(unittest.TestCase):
 
         def fake_observe(ref, cli_fn=None, cwd=None):
             number = int(str(ref).rstrip("/").split("/")[-1])
-            labels = {"101": ["triage:blocked"],
+            labels = {"101": ["triage:ready"],
                       "102": ["triage:ready"],
                       "103": ["triage:ready"],
                       "104": ["triage:ready"]}[str(number)]
@@ -1110,7 +1488,7 @@ class ParentSubIssueTests(unittest.TestCase):
         board = {101: {"priority": "P1", "size": "S"}, 102: {"priority": "P0", "size": "S"},
                  103: {"priority": "P1", "size": "S"}, 104: {"priority": "P1", "size": "XS"}}
         with patch("run_queue.observe_issue", side_effect=fake_observe):
-            # The blocked child is out of scope; 102 is blocked by the still-open 101.
+            # 101 is out of scope for this selection; 102 is blocked by the still-open 101.
             chosen = run_queue.next_item_for_parent(children, require_labels=["triage:ready"],
                                                     board_index=board)
             self.assertEqual(chosen["number"], 104)  # XS before the P1/S child 103
@@ -1120,13 +1498,15 @@ class ParentSubIssueTests(unittest.TestCase):
                                                     board_index=board, exclude={101})
             self.assertEqual(chosen["number"], 102)
 
-    def test_next_item_for_parent_keeps_a_triage_blocked_child(self):
+    def test_next_item_for_parent_keeps_a_child_blocked_by_an_open_issue_with_a_base_pr(self):
         children = [{"number": 101, "state": "OPEN", "url": "https://github.com/o/r/issues/101"}]
 
         def fake_observe(ref, cli_fn=None, cwd=None):
-            return {"issue": str(ref), "number": 101, "labels": ["triage:ready", "triage:blocked"], "pr": None}
+            return {"issue": str(ref), "number": 101, "labels": ["triage:ready"], "pr": None,
+                    "blocked_by": [{"number": 99, "state": "OPEN"}]}
 
-        with patch("run_queue.observe_issue", side_effect=fake_observe):
+        with patch("run_queue.observe_issue", side_effect=fake_observe), \
+                patch("run_queue.find_base_pr", return_value="https://github.com/o/r/pull/9"):
             chosen = run_queue.next_item_for_parent(children)
         self.assertEqual(chosen["number"], 101)
 
@@ -1159,7 +1539,7 @@ class ParentSubIssueTests(unittest.TestCase):
 
         def fake_observe(ref, cli_fn=None, cwd=None):
             number = int(str(ref).rstrip("/").split("/")[-1])
-            labels = (["triage:needs-definition"] if number == 101
+            labels = (["triage:needs-attention"] if number == 101
                       else ["triage:ready"])
             return {"issue": str(ref), "number": number, "labels": labels, "pr": None}
 
@@ -1175,11 +1555,11 @@ class ParentSubIssueTests(unittest.TestCase):
 
         def fake_observe(ref, cli_fn=None, cwd=None):
             number = int(str(ref).rstrip("/").split("/")[-1])
-            labels = ["triage:blocked"] if number == 101 else ["triage:ready"]
+            labels = ["on-hold"] if number == 101 else ["triage:ready"]
             return {"issue": str(ref), "number": number, "labels": labels, "pr": None}
 
         with patch("run_queue.observe_issue", side_effect=fake_observe):
-            chosen = run_queue.next_item_for_parent(children, exclude_labels=["triage:blocked"])
+            chosen = run_queue.next_item_for_parent(children, exclude_labels=["on-hold"])
         self.assertEqual(chosen["number"], 102)
 
     def test_find_base_pr_stacked_branch(self):
@@ -1463,6 +1843,11 @@ class ParentSubIssueTests(unittest.TestCase):
         self.assertIsNone(run_queue.stale_facts_warning({}))
 
     def test_dispatch_facts_refresh_points_handoffs_at_the_refreshed_copy(self):
+        """A stale facts file is rewritten by code and pushed, with no model session.
+
+        Opening a PR per run was a self-sustaining loop: nothing merged them, so the
+        staleness never cleared and each run repeated the work (ghflow#301).
+        """
         with tempfile.TemporaryDirectory() as tmp:
             calls = []
             sessions = []
@@ -1474,22 +1859,19 @@ class ParentSubIssueTests(unittest.TestCase):
                     (path / ".ghflow").mkdir(parents=True)
                     (path / ".ghflow" / "project.md").write_text("---\n---\n", encoding="utf-8")
                     return {}, 0
+                if args[:2] == ("facts", "refresh"):
+                    return {"changed": True, "updated": ["Makefile"]}, 0
                 if args[:1] == ("facts",):
                     return {"project_facts": {"present": True, "stale_sources": []}}, 0
-                if args[:3] == ("exec", "--", "gh"):
-                    return [{"url": "https://github.com/o/r/pull/9", "number": 9,
-                             "headRefOid": "f" * 40, "baseRefName": "main"}], 0
                 return {}, 0
 
-            def fake_session(step, issue_url, notes_dir, options, cli_fn=None, log_hook=None):
-                sessions.append((step, issue_url, options))
+            def fake_session(*a, **k):
+                sessions.append(a)
                 return True, "ses_1"
 
             def fake_git(args, cwd=None):
                 if args and args[0] == "diff":
                     return ".ghflow/project.md"
-                if args and args[0] == "ls-remote":
-                    return "abc\trefs/heads/facts-refresh"
                 if args and args[0] == "rev-parse":
                     return "f" * 40
                 return None
@@ -1505,15 +1887,47 @@ class ParentSubIssueTests(unittest.TestCase):
                     facts, {"cwd": tmp}, Path(tmp), cli_fn=fake_cli, session_fn=fake_session)
 
             self.assertEqual(record["status"], "refreshed", record)
-            self.assertEqual(record["pr"], "https://github.com/o/r/pull/9")
+            self.assertEqual(record["mode"], "direct")
             self.assertEqual(record["stale_sources"], ["Makefile"])
             self.assertEqual(path, str(Path(record["path"]) / ".ghflow" / "project.md"))
-            self.assertTrue(Path(path).is_file())
-            self.assertEqual(sessions[0][0], "prepare-project-facts")
-            self.assertIsNone(sessions[0][1])
-            self.assertEqual(sessions[0][2]["branch"], record["branch"])
+            # No model session: the refresh is a deterministic frontmatter rewrite.
+            self.assertEqual(sessions, [])
+            # It pushed to the default branch rather than opening a PR.
+            self.assertTrue(any("commit" in c for c in calls))
+            self.assertTrue(any("push" in c for c in calls))
+            self.assertFalse(any(c[:3] == ("exec", "--", "gh") for c in calls),
+                             "a facts refresh must not ask gh for a PR")
 
-    def test_dispatch_facts_refresh_records_a_failed_session(self):
+    def test_dispatch_facts_refresh_reports_already_current_without_writing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            calls = []
+
+            def fake_cli(*args, cwd=None):
+                calls.append(args)
+                if args[:3] == ("exec", "--", "git") and "worktree" in args:
+                    path = Path(args[args.index("add") + 3])
+                    (path / ".ghflow").mkdir(parents=True)
+                    (path / ".ghflow" / "project.md").write_text("---\n---\n", encoding="utf-8")
+                    return {}, 0
+                if args[:2] == ("facts", "refresh"):
+                    return {"changed": False, "updated": []}, 0
+                return {}, 0
+
+            facts = {
+                "project_facts": {"origin": {"present": True,
+                                             "stale_sources": [{"path": "Makefile"}]}},
+                "repository": {"remote": "o/r", "default_branch": "main"},
+                "checkout": {"primary_root": tmp},
+            }
+            with patch("run_queue.git_output", return_value=None):
+                record, path = run_queue.dispatch_facts_refresh(
+                    facts, {"cwd": tmp}, Path(tmp), cli_fn=fake_cli)
+            self.assertEqual(record["status"], "current", record)
+            self.assertIsNotNone(path)
+            self.assertFalse(any(c[:3] == ("exec", "--", "git") and "push" in c for c in calls),
+                             "a settled file must not be committed or pushed")
+
+    def test_dispatch_facts_refresh_records_a_failed_refresh(self):
         with tempfile.TemporaryDirectory() as tmp:
             def fake_cli(*args, cwd=None):
                 if args[:3] == ("exec", "--", "git") and "worktree" in args:
@@ -1521,6 +1935,8 @@ class ParentSubIssueTests(unittest.TestCase):
                     (path / ".ghflow").mkdir(parents=True)
                     (path / ".ghflow" / "project.md").write_text("old\n", encoding="utf-8")
                     return {}, 0
+                if args[:2] == ("facts", "refresh"):
+                    return {"changed": False, "error": "no frontmatter block."}, 1
                 return {}, 0
 
             facts = {
@@ -1530,36 +1946,24 @@ class ParentSubIssueTests(unittest.TestCase):
                 "checkout": {"primary_root": tmp},
             }
             record, path = run_queue.dispatch_facts_refresh(
-                facts, {"cwd": tmp}, Path(tmp), cli_fn=fake_cli,
-                session_fn=lambda *a, **k: (False, "Session exceeded timeout (5400s)"))
+                facts, {"cwd": tmp}, Path(tmp), cli_fn=fake_cli)
 
             self.assertEqual(record["status"], "failed")
             self.assertIsNone(path)
-            self.assertIn("5400", record["reason"])
+            self.assertIn("facts refresh failed", record["reason"])
             self.assertEqual(record["stale_sources"], ["AGENTS.md"])
 
-    def test_dispatch_facts_refresh_requires_an_open_pr(self):
+    def test_dispatch_facts_refresh_refuses_a_branch_changing_other_files(self):
         with tempfile.TemporaryDirectory() as tmp:
             def fake_cli(*args, cwd=None):
                 if args[:3] == ("exec", "--", "git") and "worktree" in args:
                     path = Path(args[args.index("add") + 3])
                     (path / ".ghflow").mkdir(parents=True)
-                    (path / ".ghflow" / "project.md").write_text("new\n", encoding="utf-8")
+                    (path / ".ghflow" / "project.md").write_text("---\n---\n", encoding="utf-8")
                     return {}, 0
-                if args[:1] == ("facts",):
-                    return {"project_facts": {"present": True, "stale_sources": []}}, 0
-                if args[:3] == ("exec", "--", "gh"):
-                    return [], 0
+                if args[:2] == ("facts", "refresh"):
+                    return {"changed": True, "updated": ["Makefile"]}, 0
                 return {}, 0
-
-            def fake_git(args, cwd=None):
-                if args and args[0] == "diff":
-                    return ".ghflow/project.md"
-                if args and args[0] == "ls-remote":
-                    return "abc\trefs/heads/facts-refresh"
-                if args and args[0] == "rev-parse":
-                    return "f" * 40
-                return None
 
             facts = {
                 "project_facts": {"origin": {"present": True,
@@ -1567,14 +1971,13 @@ class ParentSubIssueTests(unittest.TestCase):
                 "repository": {"remote": "o/r", "default_branch": "main"},
                 "checkout": {"primary_root": tmp},
             }
-            with patch("run_queue.git_output", side_effect=fake_git), \
-                 patch("run_queue.time.sleep"):
+            with patch("run_queue.git_output",
+                       side_effect=lambda args, cwd=None: ".ghflow/project.md\nsrc/app.py"
+                       if args and args[0] == "diff" else None):
                 record, path = run_queue.dispatch_facts_refresh(
-                    facts, {"cwd": tmp}, Path(tmp), cli_fn=fake_cli,
-                    session_fn=lambda *a, **k: (True, "ses_1"))
+                    facts, {"cwd": tmp}, Path(tmp), cli_fn=fake_cli)
             self.assertEqual(record["status"], "failed")
-            self.assertIsNone(path)
-            self.assertIn("no open PR", record["reason"])
+            self.assertIn("only .ghflow/project.md is allowed", record["reason"])
 
     def test_dispatch_facts_refresh_skips_a_missing_facts_file(self):
         facts = {"project_facts": {"origin": {"present": False,
@@ -1586,12 +1989,20 @@ class ParentSubIssueTests(unittest.TestCase):
         self.assertIsNone(path)
 
     def test_run_summary_lists_the_facts_refresh(self):
-        refresh = {"status": "refreshed", "pr": "https://github.com/o/r/pull/9",
+        refresh = {"status": "refreshed", "head": "abcdef1234567890",
                    "branch": "facts-refresh-x", "path": "/tmp/facts.md",
                    "stale_sources": ["Makefile"]}
         summary = run_queue.format_run_summary([], [], Path("."), 0, facts_refresh=refresh)
         self.assertIn("## Project facts refresh", summary)
-        self.assertIn("https://github.com/o/r/pull/9", summary)
+        self.assertIn("pushed to `facts-refresh-x`", summary)
+        self.assertIn("abcdef12", summary)
+        self.assertIn("/tmp/facts.md", summary)
+        self.assertNotIn("PR ", summary, "a facts refresh no longer opens a pull request")
+
+    def test_run_summary_reports_an_already_current_facts_refresh(self):
+        refresh = {"status": "current", "path": "/tmp/facts.md"}
+        summary = run_queue.format_run_summary([], [], Path("."), 0, facts_refresh=refresh)
+        self.assertIn("Already current", summary)
         self.assertIn("/tmp/facts.md", summary)
 
     def test_run_summary_lists_followups(self):
@@ -2770,6 +3181,32 @@ class LocalModelTests(unittest.TestCase):
                 models, error = run_queue.select_models(model, "lmstudio/review")
                 self.assertIsNone(models)
                 self.assertIn("is not local", error)
+                self.assertIn("--allow-remote-models", error)
+
+    def test_allow_remote_admits_cloud_and_gateway_providers(self):
+        for model in ("otari/deepseek-v4.1-flash-1017", "anthropic/claude-sonnet-5.5",
+                      "google-vertex/gemini-3.5-flash"):
+            with self.subTest(model=model):
+                models, error = run_queue.select_models(model, model, allow_remote=True)
+                self.assertIsNone(error)
+                self.assertEqual(models, {"implementation": model, "review": model})
+
+    def test_allow_remote_still_normalizes_the_provider_prefix(self):
+        models, error = run_queue.select_models("deepseek-v4.1-flash-1017", "review-model",
+                                                provider="otari", allow_remote=True)
+        self.assertIsNone(error)
+        self.assertEqual(models["implementation"], "otari/deepseek-v4.1-flash-1017")
+
+    def test_notice_is_silent_for_local_models(self):
+        models, _ = run_queue.select_models("lmstudio/qwen", "lmstudio/flint")
+        self.assertIsNone(run_queue.remote_model_notice(models))
+
+    def test_notice_names_only_the_remote_models(self):
+        models, _ = run_queue.select_models("otari/deepseek", "lmstudio/flint", allow_remote=True)
+        notice = run_queue.remote_model_notice(models)
+        self.assertIn("otari/deepseek", notice)
+        self.assertNotIn("lmstudio/flint", notice)
+        self.assertIn("may incur cost", notice)
 
     def test_applies_the_provider_to_both_models(self):
         models, error = run_queue.select_models("qwen", "flint", provider="lmstudio")
@@ -2785,6 +3222,129 @@ class LocalModelTests(unittest.TestCase):
             model_note="implementation `lmstudio/impl`, review `lmstudio/review`")
         self.assertIn("lmstudio/impl / lmstudio/review", summary)
         self.assertIn("Model: implementation", summary)
+
+
+class _StopAtValidation(Exception):
+    """Sentinel that ends main() at model validation, before any worker exists."""
+
+
+class WorkerFlagTests(unittest.TestCase):
+    """``--standalone`` is an OpenCode 2.x flag; 1.x rejects it and prints help."""
+
+    def setUp(self):
+        run_queue._WORKER_MAJOR_CACHE.clear()
+
+    def tearDown(self):
+        run_queue._WORKER_MAJOR_CACHE.clear()
+
+    def test_parses_the_major_version(self):
+        for version, expected in (("1.19.6", 1), ("2.0.29", 2), ("10.4.0", 10),
+                                  ("opencode v3.1", 3), ("garbage", 1), ("", 1), (None, 1)):
+            with self.subTest(version=version):
+                self.assertEqual(run_queue.parse_worker_major(version), expected)
+
+    def test_probe_reads_the_worker_version_and_caches_it(self):
+        proc = SimpleNamespace(returncode=0, stdout="1.19.6\n", stderr="")
+        with patch("run_queue.subprocess.run", return_value=proc) as run:
+            self.assertEqual(run_queue.worker_major("opencode"), 1)
+            self.assertEqual(run_queue.worker_major("opencode"), 1)
+        run.assert_called_once()
+
+    def test_unreadable_worker_falls_back_to_one(self):
+        with patch("run_queue.subprocess.run", side_effect=OSError("no such file")):
+            self.assertEqual(run_queue.worker_major("missing-opencode"), 1)
+
+    def test_no_standalone_flag_for_opencode_1x(self):
+        with patch("run_queue.worker_major", return_value=1):
+            self.assertEqual(run_queue.worker_run_flags("opencode"), [])
+
+    def test_standalone_flag_for_opencode_2x(self):
+        with patch("run_queue.worker_major", return_value=2):
+            self.assertEqual(run_queue.worker_run_flags("opencode"), ["--standalone"])
+
+    def test_run_session_omits_standalone_for_opencode_1x(self):
+        """A 1.x worker must not receive --standalone, which it rejects."""
+        captured = {}
+
+        class FakeStdout:
+            def fileno(self):
+                return 0
+
+            def __iter__(self):
+                return iter(())
+
+            def readline(self):
+                return ""
+
+            def close(self):
+                pass
+
+        def fake_popen(cmd, **kwargs):
+            captured["cmd"] = cmd
+            return SimpleNamespace(stdout=FakeStdout(), poll=MagicMock(return_value=0),
+                                   wait=MagicMock(return_value=0), returncode=0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            notes = Path(tmp)
+            skill = notes / "skill"
+            skill.mkdir()
+            (skill / "SKILL.md").write_text("# skill\n", encoding="utf-8")
+            options = {"cwd": str(notes), "session_cwd": str(notes), "skill_dir": str(skill),
+                       "model": None, "standalone": True}
+
+            def fake_cli(*args, cwd=None):
+                return {"dispatch_prompt": "do it"}, 0
+
+            with patch("run_queue.worker_major", return_value=1), \
+                 patch("run_queue.git_output", side_effect=["", "", "", ""]), \
+                 patch("run_queue.subprocess.Popen", side_effect=fake_popen), \
+                 patch("run_queue.subprocess.run"):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    run_queue.run_session("implement-issue", "https://github.com/o/r/issues/1",
+                                          notes, options, cli_fn=fake_cli)
+        self.assertIn("cmd", captured)
+        self.assertNotIn("--standalone", captured["cmd"])
+
+    def test_run_session_passes_standalone_for_opencode_2x(self):
+        captured = {}
+
+        class FakeStdout:
+            def fileno(self):
+                return 0
+
+            def __iter__(self):
+                return iter(())
+
+            def readline(self):
+                return ""
+
+            def close(self):
+                pass
+
+        def fake_popen(cmd, **kwargs):
+            captured["cmd"] = cmd
+            return SimpleNamespace(stdout=FakeStdout(), poll=MagicMock(return_value=0),
+                                   wait=MagicMock(return_value=0), returncode=0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            notes = Path(tmp)
+            skill = notes / "skill"
+            skill.mkdir()
+            (skill / "SKILL.md").write_text("# skill\n", encoding="utf-8")
+            options = {"cwd": str(notes), "session_cwd": str(notes), "skill_dir": str(skill),
+                       "model": None, "standalone": True}
+
+            def fake_cli(*args, cwd=None):
+                return {"dispatch_prompt": "do it"}, 0
+
+            with patch("run_queue.worker_major", return_value=2), \
+                 patch("run_queue.git_output", side_effect=["", "", "", ""]), \
+                 patch("run_queue.subprocess.Popen", side_effect=fake_popen), \
+                 patch("run_queue.subprocess.run"):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    run_queue.run_session("implement-issue", "https://github.com/o/r/issues/1",
+                                          notes, options, cli_fn=fake_cli)
+        self.assertIn("--standalone", captured["cmd"])
 
 
 class LocalModelMainTests(unittest.TestCase):
@@ -2845,6 +3405,47 @@ class LocalModelMainTests(unittest.TestCase):
         self.assertEqual(ret, 1)
         board.assert_not_called()
         self.assertIn("is not local", out.getvalue())
+
+    def test_allow_remote_models_flag_reaches_select_models(self):
+        """--allow-remote-models is wired through to the model validation.
+
+        select_models raises a sentinel so main() stops at validation instead of
+        reaching the worker binary and project facts, which vary by environment.
+        """
+        captured = {}
+
+        def fake_select(implementation, review, provider=None, allow_remote=False):
+            captured["allow_remote"] = allow_remote
+            raise _StopAtValidation()
+
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch("run_queue.discover_project", return_value=("o", 12)), \
+             patch("run_queue.select_models", side_effect=fake_select):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                with self.assertRaises(_StopAtValidation):
+                    run_queue.main(["--model", "otari/deepseek-v4.1-flash-1017",
+                                    "--review-model", "otari/deepseek-v4.1-flash-1017",
+                                    "--allow-remote-models",
+                                    "--once", "--no-notebook", "--notes-dir", tmp])
+        self.assertIs(captured.get("allow_remote"), True)
+
+    def test_flag_is_off_by_default(self):
+        captured = {}
+
+        def fake_select(implementation, review, provider=None, allow_remote=False):
+            captured["allow_remote"] = allow_remote
+            raise _StopAtValidation()
+
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch("run_queue.discover_project", return_value=("o", 12)), \
+             patch("run_queue.select_models", side_effect=fake_select):
+            with contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaises(_StopAtValidation):
+                    run_queue.main(["--model", "lmstudio/qwen",
+                                    "--review-model", "lmstudio/flint",
+                                    "--once", "--no-notebook", "--notes-dir", tmp])
+        self.assertIs(captured.get("allow_remote"), False)
 
     def test_requires_both_models(self):
         with self.assertRaises(SystemExit):
@@ -3032,6 +3633,198 @@ class StaleFactsDirectiveTests(unittest.TestCase):
         extra = captured.get("extra_text", "")
         self.assertIn("Makefile", extra)
         self.assertIn("do not rely on the stale facts sections", extra)
+
+
+class RemoteWorkerTests(unittest.TestCase):
+    """A worker with its own filesystem runs both deterministic bookends itself."""
+
+    def _write_worker(self, root):
+        script = Path(root) / "fake-worker"
+        script.write_text(textwrap.dedent('''\
+            #!/usr/bin/env python3
+            import json
+            import os
+            import sys
+            from pathlib import Path
+
+            record = Path(__file__).with_suffix(".record")
+            record.write_text(json.dumps({"argv": sys.argv, "ghflow_cli": os.environ.get("GHFLOW_CLI")}))
+            print(json.dumps({"type": "step_start"}))
+        '''), encoding="utf-8")
+        script.chmod(0o755)
+        return script
+
+    class _FakeStdout:
+        def fileno(self):
+            return 0
+
+        def __iter__(self):
+            return iter(())
+
+        def readline(self):
+            return ""
+
+        def close(self):
+            pass
+
+    def _run_session_env(self, options):
+        captured = {}
+
+        def fake_popen(cmd, **kwargs):
+            captured["cmd"] = cmd
+            captured["kwargs"] = kwargs
+            return SimpleNamespace(stdout=self._FakeStdout(), poll=MagicMock(return_value=0),
+                                   wait=MagicMock(return_value=0), returncode=0)
+
+        def fake_cli(*args, cwd=None):
+            return {"dispatch_prompt": "do it"}, 0
+
+        with tempfile.TemporaryDirectory() as tmp:
+            notes = Path(tmp)
+            options = dict(options, cwd=str(notes))
+            with patch("run_queue.worker_major", return_value=1), \
+                 patch("run_queue.git_output", return_value=None), \
+                 patch("run_queue.subprocess.Popen", side_effect=fake_popen), \
+                 patch("run_queue.subprocess.run"):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    run_queue.run_session("implement-issue", "https://github.com/o/r/issues/1",
+                                          notes, options, cli_fn=fake_cli)
+        return captured
+
+    def test_worker_skill_dir_sets_ghflow_cli_inside_the_worker(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            controller_skill = Path(tmp) / "controller-skill"
+            controller_skill.mkdir()
+            captured = self._run_session_env({
+                "session_cwd": "/controller/worktree",
+                "skill_dir": str(controller_skill),
+                "worker_skill_dir": "/worker/skill",
+                "model": None, "standalone": False,
+            })
+        self.assertEqual(captured["kwargs"]["env"]["GHFLOW_CLI"],
+                         "/worker/skill/cli/ghflow.py")
+        self.assertEqual(captured["kwargs"]["cwd"], str(Path(captured["kwargs"]["cwd"])))
+        self.assertFalse(captured["kwargs"]["cwd"].endswith("/controller/worktree"))
+
+    def test_skill_dir_sets_ghflow_cli_in_local_mode(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            controller_skill = Path(tmp) / "controller-skill"
+            controller_skill.mkdir()
+            captured = self._run_session_env({
+                "session_cwd": str(Path(tmp) / "notes"),
+                "skill_dir": str(controller_skill),
+                "model": None, "standalone": False,
+            })
+        self.assertEqual(captured["kwargs"]["env"]["GHFLOW_CLI"],
+                         str((controller_skill / "cli" / "ghflow.py").resolve()))
+
+    def test_remote_implement_issue_runs_bookends_and_skips_local_worktree(self):
+        state = {"issue": "https://github.com/o/r/issues/77", "number": 77,
+                 "title": "Own the workspace", "repo": "o/r",
+                 "labels": ["triage:ready"], "pr": None}
+        parks = []
+
+        def fake_cli(*args, cwd=None):
+            if args and args[0] == "handoff":
+                # A real runner handoff tells the session the runner publishes
+                # and points at the task reference. Neither may reach a remote
+                # worker that owns its own workspace.
+                return {"dispatch_prompt": "HANDOFF_LEAK gate build finish build publish pr body"}, 0
+            if args and args[0] == "exec" and "gh" in args and "pr" in args:
+                return [], 0
+            return {}, 0
+
+        def fake_park(issue_url, pr_url, kind, text, notes_dir, cli_fn=None):
+            parks.append(text)
+            return {}, 0
+
+        real_run_session = run_queue.run_session
+
+        def session_with_fake_cli(*args, **kwargs):
+            kwargs.setdefault("cli_fn", fake_cli)
+            return real_run_session(*args, **kwargs)
+
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch("run_queue.discover_project", return_value=("o", 6)), \
+             patch("run_queue.check_active_runs"), \
+             patch("run_queue.acquire_run_lock"), \
+             patch("run_queue.observe_issue", return_value=state), \
+             patch("run_queue.narrative.post_issue_checkpoint"), \
+             patch("run_queue.prepare_worktree", side_effect=AssertionError("local worktree prepared")), \
+             patch("run_queue.worktree_status", side_effect=AssertionError("local worktree read")), \
+             patch("run_queue.run_precomputed_gate", side_effect=AssertionError("local gate")), \
+             patch("run_queue.refresh_tags", side_effect=AssertionError("local tag index")), \
+             patch("run_queue.worker_major", return_value=1), \
+             patch("run_queue.park_issue", side_effect=fake_park), \
+             patch("run_queue.run_session", side_effect=session_with_fake_cli), \
+             patch("run_queue.run_cli", side_effect=fake_cli):
+            worker = self._write_worker(tmp)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                ret = run_queue.main([
+                    "--model", "lmstudio/test", "--review-model", "lmstudio/review",
+                    "--owner", "o", "--project", "6", "--issue", state["issue"],
+                    "--once", "--no-notebook", "--no-symbol-indexing",
+                    "--worker-cmd", str(worker),
+                    "--worker-skill-dir", "/worker/skill",
+                    "--notes-dir", tmp,
+                ])
+            record = json.loads(worker.with_suffix(".record").read_text(encoding="utf-8"))
+
+        self.assertEqual(ret, 0)
+        self.assertEqual(record["ghflow_cli"], "/worker/skill/cli/ghflow.py")
+        prompt = record["argv"][-1]
+        self.assertIn("ghflow worktree ensure", prompt)
+        self.assertIn(state["issue"], prompt)
+        self.assertIn("issue-77-own-the-workspace", prompt)
+        self.assertIn("ghflow build complete", prompt)
+        self.assertNotIn("HANDOFF_LEAK", prompt)
+        for token in ("gate", "build finish", "build publish", "pr body"):
+            self.assertNotIn(token, prompt)
+        self.assertTrue(parks)
+        self.assertIn("remote-outcome-unknown", parks[-1])
+        self.assertIn("issue-77-own-the-workspace", parks[-1])
+        self.assertIn("remote-outcome-unknown", out.getvalue())
+
+    def test_environment_variable_enables_remote_mode(self):
+        captured = {}
+
+        def fake_run_session(step, issue_url, notes_dir, options, cli_fn=None, log_hook=None):
+            captured.update(options)
+            return False, "stopped"
+
+        state = {"issue": "https://github.com/o/r/issues/8", "number": 8,
+                 "title": "Env mode", "repo": "o/r", "labels": ["triage:ready"], "pr": None}
+
+        def fake_cli(*args, cwd=None):
+            if args and args[0] == "exec" and "gh" in args and "pr" in args:
+                return [], 0
+            return {}, 0
+
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch.dict(os.environ, {"GHFLOW_WORKER_SKILL_DIR": "/worker/skill"}), \
+             patch("run_queue.discover_project", return_value=("o", 6)), \
+             patch("run_queue.check_active_runs"), \
+             patch("run_queue.acquire_run_lock"), \
+             patch("run_queue.observe_issue", return_value=state), \
+             patch("run_queue.narrative.post_issue_checkpoint"), \
+             patch("run_queue.prepare_worktree", side_effect=AssertionError("local worktree prepared")), \
+             patch("run_queue.worktree_status", side_effect=AssertionError("local worktree read")), \
+             patch("run_queue.refresh_tags", side_effect=AssertionError("local tag index")), \
+             patch("run_queue.park_issue", return_value=({}, 0)), \
+             patch("run_queue.run_session", side_effect=fake_run_session), \
+             patch("run_queue.run_cli", side_effect=fake_cli):
+            with contextlib.redirect_stdout(io.StringIO()):
+                ret = run_queue.main([
+                    "--model", "lmstudio/test", "--review-model", "lmstudio/review",
+                    "--owner", "o", "--project", "6", "--issue", state["issue"],
+                    "--once", "--no-notebook", "--no-symbol-indexing",
+                    "--notes-dir", tmp,
+                ])
+
+        self.assertEqual(ret, 0)
+        self.assertEqual(captured.get("worker_workspace"), "remote")
+        self.assertEqual(captured.get("worker_skill_dir"), "/worker/skill")
 
 
 class MonitorIntegrationTests(unittest.TestCase):

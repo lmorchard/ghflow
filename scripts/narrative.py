@@ -10,6 +10,7 @@ write:discussion leaves the notebook unavailable, and the run continues.
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -74,10 +75,66 @@ def deterministic_summary(step, issue, success, info, pr_url=None, head=None):
     return "\n".join(bullets)
 
 
+def resolve_worker_cmd(options=None):
+    """Resolve the executable command for running worker sessions.
+
+    Precedence:
+    1. options["worker_cmd"]
+    2. options["opencode_cmd"] (deprecated alias)
+    3. GHFLOW_WORKER_CMD environment variable
+    4. GHFLOW_OPENCODE_CMD environment variable (deprecated alias)
+    5. "opencode" default
+    """
+    opts = options or {}
+    return (
+        opts.get("worker_cmd")
+        or opts.get("opencode_cmd")
+        or os.environ.get("GHFLOW_WORKER_CMD")
+        or os.environ.get("GHFLOW_OPENCODE_CMD")
+        or "opencode"
+    )
+
+
+def parse_worker_major(version):
+    """Return the worker's major version from its --version text, or 1 when unreadable."""
+    match = re.search(r"(\d+)\.\d+", version or "")
+    return int(match.group(1)) if match else 1
+
+
+_WORKER_MAJOR_CACHE = {}
+
+
+def worker_major(worker_cmd=None):
+    """Return the OpenCode major version for worker_cmd, cached per command.
+
+    ``--standalone`` only exists in OpenCode 2.x; 1.x rejects it and prints help
+    instead of running. The probe is best-effort: an unreadable version falls
+    back to 1, the conservative choice.
+    """
+    worker = worker_cmd or resolve_worker_cmd()
+    if worker in _WORKER_MAJOR_CACHE:
+        return _WORKER_MAJOR_CACHE[worker]
+    version = ""
+    try:
+        proc = subprocess.run([worker, "--version"], capture_output=True, text=True, timeout=10)
+        version = (proc.stdout or "") + (proc.stderr or "")
+    except (OSError, subprocess.SubprocessError):
+        version = ""
+    major = parse_worker_major(version)
+    _WORKER_MAJOR_CACHE[worker] = major
+    return major
+
+
+def worker_run_flags(worker_cmd=None):
+    """Return the flags that start an isolated worker run for this OpenCode major."""
+    return ["--standalone"] if worker_major(worker_cmd) >= 2 else []
+
+
 def delete_summary_session(run, options, session_id, print_fn=print):
     """Delete one OpenCode session created by the summary call; never raise."""
+    worker_cmd = resolve_worker_cmd(options)
     try:
-        run([options.get("opencode_cmd", "opencode"), "session", "delete", session_id],
+        run([worker_cmd, "session", "delete", session_id],
             stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
     except Exception as error:
         print_fn(f"[notebook] summary session cleanup failed: {error}")
@@ -109,12 +166,13 @@ def summarize_session(step, issue, success, info, log_path, options, run=subproc
     fallback = deterministic_summary(step, issue, success, info)
     if not excerpt:
         return fallback, "facts"
-    cmd = [options.get("opencode_cmd", "opencode"), "run", "--auto", "--format", "json",
+    worker_cmd = resolve_worker_cmd(options)
+    cmd = [worker_cmd, "run", "--auto", "--format", "json",
            "--title", f"Run notebook summary {time.strftime('%Y%m%d-%H%M%S')}"]
     if options.get("model"):
         cmd += ["--model", options["model"]]
     if options.get("standalone"):
-        cmd.append("--standalone")
+        cmd += worker_run_flags(worker_cmd)
     cmd.append(summary_prompt(step, issue, success, info, excerpt))
     env = dict(os.environ, OPENCODE_DISABLE_AUTOUPDATE="1")
     try:

@@ -204,6 +204,7 @@ python3 /PATH/TO/ghflow/scripts/run_queue.py --project OWNER/NUMBER --hours 8 \
 `--project OWNER/NUMBER` selects the project board. If omitted, the runner automatically discovers the single open project linked to the repository. `--hours` sets the time budget (default 8). `--once` drives the single next item to its desired state and exits.
 When the remaining time is below `--floor` minutes, the runner stops before a long step. If that phase boundary leaves an open draft with committed work, the runner parks the issue with kind `time` and names the PR and remaining steps, so the next run resumes from the record.
 `--model` names the local implementation model. `--review-model` names the local review model. Both flags are required. The implement and correction steps use `--model`. The review step uses `--review-model`. Both models must use a local provider: `lmstudio/`, `ollama/`, `mlx/`, `rec/`, or `llama.cpp/`. The runner refuses a cloud provider such as `otari/` or `google-vertex/`.
+Local models are the default for a reason: an unattended run should not bill a cloud API on its own. When a task needs a homelab gateway such as Otari, or a cloud provider on purpose, pass `--allow-remote-models`. The run then accepts any `provider/model` and prints a startup line naming the non-local models and noting that they may incur cost. Local stays the normal path; the flag marks the exception.
 The runner loads one model at a time. It loads `--model` for implementation, then loads `--review-model` for review. The swap takes time. If both flags name the same local model, the review is a fresh same-model session. Record the waiver in the run summary.
 The runner unloads the LM Studio models with `lms unload --all` before a step that uses a different local model. The unload costs a reload. Set `GHFLOW_NO_MODEL_UNLOAD=1` to skip the unload in tests or on a shared server.
 Check the installed local models with `lms ls` and the OpenCode names with `opencode models`. Use `--provider lmstudio` with a bare model ID. For example:
@@ -219,7 +220,7 @@ When `facts` reports stale sources on `origin`, the runner creates a refresh wor
 
 The runner writes `monitor.json` and `monitor.md` to the run notes directory. The report names the preflight, per-step, post-step, and final checks, their states, and their evidence. It prints one status line at each phase boundary and every `--monitor-interval` seconds (default 300). A stop-level failure stops the run; a data-only failure records an alert. `--monitor-endpoint` probes `LLAMA_CPP_BASE_URL` for the endpoint check. The run summary lists every alert.
 For a parent issue, pass `--parent OWNER/REPO#NUMBER`; repeat `--parent` for several parent issues.
-Parent selection skips children labeled `triage:needs-input` or `triage:needs-definition`, and children whose open native blocker has no open PR.
+Parent selection skips children labeled `triage:needs-attention`, and children whose open native blocker has no open PR.
 A child with one open native blocker starts when that blocker has an open PR. A child with more than one open blocker waits.
 It orders the rest by board Priority, then Size, then issue number.
 It creates a stack only for a native blocked-by link. A stacked PR stays a draft until the base merges and the operator retargets it.
@@ -236,7 +237,7 @@ When the repository has Discussions and a `Lab Notebook` category (slug `lab-not
 `make test-runner-integration` runs one real `opencode run` through `run_session` against `scripts/fake_model.py`, a scripted OpenAI-compatible server.
 It checks that the runner reads the session ID, counts a turn, writes the log, and deletes the session. It skips when `opencode` is absent or older than 2.x.
 It is not part of `make check`, because CI does not install OpenCode.
-In the morning, `gh pr list --author MACHINE_LOGIN` lists the delivered PRs, and the project's needs-input view, or `gh issue list --label triage:needs-input`, lists the parked issues with their questions as comments. The park comment names the next step: fix the preparation, or retry with a different local model or a person. Do not use a cloud model.
+In the morning, `gh pr list --author MACHINE_LOGIN` lists the delivered PRs, and the project's needs-attention view, or `gh issue list --label triage:needs-attention`, lists the parked issues with their questions as comments. The park comment names the next step: fix the preparation, or retry with a different local model or a person. Do not use a cloud model.
 
 The runner runs one session at a time and deletes each OpenCode session after its step. It holds `~/.local/state/ghflow/runner.lock` for the run and refuses to start while another runner holds it. `GHFLOW_RUNNER_LOCK` names a different lock file. The runner tests use it so that they never take a live runner's lock. It also refuses to start while an unattended OpenCode session was active in the last 30 minutes; pass `--allow-concurrent` only on purpose. It starts OpenCode with `OPENCODE_DISABLE_AUTOUPDATE=1`.
 
