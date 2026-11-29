@@ -63,6 +63,12 @@ def resolve_worker_cmd(options=None):
     )
 
 
+# Steps whose sessions produce commits that must reach the PR head. Every step that
+# edits code belongs here; omitting one leaves its commit local, so the head never
+# changes and the loop re-dispatches the same step until it parks (#303).
+PUBLISHING_STEPS = ("implement-issue", "repair-conflict", "address-pr-review")
+
+
 def worker_owns_workspace(options=None):
     """Return whether the worker backend has its own filesystem workspace.
 
@@ -2948,8 +2954,14 @@ def main(argv=None):
             captured = {}
 
             def publish_step_work():
-                """Publish committed implementation work that the session left unpublished."""
-                if step in ("implement-issue", "repair-conflict"):
+                """Publish committed work that the session left unpublished.
+
+                Every step that commits must be listed here. A step that commits but
+                is omitted leaves its work on the worktree, so the PR head never
+                changes, the loop re-reads the same finding, and it re-dispatches the
+                same step until it parks for "no progress" (#303).
+                """
+                if step in PUBLISHING_STEPS:
                     if worker_owns_workspace(step_options):
                         branch = (step_options.get("branch")
                                   or (state.get("pr") or {}).get("head_branch"))
@@ -2967,7 +2979,7 @@ def main(argv=None):
             def park_if_remote_outcome_unknown(step, success):
                 """Fail with a named reason when a remote worker's publish is unreadable."""
                 if not (success and worker_owns_workspace(step_options)
-                        and step in ("implement-issue", "repair-conflict")):
+                        and step in PUBLISHING_STEPS):
                     return False
                 if published_pr:
                     return False
