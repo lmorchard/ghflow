@@ -4326,9 +4326,10 @@ class FakeParkGitHub:
     def gh_text(self, args):
         self.writes.append(args[:2])
         if args[:2] == ["issue", "edit"]:
+            if "--add-label" in args:
+                self.labels.append(args[args.index("--add-label") + 1])
             if "--remove-label" in args:
                 self.labels.remove(args[args.index("--remove-label") + 1])
-            self.labels.append(args[args.index("--add-label") + 1])
         elif args[:2] == ["issue", "comment"]:
             self.comments.append(Path(args[args.index("--body-file") + 1]).read_text())
         elif args[:2] == ["pr", "edit"]:
@@ -4375,8 +4376,43 @@ class ParkTests(unittest.TestCase):
         self.assertIn("triage:needs-attention", fake.labels)
         self.assertNotIn("triage:ready", fake.labels)
         self.assertIn("**Parked (blocker)**", fake.comments[-1])
-        self.assertEqual(fake.writes, [["issue", "edit"], ["issue", "comment"]])
+        self.assertEqual(fake.writes, [["issue", "edit"], ["issue", "edit"], ["issue", "comment"]])
         self.assertEqual(result["readback"], {"labels": True, "comment": True})
+
+    def test_label_add_failure_keeps_ready_and_skips_remove(self):
+        fake = FakeParkGitHub()
+
+        def gh_text(args):
+            if "--add-label" in args:
+                raise GhError("label update failed")
+            return fake.gh_text(args)
+
+        result, status = park_delivery("o/r", 5, "o/r", 7, "time", self.text,
+                                       gh=fake.gh, gh_text=gh_text, confirm=lambda: None)
+
+        self.assertNotEqual(status, 0)
+        self.assertIn("triage:ready", fake.labels)
+        self.assertNotIn("triage:needs-attention", fake.labels)
+        self.assertEqual(fake.writes, [])
+
+    def test_label_remove_failure_can_be_retried(self):
+        fake = FakeParkGitHub()
+
+        def gh_text(args):
+            if "--remove-label" in args:
+                raise GhError("label update failed")
+            return fake.gh_text(args)
+
+        result, status = park_delivery("o/r", 5, "o/r", 7, "time", self.text,
+                                       gh=fake.gh, gh_text=gh_text, confirm=lambda: None)
+        self.assertNotEqual(status, 0)
+        self.assertIn("triage:ready", fake.labels)
+        self.assertIn("triage:needs-attention", fake.labels)
+
+        result, status = self.park(fake)
+        self.assertEqual(status, 0, result["errors"])
+        self.assertEqual(fake.labels, ["enhancement", "triage:needs-attention"])
+        self.assertEqual(fake.writes[:2], [["issue", "edit"], ["issue", "edit"]])
 
     def test_park_command_accepts_no_pr(self):
         calls = []

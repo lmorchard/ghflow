@@ -4386,10 +4386,12 @@ def park_delivery(issue_repo, issue_number, pr_repo, pr_number, kind, text_file,
     tmp = Path(tempfile.mkdtemp(prefix="ghflow-park-"))
     try:
         if "triage:needs-attention" not in labels:
-            edit = ["issue", "edit", str(issue_number), "--repo", issue_repo, "--add-label", "triage:needs-attention"]
-            if "triage:ready" in labels:
-                edit += ["--remove-label", "triage:ready"]
-            gh_text(edit)
+            gh_text(["issue", "edit", str(issue_number), "--repo", issue_repo,
+                     "--add-label", "triage:needs-attention"])
+        if "triage:ready" in labels:
+            gh_text(["issue", "edit", str(issue_number), "--repo", issue_repo,
+                     "--remove-label", "triage:ready"])
+        if "triage:needs-attention" not in labels or "triage:ready" in labels:
             result["writes"].append("labels")
         comment_file = tmp / "comment.md"
         comment_file.write_text(f"**{titles[kind]}**\n\n{text}\n", encoding="utf-8")
