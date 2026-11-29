@@ -1464,6 +1464,77 @@ def parse_remote(url):
     return f"{match.group(1)}/{match.group(2)}" if match else None
 
 
+def refresh_facts_sources(root, git=run_git, now=None):
+    """Rewrite recorded source hashes in .ghflow/project.md to the files on disk.
+
+    A facts refresh changes only the frontmatter: the ``written`` date and one hash
+    per listed source. The body is prose that a source-change does not affect, so
+    recomputing hashes is a deterministic edit rather than a writing task. Delegating
+    it to a model session produced a pull request per run, because nothing merged
+    them and the staleness therefore never cleared (ghflow#301).
+
+    Returns a dict with ``changed``, ``written``, ``updated`` and ``missing``. Raises
+    Nothing for an absent or unparseable file: ``changed`` is False and the reason is
+    in ``error``.
+    """
+    path = Path(root) / PROJECT_FACTS_PATH
+    if not path.is_file():
+        return {"changed": False, "error": f"{PROJECT_FACTS_PATH} is not present."}
+    text = path.read_text(encoding="utf-8")
+    start = text.find("\n---", 4)
+    if not text.startswith("---\n") or start < 0:
+        return {"changed": False, "error": f"{PROJECT_FACTS_PATH} has no frontmatter block."}
+    front = text[4:start]
+    body = text[start:]
+
+    updated, missing, changed = [], [], False
+    lines = front.splitlines()
+    out, in_sources = [], False
+    for line in lines:
+        if line.startswith("written:"):
+            in_sources = False
+            out.append(line)
+        elif line.strip() == "sources:":
+            in_sources = True
+            out.append(line)
+        elif in_sources and line.lstrip().startswith("- "):
+            indent = line[: len(line) - len(line.lstrip())]
+            parts = line.lstrip()[2:].split()
+            if len(parts) != 2:
+                out.append(line)
+                continue
+            source, recorded = parts
+            source_path = Path(root) / source
+            if not source_path.is_file():
+                missing.append(source)
+                out.append(line)
+                continue
+            current = git(["hash-object", "--", source], root).strip()
+            if current and current != recorded:
+                changed = True
+                updated.append(source)
+                out.append(f"{indent}- {source} {current}")
+            else:
+                out.append(line)
+        else:
+            if line and not line.startswith(" "):
+                in_sources = False
+            out.append(line)
+
+    if not changed:
+        return {"changed": False, "updated": [], "missing": missing,
+                "path": str(PROJECT_FACTS_PATH)}
+
+    stamp = (now or (lambda: datetime.now().strftime("%Y-%m-%d")))()
+    for index, line in enumerate(out):
+        if line.startswith("written:"):
+            out[index] = f"written: {stamp}"
+            break
+    path.write_text("---\n" + "\n".join(out) + "\n" + body.lstrip("\n"), encoding="utf-8")
+    return {"changed": True, "updated": updated, "missing": missing, "written": stamp,
+            "path": str(PROJECT_FACTS_PATH)}
+
+
 def parse_facts_sources(text):
     """Return (written, [(path, blob_hash)]) from a project facts file's frontmatter."""
     if not text.startswith("---\n"):
@@ -5820,6 +5891,10 @@ def main(argv=None):
     facts = commands.add_parser("facts", help="Report live checkout, repository, tooling, identity, and issue facts for a handoff; reads only.")
     facts.add_argument("--issue", help="issue URL, or issue number from the subject checkout or with --repo, to include its branches, worktrees, PRs, and board items")
     facts.add_argument("--repo", help="OWNER/NAME when giving an issue number")
+    facts_refresh = facts.add_subparsers(dest="facts_command")
+    facts_refresh_cmd = facts_refresh.add_parser(
+        "refresh", help="Rewrite the recorded source hashes in .ghflow/project.md; deterministic, no model.")
+    facts_refresh_cmd.add_argument("--path", help="checkout to refresh (default: current directory)")
     preamble_cmd = commands.add_parser("preamble", help="Print a compact session-start block from live facts and the task context; a view, never a stored file.")
     preamble_cmd.add_argument("issue", nargs="?", help="issue URL, or issue number from the subject checkout or with --repo, for the task block")
     preamble_cmd.add_argument("--repo", help="OWNER/NAME when giving an issue number")
@@ -6118,8 +6193,13 @@ def main(argv=None):
             result = {"out": str(out), "issue": result.get("issue", {}).get("url", args.issue)}
         text_output = None
     elif args.command == "facts":
-        issue = parse_issue(args.issue, args.repo) if args.issue else None
-        result, status = project_facts(issue=issue, bare_login=bare_gh_login)
+        if getattr(args, "facts_command", None) == "refresh":
+            target = Path(args.path).resolve() if getattr(args, "path", None) else Path.cwd()
+            result, status = refresh_facts_sources(target)
+            status = 0 if not result.get("error") else 1
+        else:
+            issue = parse_issue(args.issue, args.repo) if args.issue else None
+            result, status = project_facts(issue=issue, bare_login=bare_gh_login)
     elif args.command == "preamble":
         issue = parse_issue(args.issue, args.repo) if args.issue else None
         info, _ = project_facts(issue=issue, bare_login=bare_gh_login)

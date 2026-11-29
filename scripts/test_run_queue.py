@@ -1822,6 +1822,11 @@ class ParentSubIssueTests(unittest.TestCase):
         self.assertIsNone(run_queue.stale_facts_warning({}))
 
     def test_dispatch_facts_refresh_points_handoffs_at_the_refreshed_copy(self):
+        """A stale facts file is rewritten by code and pushed, with no model session.
+
+        Opening a PR per run was a self-sustaining loop: nothing merged them, so the
+        staleness never cleared and each run repeated the work (ghflow#301).
+        """
         with tempfile.TemporaryDirectory() as tmp:
             calls = []
             sessions = []
@@ -1833,22 +1838,19 @@ class ParentSubIssueTests(unittest.TestCase):
                     (path / ".ghflow").mkdir(parents=True)
                     (path / ".ghflow" / "project.md").write_text("---\n---\n", encoding="utf-8")
                     return {}, 0
+                if args[:2] == ("facts", "refresh"):
+                    return {"changed": True, "updated": ["Makefile"]}, 0
                 if args[:1] == ("facts",):
                     return {"project_facts": {"present": True, "stale_sources": []}}, 0
-                if args[:3] == ("exec", "--", "gh"):
-                    return [{"url": "https://github.com/o/r/pull/9", "number": 9,
-                             "headRefOid": "f" * 40, "baseRefName": "main"}], 0
                 return {}, 0
 
-            def fake_session(step, issue_url, notes_dir, options, cli_fn=None, log_hook=None):
-                sessions.append((step, issue_url, options))
+            def fake_session(*a, **k):
+                sessions.append(a)
                 return True, "ses_1"
 
             def fake_git(args, cwd=None):
                 if args and args[0] == "diff":
                     return ".ghflow/project.md"
-                if args and args[0] == "ls-remote":
-                    return "abc\trefs/heads/facts-refresh"
                 if args and args[0] == "rev-parse":
                     return "f" * 40
                 return None
@@ -1864,15 +1866,47 @@ class ParentSubIssueTests(unittest.TestCase):
                     facts, {"cwd": tmp}, Path(tmp), cli_fn=fake_cli, session_fn=fake_session)
 
             self.assertEqual(record["status"], "refreshed", record)
-            self.assertEqual(record["pr"], "https://github.com/o/r/pull/9")
+            self.assertEqual(record["mode"], "direct")
             self.assertEqual(record["stale_sources"], ["Makefile"])
             self.assertEqual(path, str(Path(record["path"]) / ".ghflow" / "project.md"))
-            self.assertTrue(Path(path).is_file())
-            self.assertEqual(sessions[0][0], "prepare-project-facts")
-            self.assertIsNone(sessions[0][1])
-            self.assertEqual(sessions[0][2]["branch"], record["branch"])
+            # No model session: the refresh is a deterministic frontmatter rewrite.
+            self.assertEqual(sessions, [])
+            # It pushed to the default branch rather than opening a PR.
+            self.assertTrue(any("commit" in c for c in calls))
+            self.assertTrue(any("push" in c for c in calls))
+            self.assertFalse(any(c[:3] == ("exec", "--", "gh") for c in calls),
+                             "a facts refresh must not ask gh for a PR")
 
-    def test_dispatch_facts_refresh_records_a_failed_session(self):
+    def test_dispatch_facts_refresh_reports_already_current_without_writing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            calls = []
+
+            def fake_cli(*args, cwd=None):
+                calls.append(args)
+                if args[:3] == ("exec", "--", "git") and "worktree" in args:
+                    path = Path(args[args.index("add") + 3])
+                    (path / ".ghflow").mkdir(parents=True)
+                    (path / ".ghflow" / "project.md").write_text("---\n---\n", encoding="utf-8")
+                    return {}, 0
+                if args[:2] == ("facts", "refresh"):
+                    return {"changed": False, "updated": []}, 0
+                return {}, 0
+
+            facts = {
+                "project_facts": {"origin": {"present": True,
+                                             "stale_sources": [{"path": "Makefile"}]}},
+                "repository": {"remote": "o/r", "default_branch": "main"},
+                "checkout": {"primary_root": tmp},
+            }
+            with patch("run_queue.git_output", return_value=None):
+                record, path = run_queue.dispatch_facts_refresh(
+                    facts, {"cwd": tmp}, Path(tmp), cli_fn=fake_cli)
+            self.assertEqual(record["status"], "current", record)
+            self.assertIsNotNone(path)
+            self.assertFalse(any(c[:3] == ("exec", "--", "git") and "push" in c for c in calls),
+                             "a settled file must not be committed or pushed")
+
+    def test_dispatch_facts_refresh_records_a_failed_refresh(self):
         with tempfile.TemporaryDirectory() as tmp:
             def fake_cli(*args, cwd=None):
                 if args[:3] == ("exec", "--", "git") and "worktree" in args:
@@ -1880,6 +1914,8 @@ class ParentSubIssueTests(unittest.TestCase):
                     (path / ".ghflow").mkdir(parents=True)
                     (path / ".ghflow" / "project.md").write_text("old\n", encoding="utf-8")
                     return {}, 0
+                if args[:2] == ("facts", "refresh"):
+                    return {"changed": False, "error": "no frontmatter block."}, 1
                 return {}, 0
 
             facts = {
@@ -1889,36 +1925,24 @@ class ParentSubIssueTests(unittest.TestCase):
                 "checkout": {"primary_root": tmp},
             }
             record, path = run_queue.dispatch_facts_refresh(
-                facts, {"cwd": tmp}, Path(tmp), cli_fn=fake_cli,
-                session_fn=lambda *a, **k: (False, "Session exceeded timeout (5400s)"))
+                facts, {"cwd": tmp}, Path(tmp), cli_fn=fake_cli)
 
             self.assertEqual(record["status"], "failed")
             self.assertIsNone(path)
-            self.assertIn("5400", record["reason"])
+            self.assertIn("facts refresh failed", record["reason"])
             self.assertEqual(record["stale_sources"], ["AGENTS.md"])
 
-    def test_dispatch_facts_refresh_requires_an_open_pr(self):
+    def test_dispatch_facts_refresh_refuses_a_branch_changing_other_files(self):
         with tempfile.TemporaryDirectory() as tmp:
             def fake_cli(*args, cwd=None):
                 if args[:3] == ("exec", "--", "git") and "worktree" in args:
                     path = Path(args[args.index("add") + 3])
                     (path / ".ghflow").mkdir(parents=True)
-                    (path / ".ghflow" / "project.md").write_text("new\n", encoding="utf-8")
+                    (path / ".ghflow" / "project.md").write_text("---\n---\n", encoding="utf-8")
                     return {}, 0
-                if args[:1] == ("facts",):
-                    return {"project_facts": {"present": True, "stale_sources": []}}, 0
-                if args[:3] == ("exec", "--", "gh"):
-                    return [], 0
+                if args[:2] == ("facts", "refresh"):
+                    return {"changed": True, "updated": ["Makefile"]}, 0
                 return {}, 0
-
-            def fake_git(args, cwd=None):
-                if args and args[0] == "diff":
-                    return ".ghflow/project.md"
-                if args and args[0] == "ls-remote":
-                    return "abc\trefs/heads/facts-refresh"
-                if args and args[0] == "rev-parse":
-                    return "f" * 40
-                return None
 
             facts = {
                 "project_facts": {"origin": {"present": True,
@@ -1926,14 +1950,13 @@ class ParentSubIssueTests(unittest.TestCase):
                 "repository": {"remote": "o/r", "default_branch": "main"},
                 "checkout": {"primary_root": tmp},
             }
-            with patch("run_queue.git_output", side_effect=fake_git), \
-                 patch("run_queue.time.sleep"):
+            with patch("run_queue.git_output",
+                       side_effect=lambda args, cwd=None: ".ghflow/project.md\nsrc/app.py"
+                       if args and args[0] == "diff" else None):
                 record, path = run_queue.dispatch_facts_refresh(
-                    facts, {"cwd": tmp}, Path(tmp), cli_fn=fake_cli,
-                    session_fn=lambda *a, **k: (True, "ses_1"))
+                    facts, {"cwd": tmp}, Path(tmp), cli_fn=fake_cli)
             self.assertEqual(record["status"], "failed")
-            self.assertIsNone(path)
-            self.assertIn("no open PR", record["reason"])
+            self.assertIn("only .ghflow/project.md is allowed", record["reason"])
 
     def test_dispatch_facts_refresh_skips_a_missing_facts_file(self):
         facts = {"project_facts": {"origin": {"present": False,
@@ -1945,12 +1968,20 @@ class ParentSubIssueTests(unittest.TestCase):
         self.assertIsNone(path)
 
     def test_run_summary_lists_the_facts_refresh(self):
-        refresh = {"status": "refreshed", "pr": "https://github.com/o/r/pull/9",
+        refresh = {"status": "refreshed", "head": "abcdef1234567890",
                    "branch": "facts-refresh-x", "path": "/tmp/facts.md",
                    "stale_sources": ["Makefile"]}
         summary = run_queue.format_run_summary([], [], Path("."), 0, facts_refresh=refresh)
         self.assertIn("## Project facts refresh", summary)
-        self.assertIn("https://github.com/o/r/pull/9", summary)
+        self.assertIn("pushed to `facts-refresh-x`", summary)
+        self.assertIn("abcdef12", summary)
+        self.assertIn("/tmp/facts.md", summary)
+        self.assertNotIn("PR ", summary, "a facts refresh no longer opens a pull request")
+
+    def test_run_summary_reports_an_already_current_facts_refresh(self):
+        refresh = {"status": "current", "path": "/tmp/facts.md"}
+        summary = run_queue.format_run_summary([], [], Path("."), 0, facts_refresh=refresh)
+        self.assertIn("Already current", summary)
         self.assertIn("/tmp/facts.md", summary)
 
     def test_run_summary_lists_followups(self):
