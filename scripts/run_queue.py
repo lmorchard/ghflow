@@ -1692,25 +1692,24 @@ def dispatch_facts_refresh(facts_out, options, notes_dir, cli_fn=run_cli, sessio
         return record, None
     record.update(branch=worktree["branch"], path=worktree["path"])
 
-    refresh_options = dict(options)
-    refresh_options["session_cwd"] = worktree["path"]
-    refresh_options["branch"] = worktree["branch"]
-    refresh_options["extra_text"] = (
-        f"Work in the prepared worktree at {worktree['path']} on branch {worktree['branch']}, "
-        f"created from origin/{default_branch}. Refresh `.ghflow/project.md` there, commit it, "
-        "push the branch, and open a ready PR to the default branch. Do not create another "
-        "worktree, do not request review, and do not merge. Return the PR URL and the refreshed file path."
-    )
-    session_fn = session_fn or run_session
-    success, info = session_fn("prepare-project-facts", None, notes_dir, refresh_options, cli_fn=cli_fn)
-    if not success:
-        record["reason"] = f"The refresh session failed: {info}."
+    # The refresh rewrites frontmatter hashes only; the body prose is unchanged.
+    # That is a deterministic edit, so it runs as code instead of a model session
+    # and lands on the default branch instead of opening a PR. Opening one PR per
+    # run was a self-sustaining loop: nothing merged them, so the staleness never
+    # cleared and the next run repeated the work (ghflow#301).
+    out, code = cli_fn("facts", "refresh", "--path", worktree["path"], cwd=worktree["path"])
+    if code != 0:
+        record["reason"] = f"The facts refresh failed (exit {code}): {out}"
         return record, None
-
     refreshed = Path(worktree["path"]) / ".ghflow" / "project.md"
     if not refreshed.is_file():
-        record["reason"] = "The refresh session wrote no .ghflow/project.md."
+        record["reason"] = "The refresh wrote no .ghflow/project.md."
         return record, None
+    if isinstance(out, dict) and not out.get("changed"):
+        record.update(status="current", remaining_stale_sources=[])
+        print(f"[{time.strftime('%X')}] Project facts already current; nothing to write.", flush=True)
+        return record, str(refreshed)
+
     changed = git_output(["diff", "--name-only", f"origin/{default_branch}...HEAD"],
                          cwd=worktree["path"])
     files = sorted(line.strip() for line in (changed or "").splitlines() if line.strip())
@@ -1726,27 +1725,27 @@ def dispatch_facts_refresh(facts_out, options, notes_dir, cli_fn=run_cli, sessio
     if code != 0 or not local.get("present") or remaining:
         record["reason"] = "The refreshed copy still reports stale or missing sources."
         return record, None
-    if not git_output(["ls-remote", "--heads", "origin", worktree["branch"]], cwd=worktree["path"]):
-        record["reason"] = "The refresh branch was not pushed."
+
+    commit_msg = "chore(ghflow): refresh project facts source hashes"
+    staged, code = cli_fn("exec", "--", "git", "-C", worktree["path"], "add", "--", ".ghflow/project.md",
+                          cwd=options.get("cwd"))
+    if code != 0:
+        record["reason"] = f"The refresh could not stage .ghflow/project.md: {staged}"
+        return record, None
+    committed, code = cli_fn("exec", "--", "git", "-C", worktree["path"], "commit", "-m", commit_msg,
+                             cwd=options.get("cwd"))
+    if code != 0:
+        record["reason"] = f"The refresh could not commit .ghflow/project.md: {committed}"
         return record, None
     head = git_output(["rev-parse", "HEAD"], cwd=worktree["path"])
-    pr = None
-    for attempt in range(3):
-        pr = find_open_pr(repository.get("remote"), worktree["branch"], options.get("cwd"), cli_fn=cli_fn)
-        if pr:
-            break
-        if attempt < 2:
-            time.sleep(2)
-    if not pr:
-        record["reason"] = "The refresh branch is pushed but no open PR was found."
+    pushed, code = cli_fn("exec", "--", "git", "-C", worktree["path"], "push", "origin",
+                          f"HEAD:{default_branch}", cwd=options.get("cwd"))
+    if code != 0:
+        record["reason"] = f"The refresh could not push to {default_branch}: {pushed}"
         return record, None
-    if head and pr.get("headRefOid") not in (None, head):
-        record["reason"] = "The refresh PR head does not match the refreshed branch head."
-        return record, None
-    if pr.get("baseRefName") not in (None, default_branch):
-        record["reason"] = f"The refresh PR targets {pr.get('baseRefName')}, not {default_branch}."
-        return record, None
-    record.update(status="refreshed", pr=pr.get("url"), head=head, pr_draft=pr.get("isDraft"))
+    record.update(status="refreshed", head=head, mode="direct")
+    print(f"[{time.strftime('%X')}] Project facts refreshed and pushed to {default_branch} at {head[:8]}.",
+          flush=True)
     return record, str(refreshed)
 
 
@@ -2188,8 +2187,11 @@ def format_run_summary(records, park_failures, notes_dir, start_time, cwd=None, 
     if facts_refresh:
         lines += ["## Project facts refresh", ""]
         if facts_refresh.get("status") == "refreshed":
-            lines.append(f"- Refreshed: PR {facts_refresh.get('pr') or 'not read'} on branch "
-                         f"`{facts_refresh.get('branch')}`; handoffs used `{facts_refresh.get('path')}`.")
+            lines.append(f"- Refreshed: pushed to `{facts_refresh.get('branch') or 'the default branch'}` "
+                         f"at `{(facts_refresh.get('head') or 'unknown')[:8]}`; handoffs used "
+                         f"`{facts_refresh.get('path')}`.")
+        elif facts_refresh.get("status") == "current":
+            lines.append(f"- Already current: nothing to write; handoffs used `{facts_refresh.get('path')}`.")
         else:
             stale = ", ".join(facts_refresh.get("stale_sources") or []) or "none reported"
             lines.append(f"- Failed: {facts_refresh.get('reason')} Stale sources: {stale}.")
@@ -2428,21 +2430,26 @@ def main(argv=None):
     if stale_note:
         print(f"[{time.strftime('%X')}] Dispatching the project facts refresh before the first issue...", flush=True)
         facts_refresh, refreshed_facts_path = dispatch_facts_refresh(facts_out, options, notes_dir, cli_fn=run_cli)
-        if facts_refresh.get("status") == "refreshed":
+        if facts_refresh.get("status") in ("refreshed", "current"):
             options["facts_path"] = refreshed_facts_path
             stale_note = None
-            print(f"[{time.strftime('%X')}] Project facts refreshed at {refreshed_facts_path} "
-                  f"(PR {facts_refresh.get('pr') or 'not read'}); handoffs point at that copy.", flush=True)
+            if facts_refresh.get("status") == "refreshed":
+                print(f"[{time.strftime('%X')}] Project facts refreshed at {refreshed_facts_path}, "
+                      f"pushed to the default branch; handoffs point at that copy.", flush=True)
+            else:
+                print(f"[{time.strftime('%X')}] Project facts already current at {refreshed_facts_path}; "
+                      "handoffs point at that copy.", flush=True)
         else:
             print(f"[{time.strftime('%X')}] Project facts refresh failed: {facts_refresh.get('reason')} "
                   "Continuing with the stale-source note.", flush=True)
             if args.require_facts_refresh:
                 print(f"[{time.strftime('%X')}] Stopping: --require-facts-refresh and the refresh failed.", flush=True)
                 return 1
-        if facts_refresh.get("status") == "refreshed":
+        if facts_refresh.get("status") in ("refreshed", "current"):
             session_monitor.add("facts_refresh", "preflight", monitor_mod.ALERT, monitor_mod.PASS,
-                                f"Project facts refreshed from origin (PR {facts_refresh.get('pr') or 'not read'}).",
-                                {"pr": facts_refresh.get("pr"), "path": facts_refresh.get("path")})
+                                f"Project facts {facts_refresh.get('status')} from origin "
+                                f"({(facts_refresh.get('head') or 'no change')[:8]}).",
+                                {"head": facts_refresh.get("head"), "path": facts_refresh.get("path")})
         else:
             session_monitor.add("facts_refresh", "preflight", monitor_mod.ALERT, monitor_mod.FAIL,
                                 f"Project facts refresh failed: {facts_refresh.get('reason')}",
