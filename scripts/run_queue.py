@@ -1349,6 +1349,65 @@ def issue_branch_name(issue_url, title):
     return f"issue-{number}-{slug}" if slug else f"issue-{number}"
 
 
+def _is_ancestor(ancestor, descendant, cwd):
+    """True when ``ancestor`` is contained in ``descendant``.
+
+    ``git merge-base --is-ancestor`` reports only through its exit code and
+    prints nothing, so ``git_output`` (which returns stdout) cannot answer it.
+    """
+    try:
+        proc = subprocess.run(["git", "merge-base", "--is-ancestor", ancestor, descendant],
+                              cwd=cwd, capture_output=True, text=True)
+        return proc.returncode == 0
+    except OSError:
+        return False
+
+
+def sync_prepare_merge(path, base):
+    """Merge ``origin/<base>`` into ``path`` and report whether the tree moved.
+
+    ``prepare_conflict_merge`` already does the fetch and merge; this adds the
+    "already current" short-circuit so an up-to-date branch reports no change
+    instead of a pointless merge commit.
+    """
+    if _is_ancestor(f"origin/{base}", "HEAD", path):
+        return {"merged": False, "reason": "already current"}
+    result = prepare_conflict_merge(path, base)
+    if result.get("ok"):
+        return {"merged": True, "reason": "merged"}
+    return {"merged": False, "reason": "conflict", "detail": result.get("reason") or ""}
+
+
+def sync_worktree_with_base(worktree, base_ref="origin/main"):
+    """Merge the base branch into the task worktree before a review reads it.
+
+    CI tests the merge of the PR head with the base, not the head alone, so a
+    branch that has drifted from a fast-moving base reports failures the branch
+    itself does not cause. Four PRs hit this on 2026-11-30 after main took a
+    22-commit jump: every in-flight branch failed on an import error main had
+    already fixed, and no review could tell that apart from a real defect
+    without redoing the merge by hand.
+
+    A merge commit is used rather than a rebase so published history is not
+    rewritten under a reviewer that may already have read it. A conflict is
+    reported and left in the tree; the reviewer reports it, which is more useful
+    than the runner guessing at a resolution.
+    """
+    if not worktree or not Path(worktree).is_dir():
+        return {"merged": False, "reason": "no worktree"}
+    target = base_ref[len("origin/"):] if str(base_ref).startswith("origin/") else str(base_ref)
+    result = sync_prepare_merge(str(worktree), target)
+    if result.get("reason") == "already current":
+        return result
+    if result.get("merged"):
+        print(f"[{time.strftime('%X')}] Merged {base_ref} into the task worktree before review", flush=True)
+        return {"merged": True, "reason": "merged"}
+    detail = (result.get("detail") or "").strip()
+    print(f"[{time.strftime('%X')}] Merging {base_ref} into the task worktree did not complete; "
+          f"the review will see it: {detail[:200]}", flush=True)
+    return {"merged": False, "reason": "conflict", "detail": detail[:400]}
+
+
 def prepare_worktree(issue_url, title, owner, project, options, cli_fn=run_cli, base_branch=None):
     """Create the task worktree from origin before the session starts.
 
@@ -2810,6 +2869,11 @@ def main(argv=None):
                                                  base_branch=worktree_base)
                     if review_wt and review_wt.get("path"):
                         step_options["session_cwd"] = review_wt["path"]
+                        # CI tests this branch merged with its base, so review the same
+                        # commit CI would. Skipping this makes a drifted branch fail on
+                        # defects the base already fixed, and no reviewer can tell that
+                        # apart from a real one without redoing the merge by hand.
+                        sync_worktree_with_base(review_wt["path"], base_ref=review_base)
                         gate_res = run_precomputed_gate(review_wt["path"], generated_paths=generated_paths)
                         if gate_res and gate_res.get("text"):
                             gate_note = f" {gate_res['text']}"
