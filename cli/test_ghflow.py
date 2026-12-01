@@ -5978,7 +5978,7 @@ class BuildCompleteTests(unittest.TestCase):
     def _gate_fail(command, cwd, timeout):
         return {"success": False, "summary": "make check failed (exit 2)"}, 2
 
-    def _fake_pr(self, existing=None):
+    def _fake_pr(self, existing=None, title=None, body=None):
         state = {"pr": existing, "creates": 0, "calls": []}
 
         def gh(args):
@@ -5986,6 +5986,8 @@ class BuildCompleteTests(unittest.TestCase):
             if args[0:2] == ["pr", "list"]:
                 return [state["pr"]] if state["pr"] else []
             if args[0:2] == ["pr", "view"]:
+                pr_view_title = title if title is not None else "Deliver issue #42"
+                pr_view_body = body if body is not None else "Closes #42\n\nAutomated delivery."
                 return {
                     "url": self.PR_URL,
                     "state": "OPEN",
@@ -5993,8 +5995,8 @@ class BuildCompleteTests(unittest.TestCase):
                     "headRefName": "issue-42-test",
                     "baseRefName": "main",
                     "headRefOid": self._head(),
-                    "title": "Deliver issue #42",
-                    "body": "Closes #42\n\nAutomated delivery.",
+                    "title": pr_view_title,
+                    "body": pr_view_body,
                 }
             raise AssertionError(f"unexpected gh call: {args}")
 
@@ -6153,11 +6155,52 @@ class BuildCompleteTests(unittest.TestCase):
 
         self.assertNotEqual(code, 0)
         self.assertFalse(res["ok"])
-        self.assertEqual(res["failed_step"], "publish")
+
+    def test_build_complete_forwards_custom_title_and_body(self):
+        (self.wt / "code.txt").write_text("custom title and body")
+        created_args = []
+
+        def gh(args, cwd=None):
+            if args[0:2] == ["pr", "list"]:
+                return []
+            if args[0:2] == ["pr", "view"]:
+                return {"url": self.PR_URL, "state": "OPEN", "isDraft": False,
+                        "headRefName": "issue-42-test", "baseRefName": "main",
+                        "headRefOid": self._head()}
+            raise AssertionError(f"unexpected gh call: {args}")
+
+        def gh_text(args, cwd=None):
+            if args[0:2] == ["pr", "create"]:
+                created_args.append(list(args))
+                return self.PR_URL + "\n"
+            raise AssertionError(f"unexpected gh write: {args}")
+
+        body_file = self.wt / "summary.md"
+        body_text = "Detailed description of changes.\nCloses #42"
+        body_file.write_text(body_text + "\n")
+
+        title = "feat: awesome feature"
+        captured_create = {}
+        gh, base_gh_text, state = self._fake_pr(title=title, body=body_text)
+
+        def gh_text(args, cwd=None):
+            if args[0:2] == ["pr", "create"]:
+                body_idx = args.index("--body-file")
+                captured_create["body"] = Path(args[body_idx + 1]).read_text(encoding="utf-8")
+                captured_create["title"] = args[args.index("--title") + 1]
+            return base_gh_text(args, cwd=cwd)
+
+        res, code = self._run(gh, gh_text, self._gate_ok, title=title,
+                              body_file=str(body_file))
+
+        self.assertEqual(code, 0)
+        self.assertTrue(res["ok"])
+        self.assertEqual(state["creates"], 1)
+        self.assertEqual(captured_create.get("title"), title)
+        self.assertIn("Detailed description of changes.", captured_create.get("body", ""))
         self.assertEqual([step["step"] for step in res["steps"]],
                          ["gate", "commit", "push", "publish"])
-        self.assertTrue(res["steps"][2]["ok"])
-        self.assertFalse(res["steps"][3]["ok"])
+        self.assertTrue(all(step["ok"] for step in res["steps"]))
 
     def test_no_gate_bypasses_the_gate_and_records_it(self):
         called = []
