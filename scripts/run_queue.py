@@ -614,7 +614,8 @@ def observe_issue(issue_ref, cli_fn=run_cli, cwd=None):
     facts, _ = cli_fn("facts", "--issue", str(issue_ref), cwd=cwd)
     issue = facts.get("issue") or {}
     prs = issue.get("prs") or []
-    pr = prs[0] if prs else None
+    # Only select an open PR; ignore closed/merged historical PRs so next_step doesn't get trapped
+    pr = next((p for p in prs if p.get("state") == "OPEN"), None)
     state = {
         "issue": issue.get("url") or str(issue_ref),
         "url": issue.get("url") or str(issue_ref),
