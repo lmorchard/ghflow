@@ -1472,11 +1472,13 @@ def remote_implement_directive(issue_url, branch, base_branch=None, stack_base=N
         "`GHFLOW_CLI` is already set in the environment; use `python3 \"$GHFLOW_CLI\"` and "
         "do not re-export it. For symbol lookups, run "
         "`python3 \"$GHFLOW_CLI\" tags brief SYMBOL...` before `grep` or a full read. "
-        "When the focused tests pass, run the ghflow build complete command as your "
-        "final action: `python3 \"$GHFLOW_CLI\" build complete`. It runs the full project "
-        "checks, commits, pushes, and opens "
-        "or updates the pull request in one step. Do not compose the pull request description "
-        "yourself. If it fails, report the failing step and the error instead of retrying its "
+        "When the focused tests pass, author a clean Conventional Commit message describing what "
+        "was changed and why, and write a concise PR description (2-4 bullet points) to summary.md. "
+        "Then run the ghflow build complete command as your final action: "
+        "`python3 \"$GHFLOW_CLI\" build complete --message \"...\" --body-file summary.md`. "
+        "It runs the full project checks, commits with your message, pushes, and opens "
+        "or updates the pull request with your description in one step. "
+        "If it fails, report the failing step and the error instead of retrying its "
         "steps separately."
     )
     if stack_base:
