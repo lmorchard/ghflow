@@ -4037,6 +4037,8 @@ def build_finish(message=None, cwd=None, no_gate=False, gate_command="make check
         return {"success": False, "errors": [{"part": "identity", "error": str(error)}]}, 1
 
     git(["add", "-A"], target)
+    # Never commit transient summary.md into repository history
+    git(["reset", "--", "summary.md"], target)
     commit_proc = subprocess.run(["git", "commit", "-m", message], cwd=target, env=env, capture_output=True, text=True)
     if commit_proc.returncode != 0:
         return {
@@ -4115,14 +4117,16 @@ def build_publish(issue=None, cwd=None, repo=None, draft=False, title=None, body
                 issue_num = int(parts[1])
 
         if not title:
-            if issue_num:
+            try:
+                head_subject = git(["log", "-1", "--format=%s", "HEAD"], target).strip()
+            except (GhError, OSError):
+                head_subject = ""
+            if head_subject and not head_subject.startswith("fix: implement changes for"):
+                pr_title = head_subject
+            elif issue_num:
                 pr_title = f"Deliver issue #{issue_num}"
             else:
-                try:
-                    head_subject = git(["log", "-1", "--format=%s", "HEAD"], target).strip()
-                except (GhError, OSError):
-                    head_subject = ""
-                pr_title = head_subject if head_subject and not head_subject.startswith("fix: implement changes for") else f"Deliver {branch}"
+                pr_title = f"Deliver {branch}"
         else:
             pr_title = title
 
@@ -4136,8 +4140,10 @@ def build_publish(issue=None, cwd=None, repo=None, draft=False, title=None, body
         else:
             pr_body_text = f"Closes #{issue_num}\n\nAutomated delivery." if issue_num else f"Automated delivery for branch `{branch}`."
 
-        if issue_num and f"#{issue_num}" not in pr_body_text:
-            pr_body_text = f"Closes #{issue_num}\n\n{pr_body_text}"
+        if issue_num:
+            closing_pattern = re.compile(rf"\b(close|closes|closed|fix|fixes|fixed|resolve|resolves|resolved)\s+#{issue_num}\b", re.IGNORECASE)
+            if not closing_pattern.search(pr_body_text):
+                pr_body_text = f"Closes #{issue_num}\n\n{pr_body_text}"
 
         with tempfile.NamedTemporaryFile("w", encoding="utf-8", delete=False) as tf:
             tf.write(pr_body_text)
