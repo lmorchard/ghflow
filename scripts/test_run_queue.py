@@ -442,6 +442,43 @@ class ProjectDiscoveryTests(unittest.TestCase):
         owner, number = run_queue.discover_project("lmorchard/12")
         self.assertEqual((owner, number), ("lmorchard", 12))
 
+    def test_observe_issue_ignores_closed_prs(self):
+        fake_facts = {
+            "repository": {"remote": "o/r"},
+            "issue": {
+                "url": "https://github.com/o/r/issues/1570",
+                "number": 1570,
+                "title": "feat(conversations): Dissect",
+                "body": "",
+                "labels": ["triage:ready"],
+                "prs": [
+                    {"number": 1576, "state": "CLOSED", "url": "https://github.com/o/r/pull/1576"},
+                    {"number": 1580, "state": "OPEN", "url": "https://github.com/o/r/pull/1580"},
+                ],
+            },
+        }
+        state = run_queue.observe_issue(1570, cli_fn=lambda *args, **kwargs: (fake_facts, 0))
+        self.assertIsNotNone(state["pr"])
+        self.assertEqual(state["pr"]["number"], 1580)
+
+        # When all associated PRs are closed, pr must be None so implement-issue is chosen
+        fake_facts_all_closed = {
+            "repository": {"remote": "o/r"},
+            "issue": {
+                "url": "https://github.com/o/r/issues/1570",
+                "number": 1570,
+                "title": "feat(conversations): Dissect",
+                "body": "",
+                "labels": ["triage:ready"],
+                "prs": [
+                    {"number": 1576, "state": "CLOSED", "url": "https://github.com/o/r/pull/1576"},
+                ],
+            },
+        }
+        state_closed = run_queue.observe_issue(1570, cli_fn=lambda *args, **kwargs: (fake_facts_all_closed, 0))
+        self.assertIsNone(state_closed["pr"])
+        self.assertEqual(run_queue.next_step(state_closed), "implement-issue")
+
     def test_invalid_override(self):
         with self.assertRaises(ValueError):
             run_queue.discover_project("invalid_format")
