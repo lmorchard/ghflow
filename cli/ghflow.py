@@ -4115,17 +4115,14 @@ def build_publish(issue=None, cwd=None, repo=None, draft=False, title=None, body
                 issue_num = int(parts[1])
 
         if not title:
-            # Fall back to commit subject of the head commit if available
-            try:
-                head_subject = git(["log", "-1", "--format=%s", "HEAD"], target).strip()
-            except (GhError, OSError):
-                head_subject = ""
-            if head_subject and not head_subject.startswith("fix: implement changes for"):
-                pr_title = head_subject
-            elif issue_num:
+            if issue_num:
                 pr_title = f"Deliver issue #{issue_num}"
             else:
-                pr_title = f"Deliver {branch}"
+                try:
+                    head_subject = git(["log", "-1", "--format=%s", "HEAD"], target).strip()
+                except (GhError, OSError):
+                    head_subject = ""
+                pr_title = head_subject if head_subject and not head_subject.startswith("fix: implement changes for") else f"Deliver {branch}"
         else:
             pr_title = title
 
