@@ -5903,7 +5903,7 @@ class BuildPublishTests(unittest.TestCase):
                     "headRefName": "issue-42-test",
                     "baseRefName": "main",
                     "headRefOid": "abcd123",
-                    "title": "Deliver issue #42",
+                    "title": "fix: code",
                     "body": "Closes #42\n\nAutomated delivery.",
                 }
             if args[0:2] == ["project", "item-list"]:
@@ -5979,15 +5979,21 @@ class BuildCompleteTests(unittest.TestCase):
         return {"success": False, "summary": "make check failed (exit 2)"}, 2
 
     def _fake_pr(self, existing=None, title=None, body=None):
-        state = {"pr": existing, "creates": 0, "calls": []}
+        state = {
+            "pr": existing,
+            "creates": 0,
+            "calls": [],
+            "title": title,
+            "body": body,
+        }
 
         def gh(args):
             state["calls"].append(list(args))
             if args[0:2] == ["pr", "list"]:
                 return [state["pr"]] if state["pr"] else []
             if args[0:2] == ["pr", "view"]:
-                pr_view_title = title if title is not None else "Deliver issue #42"
-                pr_view_body = body if body is not None else "Closes #42\n\nAutomated delivery."
+                pr_view_title = state["title"] if state["title"] is not None else "Deliver issue #42"
+                pr_view_body = state["body"] if state["body"] is not None else "Closes #42\n\nAutomated delivery."
                 return {
                     "url": self.PR_URL,
                     "state": "OPEN",
@@ -6005,6 +6011,13 @@ class BuildCompleteTests(unittest.TestCase):
             if args[0:2] == ["pr", "create"]:
                 state["creates"] += 1
                 state["pr"] = {"number": 1, "url": self.PR_URL, "state": "OPEN"}
+                if "--title" in args:
+                    state["title"] = args[args.index("--title") + 1]
+                if "--body-file" in args:
+                    try:
+                        state["body"] = Path(args[args.index("--body-file") + 1]).read_text(encoding="utf-8")
+                    except Exception:
+                        pass
                 return self.PR_URL + "\n"
             raise AssertionError(f"unexpected gh write: {args}")
 
@@ -6201,6 +6214,13 @@ class BuildCompleteTests(unittest.TestCase):
         self.assertEqual([step["step"] for step in res["steps"]],
                          ["gate", "commit", "push", "publish"])
         self.assertTrue(all(step["ok"] for step in res["steps"]))
+
+        # Verify summary.md was NOT committed into git history
+        committed_files = subprocess.run(
+            ["git", "ls-tree", "-r", "--name-only", "HEAD"],
+            cwd=self.wt, capture_output=True, text=True, check=True
+        ).stdout.splitlines()
+        self.assertNotIn("summary.md", committed_files)
 
     def test_no_gate_bypasses_the_gate_and_records_it(self):
         called = []
