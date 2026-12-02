@@ -232,13 +232,45 @@ def format_models(models):
 
 
 def unload_local_models(model, runner=None, which=None, home=None):
-    """Unload LM Studio models before a session that uses another model."""
+    """Unload local models (LM Studio or Ollama) before a session that uses another model."""
     if os.environ.get("GHFLOW_NO_MODEL_UNLOAD"):
         return {"status": "skipped", "reason": "disabled"}
     value = str(model)
     provider = value.split("/", 1)[0] if "/" in value else ""
+
+    # Support Ollama endpoints (including portia-ollama or any local ollama)
+    if "ollama" in provider:
+        ollama_host = os.environ.get("OLLAMA_HOST", "http://100.119.43.100:11434")
+        if not ollama_host.startswith("http"):
+            ollama_host = f"http://{ollama_host}"
+        try:
+            import urllib.request
+            # List all currently running models on the Ollama instance
+            ps_url = f"{ollama_host.rstrip('/')}/api/ps"
+            req = urllib.request.Request(ps_url)
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                data = json.loads(resp.read().decode())
+                running_models = [m.get("name") or m.get("model") for m in data.get("models", [])]
+
+            unloaded = []
+            gen_url = f"{ollama_host.rstrip('/')}/api/generate"
+            for m in running_models:
+                if not m:
+                    continue
+                payload = json.dumps({"model": m, "keep_alive": 0}).encode("utf-8")
+                post_req = urllib.request.Request(gen_url, data=payload, headers={"Content-Type": "application/json"})
+                with urllib.request.urlopen(post_req, timeout=10) as post_resp:
+                    unloaded.append(m)
+
+            return {
+                "status": "unloaded" if unloaded else "skipped",
+                "reason": f"unloaded {', '.join(unloaded)}" if unloaded else "no running models"
+            }
+        except Exception as error:
+            return {"status": "failed", "reason": f"ollama unload error: {error}"}
+
     if provider != "lmstudio":
-        return {"status": "skipped", "reason": "not lmstudio"}
+        return {"status": "skipped", "reason": "not local provider"}
     which = which or shutil.which
     lms = which("lms")
     if not lms:
@@ -3080,7 +3112,7 @@ def main(argv=None):
             if step_model != last_model:
                 unload = unload_local_models(step_model)
                 if unload.get("status") == "unloaded":
-                    print(f"[{time.strftime('%X')}] Unloaded LM Studio models before {step}.", flush=True)
+                    print(f"[{time.strftime('%X')}] Unloaded previous local models before {step}: {unload.get('reason')}", flush=True)
                 elif unload.get("status") == "failed":
                     print(f"[{time.strftime('%X')}] Model unload failed: {unload.get('reason')}", flush=True)
                 last_model = step_model

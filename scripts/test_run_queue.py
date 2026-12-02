@@ -3127,11 +3127,45 @@ class ModelUnloadTests(unittest.TestCase):
         which = MagicMock()
         with patch.dict(os.environ, {"GHFLOW_NO_MODEL_UNLOAD": ""}):
             result = run_queue.unload_local_models(
-                "ollama/qwen", runner=runner, which=which)
+                "openai/gpt-4o", runner=runner, which=which)
         self.assertEqual(result["status"], "skipped")
-        self.assertIn("not lmstudio", result["reason"])
+        self.assertIn("not local provider", result["reason"])
         runner.assert_not_called()
         which.assert_not_called()
+
+    def test_unloads_ollama_models(self):
+        fake_ps = json.dumps({"models": [{"name": "qwen3.8:27b-mlx"}]}).encode()
+        fake_gen = json.dumps({"done": True}).encode()
+        calls = []
+
+        class FakeResp:
+            def __init__(self, data):
+                self.data = data
+            def read(self):
+                return self.data
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                pass
+
+        def fake_urlopen(req, timeout=None):
+            url = req.full_url if hasattr(req, "full_url") else req
+            calls.append((url, getattr(req, "data", None)))
+            if "/api/ps" in url:
+                return FakeResp(fake_ps)
+            return FakeResp(fake_gen)
+
+        with patch("urllib.request.urlopen", side_effect=fake_urlopen), \
+             patch.dict(os.environ, {"GHFLOW_NO_MODEL_UNLOAD": "", "OLLAMA_HOST": "http://100.119.43.100:11434"}):
+            result = run_queue.unload_local_models("portia-ollama/flint-40b")
+
+        self.assertEqual(result["status"], "unloaded")
+        self.assertIn("qwen3.8:27b-mlx", result["reason"])
+        self.assertEqual(len(calls), 2)
+        self.assertIn("/api/ps", calls[0][0])
+        self.assertIn("/api/generate", calls[1][0])
+        gen_payload = json.loads(calls[1][1].decode())
+        self.assertEqual(gen_payload, {"model": "qwen3.8:27b-mlx", "keep_alive": 0})
 
     def test_skips_when_disabled(self):
         runner = MagicMock()
