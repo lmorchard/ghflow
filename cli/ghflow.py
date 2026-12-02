@@ -6246,7 +6246,7 @@ def main(argv=None):
     elif args.command == "facts":
         if getattr(args, "facts_command", None) == "refresh":
             target = Path(args.path).resolve() if getattr(args, "path", None) else Path.cwd()
-            result, status = refresh_facts_sources(target)
+            result = refresh_facts_sources(target)
             status = 0 if not result.get("error") else 1
         else:
             issue = parse_issue(args.issue, args.repo) if args.issue else None
