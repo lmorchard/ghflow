@@ -6153,6 +6153,22 @@ class BuildCompleteTests(unittest.TestCase):
         self.assertNotIn("failed_step", res)
         self.assertEqual(res["pr"], self.PR_URL)
 
+    def test_build_complete_with_only_summary_md_untracked_succeeds_as_no_changes(self):
+        self._commit("code.txt")
+        subprocess.run(["git", "push", "-u", "origin", "issue-42-test"], cwd=self.wt,
+                       check=True, capture_output=True)
+        # Create untracked summary.md
+        (self.wt / "summary.md").write_text("PR summary notes\nCloses #42\n")
+        gh, gh_text, _ = self._fake_pr(
+            existing={"number": 1, "url": self.PR_URL, "state": "OPEN"})
+
+        res, code = self._run(gh, gh_text, self._gate_ok, body_file=str(self.wt / "summary.md"))
+
+        self.assertEqual(code, 0)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["steps"][1]["action"], "no_changes")
+        self.assertEqual(res["pr"], self.PR_URL)
+
     def test_publish_failure_names_publish(self):
         (self.wt / "code.txt").write_text("hello")
 

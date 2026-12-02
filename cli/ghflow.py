@@ -4014,7 +4014,8 @@ def build_finish(message=None, cwd=None, no_gate=False, gate_command="make check
                 drift_reverted.append(f)
 
     status_output = git(["status", "--porcelain"], target).strip()
-    if not status_output:
+    status_lines = [l for l in status_output.splitlines() if not l.strip().endswith("summary.md")]
+    if not status_lines:
         head = git(["rev-parse", "HEAD"], target).strip()
         return {
             "success": True,
@@ -4039,6 +4040,17 @@ def build_finish(message=None, cwd=None, no_gate=False, gate_command="make check
     git(["add", "-A"], target)
     # Never commit transient summary.md into repository history
     git(["reset", "--", "summary.md"], target)
+    staged = git(["diff", "--cached", "--name-only"], target).strip()
+    if not staged:
+        head = git(["rev-parse", "HEAD"], target).strip()
+        return {
+            "success": True,
+            "action": "no_changes",
+            "head": head,
+            "drift_reverted": drift_reverted,
+            "gate": gate_result.get("summary") if gate_result else "bypassed",
+            "worktree": str(target),
+        }, 0
     commit_proc = subprocess.run(["git", "commit", "-m", message], cwd=target, env=env, capture_output=True, text=True)
     if commit_proc.returncode != 0:
         return {
