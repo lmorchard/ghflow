@@ -35,7 +35,7 @@ DEFAULT_STEP_IDLE_TIMEOUT = 900
 # Raise with --context-warn-tokens if a deployment really does run smaller.
 DEFAULT_CONTEXT_WARN_TOKENS = 200000
 DEFAULT_MAX_CONTEXT_TOKENS = 0
-LOCAL_MODEL_PROVIDERS = ("lmstudio", "ollama", "mlx", "rec", "llama.cpp")
+LOCAL_MODEL_PROVIDERS = ("lmstudio", "ollama", "portia-ollama", "mlx", "rec", "llama.cpp")
 SLOW_STEP_WARN_SECONDS = 120
 MAX_DEGENERATE_REASONING = 10000
 PRIORITY_ORDER = ("P0", "P1")
