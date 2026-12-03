@@ -1500,7 +1500,9 @@ def remote_implement_directive(issue_url, branch, base_branch=None, stack_base=N
         "worktree declaration, and prints the worktree path and `cd_command`. Change to "
         "that directory before you read or edit files; never edit the primary checkout. "
         f"Issue: {issue_url}. Branch: `{branch}`. Base: {base_note}. "
-        "Read the issue, edit files in the worktree, and iterate until the issue's focused "
+        "Read the issue description AND any discussion comments on the issue (e.g. via `gh issue view "
+        f"{issue_url} --comments` or web) for crucial design updates, clarifications, or criteria added after creation. "
+        "Edit files in the worktree, and iterate until the issue's focused "
         "verification tests pass. While you iterate, run only those focused tests. "
         "`GHFLOW_CLI` is already set in the environment; use `python3 \"$GHFLOW_CLI\"` and "
         "do not re-export it. For symbol lookups, run "
@@ -2954,7 +2956,7 @@ def main(argv=None):
                     )
                 else:
                     step_options["extra_text"] = (
-                        "Scope: Review committed changes on HEAD against the issue requirements. "
+                        f"Scope: Review committed changes on HEAD against the issue requirements (and any discussion comments on {state['issue']}). "
                         f"Inspect the commit diff (`git diff {base_ref}...HEAD`). {gate_instruction} "
                         f"Post the verdict comment directly with `pr comment`. "
                         f"Do not write new end-to-end integration test suites, browser harnesses, or query session databases.{workspace_note}{model_note}{stacked_note}{verdict_rule}{gate_note}{guard_note}{verification_note}"
