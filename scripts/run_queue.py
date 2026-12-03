@@ -35,7 +35,7 @@ DEFAULT_STEP_IDLE_TIMEOUT = 900
 # Raise with --context-warn-tokens if a deployment really does run smaller.
 DEFAULT_CONTEXT_WARN_TOKENS = 200000
 DEFAULT_MAX_CONTEXT_TOKENS = 0
-LOCAL_MODEL_PROVIDERS = ("lmstudio", "ollama", "mlx", "rec", "llama.cpp")
+LOCAL_MODEL_PROVIDERS = ("lmstudio", "ollama", "portia-ollama", "mlx", "rec", "llama.cpp")
 SLOW_STEP_WARN_SECONDS = 120
 MAX_DEGENERATE_REASONING = 10000
 PRIORITY_ORDER = ("P0", "P1")
@@ -232,13 +232,45 @@ def format_models(models):
 
 
 def unload_local_models(model, runner=None, which=None, home=None):
-    """Unload LM Studio models before a session that uses another model."""
+    """Unload local models (LM Studio or Ollama) before a session that uses another model."""
     if os.environ.get("GHFLOW_NO_MODEL_UNLOAD"):
         return {"status": "skipped", "reason": "disabled"}
     value = str(model)
     provider = value.split("/", 1)[0] if "/" in value else ""
+
+    # Support Ollama endpoints (including portia-ollama or any local ollama)
+    if "ollama" in provider:
+        ollama_host = os.environ.get("OLLAMA_HOST", "http://100.119.43.100:11434")
+        if not ollama_host.startswith("http"):
+            ollama_host = f"http://{ollama_host}"
+        try:
+            import urllib.request
+            # List all currently running models on the Ollama instance
+            ps_url = f"{ollama_host.rstrip('/')}/api/ps"
+            req = urllib.request.Request(ps_url)
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                data = json.loads(resp.read().decode())
+                running_models = [m.get("name") or m.get("model") for m in data.get("models", [])]
+
+            unloaded = []
+            gen_url = f"{ollama_host.rstrip('/')}/api/generate"
+            for m in running_models:
+                if not m:
+                    continue
+                payload = json.dumps({"model": m, "keep_alive": 0}).encode("utf-8")
+                post_req = urllib.request.Request(gen_url, data=payload, headers={"Content-Type": "application/json"})
+                with urllib.request.urlopen(post_req, timeout=10) as post_resp:
+                    unloaded.append(m)
+
+            return {
+                "status": "unloaded" if unloaded else "skipped",
+                "reason": f"unloaded {', '.join(unloaded)}" if unloaded else "no running models"
+            }
+        except Exception as error:
+            return {"status": "failed", "reason": f"ollama unload error: {error}"}
+
     if provider != "lmstudio":
-        return {"status": "skipped", "reason": "not lmstudio"}
+        return {"status": "skipped", "reason": "not local provider"}
     which = which or shutil.which
     lms = which("lms")
     if not lms:
@@ -614,7 +646,8 @@ def observe_issue(issue_ref, cli_fn=run_cli, cwd=None):
     facts, _ = cli_fn("facts", "--issue", str(issue_ref), cwd=cwd)
     issue = facts.get("issue") or {}
     prs = issue.get("prs") or []
-    pr = prs[0] if prs else None
+    # Only select an open PR; ignore closed/merged historical PRs so next_step doesn't get trapped
+    pr = next((p for p in prs if p.get("state") == "OPEN"), None)
     state = {
         "issue": issue.get("url") or str(issue_ref),
         "url": issue.get("url") or str(issue_ref),
@@ -1472,11 +1505,15 @@ def remote_implement_directive(issue_url, branch, base_branch=None, stack_base=N
         "`GHFLOW_CLI` is already set in the environment; use `python3 \"$GHFLOW_CLI\"` and "
         "do not re-export it. For symbol lookups, run "
         "`python3 \"$GHFLOW_CLI\" tags brief SYMBOL...` before `grep` or a full read. "
-        "When the focused tests pass, run the ghflow build complete command as your "
-        "final action: `python3 \"$GHFLOW_CLI\" build complete`. It runs the full project "
-        "checks, commits, pushes, and opens "
-        "or updates the pull request in one step. Do not compose the pull request description "
-        "yourself. If it fails, report the failing step and the error instead of retrying its "
+        "When the focused tests pass, author a clean Conventional Commit message describing what "
+        "was changed and why (this will also be used as the pull request title), and write a "
+        "concise PR description (2-4 bullet points) to summary.md. "
+        "The PR description must explicitly include 'Closes #...' matching the issue number. "
+        "Then run the ghflow build complete command as your final action: "
+        "`python3 \"$GHFLOW_CLI\" build complete --message \"...\" --body-file summary.md`. "
+        "It runs the full project checks, commits with your message (omitting summary.md from git history), "
+        "pushes, and opens or updates the pull request with your title and description in one step. "
+        "If it fails, report the failing step and the error instead of retrying its "
         "steps separately."
     )
     if stack_base:
@@ -3075,7 +3112,7 @@ def main(argv=None):
             if step_model != last_model:
                 unload = unload_local_models(step_model)
                 if unload.get("status") == "unloaded":
-                    print(f"[{time.strftime('%X')}] Unloaded LM Studio models before {step}.", flush=True)
+                    print(f"[{time.strftime('%X')}] Unloaded previous local models before {step}: {unload.get('reason')}", flush=True)
                 elif unload.get("status") == "failed":
                     print(f"[{time.strftime('%X')}] Model unload failed: {unload.get('reason')}", flush=True)
                 last_model = step_model

@@ -4014,7 +4014,8 @@ def build_finish(message=None, cwd=None, no_gate=False, gate_command="make check
                 drift_reverted.append(f)
 
     status_output = git(["status", "--porcelain"], target).strip()
-    if not status_output:
+    status_lines = [l for l in status_output.splitlines() if not l.strip().endswith("summary.md")]
+    if not status_lines:
         head = git(["rev-parse", "HEAD"], target).strip()
         return {
             "success": True,
@@ -4037,6 +4038,19 @@ def build_finish(message=None, cwd=None, no_gate=False, gate_command="make check
         return {"success": False, "errors": [{"part": "identity", "error": str(error)}]}, 1
 
     git(["add", "-A"], target)
+    # Never commit transient summary.md into repository history
+    git(["reset", "--", "summary.md"], target)
+    staged = git(["diff", "--cached", "--name-only"], target).strip()
+    if not staged:
+        head = git(["rev-parse", "HEAD"], target).strip()
+        return {
+            "success": True,
+            "action": "no_changes",
+            "head": head,
+            "drift_reverted": drift_reverted,
+            "gate": gate_result.get("summary") if gate_result else "bypassed",
+            "worktree": str(target),
+        }, 0
     commit_proc = subprocess.run(["git", "commit", "-m", message], cwd=target, env=env, capture_output=True, text=True)
     if commit_proc.returncode != 0:
         return {
@@ -4058,7 +4072,7 @@ def build_finish(message=None, cwd=None, no_gate=False, gate_command="make check
 
 
 def build_publish(issue=None, cwd=None, repo=None, draft=False, title=None, body=None,
-                  owner=None, project=None, git=run_git, gh=run_gh, gh_text=run_gh_text):
+                  body_file=None, owner=None, project=None, git=run_git, gh=run_gh, gh_text=run_gh_text):
     """Push task branch, open or reuse pull request, and transition board status to In review."""
     target = Path.cwd() if cwd is None else Path(cwd)
     try:
@@ -4114,18 +4128,44 @@ def build_publish(issue=None, cwd=None, repo=None, draft=False, title=None, body
             if len(parts) > 1 and parts[1].isdigit():
                 issue_num = int(parts[1])
 
-        pr_title = title or (f"Deliver issue #{issue_num}" if issue_num else f"Deliver {branch}")
-        pr_body_text = body or (f"Closes #{issue_num}\n\nAutomated delivery." if issue_num else f"Automated delivery for branch `{branch}`.")
+        if not title:
+            try:
+                head_subject = git(["log", "-1", "--format=%s", "HEAD"], target).strip()
+            except (GhError, OSError):
+                head_subject = ""
+            if head_subject and not head_subject.startswith("fix: implement changes for"):
+                pr_title = head_subject
+            elif issue_num:
+                pr_title = f"Deliver issue #{issue_num}"
+            else:
+                pr_title = f"Deliver {branch}"
+        else:
+            pr_title = title
+
+        if body_file:
+            try:
+                pr_body_text = Path(body_file).read_text(encoding="utf-8").strip()
+            except OSError as e:
+                return {"success": False, "error": f"Could not read body file {body_file}: {e}"}, 1
+        elif body:
+            pr_body_text = body.strip()
+        else:
+            pr_body_text = f"Closes #{issue_num}\n\nAutomated delivery." if issue_num else f"Automated delivery for branch `{branch}`."
+
+        if issue_num:
+            closing_pattern = re.compile(rf"\b(close|closes|closed|fix|fixes|fixed|resolve|resolves|resolved)\s+#{issue_num}\b", re.IGNORECASE)
+            if not closing_pattern.search(pr_body_text):
+                pr_body_text = f"Closes #{issue_num}\n\n{pr_body_text}"
 
         with tempfile.NamedTemporaryFile("w", encoding="utf-8", delete=False) as tf:
             tf.write(pr_body_text)
-            body_file = tf.name
+            temp_body_file = tf.name
 
         try:
-            create_res, create_code = pr_create(repo, branch, "main", pr_title, body_file=body_file, draft=draft, gh=gh, gh_text=gh_text)
+            create_res, create_code = pr_create(repo, branch, "main", pr_title, body_file=temp_body_file, draft=draft, gh=gh, gh_text=gh_text)
         finally:
             try:
-                os.unlink(body_file)
+                os.unlink(temp_body_file)
             except OSError:
                 pass
         if create_code != 0:
@@ -4169,6 +4209,7 @@ def _step_error(result):
 
 
 def build_complete(message=None, cwd=None, no_gate=False, gate_command="make check", timeout=300,
+                   title=None, body=None, body_file=None,
                    git=run_git, gh=run_gh, gh_text=run_gh_text, gate_fn=None):
     """Run gate, commit, push, and publish in a fixed order and return one envelope.
 
@@ -4236,7 +4277,8 @@ def build_complete(message=None, cwd=None, no_gate=False, gate_command="make che
     except (GhError, OSError):
         branch = ""
 
-    publish, publish_status = build_publish(cwd=target, git=git, gh=gh, gh_text=gh_text)
+    publish, publish_status = build_publish(cwd=target, title=title, body=body, body_file=body_file,
+                                            git=git, gh=gh, gh_text=gh_text)
     # build_publish pushes before it opens the PR. A failure before it reaches
     # pr_create has no head_branch; a PR-creation failure does.
     push_ok = bool(publish.get("success")) or "head_branch" in publish
@@ -5732,11 +5774,15 @@ def main(argv=None):
     build_publish_cmd.add_argument("--draft", action="store_true", help="create PR as draft")
     build_publish_cmd.add_argument("--title", help="custom PR title")
     build_publish_cmd.add_argument("--body", help="custom PR body")
+    build_publish_cmd.add_argument("--body-file", metavar="FILE", help="UTF-8 file with custom PR body")
     build_publish_cmd.add_argument("--owner", help="board owner")
     build_publish_cmd.add_argument("--project", type=int, help="board project number")
 
     build_complete_cmd = build_commands.add_parser("complete", help="Run gate, commit, push, and publish in order, stopping at the first failure.")
     build_complete_cmd.add_argument("--message", "-m", help="commit message (default: auto-derived from branch)")
+    build_complete_cmd.add_argument("--title", help="custom PR title (default: auto-derived from issue or branch)")
+    build_complete_cmd.add_argument("--body", help="custom PR body")
+    build_complete_cmd.add_argument("--body-file", metavar="FILE", help="UTF-8 file with custom PR body")
     build_complete_cmd.add_argument("--path", help="worktree path (default: current directory)")
     build_complete_cmd.add_argument("--gate", dest="gate_command", action="append", metavar="CMD",
                                     help="gate command to execute; repeat to run a sequence in order (default: make check)")
@@ -6065,10 +6111,12 @@ def main(argv=None):
             result, status = build_finish(message=args.message, cwd=args.path, no_gate=args.no_gate, clean_drift=args.clean_drift)
         elif args.build_command == "publish":
             result, status = build_publish(issue=args.issue, cwd=args.path, repo=args.repo, draft=args.draft,
-                                           title=args.title, body=args.body, owner=args.owner, project=args.project)
+                                           title=args.title, body=args.body, body_file=args.body_file,
+                                           owner=args.owner, project=args.project)
         elif args.build_command == "complete":
             result, status = build_complete(message=args.message, cwd=args.path, no_gate=args.no_gate,
-                                            gate_command=args.gate_command)
+                                            gate_command=args.gate_command, title=args.title,
+                                            body=args.body, body_file=args.body_file)
     elif args.command == "discussion":
         repo = args.repo or checkout_repo()
         if not repo:
@@ -6210,7 +6258,7 @@ def main(argv=None):
     elif args.command == "facts":
         if getattr(args, "facts_command", None) == "refresh":
             target = Path(args.path).resolve() if getattr(args, "path", None) else Path.cwd()
-            result, status = refresh_facts_sources(target)
+            result = refresh_facts_sources(target)
             status = 0 if not result.get("error") else 1
         else:
             issue = parse_issue(args.issue, args.repo) if args.issue else None
