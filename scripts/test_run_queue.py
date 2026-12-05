@@ -18,15 +18,23 @@ os.environ.setdefault("GHFLOW_NO_MODEL_UNLOAD", "1")
 
 _LOCK_DIR = None
 _SAVED_LOCK_ENV = None
+_SAVED_PROVIDERS_ENV = None
 _PROBE_PATCH = None
 
 
 def setUpModule():
-    """Point the run lock at a temporary file, so tests never take a live runner's lock."""
-    global _LOCK_DIR, _SAVED_LOCK_ENV, _PROBE_PATCH
+    """Point the run lock at a temporary file, so tests never take a live runner's lock.
+
+    Declare a local provider set for the module: the runner has no built-in
+    default, so a test that drives main() with a local model must say which
+    prefixes it treats as local, exactly as a deployment does.
+    """
+    global _LOCK_DIR, _SAVED_LOCK_ENV, _SAVED_PROVIDERS_ENV, _PROBE_PATCH
     _LOCK_DIR = tempfile.TemporaryDirectory()
     _SAVED_LOCK_ENV = os.environ.get("GHFLOW_RUNNER_LOCK")
     os.environ["GHFLOW_RUNNER_LOCK"] = str(Path(_LOCK_DIR.name) / "runner.lock")
+    _SAVED_PROVIDERS_ENV = os.environ.get(run_queue.LOCAL_MODEL_PROVIDERS_ENV)
+    os.environ[run_queue.LOCAL_MODEL_PROVIDERS_ENV] = "lmstudio,ollama,mlx,rec,llama.cpp"
     _PROBE_PATCH = patch("run_queue.monitor_mod.probe_model", return_value=True)
     _PROBE_PATCH.start()
 
@@ -43,6 +51,10 @@ def tearDownModule():
         os.environ.pop("GHFLOW_RUNNER_LOCK", None)
     else:
         os.environ["GHFLOW_RUNNER_LOCK"] = _SAVED_LOCK_ENV
+    if _SAVED_PROVIDERS_ENV is None:
+        os.environ.pop(run_queue.LOCAL_MODEL_PROVIDERS_ENV, None)
+    else:
+        os.environ[run_queue.LOCAL_MODEL_PROVIDERS_ENV] = _SAVED_PROVIDERS_ENV
     _LOCK_DIR.cleanup()
 
 
@@ -3258,20 +3270,53 @@ class ParkSuggestionTests(unittest.TestCase):
 class LocalModelTests(unittest.TestCase):
     """The local models select implementation and review."""
 
+    # A test declares its own local providers: the runner has no built-in
+    # default, so a test that expects a model accepted as local must say which
+    # prefixes it treats as local, exactly as a deployment does.
+    PROVIDERS = frozenset(("lmstudio", "ollama", "mlx", "rec", "llama.cpp"))
+
     def test_accepts_local_providers(self):
         for model in ("lmstudio/qwen3.8-27b-mlx@4bit", "ollama/qwen3.8:27b",
-                      "portia-llamacpp/qwen4-35b-a3b-256k",
                       "mlx/mlx-community/Qwen3.8-27B-4bit", "rec/flint", "llama.cpp/llama"):
             with self.subTest(model=model):
-                models, error = run_queue.select_models(model, model)
+                models, error = run_queue.select_models(model, model, local_providers=self.PROVIDERS)
                 self.assertIsNone(error)
                 self.assertEqual(models, {"implementation": model, "review": model})
+
+    def test_no_local_providers_by_default(self):
+        """With no providers declared, even an ordinary local id is refused."""
+        with patch.dict(os.environ, {run_queue.LOCAL_MODEL_PROVIDERS_ENV: ""}, clear=False):
+            models, error = run_queue.select_models("lmstudio/qwen", "lmstudio/flint")
+        self.assertIsNone(models)
+        self.assertIn("is not local", error)
+        self.assertIn(run_queue.LOCAL_MODEL_PROVIDERS_ENV, error)
+        self.assertIn("--local-provider", error)
+
+    def test_declares_the_configured_providers_in_the_error(self):
+        models, error = run_queue.select_models("otari/x", "otari/y",
+                                                local_providers=frozenset(("lmstudio",)))
+        self.assertIsNone(models)
+        self.assertIn("Declared local providers: lmstudio", error)
+
+    def test_reads_providers_from_the_environment(self):
+        with patch.dict(os.environ,
+                        {run_queue.LOCAL_MODEL_PROVIDERS_ENV: "lmstudio, portia-llamacpp"}, clear=False):
+            models, error = run_queue.select_models("portia-llamacpp/qwen4-35b-a3b-256k",
+                                                    "lmstudio/flint")
+        self.assertIsNone(error)
+        self.assertEqual(models["implementation"], "portia-llamacpp/qwen4-35b-a3b-256k")
+
+    def test_local_provider_argument_adds_to_the_environment(self):
+        with patch.dict(os.environ, {run_queue.LOCAL_MODEL_PROVIDERS_ENV: "lmstudio"}, clear=False):
+            providers = run_queue.local_model_providers(["portia-llamacpp"])
+        self.assertEqual(providers, frozenset(("lmstudio", "portia-llamacpp")))
 
     def test_rejects_cloud_providers(self):
         for model in ("otari/qwen3.8-27b", "google-vertex/gemini-3.5-flash",
                       "opencode/flint-40b-free", "anthropic/claude-sonnet-5.5"):
             with self.subTest(model=model):
-                models, error = run_queue.select_models(model, "lmstudio/review")
+                models, error = run_queue.select_models(model, "lmstudio/review",
+                                                        local_providers=self.PROVIDERS)
                 self.assertIsNone(models)
                 self.assertIn("is not local", error)
                 self.assertIn("--allow-remote-models", error)
@@ -3291,18 +3336,20 @@ class LocalModelTests(unittest.TestCase):
         self.assertEqual(models["implementation"], "otari/deepseek-v4.1-flash-1017")
 
     def test_notice_is_silent_for_local_models(self):
-        models, _ = run_queue.select_models("lmstudio/qwen", "lmstudio/flint")
-        self.assertIsNone(run_queue.remote_model_notice(models))
+        models, _ = run_queue.select_models("lmstudio/qwen", "lmstudio/flint",
+                                            local_providers=self.PROVIDERS)
+        self.assertIsNone(run_queue.remote_model_notice(models, self.PROVIDERS))
 
     def test_notice_names_only_the_remote_models(self):
         models, _ = run_queue.select_models("otari/deepseek", "lmstudio/flint", allow_remote=True)
-        notice = run_queue.remote_model_notice(models)
+        notice = run_queue.remote_model_notice(models, self.PROVIDERS)
         self.assertIn("otari/deepseek", notice)
         self.assertNotIn("lmstudio/flint", notice)
         self.assertIn("may incur cost", notice)
 
     def test_applies_the_provider_to_both_models(self):
-        models, error = run_queue.select_models("qwen", "flint", provider="lmstudio")
+        models, error = run_queue.select_models("qwen", "flint", provider="lmstudio",
+                                                local_providers=self.PROVIDERS)
         self.assertIsNone(error)
         self.assertEqual(models, {"implementation": "lmstudio/qwen",
                                   "review": "lmstudio/flint"})
@@ -3507,7 +3554,7 @@ class LocalModelMainTests(unittest.TestCase):
         """
         captured = {}
 
-        def fake_select(implementation, review, provider=None, allow_remote=False):
+        def fake_select(implementation, review, provider=None, allow_remote=False, local_providers=None):
             captured["allow_remote"] = allow_remote
             raise _StopAtValidation()
 
@@ -3526,7 +3573,7 @@ class LocalModelMainTests(unittest.TestCase):
     def test_flag_is_off_by_default(self):
         captured = {}
 
-        def fake_select(implementation, review, provider=None, allow_remote=False):
+        def fake_select(implementation, review, provider=None, allow_remote=False, local_providers=None):
             captured["allow_remote"] = allow_remote
             raise _StopAtValidation()
 
@@ -3545,6 +3592,39 @@ class LocalModelMainTests(unittest.TestCase):
             run_queue.main(["--model", "lmstudio/qwen", "--once", "--no-notebook"])
         with self.assertRaises(SystemExit):
             run_queue.main(["--review-model", "lmstudio/flint", "--once", "--no-notebook"])
+
+    def test_stops_at_startup_when_no_local_providers_are_declared(self):
+        """An undeclared local fleet is a configuration error, caught before any session."""
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch("run_queue.discover_project", return_value=("o", 12)), \
+             patch.dict(os.environ, {run_queue.LOCAL_MODEL_PROVIDERS_ENV: ""}, clear=False):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                ret = run_queue.main(["--model", "lmstudio/qwen",
+                                      "--review-model", "lmstudio/flint",
+                                      "--once", "--no-notebook", "--notes-dir", tmp])
+        self.assertEqual(ret, 1)
+        self.assertIn("No local providers are declared", out.getvalue())
+        self.assertIn(run_queue.LOCAL_MODEL_PROVIDERS_ENV, out.getvalue())
+
+    def test_local_provider_flag_avoids_the_startup_stop(self):
+        captured = {}
+
+        def fake_select(implementation, review, provider=None, allow_remote=False, local_providers=None):
+            captured["local_providers"] = local_providers
+            raise _StopAtValidation()
+
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch("run_queue.discover_project", return_value=("o", 12)), \
+             patch.dict(os.environ, {run_queue.LOCAL_MODEL_PROVIDERS_ENV: ""}, clear=False), \
+             patch("run_queue.select_models", side_effect=fake_select):
+            with contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaises(_StopAtValidation):
+                    run_queue.main(["--model", "lmstudio/qwen",
+                                    "--review-model", "lmstudio/flint",
+                                    "--local-provider", "lmstudio",
+                                    "--once", "--no-notebook", "--notes-dir", tmp])
+        self.assertEqual(captured.get("local_providers"), frozenset(("lmstudio",)))
 
 
 class RestoreGeneratedPathsTests(unittest.TestCase):
