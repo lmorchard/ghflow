@@ -19,6 +19,8 @@ os.environ.setdefault("GHFLOW_NO_MODEL_UNLOAD", "1")
 _LOCK_DIR = None
 _SAVED_LOCK_ENV = None
 _SAVED_PROVIDERS_ENV = None
+_CONFIG_DIR = None
+_SAVED_CONFIG_PATH = None
 _PROBE_PATCH = None
 
 
@@ -28,13 +30,20 @@ def setUpModule():
     Declare a local provider set for the module: the runner has no built-in
     default, so a test that drives main() with a local model must say which
     prefixes it treats as local, exactly as a deployment does.
+
+    Repoint the config file at a path inside a temporary directory, so no test
+    reads (or is affected by) the operator's real ~/.config/ghflow/ghflow.json.
+    Tests that exercise the file point GHFLOW_CONFIG_PATH at their own path.
     """
-    global _LOCK_DIR, _SAVED_LOCK_ENV, _SAVED_PROVIDERS_ENV, _PROBE_PATCH
+    global _LOCK_DIR, _SAVED_LOCK_ENV, _SAVED_PROVIDERS_ENV, _CONFIG_DIR, _SAVED_CONFIG_PATH, _PROBE_PATCH
     _LOCK_DIR = tempfile.TemporaryDirectory()
     _SAVED_LOCK_ENV = os.environ.get("GHFLOW_RUNNER_LOCK")
     os.environ["GHFLOW_RUNNER_LOCK"] = str(Path(_LOCK_DIR.name) / "runner.lock")
     _SAVED_PROVIDERS_ENV = os.environ.get(run_queue.LOCAL_MODEL_PROVIDERS_ENV)
     os.environ[run_queue.LOCAL_MODEL_PROVIDERS_ENV] = "lmstudio,ollama,mlx,rec,llama.cpp"
+    _CONFIG_DIR = tempfile.TemporaryDirectory()
+    _SAVED_CONFIG_PATH = run_queue.GHFLOW_CONFIG_PATH
+    run_queue.GHFLOW_CONFIG_PATH = Path(_CONFIG_DIR.name) / "ghflow.json"
     _PROBE_PATCH = patch("run_queue.monitor_mod.probe_model", return_value=True)
     _PROBE_PATCH.start()
 
@@ -55,6 +64,9 @@ def tearDownModule():
         os.environ.pop(run_queue.LOCAL_MODEL_PROVIDERS_ENV, None)
     else:
         os.environ[run_queue.LOCAL_MODEL_PROVIDERS_ENV] = _SAVED_PROVIDERS_ENV
+    if _SAVED_CONFIG_PATH is not None:
+        run_queue.GHFLOW_CONFIG_PATH = _SAVED_CONFIG_PATH
+    _CONFIG_DIR.cleanup()
     _LOCK_DIR.cleanup()
 
 
@@ -3310,6 +3322,68 @@ class LocalModelTests(unittest.TestCase):
         with patch.dict(os.environ, {run_queue.LOCAL_MODEL_PROVIDERS_ENV: "lmstudio"}, clear=False):
             providers = run_queue.local_model_providers(["portia-llamacpp"])
         self.assertEqual(providers, frozenset(("lmstudio", "portia-llamacpp")))
+
+    def test_reads_providers_from_the_config_file(self):
+        """With no env declared, the settings file supplies the local fleet."""
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "ghflow.json"
+            config.write_text(json.dumps({"local_model_providers": ["portia-llamacpp", "lmstudio"]}))
+            with patch.dict(os.environ, {run_queue.LOCAL_MODEL_PROVIDERS_ENV: ""}, clear=False), \
+                 patch.object(run_queue, "GHFLOW_CONFIG_PATH", config):
+                providers = run_queue.local_model_providers()
+        self.assertEqual(providers, frozenset(("portia-llamacpp", "lmstudio")))
+
+    def test_config_file_accepts_a_comma_separated_string(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "ghflow.json"
+            config.write_text(json.dumps({"local_model_providers": "portia-llamacpp, lmstudio"}))
+            with patch.dict(os.environ, {run_queue.LOCAL_MODEL_PROVIDERS_ENV: ""}, clear=False), \
+                 patch.object(run_queue, "GHFLOW_CONFIG_PATH", config):
+                providers = run_queue.local_model_providers()
+        self.assertEqual(providers, frozenset(("portia-llamacpp", "lmstudio")))
+
+    def test_environment_overrides_the_config_file(self):
+        """Env stays authoritative so a schedule or container can override the machine default."""
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "ghflow.json"
+            config.write_text(json.dumps({"local_model_providers": ["from-file"]}))
+            with patch.dict(os.environ, {run_queue.LOCAL_MODEL_PROVIDERS_ENV: "from-env"}, clear=False), \
+                 patch.object(run_queue, "GHFLOW_CONFIG_PATH", config):
+                providers = run_queue.local_model_providers()
+        self.assertEqual(providers, frozenset(("from-env",)))
+
+    def test_absent_config_file_is_not_an_error(self):
+        """An unconfigured machine is normal — no file yields an empty set, no warning."""
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch.dict(os.environ, {run_queue.LOCAL_MODEL_PROVIDERS_ENV: ""}, clear=False), \
+             patch.object(run_queue, "GHFLOW_CONFIG_PATH", Path(tmp) / "absent.json"):
+            providers = run_queue.local_model_providers()
+        self.assertEqual(providers, frozenset())
+
+    def test_malformed_config_file_warns_and_is_ignored(self):
+        """A broken config file is reported to stderr, not raised mid-run."""
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "ghflow.json"
+            config.write_text("{not valid json")
+            err = io.StringIO()
+            with patch.dict(os.environ, {run_queue.LOCAL_MODEL_PROVIDERS_ENV: ""}, clear=False), \
+                 patch.object(run_queue, "GHFLOW_CONFIG_PATH", config), \
+                 contextlib.redirect_stderr(err):
+                providers = run_queue.local_model_providers()
+        self.assertEqual(providers, frozenset())
+        self.assertIn("not valid JSON", err.getvalue())
+
+    def test_config_file_must_hold_an_object(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "ghflow.json"
+            config.write_text("[1, 2, 3]")
+            err = io.StringIO()
+            with patch.dict(os.environ, {run_queue.LOCAL_MODEL_PROVIDERS_ENV: ""}, clear=False), \
+                 patch.object(run_queue, "GHFLOW_CONFIG_PATH", config), \
+                 contextlib.redirect_stderr(err):
+                providers = run_queue.local_model_providers()
+        self.assertEqual(providers, frozenset())
+        self.assertIn("must contain a JSON object", err.getvalue())
 
     def test_rejects_cloud_providers(self):
         for model in ("otari/qwen3.8-27b", "google-vertex/gemini-3.5-flash",
