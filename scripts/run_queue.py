@@ -539,11 +539,9 @@ def next_step(state, correction_limit=CORRECTION_LIMIT, machine_login="MokaGnome
     if state.get("pending_review_requests"):
         return "WAITING"
     if ci in ("green", "passed"):
-        # A stale local verdict means the head changed since review, for
-        # example after a conflict repair. Require a review at the current
-        # head; a PR with no local verdict keeps the DONE path for human review.
-        verdicts = state.get("review_verdicts") or []
-        return "review-changes" if verdicts and not (verdict_clean or approved) else "DONE"
+        # Require a review covering the current head. Without a clean verdict
+        # or approval on the current head, request a review instead of declaring success.
+        return "DONE" if (verdict_clean or approved) else "review-changes"
     if ci == "none":
         # No hosted checks are configured. A clean review on the current head is the
         # evidence; without it, request a review instead of declaring success.

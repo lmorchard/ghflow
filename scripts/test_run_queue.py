@@ -218,6 +218,15 @@ class NextStepTableTests(unittest.TestCase):
         }
         self.assertEqual(run_queue.next_step(state), "DONE")
 
+    def test_ready_pr_green_ci_without_verdict_needs_review(self):
+        state = {
+            "pr": {"url": "https://github.com/o/r/pull/1", "head": "abc", "is_draft": False},
+            "ci": "green",
+            "pending_review_requests": [],
+            "review_verdicts": [],
+        }
+        self.assertEqual(run_queue.next_step(state), "review-changes")
+
     def test_findings_with_empty_blocking_is_not_blocking(self):
         state = {
             "pr": {"url": "https://github.com/o/r/pull/1", "head": "abc", "is_draft": True},
@@ -932,7 +941,8 @@ class ProgressRuleAndLoopTests(unittest.TestCase):
              "review_verdicts": [{"head": "c1", "verdict": "clean"}]},
             {"issue": "https://github.com/o/r/issues/1", "number": 1, "labels": ["triage:ready"],
              "pr": {"url": "https://github.com/o/r/pull/1", "head": "c1", "is_draft": False},
-             "ci": "green", "pending_review_requests": []},
+             "ci": "green", "pending_review_requests": [],
+             "review_verdicts": [{"head": "c1", "verdict": "clean"}]},
         ]
         step_calls = []
 
@@ -973,7 +983,8 @@ class ProgressRuleAndLoopTests(unittest.TestCase):
             # 4. After submit-pr: ready PR with green CI
             {"issue": "https://github.com/o/r/issues/1", "number": 1, "labels": ["triage:ready"],
              "pr": {"url": "https://github.com/o/r/pull/1", "head": "c1", "is_draft": False},
-             "ci": "green", "pending_review_requests": []},
+             "ci": "green", "pending_review_requests": [],
+             "review_verdicts": [{"head": "c1", "verdict": "clean"}]},
         ]
         step_calls = []
 
@@ -1020,7 +1031,8 @@ class ProgressRuleAndLoopTests(unittest.TestCase):
             # 4. After deterministic submit-pr: ready PR with green CI
             {"issue": "https://github.com/o/r/issues/1", "number": 1, "labels": ["triage:ready"],
              "pr": {"url": "https://github.com/o/r/pull/1", "head": "c1", "is_draft": False},
-             "ci": "green", "pending_review_requests": []},
+             "ci": "green", "pending_review_requests": [],
+             "review_verdicts": [{"head": "c1", "verdict": "clean"}]},
         ]
         step_calls = []
         observe_count = 0
@@ -1479,7 +1491,8 @@ class ParentSubIssueTests(unittest.TestCase):
         # 102 is DONE (ready PR with green CI)
         def fake_observe(ref, cli_fn=None, cwd=None):
             if "102" in str(ref):
-                return {"issue": str(ref), "number": 102, "labels": [], "pr": {"url": "p2", "is_draft": False, "head": "h2"}, "ci": "green", "pending_review_requests": []}
+                return {"issue": str(ref), "number": 102, "labels": [], "pr": {"url": "p2", "is_draft": False, "head": "h2"}, "ci": "green", "pending_review_requests": [],
+                        "review_verdicts": [{"head": "h2", "verdict": "clean"}]}
             return {"issue": str(ref), "number": 103, "labels": [], "pr": None}
 
         with patch("run_queue.observe_issue", side_effect=fake_observe):
@@ -1560,7 +1573,8 @@ class ParentSubIssueTests(unittest.TestCase):
                         "pr": {"number": 51, "url": "https://github.com/o/r/pull/51",
                                "head_branch": "issue-101-base", "state": "OPEN",
                                "is_draft": False, "head": "h1"},
-                        "ci": "green", "pending_review_requests": []}
+                        "ci": "green", "pending_review_requests": [],
+                        "review_verdicts": [{"head": "h1", "verdict": "clean"}]}
             return {"issue": str(ref), "number": 102, "labels": ["triage:ready"], "pr": None,
                     "blocked_by": [{"number": 101, "state": "OPEN"}]}
 
@@ -1698,7 +1712,8 @@ class ParentSubIssueTests(unittest.TestCase):
         child1_done = {
             "issue": "https://github.com/o/r/issues/101", "number": 101, "labels": ["triage:ready"],
             "pr": {"number": 51, "url": "https://github.com/o/r/pull/51", "head": "c1", "head_branch": "issue-101-feat", "state": "OPEN", "is_draft": False},
-            "ci": "green", "pending_review_requests": []
+            "ci": "green", "pending_review_requests": [],
+            "review_verdicts": [{"head": "c1", "verdict": "clean"}]
         }
         child2_start = {
             "issue": "https://github.com/o/r/issues/102", "number": 102, "labels": ["triage:ready"], "pr": None,
@@ -1708,6 +1723,7 @@ class ParentSubIssueTests(unittest.TestCase):
             "issue": "https://github.com/o/r/issues/102", "number": 102, "labels": ["triage:ready"],
             "pr": {"number": 52, "url": "https://github.com/o/r/pull/52", "head": "c2", "head_branch": "issue-102-feat", "state": "OPEN", "is_draft": False},
             "ci": "green", "pending_review_requests": [],
+            "review_verdicts": [{"head": "c2", "verdict": "clean"}],
             "blocked_by": [{"number": 101, "state": "OPEN"}]
         }
 
@@ -1777,7 +1793,8 @@ class ParentSubIssueTests(unittest.TestCase):
             "issue": "https://github.com/o/r/issues/101", "number": 101, "labels": ["triage:ready"],
             "pr": {"number": 51, "url": "https://github.com/o/r/pull/51", "head": "h1",
                    "head_branch": "issue-101-base", "state": "OPEN", "is_draft": False},
-            "ci": "green", "pending_review_requests": []
+            "ci": "green", "pending_review_requests": [],
+            "review_verdicts": [{"head": "h1", "verdict": "clean"}]
         }
         child_draft = {
             "issue": "https://github.com/o/r/issues/102", "number": 102, "labels": ["triage:ready"],
@@ -2077,7 +2094,8 @@ class ParentSubIssueTests(unittest.TestCase):
                     "pr": {"number": 52, "url": "https://github.com/o/r/pull/52",
                            "head": "c2", "head_branch": "issue-102-feat",
                            "state": "OPEN", "is_draft": False},
-                    "ci": "green", "pending_review_requests": []}
+                    "ci": "green", "pending_review_requests": [],
+                    "review_verdicts": [{"head": "c2", "verdict": "clean"}]}
 
         sessions, cli_calls = [], []
 
@@ -2136,7 +2154,8 @@ class ParentSubIssueTests(unittest.TestCase):
                     "pr": {"number": 52, "url": "https://github.com/o/r/pull/52",
                            "head": "c2", "head_branch": "issue-102-feat",
                            "state": "OPEN", "is_draft": False},
-                    "ci": "green", "pending_review_requests": []}
+                    "ci": "green", "pending_review_requests": [],
+                    "review_verdicts": [{"head": "c2", "verdict": "clean"}]}
 
         sessions = []
 
@@ -2527,6 +2546,7 @@ class ParentSubIssueTests(unittest.TestCase):
                 "pr": {"number": number + 1000, "url": f"https://github.com/o/r/pull/{number + 1000}",
                        "head": "h", "head_branch": f"issue-{number}-fix", "state": "OPEN", "is_draft": False},
                 "ci": "green", "pending_review_requests": [],
+                "review_verdicts": [{"head": "h", "verdict": "clean"}],
             }
             return True, "ses_id"
 
@@ -2590,7 +2610,8 @@ class NotebookPublishingTests(unittest.TestCase):
         session_results = list(session_results or [(True, "ses_1")])
         done = {"issue": self.issue_url, "number": 1, "labels": ["triage:ready"],
                 "pr": {"url": self.pr_url, "head": "c1", "is_draft": False},
-                "ci": "green", "pending_review_requests": []}
+                "ci": "green", "pending_review_requests": [],
+                "review_verdicts": [{"head": "c1", "verdict": "clean"}]}
         states = [{"issue": self.issue_url, "number": 1, "labels": ["triage:ready"],
                    "title": "Narrate runs", "pr": None}, dict(done)]
 
@@ -3914,7 +3935,8 @@ class MonitorIntegrationTests(unittest.TestCase):
                  "labels": ["triage:ready"],
                  "pr": {"url": "https://github.com/o/r/pull/8", "head": "abc",
                         "is_draft": False},
-                 "ci": "green", "pending_review_requests": []}
+                 "ci": "green", "pending_review_requests": [],
+                 "review_verdicts": [{"head": "abc", "verdict": "clean"}]}
         board = {"in_flight": [], "parked": [],
                  "selection": [{"number": 7, "issue": state["issue"]}]}
 
