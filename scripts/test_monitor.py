@@ -38,16 +38,57 @@ class PreflightTests(unittest.TestCase):
                           exec_login="MokaGnome", lock={"pid": 1})
         self.assertIn("base_ci", running.stopped)
 
-    def test_flags_stale_facts_and_a_dirty_checkout_without_stopping(self):
+    def test_flags_stale_facts_without_stopping(self):
         facts = healthy_facts()
-        facts["checkout"]["dirty"] = 2
         facts["project_facts"]["origin"]["stale_sources"] = [{"path": "AGENTS.md"}]
         running = monitor.Monitor(".", write=False)
         running.preflight(facts, identity={"login": "MokaGnome", "ready": True},
                           exec_login="MokaGnome", lock={"pid": 1})
         names = {entry["name"]: entry for entry in running.checks}
         self.assertEqual(names["facts"]["state"], monitor.FAIL)
+        self.assertIsNone(running.stopped)
+
+    def test_stops_when_the_checkout_is_dirty(self):
+        facts = healthy_facts()
+        facts["checkout"]["dirty"] = 2
+        running = monitor.Monitor(".", write=False)
+        running.preflight(facts, identity={"login": "MokaGnome", "ready": True},
+                          exec_login="MokaGnome", lock={"pid": 1})
+        names = {entry["name"]: entry for entry in running.checks}
         self.assertEqual(names["checkout"]["state"], monitor.FAIL)
+        self.assertIn("checkout", running.stopped)
+
+    def test_stops_when_the_local_default_branch_is_not_at_origin(self):
+        facts = healthy_facts()
+        facts["repository"]["origin_default_head"] = "b"
+        running = monitor.Monitor(".", write=False)
+        running.preflight(facts, identity={"login": "MokaGnome", "ready": True},
+                          exec_login="MokaGnome", lock={"pid": 1})
+        self.assertIn("checkout_current", running.stopped)
+
+    def test_stops_when_the_skill_source_is_behind_its_remote(self):
+        # A runner behind its remote executes stale logic unattended — the
+        # 2026-12-05 burndown used a checkout one commit behind origin and the
+        # missing commit was the review gate itself.
+        facts = healthy_facts()
+        facts["skill_source"] = {"head": "a", "up_to_date": False, "remote_head": "b"}
+        running = monitor.Monitor(".", write=False)
+        running.preflight(facts, identity={"login": "MokaGnome", "ready": True},
+                          exec_login="MokaGnome", lock={"pid": 1})
+        names = {entry["name"]: entry for entry in running.checks}
+        self.assertEqual(names["skill_source"]["state"], monitor.FAIL)
+        self.assertIn("skill_source", running.stopped)
+
+    def test_unreadable_checkout_and_skill_source_do_not_stop(self):
+        # An unable-to-check must not be mistaken for a checked-and-behind:
+        # UNKNOWN stays an alert so a detached checkout with no upstream does
+        # not abort an otherwise healthy run.
+        facts = healthy_facts()
+        facts["checkout"]["dirty"] = None
+        facts["skill_source"] = {"head": "a", "up_to_date": None}
+        running = monitor.Monitor(".", write=False)
+        running.preflight(facts, identity={"login": "MokaGnome", "ready": True},
+                          exec_login="MokaGnome", lock={"pid": 1})
         self.assertIsNone(running.stopped)
 
     def test_reports_both_local_models(self):

@@ -239,13 +239,20 @@ class Monitor:
                      f"The run lock is held by pid {holder}.",
                      {key: lock.get(key) for key in ("pid", "started", "target", "notes_dir", "path")})
 
+        # Checkout and skill-source drift stop the run. An unattended run
+        # executes the runner's own code, so a runner that is behind its remote
+        # runs stale logic with no human watching: the 2026-12-05 burndown used a
+        # checkout one commit behind origin, and the missing commit (#314) was
+        # the review gate itself, so six PRs skipped review. A confirmed drift is
+        # now fatal at preflight; a state that could not be *read* stays ALERT,
+        # so an unable-to-check is not mistaken for a checked-and-clean.
         checkout = facts.get("checkout") or {}
         dirty = checkout.get("dirty")
         if dirty is None:
             self.add("checkout", "preflight", ALERT, UNKNOWN,
                      "The primary checkout state is unknown.")
         elif dirty:
-            self.add("checkout", "preflight", ALERT, FAIL,
+            self.add("checkout", "preflight", STOP, FAIL,
                      "The primary checkout has uncommitted changes.",
                      {"dirty": dirty, "branch": checkout.get("branch")})
         else:
@@ -260,7 +267,7 @@ class Monitor:
             self.add("checkout_current", "preflight", ALERT, UNKNOWN,
                      "The local and origin default heads were not both read.")
         elif local != remote:
-            self.add("checkout_current", "preflight", ALERT, FAIL,
+            self.add("checkout_current", "preflight", STOP, FAIL,
                      "The local default branch is not at origin.",
                      {"local": local, "origin": remote})
         else:
@@ -278,7 +285,7 @@ class Monitor:
                      "The skill source is current.",
                      {"head": source.get("head")})
         else:
-            self.add("skill_source", "preflight", ALERT, FAIL,
+            self.add("skill_source", "preflight", STOP, FAIL,
                      "The skill source is behind its remote.",
                      {"head": source.get("head"), "remote": source.get("remote_head")})
 
