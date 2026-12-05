@@ -35,12 +35,19 @@ DEFAULT_STEP_IDLE_TIMEOUT = 900
 # Raise with --context-warn-tokens if a deployment really does run smaller.
 DEFAULT_CONTEXT_WARN_TOKENS = 200000
 DEFAULT_MAX_CONTEXT_TOKENS = 0
-# Local provider prefixes are deployment state, not project logic: they name
-# whichever hosts an operator runs. A hardcoded tuple goes stale silently — on
+# Deployment state, not project logic: the provider prefixes name whichever
+# hosts an operator runs. A hardcoded tuple goes stale silently — on
 # 2026-12-05 a dead entry (portia-ollama) refused a real local model, and the
-# run needed --allow-remote-models for a *local* endpoint. So the set is empty
-# by default and comes from GHFLOW_LOCAL_MODEL_PROVIDERS and/or --local-provider.
+# run needed --allow-remote-models for a *local* endpoint. So there is no
+# built-in default, and the value comes from (in precedence order) the
+# --local-provider flag, GHFLOW_LOCAL_MODEL_PROVIDERS, or the deployment
+# settings file. See issue #318 for migrating the remaining deployment-state
+# settings onto the same file.
 LOCAL_MODEL_PROVIDERS_ENV = "GHFLOW_LOCAL_MODEL_PROVIDERS"
+# Per-machine ghflow settings, a sibling to identity.json. Holds deployment
+# state (which hosts this machine runs, where its binaries live) rather than
+# per-run arguments. One file, many keys, resolved flag > env > file.
+GHFLOW_CONFIG_PATH = Path.home() / ".config" / "ghflow" / "ghflow.json"
 SLOW_STEP_WARN_SECONDS = 120
 MAX_DEGENERATE_REASONING = 10000
 PRIORITY_ORDER = ("P0", "P1")
@@ -192,17 +199,51 @@ def normalize_model(value, provider=None):
     return value
 
 
+def load_config(path=None):
+    """Return the deployment settings mapping from the ghflow config file.
+
+    Returns an empty mapping when the file is absent — an unconfigured machine
+    is normal, not an error. A file that exists but cannot be read or parsed is
+    a real error: it is reported to stderr and treated as empty, so a typo
+    surfaces as a warning rather than a crash mid-run.
+    """
+    config_path = Path(path) if path is not None else GHFLOW_CONFIG_PATH
+    try:
+        text = config_path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return {}
+    except OSError as error:
+        print(f"[{time.strftime('%X')}] Config {config_path} could not be read: {error}", file=sys.stderr, flush=True)
+        return {}
+    try:
+        data = json.loads(text)
+    except ValueError as error:
+        print(f"[{time.strftime('%X')}] Config {config_path} is not valid JSON: {error}", file=sys.stderr, flush=True)
+        return {}
+    if not isinstance(data, dict):
+        print(f"[{time.strftime('%X')}] Config {config_path} must contain a JSON object.", file=sys.stderr, flush=True)
+        return {}
+    return data
+
+
 def local_model_providers(extra=None):
     """Return the set of provider prefixes treated as local.
 
-    Read from ``GHFLOW_LOCAL_MODEL_PROVIDERS`` (comma-separated) plus any
-    ``--local-provider`` values in ``extra``. There is no built-in default: a
-    provider name is deployment state, so an unset environment yields an empty
-    set and every model needs ``--allow-remote-models`` — which is the honest
-    signal that the operator never declared their local fleet.
+    Resolved in precedence order: the ``--local-provider`` values in ``extra``,
+    then ``GHFLOW_LOCAL_MODEL_PROVIDERS`` (comma-separated), then the
+    ``local_model_providers`` key of the deployment settings file. There is no
+    built-in default: a provider name is deployment state, so nothing declared
+    anywhere yields an empty set and every model needs ``--allow-remote-models``
+    — the honest signal that the operator never declared their local fleet.
     """
     raw = os.environ.get(LOCAL_MODEL_PROVIDERS_ENV, "")
     names = [name.strip() for name in raw.split(",") if name.strip()]
+    if not names:
+        from_config = load_config().get("local_model_providers")
+        if isinstance(from_config, list):
+            names.extend(str(name).strip() for name in from_config if str(name).strip())
+        elif isinstance(from_config, str):
+            names.extend(name.strip() for name in from_config.split(",") if name.strip())
     names.extend(str(name).strip() for name in (extra or []) if str(name).strip())
     return frozenset(names)
 
@@ -2469,7 +2510,8 @@ def main(argv=None):
     if not local_providers and not args.allow_remote_models:
         print(f"[{time.strftime('%X')}] No local providers are declared. Set "
               f"{LOCAL_MODEL_PROVIDERS_ENV} (comma-separated provider prefixes, e.g. "
-              f"lmstudio,portia-llamacpp) or pass --local-provider NAME, or pass "
+              f"lmstudio,portia-llamacpp), or write \"local_model_providers\" in "
+              f"{GHFLOW_CONFIG_PATH}, or pass --local-provider NAME, or pass "
               f"--allow-remote-models for a homelab gateway or cloud provider.", flush=True)
         return 1
     selected_models, model_error = select_models(args.model, args.review_model, args.provider,
