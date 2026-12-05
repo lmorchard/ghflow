@@ -218,6 +218,15 @@ class NextStepTableTests(unittest.TestCase):
         }
         self.assertEqual(run_queue.next_step(state), "DONE")
 
+    def test_ready_pr_green_ci_without_verdict_needs_review(self):
+        state = {
+            "pr": {"url": "https://github.com/o/r/pull/1", "head": "abc", "is_draft": False},
+            "ci": "green",
+            "pending_review_requests": [],
+            "review_verdicts": [],
+        }
+        self.assertEqual(run_queue.next_step(state), "review-changes")
+
     def test_findings_with_empty_blocking_is_not_blocking(self):
         state = {
             "pr": {"url": "https://github.com/o/r/pull/1", "head": "abc", "is_draft": True},
