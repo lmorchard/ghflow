@@ -3260,7 +3260,7 @@ class LocalModelTests(unittest.TestCase):
 
     def test_accepts_local_providers(self):
         for model in ("lmstudio/qwen3.8-27b-mlx@4bit", "ollama/qwen3.8:27b",
-                      "portia-ollama/qwen3.8-27b",
+                      "portia-llamacpp/qwen4-35b-a3b-256k",
                       "mlx/mlx-community/Qwen3.8-27B-4bit", "rec/flint", "llama.cpp/llama"):
             with self.subTest(model=model):
                 models, error = run_queue.select_models(model, model)
