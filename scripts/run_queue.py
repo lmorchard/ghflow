@@ -35,7 +35,12 @@ DEFAULT_STEP_IDLE_TIMEOUT = 900
 # Raise with --context-warn-tokens if a deployment really does run smaller.
 DEFAULT_CONTEXT_WARN_TOKENS = 200000
 DEFAULT_MAX_CONTEXT_TOKENS = 0
-LOCAL_MODEL_PROVIDERS = ("lmstudio", "ollama", "portia-llamacpp", "mlx", "rec", "llama.cpp")
+# Local provider prefixes are deployment state, not project logic: they name
+# whichever hosts an operator runs. A hardcoded tuple goes stale silently — on
+# 2026-12-05 a dead entry (portia-ollama) refused a real local model, and the
+# run needed --allow-remote-models for a *local* endpoint. So the set is empty
+# by default and comes from GHFLOW_LOCAL_MODEL_PROVIDERS and/or --local-provider.
+LOCAL_MODEL_PROVIDERS_ENV = "GHFLOW_LOCAL_MODEL_PROVIDERS"
 SLOW_STEP_WARN_SECONDS = 120
 MAX_DEGENERATE_REASONING = 10000
 PRIORITY_ORDER = ("P0", "P1")
@@ -187,37 +192,58 @@ def normalize_model(value, provider=None):
     return value
 
 
-def is_local_model(model):
+def local_model_providers(extra=None):
+    """Return the set of provider prefixes treated as local.
+
+    Read from ``GHFLOW_LOCAL_MODEL_PROVIDERS`` (comma-separated) plus any
+    ``--local-provider`` values in ``extra``. There is no built-in default: a
+    provider name is deployment state, so an unset environment yields an empty
+    set and every model needs ``--allow-remote-models`` — which is the honest
+    signal that the operator never declared their local fleet.
+    """
+    raw = os.environ.get(LOCAL_MODEL_PROVIDERS_ENV, "")
+    names = [name.strip() for name in raw.split(",") if name.strip()]
+    names.extend(str(name).strip() for name in (extra or []) if str(name).strip())
+    return frozenset(names)
+
+
+def is_local_model(model, providers=None):
     """Return whether a model ID uses a local provider."""
     value = str(model)
     provider = value.split("/", 1)[0] if "/" in value else ""
-    return provider in LOCAL_MODEL_PROVIDERS
+    return provider in (providers if providers is not None else local_model_providers())
 
 
-def select_models(implementation, review, provider=None, allow_remote=False):
+def select_models(implementation, review, provider=None, allow_remote=False, local_providers=None):
     """Normalize and validate the implementation and review models.
 
     Returns ``(models, error)``. Both models must use a local provider unless
     ``allow_remote`` is set, which admits any provider — a homelab gateway or a
     cloud API — for a run that deliberately asks for one.
     """
+    providers = local_providers if local_providers is not None else local_model_providers()
     models = {"implementation": normalize_model(implementation, provider),
               "review": normalize_model(review, provider)}
     if allow_remote:
         return models, None
     for role, model in models.items():
-        if not is_local_model(model):
+        if not is_local_model(model, providers):
+            declared = (f"Declared local providers: {', '.join(sorted(providers))}. "
+                        if providers else
+                        "No local providers are declared. Set "
+                        f"{LOCAL_MODEL_PROVIDERS_ENV} (comma-separated) or pass "
+                        "--local-provider, ")
             return None, (f"{role} model `{model}` is not local. "
-                          f"Use a local provider: {', '.join(LOCAL_MODEL_PROVIDERS)}. "
-                          f"Pass --allow-remote-models to use a homelab gateway or cloud provider.")
+                          f"{declared}"
+                          "Or pass --allow-remote-models to use a homelab gateway or cloud provider.")
     return models, None
 
 
-def remote_model_notice(models):
+def remote_model_notice(models, providers=None):
     """Name the non-local providers a run will use, or return None when all are local."""
     remote = [f"{role} `{model}`"
               for role, model in models.items()
-              if not is_local_model(model)]
+              if not is_local_model(model, providers)]
     if not remote:
         return None
     return (f"Using non-local models ({', '.join(remote)}). "
@@ -2356,6 +2382,9 @@ def main(argv=None):
     parser.add_argument("--provider", help="local provider prefix for a model ID without a slash (e.g. lmstudio, ollama)")
     parser.add_argument("--allow-remote-models", action="store_true",
                         help="allow homelab gateway or cloud providers (e.g. otari/); local models remain the default")
+    parser.add_argument("--local-provider", action="append", default=[], metavar="NAME",
+                        help="provider prefix to treat as local, repeatable; adds to "
+                             f"{LOCAL_MODEL_PROVIDERS_ENV} (there is no built-in default)")
     parser.add_argument("--hours", type=float, default=8.0, help="maximum run duration in hours (default 8)")
     parser.add_argument("--floor", type=int, default=DEFAULT_FLOOR_MINUTES, help="minimum minutes required to start a new issue")
     parser.add_argument("--once", action="store_true", help="drive exactly one item to desired state and exit")
@@ -2436,15 +2465,23 @@ def main(argv=None):
     notes_dir = Path(args.notes_dir) if args.notes_dir else Path.home() / ".local/state/ghflow/notes" / f"runner-{time.strftime('%Y%m%d-%H%M%S')}"
     notes_dir.mkdir(parents=True, exist_ok=True)
 
+    local_providers = local_model_providers(args.local_provider)
+    if not local_providers and not args.allow_remote_models:
+        print(f"[{time.strftime('%X')}] No local providers are declared. Set "
+              f"{LOCAL_MODEL_PROVIDERS_ENV} (comma-separated provider prefixes, e.g. "
+              f"lmstudio,portia-llamacpp) or pass --local-provider NAME, or pass "
+              f"--allow-remote-models for a homelab gateway or cloud provider.", flush=True)
+        return 1
     selected_models, model_error = select_models(args.model, args.review_model, args.provider,
-                                                 allow_remote=args.allow_remote_models)
+                                                 allow_remote=args.allow_remote_models,
+                                                 local_providers=local_providers)
     if model_error:
         print(f"[{time.strftime('%X')}] {model_error}", flush=True)
         return 1
     model = selected_models["implementation"]
     review_model = selected_models["review"]
 
-    notice = remote_model_notice(selected_models)
+    notice = remote_model_notice(selected_models, local_providers)
     if notice:
         print(f"[{time.strftime('%X')}] {notice}", flush=True)
     independence = review_independence_note(model, review_model)
