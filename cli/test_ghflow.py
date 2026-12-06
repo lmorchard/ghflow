@@ -3921,9 +3921,9 @@ class HandoffTests(unittest.TestCase):
         # resurrect the hidden marker it replaced.
         self.assertIn("review verdict PR_URL --verdict", content)
         self.assertNotIn("ghflow-review head=SHA", content)
-        # It must steer the body to a unique path so a shared filesystem cannot
-        # feed a stale body into the verdict (#320).
-        self.assertIn("path unique to this review", content)
+        # It must steer the body to the injected session directory so a shared
+        # filesystem cannot feed a stale body into the verdict (#320).
+        self.assertIn("$GHFLOW_SESSION_DIR/verdict.md", content)
 
 
     def test_write_handoff_with_runner_tailors_scope_and_return(self):
@@ -6442,6 +6442,101 @@ class ReviewVerdictTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("## Verdict: clean", seen["body"])
         self.assertIn("model=m/x", seen["body"])
+
+
+class AgentInputPathTests(unittest.TestCase):
+    """Agent input files must live under the run's notes tree (#320)."""
+
+    def test_accepts_a_file_under_the_notes_root(self):
+        with tempfile.TemporaryDirectory() as root:
+            target = Path(root) / "session-review-1" / "verdict.md"
+            target.parent.mkdir(parents=True)
+            target.write_text("body", encoding="utf-8")
+            with patch.dict(os.environ, {"GHFLOW_NOTES_DIR": root}):
+                resolved = ghflow.assert_agent_input_path(str(target), "--body-file")
+            self.assertEqual(resolved, target.resolve())
+
+    def test_accepts_the_root_itself(self):
+        with tempfile.TemporaryDirectory() as root:
+            with patch.dict(os.environ, {"GHFLOW_NOTES_DIR": root}):
+                resolved = ghflow.assert_agent_input_path(root, "--body-file")
+            self.assertEqual(resolved, Path(root).resolve())
+
+    def test_refuses_a_path_outside_the_notes_root(self):
+        with tempfile.TemporaryDirectory() as root:
+            outside = Path(root).parent / "verdict.md"
+            outside.write_text("body", encoding="utf-8")
+            with patch.dict(os.environ, {"GHFLOW_NOTES_DIR": root}):
+                with self.assertRaises(ghflow.InputPathError) as caught:
+                    ghflow.assert_agent_input_path(str(outside), "--body-file")
+            self.assertIn("--body-file", str(caught.exception))
+            self.assertIn("session notes directory", str(caught.exception))
+
+    def test_refuses_a_traversal_back_out_of_the_root(self):
+        with tempfile.TemporaryDirectory() as root:
+            with patch.dict(os.environ, {"GHFLOW_NOTES_DIR": root}):
+                with self.assertRaises(ghflow.InputPathError):
+                    ghflow.assert_agent_input_path(str(Path(root) / ".." / "escape.md"), "--body-file")
+
+    def test_refuses_a_symlink_escape(self):
+        with tempfile.TemporaryDirectory() as root:
+            inner = Path(root) / "notes"
+            inner.mkdir()
+            inside = inner / "real.md"
+            inside.write_text("body", encoding="utf-8")
+            good_link = inner / "good.md"
+            good_link.symlink_to(inside)
+            outside = Path(root) / "outside.md"
+            outside.write_text("secret", encoding="utf-8")
+            bad_link = inner / "bad.md"
+            bad_link.symlink_to(outside)
+            with patch.dict(os.environ, {"GHFLOW_NOTES_DIR": str(inner)}):
+                # A symlink to a file inside the root passes.
+                self.assertEqual(ghflow.assert_agent_input_path(str(good_link), "--body-file"),
+                                 inside.resolve())
+                # A symlink pointing outside the root is refused after resolve().
+                with self.assertRaises(ghflow.InputPathError):
+                    ghflow.assert_agent_input_path(str(bad_link), "--body-file")
+
+    def test_no_root_means_no_constraint(self):
+        """Without GHFLOW_NOTES_DIR the guard is a no-op (standalone use)."""
+        with tempfile.TemporaryDirectory() as root:
+            target = Path(root) / "anywhere.md"
+            target.write_text("body", encoding="utf-8")
+            env = {k: v for k, v in os.environ.items() if k != "GHFLOW_NOTES_DIR"}
+            with patch.dict(os.environ, env, clear=True):
+                resolved = ghflow.assert_agent_input_path(str(target), "--body-file")
+            self.assertEqual(resolved, target.resolve())
+
+    def test_review_verdict_refuses_a_body_outside_the_tree(self):
+        with tempfile.TemporaryDirectory() as root:
+            outside = Path(root).parent / "verdict.md"
+            outside.write_text("## Verdict: clean\n\nLooks fine.", encoding="utf-8")
+            with patch.dict(os.environ, {"GHFLOW_NOTES_DIR": root}), \
+                 patch("ghflow.pr_state", return_value=({"head": "abcd123"}, 0)), \
+                 patch("ghflow.pr_review_post") as post:
+                res, code = review_verdict("o/r", 5, "clean", body_file=str(outside))
+            self.assertEqual(code, 1)
+            self.assertNotIn("success", res)
+            post.assert_not_called()
+
+    def test_review_verdict_accepts_a_body_inside_the_tree(self):
+        with tempfile.TemporaryDirectory() as root:
+            inner = Path(root) / "session-review-1"
+            inner.mkdir()
+            body = inner / "verdict.md"
+            body.write_text("## Verdict: clean\n\nLooks fine.", encoding="utf-8")
+
+            def fake_review(repo, number, state, path, identity=None):
+                return {"pr": "o/r#5", "state": state, "writes": ["review"],
+                        "readback": {"author": True, "state": True, "body": True}}, 0
+
+            with patch.dict(os.environ, {"GHFLOW_NOTES_DIR": root}), \
+                 patch("ghflow.pr_state", return_value=({"head": "abcd123"}, 0)), \
+                 patch("ghflow.pr_review_post", side_effect=fake_review):
+                res, code = review_verdict("o/r", 5, "clean", body_file=str(body))
+            self.assertEqual(code, 0)
+            self.assertTrue(res["success"])
 
 
 class SessionCommandTests(unittest.TestCase):

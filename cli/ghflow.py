@@ -1343,8 +1343,8 @@ def pr_ready(repo, number, body_file=None, expect_head=None, board=None, gh=run_
     body_text = None
     if body_file is not None:
         try:
-            body_text = Path(body_file).read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError) as error:
+            body_text = assert_agent_input_path(body_file, "--body-file").read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError, InputPathError) as error:
             fact("write", "refused")
             return fail("body_file", error, 1)
 
@@ -2481,8 +2481,8 @@ def pr_body(repo, number, out, issue_number=None, summary=None, review=None, dec
             gh=run_gh, state=pr_state):
     """Write a PR description: the model's summary, review, and decisions files around
     deterministic sections for commits, checks on the current head, and the closing line."""
-    def read(path):
-        return Path(path).read_text(encoding="utf-8").strip() if path else ""
+    def read(path, flag):
+        return assert_agent_input_path(path, flag).read_text(encoding="utf-8").strip() if path else ""
 
     data = response_type(gh(["pr", "view", str(number), "--repo", repo, "--json", "commits,headRefOid"]), dict, "The PR response")
     head = response_string(data["headRefOid"], "The PR head")
@@ -2493,7 +2493,7 @@ def pr_body(repo, number, out, issue_number=None, summary=None, review=None, dec
     head_verdict = next((v for v in reversed(verdicts) if v.get("head") == head), None)
     lines = []
     if summary:
-        lines += [read(summary), ""]
+        lines += [read(summary, "--summary"), ""]
     lines += ["## Commits", "", *(commits or ["- none"]), ""]
     lines += [f"## Checks at `{head[:7]}`", "", f"CI summary: {pr_result.get('ci') or 'unread'}", ""]
     if checks:
@@ -2501,7 +2501,7 @@ def pr_body(repo, number, out, issue_number=None, summary=None, review=None, dec
                   *[f"| {c.get('name')} | {'yes' if c.get('required') else 'no'} | {c.get('state')} |" for c in checks]]
     review_lines = []
     if review:
-        review_lines += [read(review), ""]
+        review_lines += [read(review, "--review"), ""]
     if head_verdict:
         verdict = head_verdict.get("verdict") or "unknown"
         url = head_verdict.get("url") or ""
@@ -2510,7 +2510,7 @@ def pr_body(repo, number, out, issue_number=None, summary=None, review=None, dec
         review_lines = ["No review verdict recorded."]
     lines += ["", "## Review", "", *review_lines, ""]
     if decisions:
-        lines += ["## Decisions taken unattended", "", read(decisions), ""]
+        lines += ["## Decisions taken unattended", "", read(decisions, "--decisions"), ""]
     if issue_number:
         default = None
         try:
@@ -2532,7 +2532,59 @@ def pr_body(repo, number, out, issue_number=None, summary=None, review=None, dec
 
 REVIEW_STATES = {"approve": "APPROVED", "request-changes": "CHANGES_REQUESTED", "comment": "COMMENTED"}
 
-READ_ERRORS = (GhError, OSError, json.JSONDecodeError, TypeError, KeyError, ValueError, UnicodeDecodeError)
+
+class InputPathError(Exception):
+    """An agent-supplied input file path is outside the session notes tree."""
+
+
+READ_ERRORS = (GhError, OSError, json.JSONDecodeError, TypeError, KeyError, ValueError, UnicodeDecodeError, InputPathError)
+
+
+def notes_root():
+    """Return the notes-tree root an agent input file must live under, or None.
+
+    The runner exports ``GHFLOW_NOTES_DIR`` (the run's notes directory) into the
+    session environment, and a per-session subdirectory ``GHFLOW_SESSION_DIR``
+    inside it. Both name a path in the filesystem where this tool runs: for a
+    remote worker that is the container, not the controller, so the value is
+    injected rather than derived.
+
+    When the variable is unset there is no enforced root. The guard is then a
+    no-op, which keeps the CLI usable standalone and in unit tests; the runner
+    opts in by exporting the variable.
+    """
+    value = os.environ.get("GHFLOW_NOTES_DIR")
+    if not value:
+        return None
+    return Path(value).expanduser()
+
+
+def assert_agent_input_path(raw_path, flag):
+    """Resolve *raw_path* and refuse it unless it lives under the notes root.
+
+    Agent-supplied input files must live inside the run's notes tree: that is
+    the one place the runner owns, and it is what keeps a stale body in a
+    shared ``/tmp`` from being posted as this run's artifact. The resolve step
+    collapses ``..`` and follows symlinks first, so a lexically in-tree path
+    that points outside is still refused.
+
+    Returns the resolved ``Path`` on success. Raises ``InputPathError`` when the
+    path escapes the root. When no root is configured the path is returned
+    resolved, unconstrained.
+    """
+    root = notes_root()
+    resolved = Path(raw_path).expanduser().resolve()
+    if root is None:
+        return resolved
+    root_resolved = root.resolve()
+    if resolved == root_resolved or root_resolved in resolved.parents:
+        return resolved
+    raise InputPathError(
+        f"{flag} must name a file inside the session notes directory "
+        f"({root_resolved}); got {resolved}. Write the file there, not in "
+        f"/tmp or the repository checkout."
+    )
+
 
 
 def normalized_body(text):
@@ -2572,7 +2624,7 @@ def pr_create(repo, head, base, title, body_file, draft=False, expect_head=None,
     result = {"repo": repo, "head_branch": head, "base_branch": base, "draft": bool(draft),
               "writes": [], "errors": []}
     try:
-        body = Path(body_file).read_text(encoding="utf-8")
+        body = assert_agent_input_path(body_file, "--body-file").read_text(encoding="utf-8")
     except READ_ERRORS as error:
         result["errors"].append({"part": "body", "error": str(error)})
         return result, 1
@@ -2654,7 +2706,7 @@ def pr_review_post(repo, number, state, body_file, gh=run_gh, gh_text=run_gh_tex
         result["errors"].append({"part": "state", "error": f"Unknown review state {state!r}."})
         return result, 1
     try:
-        body = Path(body_file).read_text(encoding="utf-8")
+        body = assert_agent_input_path(body_file, "--body-file").read_text(encoding="utf-8")
     except READ_ERRORS as error:
         result["errors"].append({"part": "body", "error": str(error)})
         return result, 1
@@ -2704,7 +2756,7 @@ def pr_comment(repo, number, body_file, gh=run_gh, gh_text=run_gh_text,
     """Post a top-level comment on a PR and read it back."""
     result = {"pr": f"{repo}#{number}", "writes": [], "errors": []}
     try:
-        body = Path(body_file).read_text(encoding="utf-8")
+        body = assert_agent_input_path(body_file, "--body-file").read_text(encoding="utf-8")
     except READ_ERRORS as error:
         result["errors"].append({"part": "body", "error": str(error)})
         return result, 1
@@ -2764,7 +2816,7 @@ def issue_comment(repo, number, text_file, gh=run_gh, gh_text=run_gh_text,
     """
     result = {"issue": f"{repo}#{number}", "writes": [], "errors": []}
     try:
-        text = Path(text_file).read_text(encoding="utf-8")
+        text = assert_agent_input_path(text_file, "--text").read_text(encoding="utf-8")
     except READ_ERRORS as error:
         result["errors"].append({"part": "text", "error": str(error)})
         return result, 1
@@ -2900,7 +2952,7 @@ def discussion_post(repo, category, title, body_file, gh=run_gh, confirm=confirm
         return result, 3
 
     try:
-        body = Path(body_file).read_text(encoding="utf-8")
+        body = assert_agent_input_path(body_file, "--body-file").read_text(encoding="utf-8")
     except READ_ERRORS as error:
         result["errors"].append({"part": "body", "error": str(error)})
         return result, 1
@@ -3656,8 +3708,8 @@ def write_handoff(operation, issue_url, out, decisions=None, review_plan=None, l
     issue = info.get("issue") or {}
     subject = issue.get("url", issue_url) if issue_url else (repository.get('remote') or 'the subject repository')
     skill_dir = Path(skill.get("path") or SKILL_ROOT)
-    def read(path):
-        return Path(path).read_text(encoding="utf-8").strip() if path else ""
+    def read(path, flag):
+        return assert_agent_input_path(path, flag).read_text(encoding="utf-8").strip() if path else ""
     facts_line = facts_path or (project.get("path") if project.get("present") else None)
     task_ref = skill_dir / 'references' / 'tasks' / (operation + '.md')
     read_inst = f"Read {task_ref}; " if runner else f"Read {skill_dir / 'SKILL.md'} and {task_ref}; "
@@ -3687,7 +3739,7 @@ def write_handoff(operation, issue_url, out, decisions=None, review_plan=None, l
     if branch:
         lines.append(f"Branch: {branch}.")
     if decisions:
-        lines += ["Confirmed decisions:", read(decisions)]
+        lines += ["Confirmed decisions:", read(decisions, "--decisions")]
     if review_plan:
         lines.append(f"Review plan: {review_plan}")
     if limits:
@@ -3703,11 +3755,12 @@ def write_handoff(operation, issue_url, out, decisions=None, review_plan=None, l
         lines.append(
             "Verdict: publish your review verdict as a native PR review with `python3 "
             f"{skill_dir / 'cli' / 'ghflow.py'} review verdict PR_URL --verdict clean|findings|blocked "
-            "--body-file FILE --model MODEL_ID`. "
-            "Write FILE to a path unique to this review (for example under the session notes "
-            "directory); do not reuse a fixed path, because worker sessions share a filesystem "
-            "and a fixed path can hold an earlier session's body. "
+            "--body-file \"$GHFLOW_SESSION_DIR/verdict.md\" --model MODEL_ID`. "
+            "Write the body to that path first; the run gives each session its own directory in "
+            "`$GHFLOW_SESSION_DIR`, and the tool refuses any body file outside the session notes "
+            "tree, so do not use /tmp or a fixed path. "
             "The tool writes a visible `## Verdict: ...` heading and records the reviewed head. "
+            "Name only this PR in the body. "
             "List blocking findings under `## Blocking findings` and non-blocking notes under `## Notes`."
         )
     if deadline and operation in ("implement-issue", "address-pr-review"):
@@ -3715,7 +3768,7 @@ def write_handoff(operation, issue_url, out, decisions=None, review_plan=None, l
     if notes:
         lines.append(f"Notes: {notes}")
     if extra:
-        lines += [read(extra)]
+        lines += [read(extra, "--extra")]
     lines.append("Directive: execute your assigned task directly. Do not pre-load shared reference files; the handoff and CLI provide the required facts and rules.")
     lines.append(HANDOFF_RUNNER_RETURN if runner else HANDOFF_RETURN)
     text = "\n".join(line for line in lines if line is not None).rstrip() + "\n"
@@ -3933,8 +3986,8 @@ def review_verdict(repo, number, verdict, body=None, body_file=None, identity=No
     content = ""
     if body_file:
         try:
-            content = Path(body_file).read_text(encoding="utf-8").strip()
-        except OSError as e:
+            content = assert_agent_input_path(body_file, "--body-file").read_text(encoding="utf-8").strip()
+        except (OSError, InputPathError) as e:
             return {"error": f"Could not read body file {body_file}: {e}"}, 1
     elif body:
         content = body.strip()
@@ -4200,8 +4253,8 @@ def build_publish(issue=None, cwd=None, repo=None, draft=False, title=None, body
 
         if body_file:
             try:
-                pr_body_text = Path(body_file).read_text(encoding="utf-8").strip()
-            except OSError as e:
+                pr_body_text = assert_agent_input_path(body_file, "--body-file").read_text(encoding="utf-8").strip()
+            except (OSError, InputPathError) as e:
                 return {"success": False, "error": f"Could not read body file {body_file}: {e}"}, 1
         elif body:
             pr_body_text = body.strip()
@@ -4453,13 +4506,13 @@ def park_delivery(issue_repo, issue_number, pr_repo, pr_number, kind, text_file,
     result = {"issue": f"{issue_repo}#{issue_number}",
               "pr": f"{pr_repo}#{pr_number}" if pr_number is not None else None,
               "kind": kind, "writes": [], "errors": []}
-    read_errors = (GhError, OSError, json.JSONDecodeError, TypeError, KeyError, ValueError, UnicodeDecodeError)
+    read_errors = (GhError, OSError, json.JSONDecodeError, TypeError, KeyError, ValueError, UnicodeDecodeError, InputPathError)
     titles = {"time": "Parked (time budget)", "question": "Parked (open question)", "blocker": "Parked (blocker)"}
     if kind not in titles:
         result["errors"].append({"part": "kind", "error": f"Unknown kind {kind!r}."})
         return result, 1
     try:
-        text = Path(text_file).read_text(encoding="utf-8").strip()
+        text = assert_agent_input_path(text_file, "--text").read_text(encoding="utf-8").strip()
         issue = response_type(gh(["issue", "view", str(issue_number), "--repo", issue_repo, "--json", "labels,url"]), dict, "The issue response")
         pr = None
         if pr_number is not None:
