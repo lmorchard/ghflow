@@ -3921,6 +3921,9 @@ class HandoffTests(unittest.TestCase):
         # resurrect the hidden marker it replaced.
         self.assertIn("review verdict PR_URL --verdict", content)
         self.assertNotIn("ghflow-review head=SHA", content)
+        # It must steer the body to a unique path so a shared filesystem cannot
+        # feed a stale body into the verdict (#320).
+        self.assertIn("path unique to this review", content)
 
 
     def test_write_handoff_with_runner_tailors_scope_and_return(self):
@@ -6353,6 +6356,77 @@ class ReviewVerdictTests(unittest.TestCase):
             res, code = review_verdict("o/r", 5, "clean", body="LGTM")
         self.assertEqual(code, 2)
         self.assertNotIn("success", res)
+
+    def test_refuses_a_body_naming_a_different_pr(self):
+        """A stale body file must not be posted as this PR's verdict (#320)."""
+        bodies = (
+            "## Verdict: clean\n\n**PR #2232** implements issue #1817.",   # prose
+            "## Verdict: clean\n\nSee https://github.com/o/r/pull/2232.",  # URL
+            "## Verdict: clean\n\nSee o/r#2232 for details.",              # shorthand
+            "## Verdict: clean\n\npull request #2232 looks good.",         # lower case
+        )
+        for body in bodies:
+            with self.subTest(body=body):
+                with patch("ghflow.pr_state", return_value=({"head": "abcd123"}, 0)), \
+                     patch("ghflow.pr_review_post") as post:
+                    res, code = review_verdict("o/r", 5, "clean", body=body)
+                self.assertEqual(code, 1)
+                self.assertNotIn("success", res)
+                self.assertIn("2232", res["error"])
+                post.assert_not_called()
+
+    def test_allows_a_body_naming_its_own_pr_and_issue(self):
+        """Naming the target PR and the issue it closes is normal, not a mismatch."""
+        body = ("## Verdict: clean\n\n"
+                "**PR #5** closes issue #2189. See https://github.com/o/r/pull/5.")
+        seen = {}
+
+        def fake_review(repo, number, state, path, identity=None):
+            seen["body"] = Path(path).read_text()
+            return self._review_result(path)
+
+        with patch("ghflow.pr_state", return_value=({"head": "abcd123"}, 0)), \
+             patch("ghflow.pr_review_post", side_effect=fake_review):
+            res, code = review_verdict("o/r", 5, "clean", body=body)
+        self.assertEqual(code, 0)
+        self.assertTrue(res["success"])
+
+    def test_a_foreign_repo_pr_number_is_not_a_mismatch(self):
+        """A quoted reference to another repository is not this PR's target."""
+        body = "## Verdict: clean\n\nSimilar to other/repo#99 upstream."
+
+        def fake_review(repo, number, state, path, identity=None):
+            return self._review_result(path)
+
+        with patch("ghflow.pr_state", return_value=({"head": "abcd123"}, 0)), \
+             patch("ghflow.pr_review_post", side_effect=fake_review):
+            res, code = review_verdict("o/r", 5, "clean", body=body)
+        self.assertEqual(code, 0)
+
+    def test_refuses_a_body_heading_that_disagrees_with_the_flag(self):
+        """Header/body contradiction is refused, not silently resolved (#320)."""
+        body = "## Verdict: findings\n\n## Blocking findings\n- real bug"
+        with patch("ghflow.pr_state", return_value=({"head": "abcd123"}, 0)), \
+             patch("ghflow.pr_review_post") as post:
+            res, code = review_verdict("o/r", 5, "clean", body=body)
+        self.assertEqual(code, 1)
+        self.assertNotIn("success", res)
+        self.assertIn("findings", res["error"])
+        post.assert_not_called()
+
+    def test_allows_a_body_heading_that_agrees_with_the_flag(self):
+        """An agreeing heading is the documented convenience, still accepted."""
+        body = ("## Verdict: clean\nmodel=m/x\n\n"
+                "## Blocking findings\n\nNone.\n")
+
+        def fake_review(repo, number, state, path, identity=None):
+            return self._review_result(path)
+
+        with patch("ghflow.pr_state", return_value=({"head": "abcd123"}, 0)), \
+             patch("ghflow.pr_review_post", side_effect=fake_review):
+            res, code = review_verdict("o/r", 5, "clean", body=body)
+        self.assertEqual(code, 0)
+        self.assertTrue(res["success"])
 
     def test_review_verdict_cli_dispatch(self):
         seen = {}

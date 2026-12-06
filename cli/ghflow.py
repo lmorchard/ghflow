@@ -3704,6 +3704,9 @@ def write_handoff(operation, issue_url, out, decisions=None, review_plan=None, l
             "Verdict: publish your review verdict as a native PR review with `python3 "
             f"{skill_dir / 'cli' / 'ghflow.py'} review verdict PR_URL --verdict clean|findings|blocked "
             "--body-file FILE --model MODEL_ID`. "
+            "Write FILE to a path unique to this review (for example under the session notes "
+            "directory); do not reuse a fixed path, because worker sessions share a filesystem "
+            "and a fixed path can hold an earlier session's body. "
             "The tool writes a visible `## Verdict: ...` heading and records the reviewed head. "
             "List blocking findings under `## Blocking findings` and non-blocking notes under `## Notes`."
         )
@@ -3886,6 +3889,34 @@ def review_inspect(repo, number, path=None, cwd=None, git=run_git, gh=run_gh, ga
     }, 0
 
 
+def _verdict_body_target_mismatch(content, repo, number):
+    """Return the foreign pull request a verdict body names, or None.
+
+    A verdict body may legitimately name its own PR and its own issue, and may
+    quote unrelated numbers. This flags only an explicit pull-request reference
+    to a *different* PR: a full PR URL, a ``OWNER/REPO#N`` that matches the
+    target repository, or the prose forms ``PR #N`` / ``pull request #N``.
+    The check is deliberately narrow so ordinary bodies are not refused.
+    """
+    expected = str(number)
+    targets = []
+    for match in re.finditer(PR_URL_PATTERN, content):
+        if match.group(1).casefold() == repo.casefold() and match.group(2) != expected:
+            targets.append(f"{match.group(1)}#{match.group(2)}")
+    shorthand = re.compile(r"\b([^\s/#]+/[^\s/#]+)#(\d+)\b")
+    for match in shorthand.finditer(content):
+        if match.group(1).casefold() == repo.casefold() and match.group(2) != expected:
+            targets.append(f"{match.group(1)}#{match.group(2)}")
+    prose = re.compile(r"\b(?:PR|pull request)\s*#(\d+)\b", re.IGNORECASE)
+    for match in prose.finditer(content):
+        if match.group(1) != expected:
+            targets.append(f"PR #{match.group(1)}")
+    if not targets:
+        return None
+    # De-duplicate while keeping the first-seen order.
+    return ", ".join(dict.fromkeys(targets))
+
+
 def review_verdict(repo, number, verdict, body=None, body_file=None, identity=None, model=None):
     """Publish a review verdict as a native PR review with a visible heading.
 
@@ -3910,13 +3941,38 @@ def review_verdict(repo, number, verdict, body=None, body_file=None, identity=No
     else:
         content = "Review completed."
 
+    # Refuse a body that names a different pull request than the one being
+    # posted to. A stale or wrong body file (for example an orphaned verdict
+    # left in a shared temporary directory) is otherwise published verbatim,
+    # under this PR and this head, as a verdict about some other change. The
+    # target is the PR URL the caller passed; the body must not contradict it.
+    mismatch = _verdict_body_target_mismatch(content, repo, number)
+    if mismatch is not None:
+        return {
+            "error": (f"The review body names {mismatch}, but this verdict is for "
+                      f"{repo}#{number}. Refusing to post a body for a different pull "
+                      "request; check the --body-file path."),
+            "body_target": mismatch,
+        }, 1
+
     # A caller may already have written the verdict and model into the body.
     # Strip those so the canonical heading below is the only one present.
     initial_heading = REVIEW_VERDICT_HEADING.search(content)
     selected_model = model or (REVIEW_MODEL_LINE.search(content).group(1)
                                if REVIEW_MODEL_LINE.search(content) else None)
     if initial_heading:
-        verdict = initial_heading.group(1).lower()
+        # The explicit --verdict is authoritative. A heading in the body that
+        # disagrees is a contradiction, not an override: refuse rather than
+        # silently pick one, because a posted header and a posted body that
+        # disagree produce a verdict no reader (or monitor) can trust.
+        body_verdict = initial_heading.group(1).lower()
+        if body_verdict != verdict:
+            return {
+                "error": (f"The body heading says '{body_verdict}' but --verdict says "
+                          f"'{verdict}'. Refusing to post a self-contradicting verdict; "
+                          "make the body and the flag agree."),
+                "body_verdict": body_verdict,
+            }, 1
     content = REVIEW_VERDICT_HEADING.sub("", content)
     content = REVIEW_MODEL_LINE.sub("", content).strip()
 
