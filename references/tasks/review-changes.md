@@ -79,6 +79,10 @@ When the handoff requests a verdict, publish it with `python3 "$GHFLOW_CLI" revi
 
 The verdict and the model are ordinary markdown in the review body, so a reader sees them in the web UI without inspecting raw markup. The reviewed head comes from the review's own commit, not from a hidden marker.
 
+Write the body to a path unique to this review, such as one under the session's own notes directory, and pass that same path to `--body-file`. Do not reuse a fixed path like `/tmp/verdict.md`: worker sessions share a filesystem, so a fixed path can hold an earlier session's body, which is then posted under this PR's head as a verdict about a different change. The command refuses a body that names a different pull request or whose heading contradicts `--verdict`, but a unique path prevents the collision in the first place.
+
+Name only this PR and its own issue in the body. A reference to another pull request — `PR #N`, `OWNER/REPO#N`, or a PR URL — makes the command refuse to post, because it cannot tell a copied body from a deliberate one.
+
 Use:
 - `clean`: no blocking findings (even if non-blocking suggestions or observations are listed under `## Notes`).
 - `findings`: actionable blocking findings that a correction worker can resolve.
