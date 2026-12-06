@@ -75,13 +75,13 @@ Do not post a GitHub review without authorization to publish it. When the user a
 
 ## Post a review verdict
 
-When the handoff requests a verdict, publish it with `python3 "$GHFLOW_CLI" review verdict PR_URL --verdict clean|findings|blocked --body-file FILE --model MODEL_ID`. The command posts a native PR review whose body opens with a visible `## Verdict: ...` heading and records the reviewed head on the review object, then reads back and verifies the author and body before exiting 0; do not spend extra turns running `pr-state` or custom polling scripts to re-verify it.
+When the handoff requests a verdict, publish it with `python3 "$GHFLOW_CLI" review verdict PR_URL --verdict clean|findings|blocked --body-file "$GHFLOW_SESSION_DIR/verdict.md" --model MODEL_ID`. The command posts a native PR review whose body opens with a visible `## Verdict: ...` heading and records the reviewed head on the review object, then reads back and verifies the author and body before exiting 0; do not spend extra turns running `pr-state` or custom polling scripts to re-verify it.
 
 The verdict and the model are ordinary markdown in the review body, so a reader sees them in the web UI without inspecting raw markup. The reviewed head comes from the review's own commit, not from a hidden marker.
 
-Write the body to a path unique to this review, such as one under the session's own notes directory, and pass that same path to `--body-file`. Do not reuse a fixed path like `/tmp/verdict.md`: worker sessions share a filesystem, so a fixed path can hold an earlier session's body, which is then posted under this PR's head as a verdict about a different change. The command refuses a body that names a different pull request or whose heading contradicts `--verdict`, but a unique path prevents the collision in the first place.
+Write the body to `$GHFLOW_SESSION_DIR/verdict.md` and pass that exact path. The run gives each session its own directory, and the command refuses any body file outside the session notes tree, so `--body-file /tmp/verdict.md` or any fixed path outside `$GHFLOW_SESSION_DIR` is rejected. A rejected path costs one turn; a body that slips through is posted under this PR's head as a verdict about a different change.
 
-Name only this PR and its own issue in the body. A reference to another pull request — `PR #N`, `OWNER/REPO#N`, or a PR URL — makes the command refuse to post, because it cannot tell a copied body from a deliberate one.
+Name only this PR and its own issue in the body. A reference to another pull request — `PR #N`, `OWNER/REPO#N`, or a PR URL — also makes the command refuse to post.
 
 Use:
 - `clean`: no blocking findings (even if non-blocking suggestions or observations are listed under `## Notes`).
