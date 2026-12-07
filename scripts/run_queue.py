@@ -1614,16 +1614,15 @@ def remote_repair_conflict_directive(issue_url, pr_url, branch, base_branch=None
     base_name = base_branch or "main"
     pr_note = f" ({pr_url})" if pr_url else ""
     return (
-        "Workspace: you own your workspace in this run. Work in an isolated task worktree on "
-        f"branch `{branch}` for {issue_url}{pr_note}; never edit the primary checkout. "
-        f'Run `python3 "$GHFLOW_CLI" worktree ensure {issue_url} --branch {branch} --base {base_name}`. '
-        f"If the directory is not yet checked out because `{branch}` exists only on `origin`, "
-        f"fetch `origin/{branch}` and add the worktree with "
-        f"`git fetch origin {branch} && git worktree add -B {branch} <path> origin/{branch}`. "
-        f"Change to that worktree, then fetch and merge `origin/{base_name}`: "
+        "Workspace: you own your workspace in this run. Your first action MUST be "
+        f'`python3 "$GHFLOW_CLI" worktree ensure {issue_url} --branch {branch} --base {base_name}`. '
+        "It checks out or reuses the PR branch worktree and prints `cd_command`; change to that "
+        "directory before reading or editing files, and never edit the primary checkout. "
+        f"Next, fetch and merge `origin/{base_name}`: "
         f"`git fetch origin {base_name} && git merge --no-edit origin/{base_name}`. "
-        "Read both sides and the merge base for every conflicting file, and resolve every conflict "
-        "marker while preserving both intents; do not drop either side to make the merge quiet. "
+        f"Read {issue_url}{pr_note}, both sides, and the merge base for every conflicting file, "
+        "and resolve every conflict marker while preserving both intents; do not drop either side "
+        "to make the merge quiet. "
         "Run the focused verification tests for the conflicting paths and run the project gate once "
         'with `python3 "$GHFLOW_CLI" gate --summary --cmd "make check"`. '
         'Commit the merge resolution (`git add -A && python3 "$GHFLOW_CLI" exec -- git commit --no-edit`) '
@@ -2539,7 +2538,14 @@ def main(argv=None):
         else:
             project = int(args.project)
 
-    if not parents and not project and not args.merge_train:
+    if args.merge_train and not parents and not project:
+        try:
+            owner, project = discover_project()
+            if args.owner:
+                owner = args.owner
+        except Exception:
+            pass
+    elif not parents and not project:
         owner, project = discover_project()
         if args.owner:
             owner = args.owner
@@ -2582,6 +2588,9 @@ def main(argv=None):
 
     resolved_cmd = resolve_worker_cmd({"worker_cmd": args.worker_cmd})
     if args.merge_train:
+        scripts_dir = str(Path(__file__).resolve().parent)
+        if scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
         import merge_train as merge_train_mod
         return merge_train_mod.run_from_queue_args(
             args, model=model, review_model=review_model,

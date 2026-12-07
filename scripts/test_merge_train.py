@@ -1,6 +1,7 @@
 import argparse
 import contextlib
 import io
+import json
 import sys
 import unittest
 from pathlib import Path
@@ -103,6 +104,27 @@ class MergeTrainCoordinatorTests(unittest.TestCase):
                 conflict_issue_fn=lambda _r, _pr: None,
             )
         self.assertEqual(rc, 3)
+
+
+    def test_discover_open_prs_skips_draft_and_merge_hold(self):
+        class Proc:
+            def __init__(self, rc, out):
+                self.returncode, self.stdout = rc, out
+
+        def fake_run(cmd, **kwargs):
+            if cmd[:3] == ["gh", "pr", "list"]:
+                return Proc(0, json.dumps([
+                    {"number": 1, "headRefOid": "h1", "isDraft": True, "closingIssuesReferences": []},
+                    {"number": 2, "headRefOid": "h2", "isDraft": False, "closingIssuesReferences": [{"number": 20}]},
+                    {"number": 3, "headRefOid": "h3", "isDraft": False, "closingIssuesReferences": [{"number": 30}]},
+                ]))
+            if cmd[:4] == ["gh", "issue", "view", "20"]:
+                return Proc(0, json.dumps({"labels": [{"name": "merge:hold"}]}))
+            if cmd[:4] == ["gh", "issue", "view", "30"]:
+                return Proc(0, json.dumps({"labels": [{"name": "triage:ready"}]}))
+            raise AssertionError(cmd)
+
+        self.assertEqual(merge_train.discover_open_prs("o/r", run=fake_run), ["3=h3"])
 
 
 if __name__ == "__main__":

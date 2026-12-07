@@ -7086,3 +7086,37 @@ class WorktreePruneTests(unittest.TestCase):
             self.assertEqual(result["worktrees"][0]["result"], "skipped")
             self.assertIn("dirty", result["worktrees"][0]["reason"])
             self.assertTrue(worktree.exists())
+
+
+class WorktreeEnsureRemoteBranchTests(unittest.TestCase):
+    def test_worktree_prepare_checks_out_existing_origin_branch(self):
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp)
+            remote = base / "remote.git"
+            repo = base / "repo"
+            subprocess.run(["git", "init", "--bare", "-q", "-b", "main", str(remote)], check=True)
+            subprocess.run(["git", "clone", "-q", str(remote), str(repo)], check=True)
+            subprocess.run(["git", "-C", repo, "checkout", "-q", "-b", "main"], check=True)
+            subprocess.run(["git", "-C", repo, "config", "user.name", "T"], check=True)
+            subprocess.run(["git", "-C", repo, "config", "user.email", "t@e"], check=True)
+            (repo / "README.md").write_text("hi\n")
+            subprocess.run(["git", "-C", repo, "add", "."], check=True)
+            subprocess.run(["git", "-C", repo, "commit", "-qm", "init"], check=True)
+            subprocess.run(["git", "-C", repo, "push", "-q", "-u", "origin", "main"], check=True)
+            subprocess.run(["git", "-C", repo, "checkout", "-q", "-b", "pr-branch"], check=True)
+            (repo / "feat.txt").write_text("pr change\n")
+            subprocess.run(["git", "-C", repo, "add", "."], check=True)
+            subprocess.run(["git", "-C", repo, "commit", "-qm", "feat"], check=True)
+            subprocess.run(["git", "-C", repo, "push", "-q", "origin", "pr-branch"], check=True)
+            subprocess.run(["git", "-C", repo, "checkout", "-q", "main"], check=True)
+            subprocess.run(["git", "-C", repo, "branch", "-D", "pr-branch"], check=True)
+
+            from ghflow import worktree_prepare
+            res, code = worktree_prepare(
+                "https://github.com/o/r/issues/5", branch="pr-branch", cwd=str(repo),
+                base="main", gh=lambda *a, **k: {"title": "t"},
+            )
+            self.assertEqual(code, 0)
+            self.assertTrue(res["ready"])
+            self.assertEqual(res["action"], "checked_out_remote")
+            self.assertTrue((Path(res["path"]) / "feat.txt").is_file())

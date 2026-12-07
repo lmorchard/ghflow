@@ -70,10 +70,10 @@ def repo_from_cwd(cwd=None):
     return out
 
 
-def discover_open_prs(repo):
-    proc = subprocess.run(
+def discover_open_prs(repo, *, run=subprocess.run):
+    proc = run(
         ["gh", "pr", "list", "--repo", repo, "--state", "open", "--limit", "50",
-         "--json", "number,url,headRefOid,isDraft"],
+         "--json", "number,url,headRefOid,isDraft,closingIssuesReferences"],
         capture_output=True, text=True,
     )
     if proc.returncode != 0:
@@ -82,11 +82,30 @@ def discover_open_prs(repo):
         rows = json.loads(proc.stdout or "[]")
     except json.JSONDecodeError:
         return []
-    return [
-        f"{r['number']}={r['headRefOid']}"
-        for r in rows
-        if not r.get("isDraft") and r.get("number") and r.get("headRefOid")
-    ]
+    items = []
+    for r in rows:
+        if r.get("isDraft") or not r.get("number") or not r.get("headRefOid"):
+            continue
+        held = False
+        for ref in r.get("closingIssuesReferences") or []:
+            issue_num = (ref or {}).get("number")
+            if not issue_num:
+                continue
+            iproc = run(
+                ["gh", "issue", "view", str(issue_num), "--repo", repo, "--json", "labels"],
+                capture_output=True, text=True,
+            )
+            if iproc.returncode == 0:
+                try:
+                    ilabels = {lbl.get("name") for lbl in (json.loads(iproc.stdout or "{}").get("labels") or [])}
+                except json.JSONDecodeError:
+                    ilabels = set()
+                if "merge:hold" in ilabels:
+                    held = True
+                    break
+        if not held:
+            items.append(f"{r['number']}={r['headRefOid']}")
+    return items
 
 
 def conflict_issue(repo, ref):
@@ -177,8 +196,7 @@ def coordinate_merge_train(args, refs, *,
                            repair_fn=run_repair,
                            head_fn=pr_head):
     """Run merge-train, then repair -> review -> merge each conflict sequentially."""
-    repaired_numbers = set()
-    items = refresh_fn(args.repo, refs, refreshed_numbers=repaired_numbers)
+    items = refresh_fn(args.repo, refs)
     if not items:
         print("[merge-train] no open, non-draft PRs remain.", flush=True)
         return 0
@@ -209,7 +227,6 @@ def coordinate_merge_train(args, refs, *,
             if repair_status != 0:
                 print(f"[merge-train] repair for {issue} exited {repair_status} (attempt {attempt}).", flush=True)
                 continue
-            repaired_numbers.add(number)
             new_head = head_fn(args.repo, number)
             if not new_head:
                 print(f"[merge-train] could not read repaired head for {pr_ref}.", flush=True)
@@ -222,7 +239,8 @@ def coordinate_merge_train(args, refs, *,
             if step_status == 0 and (step_res.get("merged") or []):
                 settled = True
                 break
-            if not (step_res.get("conflicts") or []):
+            step_items = step_res.get("items") or []
+            if step_items and "merge:hold" in str(step_items[0].get("reason") or ""):
                 break
         if not settled:
             remaining_conflicts.append(conflict)
