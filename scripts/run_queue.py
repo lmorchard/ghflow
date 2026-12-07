@@ -8,6 +8,7 @@ import re
 import select
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -24,6 +25,13 @@ import narrative
 DEFAULT_FLOOR_MINUTES = 30
 CORRECTION_LIMIT = 2
 DEFAULT_MAX_TURNS = 150
+# Worker processes this runner currently has open, so a SIGTERM/SIGINT can reap
+# their whole process groups instead of orphaning them. Populated by
+# run_session, drained by terminate_worker_tree via the signal handler.
+# A list, not a set: a mocked Popen in tests can be a types.SimpleNamespace,
+# which defines __eq__ and is therefore unhashable. Identity membership is all
+# this needs.
+_live_workers: "list[subprocess.Popen]" = []
 DEFAULT_SESSION_TIMEOUT = 5400
 DEFAULT_STEP_IDLE_TIMEOUT = 900
 # Context thresholds are measured by step_context_tokens(), which sums uncached
@@ -1230,6 +1238,93 @@ def session_git_environment(notes_dir, session_log, session_cwd):
     return env
 
 
+def terminate_worker_tree(proc, grace_seconds=10):
+    """Terminate a worker and every process it spawned.
+
+    The worker runs in its own process group (see ``run_session``), so the
+    group id equals ``proc.pid``. Signaling the group reaches ``opencode``'s
+    own children, which a plain ``proc.terminate()`` misses: on 2026-12-07 a
+    stopped burndown left an ``opencode run`` alive and still spending tokens
+    after the runner had exited.
+
+    Escalates SIGTERM (whole group) -> SIGKILL (whole group). Tolerates a
+    process that already exited or a group that has no members left.
+    """
+    # poll() is contractually an int exit code or None. Test doubles often
+    # return a MagicMock instead; treating that as "exited" would skip the
+    # terminate an aborting session needs, so only an int means exited.
+    already_exited = proc.poll()
+    if isinstance(already_exited, int):
+        return
+    pid = proc.pid
+    # Guard the group id before signaling. os.killpg(0, sig) targets the
+    # caller's own process group and os.killpg(1, sig) targets init's, so a
+    # bogus pid kills the runner (or, in a container, the whole test run).
+    # A MagicMock pid coerces to 1 via __index__, which is exactly how the
+    # scripts suite first died with SIGTERM when this was wired.
+    if not isinstance(pid, int) or pid <= 1:
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+        return
+    try:
+        os.killpg(pid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError):
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=grace_seconds)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    try:
+        os.killpg(pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        try:
+            proc.kill()
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+def reap_live_workers():
+    """Terminate every worker this runner still has open.
+
+    Called from the SIGTERM/SIGINT handler so an operator's stop (or a
+    scavenger env tear-down) does not orphan a worker that keeps running.
+    """
+    for proc in list(_live_workers):
+        terminate_worker_tree(proc)
+    _live_workers.clear()
+
+
+def install_termination_handlers():
+    """Reap worker process groups when the runner is asked to stop.
+
+    Without this, SIGTERM kills the runner only: the worker is in its own
+    session now, so it survives and keeps working with no parent to collect
+    its result. The handler re-raises with the default disposition after
+    reaping so the exit status still reflects the signal.
+    """
+    def handler(signum, _frame):
+        reap_live_workers()
+        signal.signal(signum, signal.SIG_DFL)
+        os.kill(os.getpid(), signum)
+
+    for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        try:
+            signal.signal(signum, handler)
+        except (ValueError, OSError):
+            # Non-main thread or unsupported platform: leave the default.
+            pass
+
+
 def run_session(step, issue_url, notes_dir, options, cli_fn=run_cli, log_hook=None):
     """Create a handoff and execute one OpenCode session.
 
@@ -1322,8 +1417,17 @@ def run_session(step, issue_url, notes_dir, options, cli_fn=run_cli, log_hook=No
         print(f"[{time.strftime('%X')}] Worker {worker_cmd} is OpenCode {major}.x; "
               f"{'passing --standalone' if major >= 2 else 'no --standalone (2.x only)'}", flush=True)
     log_fp = open(session_log, "w", encoding="utf-8")
+    # Run the worker in its own process group so the runner can reap the whole
+    # tree, not just the direct child. `opencode run` spawns its own children
+    # (the agent process, shell tools); signaling only the parent leaves them
+    # alive and burning tokens with nobody reading the output. Observed when a
+    # burndown was stopped: the runner exited, an `opencode run` kept working
+    # for minutes afterward. start_new_session=setsid() on POSIX, which makes
+    # proc.pid the group leader.
     proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                            stderr=subprocess.STDOUT, text=True, cwd=session_cwd, env=env, bufsize=1)
+                            stderr=subprocess.STDOUT, text=True, cwd=session_cwd, env=env, bufsize=1,
+                            start_new_session=True)
+    _live_workers.append(proc)
     session_id = None
     step_num = 0
     max_turns = options.get("max_turns") or DEFAULT_MAX_TURNS
@@ -1476,15 +1580,13 @@ def run_session(step, issue_url, notes_dir, options, cli_fn=run_cli, log_hook=No
             process_line(line)
         if abort_reason:
             print(f"[{time.strftime('%X')}] {abort_reason}. Terminating session...", flush=True)
-            proc.terminate()
-            try:
-                proc.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait(timeout=5)
+            terminate_worker_tree(proc)
         else:
             proc.wait(timeout=10 if has_fd else timeout_sec)
     finally:
+        # Remove by identity: a mocked Popen may define __eq__, so list.remove
+        # could match the wrong entry (or every equal one).
+        _live_workers[:] = [p for p in _live_workers if p is not proc]
         if abort_reason:
             try:
                 log_fp.write(json.dumps({"type": "runner_abort", "reason": abort_reason,
@@ -3452,4 +3554,8 @@ def main(argv=None):
     return 0
 
 if __name__ == "__main__":
+    # Install the reaper only for a real CLI run. Doing it inside main() would
+    # register signals in any process that calls main() -- every test that
+    # drives main() would then re-raise a SIGTERM against the test runner.
+    install_termination_handlers()
     sys.exit(main())

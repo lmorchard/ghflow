@@ -926,9 +926,21 @@ class IdentityTests(unittest.TestCase):
             try:
                 os.chdir(subdirectory)
                 with patch.dict(os.environ, {"HOME": temp_dir}):
-                    stdout = io.StringIO()
-                    with patch("sys.stdout", stdout):
-                        self.assertEqual(main(["identity"]), 1)
+                    # The test asserts the not-ready exit code (1) for a repo
+                    # that has an identity file but no token. An ambient
+                    # GH_TOKEN -- which every unattended burndown session
+                    # carries -- flips `ready` true and returns 0, so scrub it
+                    # here. Without this the gate fails on any host that
+                    # exports a token, including a scavenger container running
+                    # run_queue.
+                    saved = {key: os.environ.pop(key)
+                             for key in ("GH_TOKEN", "GITHUB_TOKEN") if key in os.environ}
+                    try:
+                        stdout = io.StringIO()
+                        with patch("sys.stdout", stdout):
+                            self.assertEqual(main(["identity"]), 1)
+                    finally:
+                        os.environ.update(saved)
                 report = json.loads(stdout.getvalue())
             finally:
                 os.chdir(old_cwd)
