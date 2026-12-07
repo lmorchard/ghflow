@@ -28,9 +28,11 @@ Read `author` and `commit_authors` with `pr-state`, and read the configured logi
 
 Report a PR whose author differs from the configured login. Report a commit author outside the expected accounts. A mixed-author PR needs an explicit decision from the user before merge; do not merge it silently. A `null` author field is unread, not a match. A `null` `commit_authors` is an incomplete read; report it and do not present the attribution check as passed.
 
-## Respect merge:hold
+## Respect merge:hold and merge:auto
 
 A PR linked to an issue labeled `merge:hold` is not merged or enqueued, even when CI is green and review is affirmative. Return the hold to the user. The label is the veto; do not remove it yourself.
+
+An issue labeled `merge:auto` opts into eager merging during an authorized burndown (`scripts/run_queue.py --auto-merge`), once CI is green and review is clean. Both the `merge:auto` label and `--auto-merge` are required, and `merge:hold` always wins if both labels exist.
 
 ## Require review evidence or permission
 

@@ -7036,6 +7036,68 @@ class MergeTrainTests(unittest.TestCase):
         }])
         self.assertIsNotNone(merge_block_reason(observed, self.HEAD_A))
 
+    def test_require_auto_label_merges_when_merge_auto_present(self):
+        def fake_state(repo, number, **kwargs):
+            return self._state(self.HEAD_A), 0
+
+        def fake_gh(args, **kwargs):
+            if args[:2] == ["pr", "view"]:
+                return {"closingIssuesReferences": [{"number": 5, "repository": {"nameWithOwner": "o/r"}}]}
+            if args[:2] == ["issue", "view"]:
+                return {"labels": [{"name": "triage:ready"}, {"name": "merge:auto"}]}
+            raise AssertionError(args)
+
+        result, status = pr_merge_train(
+            "o/r", [{"pr": "1", "head": self.HEAD_A}], "squash", "authorized",
+            state=fake_state, merge_fn=lambda *a, **k: ({"merge_commit": "m1", "merged_at": "now"}, 0),
+            gh=fake_gh, sleep=lambda _s: None, now=lambda: 0, require_auto_label=True,
+        )
+
+        self.assertEqual(status, 0)
+        self.assertEqual(result["merged"], [{"pr": "o/r#1", "merge_commit": "m1"}])
+
+    def test_require_auto_label_refuses_when_merge_auto_missing(self):
+        def fake_state(repo, number, **kwargs):
+            return self._state(self.HEAD_A), 0
+
+        def fake_gh(args, **kwargs):
+            if args[:2] == ["pr", "view"]:
+                return {"closingIssuesReferences": [{"number": 5, "repository": {"nameWithOwner": "o/r"}}]}
+            if args[:2] == ["issue", "view"]:
+                return {"labels": [{"name": "triage:ready"}]}
+            raise AssertionError(args)
+
+        result, status = pr_merge_train(
+            "o/r", [{"pr": "1", "head": self.HEAD_A}], "squash", "authorized",
+            state=fake_state, merge_fn=lambda *a, **k: ({"merge_commit": "m1"}, 0),
+            gh=fake_gh, sleep=lambda _s: None, now=lambda: 0, require_auto_label=True,
+        )
+
+        self.assertEqual(status, 3)
+        self.assertEqual(result["items"][0]["result"], "refused")
+        self.assertIn("merge:auto", result["items"][0]["reason"])
+
+    def test_require_auto_label_still_respects_merge_hold_veto(self):
+        def fake_state(repo, number, **kwargs):
+            return self._state(self.HEAD_A), 0
+
+        def fake_gh(args, **kwargs):
+            if args[:2] == ["pr", "view"]:
+                return {"closingIssuesReferences": [{"number": 5, "repository": {"nameWithOwner": "o/r"}}]}
+            if args[:2] == ["issue", "view"]:
+                return {"labels": [{"name": "merge:auto"}, {"name": "merge:hold"}]}
+            raise AssertionError(args)
+
+        result, status = pr_merge_train(
+            "o/r", [{"pr": "1", "head": self.HEAD_A}], "squash", "authorized",
+            state=fake_state, merge_fn=lambda *a, **k: ({"merge_commit": "m1"}, 0),
+            gh=fake_gh, sleep=lambda _s: None, now=lambda: 0, require_auto_label=True,
+        )
+
+        self.assertEqual(status, 3)
+        self.assertEqual(result["items"][0]["result"], "refused")
+        self.assertIn("merge:hold", result["items"][0]["reason"])
+
 
 class WorktreePruneTests(unittest.TestCase):
     def _repo(self, temp):

@@ -3390,6 +3390,37 @@ def merge_hold_reason(repo, number, gh=run_gh):
     return None
 
 
+def merge_auto_reason(repo, number, gh=run_gh):
+    """Return why a PR is not eligible for opt-in merge:auto, or None."""
+    try:
+        data = response_type(gh(["pr", "view", str(number), "--repo", repo,
+                                 "--json", "closingIssuesReferences"]), dict, "The PR response")
+        refs = data.get("closingIssuesReferences") or []
+    except READ_ERRORS as error:
+        return f"Could not read the linked issues: {error}"
+    saw_auto = False
+    for ref in refs:
+        if not isinstance(ref, dict):
+            continue
+        issue_repo = (ref.get("repository") or {}).get("nameWithOwner") or repo
+        issue_number = ref.get("number")
+        if not issue_number:
+            continue
+        try:
+            issue = response_type(gh(["issue", "view", str(issue_number), "--repo", issue_repo,
+                                      "--json", "labels"]), dict, "The issue response")
+        except READ_ERRORS as error:
+            return f"Could not read {issue_repo}#{issue_number} labels: {error}"
+        labels = [entry.get("name") for entry in issue.get("labels") or [] if isinstance(entry, dict)]
+        if "merge:hold" in labels:
+            return f"Linked issue {issue_repo}#{issue_number} is labeled merge:hold."
+        if "merge:auto" in labels:
+            saw_auto = True
+    if not saw_auto:
+        return "No linked issue is labeled merge:auto."
+    return None
+
+
 def wait_for_train_checks(repo, number, *, state=pr_state, gh=run_gh, gh_paginated=run_gh_paginated,
                           identity=None, timeout=1800, poll_interval=15, sleep=time.sleep, now=time.time):
     """Poll an updated PR until its required checks are green or the deadline passes."""
@@ -3413,7 +3444,8 @@ def pr_merge_train(repo, items, method, authorization, owner=None, project=None,
                    state=pr_state, merge_fn=pr_merge, board_write=board_set_status,
                    gh_paginated=run_gh_paginated, identity=None,
                    timeout=1800, poll_interval=15, mergeability_timeout=120,
-                   sleep=time.sleep, now=time.time, continue_on_conflict=False):
+                   sleep=time.sleep, now=time.time, continue_on_conflict=False,
+                   require_auto_label=False):
     """Merge green, self-reviewed PRs in order, updating each onto the new base first.
 
     Each item is checked at its reviewed head, including the ``merge:hold``
@@ -3481,6 +3513,11 @@ def pr_merge_train(repo, items, method, authorization, owner=None, project=None,
         if hold:
             record.update(result="refused", reason=hold)
             return stop(record, 3)
+        if require_auto_label:
+            auto_reason = merge_auto_reason(item["repo"], item["number"], gh=gh)
+            if auto_reason:
+                record.update(result="refused", reason=auto_reason)
+                return stop(record, 3)
 
         if isinstance(observed, dict) and observed.get("mergeable") == "CONFLICTING":
             record.update(result="conflict", reason="The PR conflicts with its base.")
@@ -5996,6 +6033,8 @@ def main(argv=None):
                               help="seconds between check polls (default 15)")
     pr_train_cmd.add_argument("--continue-on-conflict", action="store_true",
                               help="record a conflicting PR in conflicts and merge the remaining independent PRs")
+    pr_train_cmd.add_argument("--require-auto-label", action="store_true",
+                              help="require a linked closing issue labeled merge:auto before merging")
     discussion_group = commands.add_parser("discussion", help="Discussion notebook writes with read-backs.")
     discussion_commands = discussion_group.add_subparsers(dest="discussion_command", required=True)
     disc_post = discussion_commands.add_parser("post", help="Append a note to a titled discussion in a category, creating it once, and read the write back.")
@@ -6388,7 +6427,8 @@ def main(argv=None):
                                         owner=args.owner, project=args.project,
                                         timeout=args.timeout, poll_interval=args.poll_interval,
                                         identity=resolve_identity_or_none(),
-                                        continue_on_conflict=args.continue_on_conflict)
+                                        continue_on_conflict=args.continue_on_conflict,
+                                        require_auto_label=args.require_auto_label)
     elif args.command == "pr":
         repo, number = parse_pr(args.pr, args.repo)
         board = None
