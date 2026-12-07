@@ -2753,6 +2753,22 @@ class WorkerReapingTests(unittest.TestCase):
             run_queue.terminate_worker_tree(proc)
         killpg.assert_not_called()
 
+    def test_terminate_worker_tree_never_signals_a_bogus_group(self):
+        """A non-int or low pid must fall back to proc.terminate().
+
+        os.killpg(0, ...) targets the caller's own process group and
+        os.killpg(1, ...) targets init's, so a MagicMock pid (which coerces to
+        1 via __index__) killed the test run with SIGTERM before this guard.
+        """
+        for bad_pid in (MagicMock(), 0, 1, -1, "4242"):
+            proc = MagicMock()
+            proc.pid = bad_pid
+            proc.poll.return_value = None
+            with patch("os.killpg") as killpg:
+                run_queue.terminate_worker_tree(proc, grace_seconds=1)
+            killpg.assert_not_called()
+            proc.terminate.assert_called_once()
+
     def test_main_does_not_install_signal_handlers(self):
         """main() must stay signal-free; only the CLI entry point installs the reaper.
 

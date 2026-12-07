@@ -1186,8 +1186,20 @@ def terminate_worker_tree(proc, grace_seconds=10):
     """
     if proc.poll() is not None:
         return
+    pid = proc.pid
+    # Guard the group id before signaling. os.killpg(0, sig) targets the
+    # caller's own process group and os.killpg(1, sig) targets init's, so a
+    # bogus pid kills the runner (or, in a container, the whole test run).
+    # A MagicMock pid coerces to 1 via __index__, which is exactly how the
+    # scripts suite first died with SIGTERM when this was wired.
+    if not isinstance(pid, int) or pid <= 1:
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+        return
     try:
-        os.killpg(proc.pid, signal.SIGTERM)
+        os.killpg(pid, signal.SIGTERM)
     except (ProcessLookupError, PermissionError):
         try:
             proc.terminate()
@@ -1199,7 +1211,7 @@ def terminate_worker_tree(proc, grace_seconds=10):
     except subprocess.TimeoutExpired:
         pass
     try:
-        os.killpg(proc.pid, signal.SIGKILL)
+        os.killpg(pid, signal.SIGKILL)
     except (ProcessLookupError, PermissionError):
         try:
             proc.kill()
