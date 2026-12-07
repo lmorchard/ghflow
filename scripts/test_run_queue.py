@@ -2753,6 +2753,26 @@ class WorkerReapingTests(unittest.TestCase):
             run_queue.terminate_worker_tree(proc)
         killpg.assert_not_called()
 
+    def test_main_does_not_install_signal_handlers(self):
+        """main() must stay signal-free; only the CLI entry point installs the reaper.
+
+        Installing them inside main() makes every test that drives main()
+        re-raise a SIGTERM against the test runner, which killed the scripts
+        suite the first time this was wired.
+        """
+        with patch("run_queue.install_termination_handlers") as install, \
+             patch("run_queue.discover_project"), \
+             patch("run_queue.acquire_run_lock"), \
+             patch("run_queue.check_active_runs"), \
+             contextlib.redirect_stdout(io.StringIO()):
+            try:
+                run_queue.main(["--model", "lmstudio/qwen", "--review-model", "lmstudio/flint"])
+            except SystemExit:
+                pass
+            except Exception:
+                pass
+        install.assert_not_called()
+
     def test_reap_live_workers_drains_the_registry(self):
         first, second = MagicMock(), MagicMock()
         for proc in (first, second):

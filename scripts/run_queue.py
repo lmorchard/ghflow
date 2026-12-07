@@ -2502,7 +2502,6 @@ def format_run_summary(records, park_failures, notes_dir, start_time, cwd=None, 
 
 
 def main(argv=None):
-    install_termination_handlers()
     parser = argparse.ArgumentParser(description="Deterministic runner for unattended delivery from the project board.")
     parser.add_argument("--owner", help="project board owner login")
     parser.add_argument("--project", help="project board number or OWNER/NUMBER")
@@ -3389,4 +3388,8 @@ def main(argv=None):
     return 0
 
 if __name__ == "__main__":
+    # Install the reaper only for a real CLI run. Doing it inside main() would
+    # register signals in any process that calls main() -- every test that
+    # drives main() would then re-raise a SIGTERM against the test runner.
+    install_termination_handlers()
     sys.exit(main())
