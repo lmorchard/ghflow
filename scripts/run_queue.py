@@ -1199,7 +1199,7 @@ def run_session(step, issue_url, notes_dir, options, cli_fn=run_cli, log_hook=No
         session_monitor.handoff_model(step, handoff_file, options.get("model"))
 
     remote_worker = worker_owns_workspace(options)
-    if remote_worker and step == "implement-issue":
+    if remote_worker and step in ("implement-issue", "repair-conflict"):
         # The generic handoff prompt says the runner publishes and points at the
         # task reference, which names the individual check and publish steps.
         # Both contradict the worker-owned bookends, so the remote prompt carries
@@ -1608,6 +1608,28 @@ def remote_implement_directive(issue_url, branch, base_branch=None, stack_base=N
         )
     return text
 
+
+def remote_repair_conflict_directive(issue_url, pr_url, branch, base_branch=None):
+    """Build the conflict-repair directive when the worker owns its workspace."""
+    base_name = base_branch or "main"
+    pr_note = f" ({pr_url})" if pr_url else ""
+    return (
+        "Workspace: you own your workspace in this run. Work in an isolated task worktree on "
+        f"branch `{branch}` for {issue_url}{pr_note}; never edit the primary checkout. "
+        f'Run `python3 "$GHFLOW_CLI" worktree ensure {issue_url} --branch {branch} --base {base_name}`. '
+        f"If the directory is not yet checked out because `{branch}` exists only on `origin`, "
+        f"fetch `origin/{branch}` and add the worktree with "
+        f"`git fetch origin {branch} && git worktree add -B {branch} <path> origin/{branch}`. "
+        f"Change to that worktree, then fetch and merge `origin/{base_name}`: "
+        f"`git fetch origin {base_name} && git merge --no-edit origin/{base_name}`. "
+        "Read both sides and the merge base for every conflicting file, and resolve every conflict "
+        "marker while preserving both intents; do not drop either side to make the merge quiet. "
+        "Run the focused verification tests for the conflicting paths and run the project gate once "
+        'with `python3 "$GHFLOW_CLI" gate --summary --cmd "make check"`. '
+        'Commit the merge resolution (`git add -A && python3 "$GHFLOW_CLI" exec -- git commit --no-edit`) '
+        f'and push to the PR branch (`python3 "$GHFLOW_CLI" exec -- git push origin HEAD:{branch}`). '
+        "Do not merge; a fresh review must cover the repaired head."
+    )
 
 def git_output(args, cwd=None):
     """Run a read-only git command and return stripped stdout, or None on failure."""
@@ -2481,11 +2503,22 @@ def main(argv=None):
                         help="worker executable command (e.g. opencode, custom wrapper; default: opencode or GHFLOW_WORKER_CMD)")
     parser.add_argument("--opencode-cmd", dest="worker_cmd",
                         help="deprecated alias for --worker-cmd")
+    parser.add_argument("--merge-train", action="store_true",
+                        help="run merge-train with sequential conflict repair + review before re-merging")
+    parser.add_argument("--pr", action="append", default=[], metavar="PR[=HEAD]",
+                        help="PR ref or PR=HEAD to include in --merge-train; repeatable")
+    parser.add_argument("--method", default="squash", choices=("merge", "squash", "rebase"),
+                        help="merge method for --merge-train (default squash)")
+    parser.add_argument("--authorization",
+                        help="user authorization required when --merge-train runs merges")
+    parser.add_argument("--repo", help="OWNER/NAME repository for --merge-train")
     args = parser.parse_args(argv)
     if args.context_warn_tokens < 0 or args.max_context_tokens < 0:
         parser.error("--context-warn-tokens and --max-context-tokens must be 0 or greater")
     if args.monitor_interval < 0:
         parser.error("--monitor-interval must be 0 or greater")
+    if args.merge_train and (not args.authorization or not args.authorization.strip()):
+        parser.error("--authorization is required with --merge-train")
 
     exclude = set()
     if args.exclude:
@@ -2506,7 +2539,7 @@ def main(argv=None):
         else:
             project = int(args.project)
 
-    if not parents and not project:
+    if not parents and not project and not args.merge_train:
         owner, project = discover_project()
         if args.owner:
             owner = args.owner
@@ -2548,6 +2581,12 @@ def main(argv=None):
         print(f"[{time.strftime('%X')}] {independence}", flush=True)
 
     resolved_cmd = resolve_worker_cmd({"worker_cmd": args.worker_cmd})
+    if args.merge_train:
+        import merge_train as merge_train_mod
+        return merge_train_mod.run_from_queue_args(
+            args, model=model, review_model=review_model,
+            owner=owner, project=project, worker_cmd=resolved_cmd,
+        )
     options = {
         "model": model, "review_model": review_model,
         "skill_dir": args.skill_dir, "notes_dir": notes_dir,
@@ -2921,61 +2960,80 @@ def main(argv=None):
                 if existing.get("path"):
                     step_options["session_cwd"] = existing["path"]
             elif step == "repair-conflict":
-                existing = worktree_snapshot(state["issue"], step_options, cwd=options.get("cwd"))
-                path = existing.get("path")
-                branch = git_output(["rev-parse", "--abbrev-ref", "HEAD"], cwd=path) if path else None
-                pr_url = (state.get("pr") or {}).get("url")
-                if not path or not branch:
-                    record_park(state["issue"], pr_url,
-                                "The conflicting PR has no task worktree to repair.")
-                    delivered.append(issue_ref)
-                    delivery_records.append({"issue": state.get("issue") or issue_ref,
-                                             "pr": pr_url, "endpoint": "parked",
-                                             "models": selected_models})
-                    final_states.append(dict(state))
-                    flush_monitor(state, step, phase_end=True)
-                    break
-                repair_attempts += 1
-                if repair_attempts > CORRECTION_LIMIT:
-                    record_park(state["issue"], pr_url,
-                                "Conflict repair did not settle within the correction limit.")
-                    delivered.append(issue_ref)
-                    delivery_records.append({"issue": state.get("issue") or issue_ref,
-                                             "pr": pr_url, "endpoint": "parked",
-                                             "models": selected_models})
-                    final_states.append(dict(state))
-                    flush_monitor(state, step, phase_end=True)
-                    break
-                base_name = worktree_base or "main"
-                worktree = {"path": path, "branch": branch, "base": f"origin/{base_name}",
-                            "setup": {"generated": generated_paths}}
-                step_options["session_cwd"] = path
-                step_options["branch"] = branch
-                merge_state = prepare_conflict_merge(path, base_name)
-                files = merge_state.get("files") or []
-                if not merge_state.get("ok") and not files:
-                    record_park(state["issue"], pr_url,
-                                f"The base merge failed without conflict files: {merge_state.get('reason')}")
-                    delivered.append(issue_ref)
-                    delivery_records.append({"issue": state.get("issue") or issue_ref,
-                                             "pr": pr_url, "endpoint": "parked",
-                                             "models": selected_models})
-                    final_states.append(dict(state))
-                    flush_monitor(state, step, phase_end=True)
-                    break
-                if files:
-                    step_options["extra_text"] = (
-                        f"The runner merged `origin/{base_name}` into this worktree and left conflicts in: "
-                        f"{', '.join(files)}. Resolve every conflict marker. Preserve both intents; do not "
-                        "drop either side to make the merge quiet. Keep the issue scope. Run the focused "
-                        "tests and the project gate once. Commit the merge and push to the same branch "
-                        "with `python3 \"$GHFLOW_CLI\" exec -- git ...`."
+                pr_info = state.get("pr") or {}
+                pr_url = pr_info.get("url")
+                base_name = worktree_base or pr_info.get("base") or "main"
+                if worker_owns_workspace(step_options):
+                    branch = pr_info.get("head_branch") or issue_branch_name(state["issue"], state.get("title"))
+                    repair_attempts += 1
+                    if repair_attempts > CORRECTION_LIMIT:
+                        record_park(state["issue"], pr_url,
+                                    "Conflict repair did not settle within the correction limit.")
+                        delivered.append(issue_ref)
+                        delivery_records.append({"issue": state.get("issue") or issue_ref,
+                                                 "pr": pr_url, "endpoint": "parked",
+                                                 "models": selected_models})
+                        final_states.append(dict(state))
+                        flush_monitor(state, step, phase_end=True)
+                        break
+                    step_options["branch"] = branch
+                    step_options["extra_text"] = remote_repair_conflict_directive(
+                        state["issue"], pr_url, branch, base_branch=base_name,
                     )
                 else:
-                    step_options["extra_text"] = (
-                        f"The runner merged `origin/{base_name}` cleanly. Run the focused tests, commit "
-                        "any remaining change, and push to the same branch."
-                    )
+                    existing = worktree_snapshot(state["issue"], step_options, cwd=options.get("cwd"))
+                    path = existing.get("path")
+                    branch = git_output(["rev-parse", "--abbrev-ref", "HEAD"], cwd=path) if path else None
+                    if not path or not branch:
+                        record_park(state["issue"], pr_url,
+                                    "The conflicting PR has no task worktree to repair.")
+                        delivered.append(issue_ref)
+                        delivery_records.append({"issue": state.get("issue") or issue_ref,
+                                                 "pr": pr_url, "endpoint": "parked",
+                                                 "models": selected_models})
+                        final_states.append(dict(state))
+                        flush_monitor(state, step, phase_end=True)
+                        break
+                    repair_attempts += 1
+                    if repair_attempts > CORRECTION_LIMIT:
+                        record_park(state["issue"], pr_url,
+                                    "Conflict repair did not settle within the correction limit.")
+                        delivered.append(issue_ref)
+                        delivery_records.append({"issue": state.get("issue") or issue_ref,
+                                                 "pr": pr_url, "endpoint": "parked",
+                                                 "models": selected_models})
+                        final_states.append(dict(state))
+                        flush_monitor(state, step, phase_end=True)
+                        break
+                    worktree = {"path": path, "branch": branch, "base": f"origin/{base_name}",
+                                "setup": {"generated": generated_paths}}
+                    step_options["session_cwd"] = path
+                    step_options["branch"] = branch
+                    merge_state = prepare_conflict_merge(path, base_name)
+                    files = merge_state.get("files") or []
+                    if not merge_state.get("ok") and not files:
+                        record_park(state["issue"], pr_url,
+                                    f"The base merge failed without conflict files: {merge_state.get('reason')}")
+                        delivered.append(issue_ref)
+                        delivery_records.append({"issue": state.get("issue") or issue_ref,
+                                                 "pr": pr_url, "endpoint": "parked",
+                                                 "models": selected_models})
+                        final_states.append(dict(state))
+                        flush_monitor(state, step, phase_end=True)
+                        break
+                    if files:
+                        step_options["extra_text"] = (
+                            f"The runner merged `origin/{base_name}` into this worktree and left conflicts in: "
+                            f"{', '.join(files)}. Resolve every conflict marker. Preserve both intents; do not "
+                            "drop either side to make the merge quiet. Keep the issue scope. Run the focused "
+                            "tests and the project gate once. Commit the merge and push to the same branch "
+                            "with `python3 \"$GHFLOW_CLI\" exec -- git ...`."
+                        )
+                    else:
+                        step_options["extra_text"] = (
+                            f"The runner merged `origin/{base_name}` cleanly. Run the focused tests, commit "
+                            "any remaining change, and push to the same branch."
+                        )
             elif step == "submit-pr":
                 existing = worktree_snapshot(state["issue"], step_options, cwd=options.get("cwd"))
                 if existing.get("path"):

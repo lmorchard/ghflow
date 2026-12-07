@@ -4185,5 +4185,99 @@ class MonitorIntegrationTests(unittest.TestCase):
             self.assertIn("monitor.md", out.getvalue())
 
 
+
+class RemoteRepairConflictTests(unittest.TestCase):
+    def test_compose_prompt_remote_repair_conflict(self):
+        prompt = run_queue.compose_prompt(
+            "/skill", "Resolve conflict in worktree", step="repair-conflict", remote=True,
+        )
+        self.assertIn("`repair-conflict`", prompt)
+        self.assertIn("GHFLOW_CLI", prompt)
+        self.assertIn("Resolve conflict in worktree", prompt)
+
+    def test_remote_worker_repair_conflict_dispatches_without_local_worktree(self):
+        facts = {
+            "base_ci": {"commit": "a", "summary": "green",
+                        "checks": [{"name": "check", "state": "passed"}]},
+            "project_facts": {"present": True, "origin": {"present": True, "stale_sources": []}},
+        }
+        conflicting = {
+            "issue": "https://github.com/o/r/issues/2199", "number": 2199,
+            "title": "follow worker logs", "labels": ["triage:ready"],
+            "pr": {"url": "https://github.com/o/r/pull/2246", "head": "oldsha1",
+                   "head_branch": "issue-2199-follow", "base": "main",
+                   "is_draft": False, "mergeable": "CONFLICTING"},
+            "ci": "green", "pending_review_requests": [],
+            "review_verdicts": [{"head": "oldsha1", "verdict": "clean"}],
+        }
+        done_state = {
+            "issue": "https://github.com/o/r/issues/2199", "number": 2199,
+            "title": "follow worker logs", "labels": ["triage:ready"],
+            "pr": {"url": "https://github.com/o/r/pull/2246", "head": "newsha2",
+                   "head_branch": "issue-2199-follow", "base": "main",
+                   "is_draft": False, "mergeable": "MERGEABLE"},
+            "ci": "green", "pending_review_requests": [],
+            "review_verdicts": [{"head": "newsha2", "verdict": "clean"}],
+        }
+        observed_seq = iter([conflicting, done_state])
+        seen_steps = []
+
+        def fake_run_session(step, issue_url, notes_dir, step_options, **kwargs):
+            seen_steps.append((step, step_options.get("branch"), step_options.get("extra_text")))
+            return True, "ses_repair"
+
+        def fake_cli(*args, cwd=None):
+            if args and args[0] == "facts":
+                return facts, 0
+            if args and args[0] == "identity":
+                return {"login": "MokaGnome", "ready": True}, 0
+            if args and args[0] == "exec":
+                return {"login": "MokaGnome"}, 0
+            if args and args[0] == "queue":
+                return {"rows": [{"issue": "o/r#2199"}]}, 0
+            return {}, 0
+
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch("run_queue.discover_project", return_value=("o", 6)), \
+             patch("run_queue.acquire_run_lock"), \
+             patch("run_queue.check_active_runs"), \
+             patch("run_queue.observe_issue", side_effect=lambda *a, **k: next(observed_seq)), \
+             patch("run_queue.run_session", side_effect=fake_run_session), \
+             patch("run_queue.set_board_status"), \
+             patch("run_queue.run_cli", side_effect=fake_cli):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                ret = run_queue.main([
+                    "--issue", "https://github.com/o/r/issues/2199",
+                    "--model", "lmstudio/test", "--review-model", "lmstudio/review",
+                    "--worker-skill-dir", "/workspace/ghflow",
+                    "--once", "--no-notebook", "--no-symbol-indexing",
+                    "--notes-dir", tmp,
+                ])
+
+        self.assertEqual(ret, 0)
+        self.assertEqual(len(seen_steps), 1)
+        self.assertEqual(seen_steps[0][0], "repair-conflict")
+        self.assertEqual(seen_steps[0][1], "issue-2199-follow")
+        self.assertIn("git fetch origin main && git merge --no-edit origin/main", seen_steps[0][2])
+        self.assertIn("Do not merge; a fresh review must cover the repaired head.", seen_steps[0][2])
+
+    def test_merge_train_flag_requires_authorization_and_delegates(self):
+        with self.assertRaises(SystemExit) as ctx:
+            run_queue.main([
+                "--merge-train", "--pr", "10", "--model", "lmstudio/test", "--review-model", "lmstudio/review",
+            ])
+        self.assertNotEqual(ctx.exception.code, 0)
+
+        with patch("merge_train.run_from_queue_args", return_value=0) as delegate:
+            ret = run_queue.main([
+                "--merge-train", "--pr", "10", "--authorization", "User authorized",
+                "--model", "lmstudio/test", "--review-model", "lmstudio/review",
+                "--local-provider", "lmstudio",
+            ])
+        self.assertEqual(ret, 0)
+        delegate.assert_called_once()
+
+
 if __name__ == "__main__":
     unittest.main()

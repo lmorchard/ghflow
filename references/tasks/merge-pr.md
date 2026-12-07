@@ -71,11 +71,10 @@ command exits 3 while a conflict remains. Resolve a conflict with
 [repair-conflict](repair-conflict.md), not by forcing the merge; the resolution
 changes the head, so review the new head before the next train.
 
-For a batch, run `scripts/merge_train.py` with the same authorization and items.
-It runs the train with `--continue-on-conflict`, invokes the queue runner with
-`--issue` for each conflict, and runs the train again. The runner merges the
-base into the PR worktree, starts the build session, publishes the resolved
-head, and reviews it before the next train.
+For a batch, run `scripts/merge_train.py` (or `scripts/run_queue.py --merge-train`) with the same authorization and items.
+It runs the train with `--continue-on-conflict` to merge clean PRs first, then
+repairs, re-checks CI, reviews the new head, and merges each conflict sequentially
+so later conflicts see the updated base.
 
 To make a self-review usable by the batch or train, publish it with `review verdict PR_URL --verdict clean|findings|blocked --body-file FILE`. The command posts a native PR review whose body carries a visible `## Verdict: ...` heading, and the review's own commit records the head it covers. The batch and train read that review at the reviewed head.
 

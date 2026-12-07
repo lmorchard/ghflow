@@ -6,7 +6,7 @@ Apply [Authorization](../shared/authorization.md), [Evidence](../shared/evidence
 
 ## Establish the conflict
 
-Read the issue, PR, base branch, current head, and mergeability. Confirm that the PR is open and that the head is the one the caller named. Work in the PR's worktree, not the primary checkout. Preserve unrelated work.
+Read the issue, PR, base branch, current head, and mergeability. Confirm that the PR is open and that the head is the one the caller named. Work in the PR's worktree (or create it from `origin/<branch>` in a remote worker), not the primary checkout. Preserve unrelated work.
 
 ## Merge the base
 
