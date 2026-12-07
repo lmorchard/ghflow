@@ -2444,7 +2444,54 @@ def worktree_prepare(issue_url, branch=None, cwd=None, path=None, copy=(), setup
             "errors": [],
         }, 0
 
-    # 4. Create and prepare fresh worktree
+    # 4. If the branch already exists on origin (e.g. a remote PR branch to repair),
+    # check it out into the worktree instead of creating a fresh branch from base.
+    remote_ref = git(["branch", "--list", "--remotes", f"origin/{branch}"], root).strip()
+    if remote_ref:
+        try:
+            git(["fetch", "--quiet", "origin", branch], root)
+            git(["worktree", "add", "--quiet", "-B", branch, str(target), f"origin/{branch}"], root)
+        except GhError as error:
+            return {
+                "issue": issue_url, "number": issue_number, "title": title,
+                "branch": branch, "path": str(target), "ready": False,
+                "errors": [{"part": "worktree", "error": str(error)}],
+            }, 1
+        copied, copy_warnings = [], []
+        setup_copy = list(copy or (declaration.get("copy") if declaration else []) or [])
+        setup_cmds = list(setup or (declaration.get("setup") if declaration else []) or [])
+        for rel in setup_copy:
+            src = root / rel
+            dst = target / rel
+            if src.is_file():
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src, dst)
+                copied.append(rel)
+            else:
+                copy_warnings.append({"part": "copy", "warning": f"{rel} is not in the primary checkout; skipped."})
+        setup_runs, setup_errors = [], []
+        for command in setup_cmds:
+            run = shell(command, target)
+            tail = "\n".join(((run.stdout or "") + (run.stderr or "")).strip().splitlines()[-15:])
+            setup_runs.append({"command": command, "exit": run.returncode, "output_tail": tail})
+            if run.returncode != 0:
+                setup_errors.append({"part": "setup", "error": f"{command!r} exited {run.returncode}."})
+                return {
+                    "issue": issue_url, "number": issue_number, "title": title,
+                    "branch": branch, "path": str(target), "ready": False,
+                    "errors": setup_errors,
+                }, 2
+        return {
+            "issue": issue_url, "number": issue_number, "title": title,
+            "branch": branch, "path": str(target), "base": f"origin/{base_name}",
+            "ready": True, "action": "checked_out_remote",
+            "cd_command": f"cd {target}",
+            "copied": copied, "setup": setup_runs,
+            "gates": gates or ["make check"], "symbols": target_symbols,
+            "errors": [], "warnings": copy_warnings,
+        }, 0
+
+    # 5. Create and prepare fresh worktree
     res, code = worktree_create(
         issue_url, branch, cwd=str(root), path=str(target), copy=copy, setup=setup,
         notes=notes, board=board, base=base, git=git, shell=shell, board_write=board_write, now=now
