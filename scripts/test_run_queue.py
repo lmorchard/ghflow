@@ -4367,6 +4367,58 @@ class AutoMergeTests(unittest.TestCase):
         self.assertTrue(outcomes[0]["merged"])
         self.assertEqual([e["issue"] for e in pending], ["https://github.com/o/r/issues/2"])
 
+    def test_auto_merge_respects_merge_hold_and_missing_label_in_main(self):
+        for labels in (["triage:ready", "merge:auto", "merge:hold"], ["triage:ready"]):
+            state = {
+                "issue": "https://github.com/o/r/issues/7", "number": 7,
+                "labels": labels,
+                "pr": {"url": "https://github.com/o/r/pull/8", "head": "abcdef1234567", "is_draft": False},
+                "ci": "green", "pending_review_requests": [],
+                "review_verdicts": [{"head": "abcdef1234567", "verdict": "clean"}],
+            }
+            board = {"in_flight": [], "parked": [], "selection": [{"number": 7, "issue": state["issue"]}]}
+            calls = []
+
+            def fake_cli(*args, cwd=None):
+                calls.append(args)
+                if args and args[0] == "facts":
+                    return self._base_facts(), 0
+                if args and args[0] == "identity":
+                    return {"login": "MokaGnome", "ready": True}, 0
+                if args and args[0] == "exec":
+                    return {"login": "MokaGnome"}, 0
+                if args and args[0] == "queue":
+                    return {"rows": [{"issue": "o/r#7"}]}, 0
+                return {}, 0
+
+            board_moves = []
+            with tempfile.TemporaryDirectory() as tmp, \
+                 patch("run_queue.discover_project", return_value=("o", 12)), \
+                 patch("run_queue.acquire_run_lock"), \
+                 patch("run_queue.check_active_runs"), \
+                 patch("run_queue.observe_board", return_value=board), \
+                 patch("run_queue.observe_issue", return_value=state), \
+                 patch("run_queue.set_board_status", side_effect=lambda *a, **k: board_moves.append(a[1])), \
+                 patch("run_queue.run_cli", side_effect=fake_cli):
+                ret = run_queue.main([
+                    "--model", "lmstudio/test", "--review-model", "lmstudio/review",
+                    "--once", "--no-notebook", "--no-symbol-indexing",
+                    "--auto-merge", "--notes-dir", tmp,
+                ])
+            self.assertEqual(ret, 0)
+            self.assertEqual([c for c in calls if c[:2] == ("pr", "merge-train")], [])
+            self.assertIn("In review", board_moves)
+
+    def test_drain_drops_already_closed_prs_and_runs_at_post_loop_exit(self):
+        pending = [{"issue": "https://github.com/o/r/issues/1", "pr": "https://github.com/o/r/pull/10"}]
+        outcomes = run_queue.drain_auto_merge_candidates(
+            pending,
+            observe_fn=lambda ref, **k: {"issue": ref, "labels": ["merge:auto"], "pr": None},
+            merge_fn=lambda *a, **k: {"merged": True},
+        )
+        self.assertEqual(outcomes, [])
+        self.assertEqual(pending, [])
+
 
 if __name__ == "__main__":
     unittest.main()

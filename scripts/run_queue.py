@@ -664,8 +664,10 @@ def drain_auto_merge_candidates(pending_prs, owner=None, project=None, authoriza
     for entry in list(pending_prs):
         issue_ref = entry["issue"]
         state = observe_fn(issue_ref, cli_fn=cli_fn, cwd=cwd)
+        pr = state.get("pr") or {}
+        if not pr or pr.get("state", "OPEN") != "OPEN":
+            continue
         if next_step(state) == "DONE" and auto_merge_eligible(state):
-            pr = state.get("pr") or {}
             pr_url = pr.get("url") or entry.get("pr")
             head = pr.get("head")
             repo = repo_from_github_url(pr_url) or repo_from_github_url(state.get("issue") or issue_ref)
@@ -2832,7 +2834,9 @@ def main(argv=None):
                 selection_recorded = True
             item = next_item(board, attempted, exclude=exclude)
 
-        if args.auto_merge and pending_auto_merge:
+        def drain_pending():
+            if not (args.auto_merge and pending_auto_merge):
+                return
             for outcome in drain_auto_merge_candidates(
                 pending_auto_merge, owner=owner, project=project,
                 authorization=args.authorization, observe_fn=observe_issue,
@@ -2844,6 +2848,12 @@ def main(argv=None):
                         if rec.get("issue") == outcome["issue"] or rec.get("pr") == outcome["pr"]:
                             rec["endpoint"] = "merged"
                             rec["merge_commit"] = outcome.get("merge_commit")
+                    for st in final_states:
+                        if (st.get("issue") == outcome["issue"]
+                                or (st.get("pr") or {}).get("url") == outcome["pr"]):
+                            if isinstance(st.get("pr"), dict):
+                                st["pr"]["state"] = "MERGED"
+        drain_pending()
         if item is None:
             print(f"[{time.strftime('%X')}] No more actionable items.")
             break
@@ -2924,6 +2934,8 @@ def main(argv=None):
                                 merged_now = True
                                 delivery_records[-1]["endpoint"] = "merged"
                                 delivery_records[-1]["merge_commit"] = mres.get("merge_commit")
+                                if isinstance(final_states[-1].get("pr"), dict):
+                                    final_states[-1]["pr"]["state"] = "MERGED"
                                 print(f"[{time.strftime('%X')}] Auto-merged {pr_url} at {mres.get('merge_commit')}", flush=True)
                                 checkpoint = f"**Auto-merged** — {pr_url} (`{mres.get('merge_commit')}`) for {state.get('issue') or issue_ref}."
                                 if notebook.discussion and notebook.discussion.get("url"):
@@ -2932,8 +2944,13 @@ def main(argv=None):
                             else:
                                 print(f"[{time.strftime('%X')}] Auto-merge skipped for {pr_url}: {mres.get('reason')}", flush=True)
                                 delivery_records[-1]["auto_merge_skipped"] = mres.get("reason")
+                                pending_auto_merge.append({"issue": state.get("issue") or issue_ref, "pr": pr_url})
                     if not merged_now:
                         set_board_status(issue_ref, "In review", owner, project, cli_fn=run_cli, cwd=options.get("cwd"))
+                elif step == "WAITING" and args.auto_merge and auto_merge_eligible(state):
+                    pr_url = (state.get("pr") or {}).get("url")
+                    if pr_url:
+                        pending_auto_merge.append({"issue": state.get("issue") or issue_ref, "pr": pr_url})
                 break
             if step == "park-blocker":
                 pr_url = parked_pr_url(state, published_pr, cli_fn=run_cli, cwd=options.get("cwd"))
@@ -3363,6 +3380,24 @@ def main(argv=None):
                     break
         if args.once or direct_issue:
             break
+
+    if args.auto_merge and pending_auto_merge:
+        for outcome in drain_auto_merge_candidates(
+            pending_auto_merge, owner=owner, project=project,
+            authorization=args.authorization, observe_fn=observe_issue,
+            merge_fn=auto_merge_pr, cli_fn=run_cli, cwd=options.get("cwd"),
+        ):
+            if outcome.get("merged"):
+                print(f"[{time.strftime('%X')}] Drained merge:auto PR {outcome['pr']} at {outcome.get('merge_commit')}", flush=True)
+                for rec in delivery_records:
+                    if rec.get("issue") == outcome["issue"] or rec.get("pr") == outcome["pr"]:
+                        rec["endpoint"] = "merged"
+                        rec["merge_commit"] = outcome.get("merge_commit")
+                for st in final_states:
+                    if (st.get("issue") == outcome["issue"]
+                            or (st.get("pr") or {}).get("url") == outcome["pr"]):
+                        if isinstance(st.get("pr"), dict):
+                            st["pr"]["state"] = "MERGED"
 
     toil_report = None
     toil_res = None
