@@ -2795,11 +2795,11 @@ class WorkerReapingTests(unittest.TestCase):
             proc.pid = 1
             proc.poll.return_value = None
             proc.wait.return_value = 0
-        run_queue._live_workers.update([first, second])
+        run_queue._live_workers[:] = [first, second]
         try:
             with patch("os.killpg"):
                 run_queue.reap_live_workers()
-            self.assertEqual(run_queue._live_workers, set())
+            self.assertEqual(run_queue._live_workers, [])
         finally:
             run_queue._live_workers.clear()
 

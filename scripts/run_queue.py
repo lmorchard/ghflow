@@ -28,7 +28,10 @@ DEFAULT_MAX_TURNS = 150
 # Worker processes this runner currently has open, so a SIGTERM/SIGINT can reap
 # their whole process groups instead of orphaning them. Populated by
 # run_session, drained by terminate_worker_tree via the signal handler.
-_live_workers: "set[subprocess.Popen]" = set()
+# A list, not a set: a mocked Popen in tests can be a types.SimpleNamespace,
+# which defines __eq__ and is therefore unhashable. Identity membership is all
+# this needs.
+_live_workers: "list[subprocess.Popen]" = []
 DEFAULT_SESSION_TIMEOUT = 5400
 DEFAULT_STEP_IDLE_TIMEOUT = 900
 # Context thresholds are measured by step_context_tokens(), which sums uncached
@@ -1231,7 +1234,7 @@ def reap_live_workers():
     """
     for proc in list(_live_workers):
         terminate_worker_tree(proc)
-        _live_workers.discard(proc)
+    _live_workers.clear()
 
 
 def install_termination_handlers():
@@ -1357,7 +1360,7 @@ def run_session(step, issue_url, notes_dir, options, cli_fn=run_cli, log_hook=No
     proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                             stderr=subprocess.STDOUT, text=True, cwd=session_cwd, env=env, bufsize=1,
                             start_new_session=True)
-    _live_workers.add(proc)
+    _live_workers.append(proc)
     session_id = None
     step_num = 0
     max_turns = options.get("max_turns") or DEFAULT_MAX_TURNS
@@ -1514,7 +1517,9 @@ def run_session(step, issue_url, notes_dir, options, cli_fn=run_cli, log_hook=No
         else:
             proc.wait(timeout=10 if has_fd else timeout_sec)
     finally:
-        _live_workers.discard(proc)
+        # Remove by identity: a mocked Popen may define __eq__, so list.remove
+        # could match the wrong entry (or every equal one).
+        _live_workers[:] = [p for p in _live_workers if p is not proc]
         if abort_reason:
             try:
                 log_fp.write(json.dumps({"type": "runner_abort", "reason": abort_reason,
