@@ -270,11 +270,21 @@ else:
             '{"access_token": "synthetic-auth-secret"}',
         )
         output = self.temp_path / "codex-run"
+        # The runner copies `$CODEX_HOME/auth.json` into its isolated home only
+        # when OPENAI_API_KEY is absent; with the key set it forwards the key
+        # instead. An unattended burndown session always has OPENAI_API_KEY, so
+        # the ambient value would skip the copy and `codex_auth_exists` would be
+        # false. Scrub it for the duration so the auth-file path is exercised.
         with patch.dict(os.environ, {
             "HOME": str(old_home), "CODEX_HOME": str(old_codex_home),
             "XDG_CONFIG_HOME": str(old_home / ".config"),
         }, clear=False):
-            result = self.run_fixture("codex", output)
+            saved_key = os.environ.pop("OPENAI_API_KEY", None)
+            try:
+                result = self.run_fixture("codex", output)
+            finally:
+                if saved_key is not None:
+                    os.environ["OPENAI_API_KEY"] = saved_key
         self.assertEqual(result.returncode, 0, result.stderr)
         record = json.loads(log.read_text().splitlines()[0])
         args = record["args"]

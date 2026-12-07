@@ -4,6 +4,7 @@ import contextlib
 import io
 import json
 import os
+import signal
 import subprocess
 import tempfile
 import textwrap
@@ -2492,6 +2493,7 @@ class ParentSubIssueTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, \
              patch("run_queue.discover_project", return_value=("o", 12)), \
              patch("run_queue.acquire_run_lock"), \
+             patch("run_queue.check_active_runs"), \
              patch("run_queue.dispatch_facts_refresh", return_value=(refresh, None)), \
              patch("run_queue.observe_board") as board, \
              patch("run_queue.run_cli", side_effect=fake_cli):
@@ -2710,6 +2712,62 @@ class NotebookPublishingTests(unittest.TestCase):
         self.assertEqual(summarize.call_count, 0)
         self.assertEqual(len(bodies), 1)  # the start attempt only
         self.assertEqual(len(comments), 1)
+
+
+class WorkerReapingTests(unittest.TestCase):
+    """A stopped runner must not orphan the worker it started.
+
+    The worker runs in its own process group (start_new_session), so a plain
+    proc.terminate() reaches only the direct child: `opencode run`'s own
+    children survive and keep spending tokens with nobody reading the output.
+    Observed on 2026-12-07 when a burndown was stopped and an `opencode run`
+    kept working afterward.
+    """
+
+    def test_terminate_worker_tree_signals_the_whole_group(self):
+        proc = MagicMock()
+        proc.pid = 4242
+        proc.poll.return_value = None
+        proc.wait.return_value = 0
+        with patch("os.killpg") as killpg:
+            run_queue.terminate_worker_tree(proc)
+        killpg.assert_called_once()
+        self.assertEqual(killpg.call_args[0][0], 4242)
+        self.assertEqual(killpg.call_args[0][1], signal.SIGTERM)
+
+    def test_terminate_worker_tree_escalates_to_sigkill(self):
+        proc = MagicMock()
+        proc.pid = 4242
+        proc.poll.return_value = None
+        proc.wait.side_effect = [subprocess.TimeoutExpired("w", 10), 0]
+        with patch("os.killpg") as killpg:
+            run_queue.terminate_worker_tree(proc, grace_seconds=1)
+        self.assertEqual([c[0][1] for c in killpg.call_args_list],
+                         [signal.SIGTERM, signal.SIGKILL])
+
+    def test_terminate_worker_tree_noop_when_already_exited(self):
+        proc = MagicMock()
+        proc.pid = 4242
+        proc.poll.return_value = 0
+        with patch("os.killpg") as killpg:
+            run_queue.terminate_worker_tree(proc)
+        killpg.assert_not_called()
+
+    def test_reap_live_workers_drains_the_registry(self):
+        first, second = MagicMock(), MagicMock()
+        for proc in (first, second):
+            proc.pid = 1
+            proc.poll.return_value = None
+            proc.wait.return_value = 0
+        run_queue._live_workers.update([first, second])
+        try:
+            with patch("os.killpg"):
+                run_queue.reap_live_workers()
+            self.assertEqual(run_queue._live_workers, set())
+        finally:
+            run_queue._live_workers.clear()
+
+
 class SessionTrailerTests(unittest.TestCase):
     """A runner session commit carries a trailer that names its session log."""
 
