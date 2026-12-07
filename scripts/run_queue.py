@@ -1187,7 +1187,11 @@ def terminate_worker_tree(proc, grace_seconds=10):
     Escalates SIGTERM (whole group) -> SIGKILL (whole group). Tolerates a
     process that already exited or a group that has no members left.
     """
-    if proc.poll() is not None:
+    # poll() is contractually an int exit code or None. Test doubles often
+    # return a MagicMock instead; treating that as "exited" would skip the
+    # terminate an aborting session needs, so only an int means exited.
+    already_exited = proc.poll()
+    if isinstance(already_exited, int):
         return
     pid = proc.pid
     # Guard the group id before signaling. os.killpg(0, sig) targets the

@@ -2745,6 +2745,19 @@ class WorkerReapingTests(unittest.TestCase):
         self.assertEqual([c[0][1] for c in killpg.call_args_list],
                          [signal.SIGTERM, signal.SIGKILL])
 
+    def test_terminate_worker_tree_treats_mock_poll_as_alive(self):
+        """A non-int poll() must not read as "already exited".
+
+        Test doubles return a MagicMock from poll(); treating that as truthy
+        caused every aborting session to skip terminate().
+        """
+        proc = MagicMock()
+        proc.pid = 4242
+        proc.wait.return_value = 0
+        with patch("os.killpg") as killpg:
+            run_queue.terminate_worker_tree(proc)
+        killpg.assert_called_once()
+
     def test_terminate_worker_tree_noop_when_already_exited(self):
         proc = MagicMock()
         proc.pid = 4242
@@ -2752,6 +2765,7 @@ class WorkerReapingTests(unittest.TestCase):
         with patch("os.killpg") as killpg:
             run_queue.terminate_worker_tree(proc)
         killpg.assert_not_called()
+        proc.terminate.assert_not_called()
 
     def test_terminate_worker_tree_never_signals_a_bogus_group(self):
         """A non-int or low pid must fall back to proc.terminate().
