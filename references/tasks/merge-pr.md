@@ -76,7 +76,18 @@ changes the head, so review the new head before the next train.
 For a batch, run `scripts/merge_train.py` (or `scripts/run_queue.py --merge-train`) with the same authorization and items.
 It runs the train with `--continue-on-conflict` to merge clean PRs first, then
 repairs, re-checks CI, reviews the new head, and merges each conflict sequentially
-so later conflicts see the updated base.
+so later conflicts see the updated base. Without `--pr`, the coordinator selects
+only the board's open `In review` PRs and refuses the run when that discovery
+fails. It stops after the runner's `CORRECTION_LIMIT` repair attempts and parks
+each unsettled issue with `triage:needs-attention`; `--no-repair-conflicts`
+merges the clean PRs and reports the conflicts without repairing them.
+
+```bash
+python3 scripts/run_queue.py --merge-train \
+  --authorization "AUTHORIZATION TEXT" \
+  --model MODEL --review-model REVIEW_MODEL \
+  --owner OWNER --project NUMBER
+```
 
 To make a self-review usable by the batch or train, publish it with `review verdict PR_URL --verdict clean|findings|blocked --body-file FILE`. The command posts a native PR review whose body carries a visible `## Verdict: ...` heading, and the review's own commit records the head it covers. The batch and train read that review at the reviewed head.
 

@@ -12,11 +12,14 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 CLI = ROOT / "cli" / "ghflow.py"
 RUNNER = ROOT / "scripts" / "run_queue.py"
+
+CONFLICT_PARK_REASON = "Conflict repair did not settle within the correction limit."
 
 
 def clean(value):
@@ -31,8 +34,8 @@ def clean(value):
     return value
 
 
-def gh_text(args):
-    proc = subprocess.run(["gh", *args], capture_output=True, text=True)
+def gh_text(args, cwd=None):
+    proc = subprocess.run(["gh", *args], cwd=cwd, capture_output=True, text=True)
     if proc.returncode != 0:
         return None
     return clean(proc.stdout)
@@ -66,46 +69,113 @@ def pr_draft(repo, number):
 
 
 def repo_from_cwd(cwd=None):
-    out = gh_text(["repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner"])
+    out = gh_text(["repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner"], cwd=cwd)
     return out
 
 
-def discover_open_prs(repo, *, run=subprocess.run):
+def correction_limit():
+    """Return the queue runner's bound on conflict-repair attempts."""
+    scripts_dir = str(ROOT / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    try:
+        from run_queue import CORRECTION_LIMIT
+        return max(1, int(CORRECTION_LIMIT))
+    except Exception:
+        return 2
+
+
+def select_in_review(owner, project, *, run=subprocess.run):
+    """Return the board's In review issues, or None when the read fails."""
     proc = run(
-        ["gh", "pr", "list", "--repo", repo, "--state", "open", "--limit", "50",
+        [sys.executable, str(CLI), "queue", "select", "--owner", str(owner),
+         "--project", str(project), "--status", "In review"],
+        capture_output=True, text=True,
+    )
+    if proc.returncode != 0:
+        return None
+    try:
+        data = json.loads(proc.stdout or "{}")
+    except json.JSONDecodeError:
+        return None
+    if not data.get("complete"):
+        return None
+    return data.get("selection") or []
+
+
+def list_open_prs(repo, *, run=subprocess.run):
+    """Return every open PR row, or None when the read fails."""
+    proc = run(
+        ["gh", "pr", "list", "--repo", repo, "--state", "open", "--limit", "100",
          "--json", "number,url,headRefOid,isDraft,closingIssuesReferences"],
         capture_output=True, text=True,
     )
     if proc.returncode != 0:
-        return []
+        return None
     try:
-        rows = json.loads(proc.stdout or "[]")
+        return json.loads(proc.stdout or "[]")
     except json.JSONDecodeError:
+        return None
+
+
+def issue_merge_hold(repo, number, *, run=subprocess.run):
+    """Return whether the issue carries merge:hold, or None when the read fails."""
+    proc = run(
+        ["gh", "issue", "view", str(number), "--repo", repo, "--json", "labels"],
+        capture_output=True, text=True,
+    )
+    if proc.returncode != 0:
+        return None
+    try:
+        labels = {lbl.get("name") for lbl in (json.loads(proc.stdout or "{}").get("labels") or [])}
+    except json.JSONDecodeError:
+        return None
+    return "merge:hold" in labels
+
+
+def discover_board_prs(repo, owner, project, *, run=subprocess.run):
+    """Build PR=HEAD items for the board's open In review issues.
+
+    Return None when any discovery read fails so the caller refuses the run
+    instead of merging an unrelated, partial, or unverified list.
+    """
+    selection = select_in_review(owner, project, run=run)
+    if selection is None:
+        return None
+    order = {}
+    for index, entry in enumerate(selection):
+        number = (entry or {}).get("number")
+        if number is not None:
+            order[str(number)] = index
+    if not order:
         return []
-    items = []
-    for r in rows:
-        if r.get("isDraft") or not r.get("number") or not r.get("headRefOid"):
+
+    rows = list_open_prs(repo, run=run)
+    if rows is None:
+        return None
+
+    covered, found = set(), []
+    for row in rows:
+        if row.get("isDraft") or not row.get("number") or not row.get("headRefOid"):
+            continue
+        linked = {str(ref.get("number")) for ref in row.get("closingIssuesReferences") or []
+                  if (ref or {}).get("number") is not None}
+        matched = linked & set(order)
+        if not matched:
             continue
         held = False
-        for ref in r.get("closingIssuesReferences") or []:
-            issue_num = (ref or {}).get("number")
-            if not issue_num:
-                continue
-            iproc = run(
-                ["gh", "issue", "view", str(issue_num), "--repo", repo, "--json", "labels"],
-                capture_output=True, text=True,
-            )
-            if iproc.returncode == 0:
-                try:
-                    ilabels = {lbl.get("name") for lbl in (json.loads(iproc.stdout or "{}").get("labels") or [])}
-                except json.JSONDecodeError:
-                    ilabels = set()
-                if "merge:hold" in ilabels:
-                    held = True
-                    break
+        for issue_num in sorted(matched):
+            state = issue_merge_hold(repo, issue_num, run=run)
+            if state is None:
+                return None
+            held = held or state
+        covered |= matched
         if not held:
-            items.append(f"{r['number']}={r['headRefOid']}")
-    return items
+            found.append((min(order[n] for n in matched), f"{row['number']}={row['headRefOid']}"))
+    if set(order) - covered:
+        return None
+    found.sort(key=lambda entry: entry[0])
+    return [item for _rank, item in found]
 
 
 def conflict_issue(repo, ref):
@@ -189,13 +259,50 @@ def run_repair(args, issue_url, *, run=subprocess.run):
     return run(cmd, env=env).returncode
 
 
+def park_conflict(args, issue_url, pr_ref, reason, *, run=subprocess.run, notes_dir=None):
+    """Park an unsettled conflict through ``ghflow park``: label, comment, read-back."""
+    number = pr_number(pr_ref)
+    pr_url = f"https://github.com/{args.repo}/pull/{number}"
+    root = notes_dir or getattr(args, "notes_dir", None) or os.environ.get("GHFLOW_NOTES_DIR")
+    if root:
+        root = Path(root)
+        root.mkdir(parents=True, exist_ok=True)
+        text_file = root / f"merge-train-park-{number}.md"
+    else:
+        root = Path(tempfile.mkdtemp(prefix="ghflow-merge-train-"))
+        text_file = root / f"merge-train-park-{number}.md"
+    text_file.write_text(
+        f"{reason}\n\n"
+        "Next step: read the conflict and both intents in the PR, repair the branch, "
+        "then run the merge train again. A fresh review must cover the repaired head.\n",
+        encoding="utf-8",
+    )
+    proc = run(
+        [sys.executable, str(CLI), "park", issue_url, "--pr", pr_url,
+         "--kind", "blocker", "--text", str(text_file)],
+        capture_output=True, text=True,
+    )
+    try:
+        out = json.loads(proc.stdout) if proc.stdout.strip() else {}
+    except json.JSONDecodeError:
+        out = {"raw": proc.stdout}
+    if proc.returncode != 0:
+        print(f"[merge-train] park failed for {issue_url} (exit {proc.returncode}): "
+              f"{proc.stderr.strip()}", flush=True)
+    return out
+
+
 def coordinate_merge_train(args, refs, *,
                            refresh_fn=refresh_items,
                            train_fn=run_train,
                            conflict_issue_fn=conflict_issue,
                            repair_fn=run_repair,
-                           head_fn=pr_head):
+                           head_fn=pr_head,
+                           park_fn=park_conflict):
     """Run merge-train, then repair -> review -> merge each conflict sequentially."""
+    repair_conflicts = getattr(args, "repair_conflicts", True)
+    if repair_conflicts is None:
+        repair_conflicts = True
     items = refresh_fn(args.repo, refs)
     if not items:
         print("[merge-train] no open, non-draft PRs remain.", flush=True)
@@ -208,11 +315,17 @@ def coordinate_merge_train(args, refs, *,
                       "merged": merged, "conflicts": conflicts,
                       "stopped_at": result.get("stopped_at"),
                       "errors": result.get("errors")}, indent=2), flush=True)
+    if repair_conflicts is False:
+        if conflicts:
+            print(f"[merge-train] conflict repair is disabled; {len(conflicts)} conflict(s) remain.",
+                  flush=True)
+        return 0 if status == 0 else status
     if status == 0 or not conflicts:
         return 0 if status == 0 else status
 
     remaining_conflicts = []
-    max_rounds = max(1, int(getattr(args, "rounds", 2) or 2))
+    rounds = getattr(args, "rounds", None)
+    max_rounds = max(1, int(rounds)) if rounds else correction_limit()
     for conflict in conflicts:
         pr_ref = conflict.get("pr")
         number = pr_number(pr_ref)
@@ -244,6 +357,12 @@ def coordinate_merge_train(args, refs, *,
                 break
         if not settled:
             remaining_conflicts.append(conflict)
+            parked = park_fn(args, issue, pr_ref, CONFLICT_PARK_REASON) or {}
+            print(json.dumps({"parked": {"pr": pr_ref, "issue": issue,
+                                         "kind": "blocker",
+                                         "reason": CONFLICT_PARK_REASON,
+                                         "readback": parked.get("readback")}},
+                             indent=2), flush=True)
 
     return 0 if not remaining_conflicts else 3
 
@@ -256,10 +375,18 @@ def run_from_queue_args(queue_args, *, model, review_model, owner=None, project=
         return 1
     refs = list(getattr(queue_args, "pr", None) or [])
     if not refs:
-        refs = discover_open_prs(repo)
-    if not refs:
-        print("[merge-train] no open, non-draft PRs found.", flush=True)
-        return 0
+        if not owner or project is None:
+            print("[merge-train] no --pr and no project board; cannot discover the In review PRs.",
+                  file=sys.stderr)
+            return 1
+        refs = discover_board_prs(repo, owner, project)
+        if refs is None:
+            print("[merge-train] could not read the board's In review PRs; refusing to run.",
+                  file=sys.stderr)
+            return 1
+        if not refs:
+            print("[merge-train] the board has no open In review PRs.", flush=True)
+            return 0
     ns = argparse.Namespace(
         repo=repo,
         method=getattr(queue_args, "method", "squash"),
@@ -269,7 +396,9 @@ def run_from_queue_args(queue_args, *, model, review_model, owner=None, project=
         project=int(project) if project is not None else None,
         model=model,
         review_model=review_model,
-        rounds=2,
+        rounds=getattr(queue_args, "rounds", None),
+        repair_conflicts=getattr(queue_args, "repair_conflicts", True),
+        notes_dir=getattr(queue_args, "notes_dir", None),
         hours=getattr(queue_args, "hours", 2.0),
         floor=getattr(queue_args, "floor", 15),
         step_idle_timeout=getattr(queue_args, "step_idle_timeout", 1800),
@@ -298,8 +427,13 @@ def main(argv=None):
     parser.add_argument("--project", type=int, help="project board number for Done moves")
     parser.add_argument("--model", required=True, help="implementation model")
     parser.add_argument("--review-model", required=True, help="review model")
-    parser.add_argument("--rounds", type=int, default=2,
-                        help="repair attempts per conflict (default 2)")
+    parser.add_argument("--rounds", type=int, default=None,
+                        help="repair attempts per conflict (default: the runner's CORRECTION_LIMIT)")
+    repair = parser.add_mutually_exclusive_group()
+    repair.add_argument("--repair-conflicts", dest="repair_conflicts", action="store_true",
+                        default=None, help="repair conflicting PRs after the clean batch (default)")
+    repair.add_argument("--no-repair-conflicts", dest="repair_conflicts", action="store_false",
+                        help="merge the clean PRs and report conflicts without repairing them")
     parser.add_argument("--hours", type=float, default=2.0,
                         help="runner budget per repair (default 2)")
     parser.add_argument("--floor", type=int, default=15)
