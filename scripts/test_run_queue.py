@@ -1976,6 +1976,92 @@ class ParentSubIssueTests(unittest.TestCase):
             self.assertFalse(any(c[:3] == ("exec", "--", "gh") for c in calls),
                              "a facts refresh must not ask gh for a PR")
 
+    def test_dispatch_facts_refresh_reads_the_uncommitted_refresh_edit(self):
+        """The refresh rewrites the working tree, so the diff must need no commit.
+
+        ``facts refresh`` leaves .ghflow/project.md modified but uncommitted. A
+        diff of commits (``origin/main...HEAD``) sees no files and failed every
+        real refresh instead of pushing the rewrite (ghflow#326).
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            root.mkdir()
+            run = lambda *args: subprocess.run(["git", *args], cwd=root, check=True,
+                                               capture_output=True, text=True)
+            run("init", "-q", "-b", "main")
+            run("config", "user.email", "t@example.com")
+            run("config", "user.name", "Test")
+            (root / ".ghflow").mkdir()
+            (root / ".ghflow" / "project.md").write_text("---\n---\n", encoding="utf-8")
+            run("add", ".ghflow/project.md")
+            run("commit", "-q", "-m", "one")
+            run("update-ref", "refs/remotes/origin/main", "HEAD")
+
+            calls = []
+
+            def fake_cli(*args, cwd=None):
+                calls.append(args)
+                if args[:2] == ("facts", "refresh"):
+                    path = Path(args[args.index("--path") + 1])
+                    (path / ".ghflow" / "project.md").write_text(
+                        "---\nwritten: 2026-12-07\n---\n", encoding="utf-8")
+                    return {"changed": True, "updated": ["Makefile"]}, 0
+                if args[:1] == ("facts",):
+                    return {"project_facts": {"present": True, "stale_sources": []}}, 0
+                if args[:3] == ("exec", "--", "git"):
+                    if "push" in args:
+                        return {}, 0
+                    subprocess.run(["git", *args[3:]], cwd=root, check=True,
+                                   capture_output=True, text=True)
+                    return {}, 0
+                return {}, 0
+
+            facts = {
+                "project_facts": {"origin": {"present": True,
+                                             "stale_sources": [{"path": "Makefile"}]}},
+                "repository": {"remote": "o/r", "default_branch": "main"},
+                "checkout": {"primary_root": str(root)},
+            }
+            record, path = run_queue.dispatch_facts_refresh(
+                facts, {"cwd": str(root)}, Path(tmp), cli_fn=fake_cli)
+
+            self.assertEqual(record["status"], "refreshed", record)
+            self.assertTrue(any("commit" in c for c in calls))
+            self.assertTrue(any("push" in c for c in calls))
+
+    def test_dispatch_facts_refresh_treats_an_empty_diff_as_current(self):
+        """changed=True with no diff is a no-op against origin, not a failure (ghflow#326)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            calls = []
+
+            def fake_cli(*args, cwd=None):
+                calls.append(args)
+                if args[:3] == ("exec", "--", "git") and "worktree" in args:
+                    path = Path(args[args.index("add") + 3])
+                    (path / ".ghflow").mkdir(parents=True)
+                    (path / ".ghflow" / "project.md").write_text("---\n---\n", encoding="utf-8")
+                    return {}, 0
+                if args[:2] == ("facts", "refresh"):
+                    return {"changed": True, "updated": ["Makefile"]}, 0
+                return {}, 0
+
+            facts = {
+                "project_facts": {"origin": {"present": True,
+                                             "stale_sources": [{"path": "Makefile"}]}},
+                "repository": {"remote": "o/r", "default_branch": "main"},
+                "checkout": {"primary_root": tmp},
+            }
+            with patch("run_queue.git_output", return_value=None):
+                record, path = run_queue.dispatch_facts_refresh(
+                    facts, {"cwd": tmp}, Path(tmp), cli_fn=fake_cli)
+
+            self.assertEqual(record["status"], "current", record)
+            self.assertIn("no-op", record["reason"])
+            self.assertEqual(record["remaining_stale_sources"], [])
+            self.assertIsNotNone(path)
+            self.assertFalse(any(c[:3] == ("exec", "--", "git") and "push" in c for c in calls),
+                             "an empty diff must not be committed or pushed")
+
     def test_dispatch_facts_refresh_reports_already_current_without_writing(self):
         with tempfile.TemporaryDirectory() as tmp:
             calls = []
