@@ -28,6 +28,7 @@ Use the delivery endpoint the user already selected. If none is set, confirm it 
 
 - **Through review follow-up (default)**: Implements, verifies with independent review, submits PR, and addresses feedback, leaving the PR open for user review.
 - **Through merge**: Merges the PR upon green CI and affirmative review, following the merge policy in [merge-pr](merge-pr.md).
+- **Opt-in eager merge (`merge:auto`)**: When launched with `--auto-merge` (and optional `--authorization TEXT`), `scripts/run_queue.py` eagerly merges each `DONE` PR whose linked issue carries `merge:auto` (and not `merge:hold`) via `pr merge-train --require-auto-label`, keeping the base current for subsequent issues.
 
 ## Check the project facts
 

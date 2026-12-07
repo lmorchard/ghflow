@@ -105,7 +105,8 @@ verdict with an empty `## Blocking findings` section is non-blocking. A transien
 its base is updated with the API; the train waits for the required checks on the
 new head (bounded by `--timeout`, default 1800s) and accepts the reviewed head's
 clean verdict for the clean base update. It merges in order and stops at the
-first failure, reporting `merged`, `stopped_at`, and `remaining`. Add
+first failure, reporting `merged`, `stopped_at`, and `remaining`. Pass `--require-auto-label` to refuse any PR whose linked issues lack `merge:auto`
+(with `merge:hold` still taking precedence). Add
 `--continue-on-conflict` when the PRs are independent: a conflicting PR is
 recorded in `conflicts` and skipped, the remaining PRs still merge, and the
 command exits 3 while a conflict remains. Resolve a conflict with
