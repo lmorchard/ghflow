@@ -1226,6 +1226,23 @@ def run_session(step, issue_url, notes_dir, options, cli_fn=run_cli, log_hook=No
         env["GHFLOW_CLI"] = str(Path(options["worker_skill_dir"]) / "cli" / "ghflow.py")
     elif options.get("skill_dir"):
         env["GHFLOW_CLI"] = str((Path(options["skill_dir"]) / "cli" / "ghflow.py").resolve())
+    # Hand the session its artifact directory. The path names the filesystem
+    # the ghflow CLI runs in: for a remote worker that is the container, which
+    # the controller cannot see, so it is built from the worker-visible skill
+    # dir rather than the controller's notes dir. The CLI refuses any agent
+    # input file outside this tree, so a stale body in a shared /tmp cannot be
+    # posted as this run's artifact (#320).
+    session_dir = notes_dir / f"session-{step}-{stamp}"
+    session_dir.mkdir(parents=True, exist_ok=True)
+    if remote_worker and options.get("worker_skill_dir"):
+        # Do not resolve worker_skill_dir on the controller: it names a path in
+        # the worker's filesystem, not the controller's.
+        worker_root = Path(options["worker_skill_dir"]).parent / ".ghflow-sessions" / notes_dir.name
+        env["GHFLOW_NOTES_DIR"] = str(worker_root)
+        env["GHFLOW_SESSION_DIR"] = str(worker_root / session_dir.name)
+    else:
+        env["GHFLOW_NOTES_DIR"] = str(notes_dir.resolve())
+        env["GHFLOW_SESSION_DIR"] = str(session_dir.resolve())
     session_cwd = options.get("cwd") if remote_worker else (options.get("session_cwd") or options.get("cwd"))
     primary_cwd = options.get("cwd")
     primary_before = None
@@ -3018,6 +3035,8 @@ def main(argv=None):
                     )
                 model_note = (f" Post the verdict with `review verdict ... --model {step_options['model']}` or include `model={step_options['model']}` in a `pr comment` marker."
                               if step_options.get("model") else "")
+                path_note = (" Write the verdict body to `$GHFLOW_SESSION_DIR/verdict.md` and pass it with "
+                             "`--body-file`; the tool refuses a body outside the session notes tree, so do not use /tmp.")
                 guard_note = ""
                 guard_paths = guard_touching_paths(state, step_options, cli_fn=run_cli, cwd=options.get("cwd"))
                 if guard_paths:
@@ -3029,14 +3048,14 @@ def main(argv=None):
                 if earlier_blocking > 0:
                     step_options["extra_text"] = (
                         f"Scope: Re-review of correction on HEAD. Focus on the commit diff (`git diff HEAD~1..HEAD` or `git diff {base_ref}...HEAD`) "
-                        f"and verifying that the earlier finding is resolved. Do not re-audit unchanged components or pre-load shared reference files.{workspace_note}{model_note}{stacked_note}{verdict_rule}{gate_note}{guard_note} {gate_instruction}{verification_note}"
+                        f"and verifying that the earlier finding is resolved. Do not re-audit unchanged components or pre-load shared reference files.{workspace_note}{model_note}{path_note}{stacked_note}{verdict_rule}{gate_note}{guard_note} {gate_instruction}{verification_note}"
                     )
                 else:
                     step_options["extra_text"] = (
                         f"Scope: Review committed changes on HEAD against the issue requirements (and any discussion comments on {state['issue']}). "
                         f"Inspect the commit diff (`git diff {base_ref}...HEAD`). {gate_instruction} "
                         f"Post the verdict comment directly with `pr comment`. "
-                        f"Do not write new end-to-end integration test suites, browser harnesses, or query session databases.{workspace_note}{model_note}{stacked_note}{verdict_rule}{gate_note}{guard_note}{verification_note}"
+                        f"Do not write new end-to-end integration test suites, browser harnesses, or query session databases.{workspace_note}{model_note}{path_note}{stacked_note}{verdict_rule}{gate_note}{guard_note}{verification_note}"
                     )
             elif step == "implement-issue" and worker_owns_workspace(step_options):
                 worktree = None
