@@ -3965,6 +3965,62 @@ class RemoteWorkerTests(unittest.TestCase):
         self.assertEqual(captured["kwargs"]["env"]["GHFLOW_CLI"],
                          str((controller_skill / "cli" / "ghflow.py").resolve()))
 
+    def test_remote_worker_exports_session_dirs_without_resolving_worker_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            real_target = Path(tmp) / "controller-real"
+            real_target.mkdir()
+            worker_parent = Path(tmp) / "worker-symlink"
+            worker_parent.symlink_to(real_target)
+            controller_skill = Path(tmp) / "controller-skill"
+            controller_skill.mkdir()
+            captured = self._run_session_env({
+                "session_cwd": "/controller/worktree",
+                "skill_dir": str(controller_skill),
+                "worker_skill_dir": str(worker_parent / "ghflow"),
+                "model": None, "standalone": False,
+            })
+        env = captured["kwargs"]["env"]
+        notes_env = Path(env["GHFLOW_NOTES_DIR"])
+        session_env = Path(env["GHFLOW_SESSION_DIR"])
+        self.assertEqual(notes_env.parent, worker_parent / ".ghflow-sessions")
+        self.assertNotIn(str(real_target), str(notes_env))
+        self.assertEqual(session_env.parent, notes_env)
+        self.assertTrue(session_env.name.startswith("session-implement-issue-"))
+
+    def test_local_mode_creates_and_exports_session_artifact_dir(self):
+        captured = {}
+
+        def fake_popen(cmd, **kwargs):
+            captured["env"] = kwargs["env"]
+            return SimpleNamespace(stdout=self._FakeStdout(), poll=MagicMock(return_value=0),
+                                   wait=MagicMock(return_value=0), returncode=0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            notes = root / "run-notes"
+            notes.mkdir()
+            controller_skill = root / "controller-skill"
+            controller_skill.mkdir()
+            options = {
+                "cwd": str(root),
+                "session_cwd": str(root),
+                "skill_dir": str(controller_skill),
+                "model": None, "standalone": False,
+            }
+            with patch("run_queue.worker_major", return_value=1), \
+                 patch("run_queue.git_output", return_value=None), \
+                 patch("run_queue.subprocess.Popen", side_effect=fake_popen), \
+                 patch("run_queue.subprocess.run"), \
+                 contextlib.redirect_stdout(io.StringIO()):
+                run_queue.run_session("review-changes", "https://github.com/o/r/issues/1",
+                                      notes, options, cli_fn=lambda *a, **kw: ({"dispatch_prompt": "do it"}, 0))
+            notes_env = Path(captured["env"]["GHFLOW_NOTES_DIR"])
+            session_env = Path(captured["env"]["GHFLOW_SESSION_DIR"])
+            self.assertEqual(notes_env, notes.resolve())
+            self.assertEqual(session_env.parent, notes_env)
+            self.assertTrue(session_env.name.startswith("session-review-changes-"))
+            self.assertTrue(session_env.is_dir())
+
     def test_remote_implement_issue_runs_bookends_and_skips_local_worktree(self):
         state = {"issue": "https://github.com/o/r/issues/77", "number": 77,
                  "title": "Own the workspace", "repo": "o/r",
