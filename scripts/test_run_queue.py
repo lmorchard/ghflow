@@ -1291,13 +1291,31 @@ class ParentSubIssueTests(unittest.TestCase):
         self.assertIn("issue-41-base", calls[0])
 
     def test_prepare_worktree_reuses_existing_branch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            existing = Path(tmp) / "issue-7-x"
+            existing.mkdir()
+
+            def fake_cli(*args, cwd=None):
+                return {"path": str(existing), "action": "exists"}, 3
+
+            res = run_queue.prepare_worktree("https://github.com/o/r/issues/7", "x", None, None,
+                                             {"cwd": "/repo"}, cli_fn=fake_cli)
+        self.assertEqual(res["created"], False)
+        self.assertEqual(res["branch"], "issue-7-x")
+
+    def test_prepare_worktree_refuses_a_reuse_path_that_is_gone(self):
+        """A reused path that no longer exists must not become the session cwd.
+
+        Popen on a missing cwd raises FileNotFoundError and kills the run;
+        2026-12-08 that lost ~5h40m of burndown budget. Park the issue instead.
+        """
         def fake_cli(*args, cwd=None):
             return {"path": "/repo/.claude/worktrees/issue-7-x", "action": "exists"}, 3
 
-        res = run_queue.prepare_worktree("https://github.com/o/r/issues/7", "x", None, None,
-                                         {"cwd": "/repo"}, cli_fn=fake_cli)
-        self.assertEqual(res["created"], False)
-        self.assertEqual(res["branch"], "issue-7-x")
+        with contextlib.redirect_stdout(io.StringIO()):
+            res = run_queue.prepare_worktree("https://github.com/o/r/issues/7", "x", None, None,
+                                             {"cwd": "/repo"}, cli_fn=fake_cli)
+        self.assertIsNone(res)
 
     def test_prepare_worktree_returns_none_on_failure(self):
         def fake_cli(*args, cwd=None):
@@ -1968,6 +1986,7 @@ class ParentSubIssueTests(unittest.TestCase):
             self.assertEqual(record["status"], "refreshed", record)
             self.assertEqual(record["mode"], "direct")
             self.assertEqual(record["stale_sources"], ["Makefile"])
+            self.assertIsNone(record["model"], "the refresh selects no model")
             self.assertEqual(path, str(Path(record["path"]) / ".ghflow" / "project.md"))
             # No model session: the refresh is a deterministic frontmatter rewrite.
             self.assertEqual(sessions, [])
@@ -2031,6 +2050,7 @@ class ParentSubIssueTests(unittest.TestCase):
             self.assertIsNone(path)
             self.assertIn("facts refresh failed", record["reason"])
             self.assertEqual(record["stale_sources"], ["AGENTS.md"])
+            self.assertIsNone(record["model"], "a failed refresh still selects no model")
 
     def test_dispatch_facts_refresh_refuses_a_branch_changing_other_files(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -2076,6 +2096,8 @@ class ParentSubIssueTests(unittest.TestCase):
         self.assertIn("pushed to `facts-refresh-x`", summary)
         self.assertIn("abcdef12", summary)
         self.assertIn("/tmp/facts.md", summary)
+        self.assertIn("Model: none", summary)
+        self.assertIn("not a model session", summary)
         self.assertNotIn("PR ", summary, "a facts refresh no longer opens a pull request")
 
     def test_run_summary_reports_an_already_current_facts_refresh(self):
@@ -2083,6 +2105,7 @@ class ParentSubIssueTests(unittest.TestCase):
         summary = run_queue.format_run_summary([], [], Path("."), 0, facts_refresh=refresh)
         self.assertIn("Already current", summary)
         self.assertIn("/tmp/facts.md", summary)
+        self.assertIn("Model: none", summary)
 
     def test_run_summary_lists_followups(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -2604,9 +2627,12 @@ class ParentSubIssueTests(unittest.TestCase):
         state = {"issue": "https://github.com/o/r/issues/7", "number": 7, "title": "Fix it",
                  "labels": ["triage:ready"], "pr": None}
 
+        reuse_dir = tempfile.TemporaryDirectory()
+        Path(reuse_dir.name, "issue-7-fix-it").mkdir()
+
         def fake_cli(*args, cwd=None):
             if args and args[0] == "worktree" and args[1] == "create":
-                return {"path": "/repo/.claude/worktrees/issue-7-fix-it", "action": "exists"}, 3
+                return {"path": str(Path(reuse_dir.name, "issue-7-fix-it")), "action": "exists"}, 3
             return {}, 0
 
         board = {"in_flight": [], "parked": [], "selection": [{"number": 7, "issue": state["issue"]}]}
@@ -4022,7 +4048,7 @@ class RemoteWorkerTests(unittest.TestCase):
         def close(self):
             pass
 
-    def _run_session_env(self, options):
+    def _run_session_env(self, options, dispatch_prompt="do it", step="implement-issue"):
         captured = {}
 
         def fake_popen(cmd, **kwargs):
@@ -4032,7 +4058,7 @@ class RemoteWorkerTests(unittest.TestCase):
                                    wait=MagicMock(return_value=0), returncode=0)
 
         def fake_cli(*args, cwd=None):
-            return {"dispatch_prompt": "do it"}, 0
+            return {"dispatch_prompt": dispatch_prompt}, 0
 
         with tempfile.TemporaryDirectory() as tmp:
             notes = Path(tmp)
@@ -4042,7 +4068,7 @@ class RemoteWorkerTests(unittest.TestCase):
                  patch("run_queue.subprocess.Popen", side_effect=fake_popen), \
                  patch("run_queue.subprocess.run"):
                 with contextlib.redirect_stdout(io.StringIO()):
-                    run_queue.run_session("implement-issue", "https://github.com/o/r/issues/1",
+                    run_queue.run_session(step, "https://github.com/o/r/issues/1",
                                           notes, options, cli_fn=fake_cli)
         return captured
 
@@ -4058,8 +4084,27 @@ class RemoteWorkerTests(unittest.TestCase):
             })
         self.assertEqual(captured["kwargs"]["env"]["GHFLOW_CLI"],
                          "/worker/skill/cli/ghflow.py")
-        self.assertEqual(captured["kwargs"]["cwd"], str(Path(captured["kwargs"]["cwd"])))
-        self.assertFalse(captured["kwargs"]["cwd"].endswith("/controller/worktree"))
+        # A remote worker owns its workspace: never hand it a controller path as
+        # its working directory. The wrapper chooses the container-side cwd.
+        self.assertIsNone(captured["kwargs"]["cwd"])
+
+    def test_every_remote_step_gets_a_prompt_without_controller_paths(self):
+        controller_path = "/home/lmorchard/.decafclaw/references/tasks"
+        for step in ("implement-issue", "review-changes", "address-pr-review",
+                     "repair-conflict", "prepare-project-facts"):
+            with self.subTest(step=step):
+                captured = self._run_session_env({
+                    "session_cwd": "/controller/worktree",
+                    "skill_dir": "/controller/skill",
+                    "worker_skill_dir": "/worker/skill",
+                    "extra_text": "",
+                    "model": None, "standalone": False,
+                }, dispatch_prompt=f"Read {controller_path}/{step}.md; use CLI /home/lmorchard/.decafclaw/cli/ghflow.py.",
+                   step=step)
+                prompt = captured["cmd"][-1]
+                self.assertIn(f"`{step}`", prompt)
+                self.assertIn("on a worker that owns its workspace", prompt)
+                self.assertNotIn("/home/lmorchard/.decafclaw", prompt)
 
     def test_skill_dir_sets_ghflow_cli_in_local_mode(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -4537,6 +4582,16 @@ class RemoteRepairConflictTests(unittest.TestCase):
         self.assertIn("`repair-conflict`", prompt)
         self.assertIn("GHFLOW_CLI", prompt)
         self.assertIn("Resolve conflict in worktree", prompt)
+
+    def test_remote_address_pr_review_directive_owns_the_workspace(self):
+        text = run_queue.remote_address_pr_review_directive(
+            "https://github.com/o/r/issues/7", "https://github.com/o/r/pull/8",
+            "issue-7-fix", base_branch="main",
+        )
+        self.assertIn("worktree ensure https://github.com/o/r/issues/7 --branch issue-7-fix --base main", text)
+        self.assertIn("pr-state PR_URL", text)
+        self.assertIn("git push origin HEAD:issue-7-fix", text)
+        self.assertIn("Do not merge.", text)
 
     def test_remote_worker_repair_conflict_dispatches_without_local_worktree(self):
         facts = {

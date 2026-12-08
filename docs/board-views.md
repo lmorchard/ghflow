@@ -59,7 +59,7 @@ Two reasons the set exists, and the view is only useful if it holds both:
 
 Keep the view small enough to read in one sitting. If it grows without you remembering what is in it, that is the signal that the label has drifted back into being a place work goes to be forgotten.
 
-An epic should never appear here. A parent is a container, not a shelf; the board selection already exempts it while its children are open. Run [sweep-triage](../references/tasks/sweep-triage.md) with `--queue parked` to reconcile: it removes the label from any parent and checks whether each remaining park reason still holds.
+An epic should never appear here. A parent is a container, not a shelf; the board selection already exempts it while its children are open. Run [sweep-triage](../references/tasks/sweep-triage.md) with `--queue parked` to reconcile: it removes the label from any parent and checks whether each remaining park reason still holds. `triage status` also reports `park.reason_recorded`; an issue with no park comment has no recorded reason and the sweep reports it for you to annotate or relabel.
 
 ## Planning views
 

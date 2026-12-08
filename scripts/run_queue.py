@@ -1357,11 +1357,12 @@ def run_session(step, issue_url, notes_dir, options, cli_fn=run_cli, log_hook=No
         session_monitor.handoff_model(step, handoff_file, options.get("model"))
 
     remote_worker = worker_owns_workspace(options)
-    if remote_worker and step in ("implement-issue", "repair-conflict"):
-        # The generic handoff prompt says the runner publishes and points at the
-        # task reference, which names the individual check and publish steps.
-        # Both contradict the worker-owned bookends, so the remote prompt carries
-        # the directive directly and does not point at the handoff file.
+    if remote_worker:
+        # The generic handoff prompt names controller paths: the controller's
+        # notes and skill directories, which do not exist in the worker's
+        # filesystem. It also describes the runner's publish path, which
+        # contradicts the worker-owned bookends. Every remote step gets the
+        # neutral preamble and the directive the runner built for it (#324).
         prompt_text = compose_prompt(options["skill_dir"], options.get("extra_text", ""),
                                      step=step, remote=True)
     else:
@@ -1401,7 +1402,12 @@ def run_session(step, issue_url, notes_dir, options, cli_fn=run_cli, log_hook=No
     else:
         env["GHFLOW_NOTES_DIR"] = str(notes_dir.resolve())
         env["GHFLOW_SESSION_DIR"] = str(session_dir.resolve())
-    session_cwd = options.get("cwd") if remote_worker else (options.get("session_cwd") or options.get("cwd"))
+    # A remote worker's filesystem is not the controller's. Never pass a
+    # controller path as the worker's working directory: the worker prepares its
+    # own worktree with ``worktree ensure``, and the wrapper that runs it owns
+    # the container-side cwd. ``None`` inherits the caller's cwd for a local
+    # worker command and lets a remote wrapper choose the worker's cwd (#324).
+    session_cwd = None if remote_worker else (options.get("session_cwd") or options.get("cwd"))
     primary_cwd = options.get("cwd")
     primary_before = None
     if primary_cwd and session_cwd and Path(session_cwd).resolve() != Path(primary_cwd).resolve():
@@ -1716,6 +1722,20 @@ def prepare_worktree(issue_url, title, owner, project, options, cli_fn=run_cli, 
     elif code not in (0, 3) or not path:
         print(f"[{time.strftime('%X')}] Worktree preparation failed (exit {code}): {out}", flush=True)
         return None
+    # Exit 3 means "reuse the existing worktree", but the reported path is not
+    # proof the directory is still there. A worktree registered in .git can be
+    # pruned, removed by hand, or left behind by a container that no longer
+    # exists, and the reuse branch reports the last known path either way.
+    # Trusting it hands a dead cwd to subprocess.Popen, which raises
+    # FileNotFoundError and kills the whole run -- observed 2026-12-08 on
+    # ghflow#326, where a reused worktree path had already been removed and the
+    # runner died with ~5h40m of budget left. Refuse only the reuse case: a
+    # fresh create reports a path the CLI just made, and a test double cannot
+    # materialize one.
+    if code == 3 and path and not Path(path).is_dir():
+        print(f"[{time.strftime('%X')}] Worktree path {path} does not exist "
+              f"(exit {code}); refusing to run the session in it", flush=True)
+        return None
     setup = (out or {}).get("worktree_setup") if isinstance(out, dict) else None
     print(f"[{time.strftime('%X')}] Worktree {'created' if code == 0 else 'reused'} at {path}", flush=True)
     for warning in ((out or {}).get("warnings") or []) if isinstance(out, dict) else []:
@@ -1794,6 +1814,26 @@ def remote_repair_conflict_directive(issue_url, pr_url, branch, base_branch=None
         f'and push to the PR branch (`python3 "$GHFLOW_CLI" exec -- git push origin HEAD:{branch}`). '
         "Do not merge; a fresh review must cover the repaired head."
     )
+
+def remote_address_pr_review_directive(issue_url, pr_url, branch, base_branch=None):
+    """Build the review-repair directive when the worker owns its workspace."""
+    base_name = base_branch or "main"
+    pr_note = f" ({pr_url})" if pr_url else ""
+    return (
+        "Workspace: you own your workspace in this run. Your first action MUST be "
+        f'`python3 "$GHFLOW_CLI" worktree ensure {issue_url} --branch {branch} --base {base_name}`. '
+        "It checks out or reuses the PR branch worktree and prints `cd_command`; change to that "
+        "directory before reading or editing files, and never edit the primary checkout. "
+        f"Read the review feedback on the pull request{pr_note} with "
+        '`python3 "$GHFLOW_CLI" pr-state PR_URL`, including reviews, inline comments, and CI state. '
+        "Fix each actionable finding within the issue scope, update the tests, and explain a "
+        "disputed suggestion with evidence in a reply comment. Run the focused tests and the project "
+        'gate once with `python3 "$GHFLOW_CLI" gate --summary --cmd "make check"`. '
+        'Commit the corrections (`git add -A && python3 "$GHFLOW_CLI" exec -- git commit -m "..."`) '
+        f'and push to the PR branch (`python3 "$GHFLOW_CLI" exec -- git push origin HEAD:{branch}`). '
+        "Do not merge."
+    )
+
 
 def git_output(args, cwd=None):
     """Run a read-only git command and return stripped stdout, or None on failure."""
@@ -2053,7 +2093,11 @@ def dispatch_facts_refresh(facts_out, options, notes_dir, cli_fn=run_cli, sessio
     root = checkout.get("primary_root") or checkout.get("root") or options.get("cwd")
     default_branch = repository.get("default_branch") or "main"
     record = {"status": "failed", "stale_sources": stale_names, "remaining_stale_sources": [],
-              "reason": None, "pr": None, "branch": None, "path": None, "head": None}
+              "reason": None, "pr": None, "branch": None, "path": None, "head": None,
+              # The refresh runs deterministic code, not a model session, so it
+              # selects no model. The empty value records that fact; it is not an
+              # unresolved default that a run model may replace (ghflow#244).
+              "model": None}
     if not root:
         record["reason"] = "The subject checkout is unknown."
         return record, None
@@ -2567,6 +2611,7 @@ def format_run_summary(records, park_failures, notes_dir, start_time, cwd=None, 
         else:
             stale = ", ".join(facts_refresh.get("stale_sources") or []) or "none reported"
             lines.append(f"- Failed: {facts_refresh.get('reason')} Stale sources: {stale}.")
+        lines.append("- Model: none. The refresh runs deterministic code, not a model session.")
         lines.append("")
     if records:
         lines += ["| Issue | PR | Endpoint | Models (impl / review) | Worktree dirty |",
@@ -2851,7 +2896,8 @@ def main(argv=None):
     stale_note = stale_facts_warning(facts_out)
     facts_refresh = None
     if stale_note:
-        print(f"[{time.strftime('%X')}] Dispatching the project facts refresh before the first issue...", flush=True)
+        print(f"[{time.strftime('%X')}] Refreshing project facts before the first issue "
+              "(deterministic code, no model session)...", flush=True)
         facts_refresh, refreshed_facts_path = dispatch_facts_refresh(facts_out, options, notes_dir, cli_fn=run_cli)
         if facts_refresh.get("status") in ("refreshed", "current"):
             options["facts_path"] = refreshed_facts_path
@@ -3202,6 +3248,15 @@ def main(argv=None):
                 existing = worktree_snapshot(state["issue"], step_options, cwd=options.get("cwd"))
                 if existing.get("path"):
                     step_options["session_cwd"] = existing["path"]
+                if worker_owns_workspace(step_options):
+                    pr_info = state.get("pr") or {}
+                    branch = (pr_info.get("head_branch")
+                              or issue_branch_name(state["issue"], state.get("title")))
+                    step_options["branch"] = branch
+                    step_options["extra_text"] = remote_address_pr_review_directive(
+                        state["issue"], pr_info.get("url"), branch,
+                        base_branch=worktree_base or pr_info.get("base"),
+                    )
             elif step == "repair-conflict":
                 pr_info = state.get("pr") or {}
                 pr_url = pr_info.get("url")
@@ -3316,18 +3371,24 @@ def main(argv=None):
                                 checkpoint += f" Run narrative: {notebook.discussion['url']}"
                             narrative.post_issue_checkpoint(run_cli, state["issue"], checkpoint, cwd=options.get("cwd"))
 
+                review_cmd = "review inspect"
+                if worker_owns_workspace(step_options):
+                    pr_url = (state.get("pr") or {}).get("url")
+                    if pr_url:
+                        review_cmd = f"review inspect {pr_url}"
                 gate_instruction = (
-                    "The runner already ran `make check` at this head; use `review inspect --no-gate` and do not repeat that command. "
+                    f"The runner already ran `make check` at this head; use `{review_cmd} --no-gate` and do not repeat that command. "
                     "Run the remaining project gates and the issue's focused verification tests with one "
                     "`gate --summary --cmd ...` call."
                     if gate_note else
-                    "Run `review inspect`; run the project gates once with "
+                    f"Run `{review_cmd}`; run the project gates once with "
                     "`gate --summary --cmd \"make check\" --cmd \"make test\"` (use the project facts gate commands)."
                 )
                 if worker_owns_workspace(step_options):
                     workspace_note = (
-                        " The worker owns its workspace; work in the task worktree that"
-                        " `worktree ensure` printed and use absolute paths."
+                        " The worker owns its workspace; the code under review is in the worktree"
+                        f" `{review_cmd}` prints under the target repo, not the ghflow checkout."
+                        " Use that worktree and its absolute paths."
                     )
                 else:
                     workspace_note = (

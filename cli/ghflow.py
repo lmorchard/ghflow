@@ -2249,9 +2249,39 @@ def worktree_create(issue_url, branch, cwd=None, path=None, copy=(), setup=(), n
     target = Path(path) if path else root / ".claude" / "worktrees" / branch
     result.update(path=str(target), base=f"origin/{base_name}")
     existing = git(["branch", "--list", "--all", branch, f"origin/{branch}"], root).strip()
+    recreated = False
     if target.exists() or existing:
         result.update(action="exists", reason="The branch or path already exists; resume from it instead of creating another.")
-        return result, 3
+        # "Reuse" is only valid when the worktree directory is still on disk.
+        # A branch can outlive its worktree -- pruned, removed by hand, or left
+        # behind by a container that no longer exists -- and reporting the
+        # last-known path for a directory that is gone hands a dead cwd to the
+        # caller's subprocess. Observed 2026-12-08: the runner logged "Worktree
+        # reused at ..." and then died in Popen with FileNotFoundError, losing
+        # ~5h40m of remaining burndown budget. Recreate it when the path is gone.
+        if target.exists():
+            return result, 3
+        result.update(action="recreate", reason="The branch exists but its worktree directory does not; recreating it.")
+        try:
+            git(["worktree", "prune"], root)
+        except GhError:
+            pass
+        try:
+            # Check out the existing branch into the worktree. The two-argument
+            # form (`worktree add <path> <branch>`) does that; `-b` would try to
+            # create a branch that already exists and fail. Prune clears an
+            # entry whose directory is gone, but a registration git has not
+            # noticed yet still reads as "already checked out", so force the
+            # add rather than letting a stale admin entry wedge the run.
+            git(["worktree", "add", "--quiet", "--force", str(target), branch], root)
+            result["base_commit"] = git(["rev-parse", "HEAD"], target).strip()
+        except GhError as error:
+            result["errors"].append({"part": "worktree", "error": str(error)})
+            return result, 1
+        # The recreate above already put the worktree on disk. Fall through past
+        # the creation block below, which would otherwise run `worktree add -b`
+        # and fail with "a branch named X already exists".
+        recreated = True
     setup_source = "arguments" if (copy or setup) else "none"
     generated = []
     if not copy and not setup:
@@ -2273,14 +2303,15 @@ def worktree_create(issue_url, branch, cwd=None, path=None, copy=(), setup=(), n
                 setup_source = "project_facts"
     result["worktree_setup"] = {"source": setup_source, "copy": list(copy), "setup": list(setup),
                                 "generated": list(generated)}
-    try:
-        git(["fetch", "--quiet", "origin", base_name], root)
-        git(["worktree", "add", "--quiet", "-b", branch, str(target), f"origin/{base_name}"], root)
-        result["base_commit"] = git(["rev-parse", "HEAD"], target).strip()
-    except GhError as error:
-        result["errors"].append({"part": "worktree", "error": str(error)})
-        return result, 1
-    result["action"] = "created"
+    if not recreated:
+        try:
+            git(["fetch", "--quiet", "origin", base_name], root)
+            git(["worktree", "add", "--quiet", "-b", branch, str(target), f"origin/{base_name}"], root)
+            result["base_commit"] = git(["rev-parse", "HEAD"], target).strip()
+        except GhError as error:
+            result["errors"].append({"part": "worktree", "error": str(error)})
+            return result, 1
+        result["action"] = "created"
     result["copied"] = []
     for name in copy:
         source = root / name
@@ -4671,11 +4702,12 @@ TRIAGE_BOARD_CATEGORIES = ("untriaged", "blocked", "ready")
 TRIAGE_LABELS = {
     "ready": "triage:ready",
     "needs-attention": "triage:needs-attention",
+    "parked": "triage:parked",
     "agent-closed": "triage:agent-closed",
 }
 # Categories selected by label. ``blocked`` is not one: it is derived from
 # native blocked-by edges and shares the board query with ``untriaged``.
-TRIAGE_REPO_CATEGORIES = ("needs-attention", "agent-closed")
+TRIAGE_REPO_CATEGORIES = ("needs-attention", "parked", "agent-closed")
 
 BOARD_ITEMS_QUERY = """query($project_id: ID!, $page: String) {
   node(id: $project_id) {
@@ -5200,6 +5232,32 @@ def triage_comment_fields(body):
     }
 
 
+def triage_park(comments):
+    """Report what a parked issue records about why it was parked.
+
+    Parking requires the reason in a comment (see
+    ``references/shared/triage-labels.md``). This function reads a fact, not the
+    reason: an issue with no comments at all has nowhere a reason could have been
+    written, so ``reason_recorded`` is false and the sweep can only report it for
+    the user to annotate or relabel. When comments exist, the latest one is the
+    reason candidate. Reading it and classifying the park as routing or decision
+    is the sweep's job, because the kind and the revisit trigger are prose.
+    """
+    nodes = [comment for comment in comments or [] if isinstance(comment, dict)]
+    if not nodes:
+        return {"comments": 0, "reason_recorded": False, "reason": None}
+    latest = nodes[-1]
+    return {
+        "comments": len(nodes),
+        "reason_recorded": True,
+        "reason": {
+            "url": latest.get("url"),
+            "created_at": latest.get("createdAt"),
+            "author": (latest.get("author") or {}).get("login"),
+        },
+    }
+
+
 def triage_stage(bucket, assessment, definition, blocked=False):
     """Derive the refinement stage from observable issue state.
 
@@ -5302,7 +5360,7 @@ def triage_label_stale(bucket, blockers, children=None):
     return None
 
 
-def triage_eligibility(stage, bucket, blockers, evidence, children=None):
+def triage_eligibility(stage, bucket, blockers, evidence, children=None, park=None):
     """Return whether an autonomous pass can act, with a stated reason when it cannot.
 
     An open blocked-by edge dominates every other consideration, whatever the
@@ -5316,7 +5374,9 @@ def triage_eligibility(stage, bucket, blockers, evidence, children=None):
     or consideration, set aside for the user's review", which is a judgement an
     autonomous pass must not make or unmake. A parked parent is the one case a
     pass should refuse loudly rather than defer: its state derives from the
-    children rollup, so the label is a loop-escape that must come off first.
+    children rollup, so the label is a loop-escape that must come off first. A
+    park with no comment at all has no recorded reason, so the pass reports it
+    instead of guessing at one.
 
     ``evidence`` is None when verification was not requested; an unverified
     citation only blocks eligibility when verification actually ran and failed.
@@ -5330,6 +5390,9 @@ def triage_eligibility(stage, bucket, blockers, evidence, children=None):
         if children.get("total", 0) > 0:
             return {"eligible": True,
                     "reason": "parked parent; a parent's state derives from its children, so remove the label"}
+        if park is not None and not park.get("reason_recorded"):
+            return {"eligible": False,
+                    "reason": "parked with no recorded reason; report it for the user to annotate or relabel"}
         return {"eligible": False, "reason": "parked; revisit only on request"}
     if stage == "ready":
         return {"eligible": False, "reason": "already at triage:ready; nothing to refine"}
@@ -5460,6 +5523,7 @@ def triage_status(repo, number, verify_evidence=False, gh=run_gh, git=None):
                 "detail": "the assessment cites no commit, path, or issue to verify"}
 
         stage = triage_stage(bucket, assessment, definition, blocked=is_blocked)
+        park = triage_park(comments) if bucket == "parked" else None
         result.update(
             url=issue.get("url"),
             title=issue.get("title"),
@@ -5483,10 +5547,12 @@ def triage_status(repo, number, verify_evidence=False, gh=run_gh, git=None):
         )
         if evidence is not None:
             result["evidence"] = evidence
+        if park is not None:
+            result["park"] = park
         stale_label = triage_label_stale(bucket, blockers, children)
         if stale_label:
             result["label_stale"] = stale_label
-        result["next_step"] = triage_eligibility(stage, bucket, blockers, evidence, children)
+        result["next_step"] = triage_eligibility(stage, bucket, blockers, evidence, children, park)
     except (GhError, json.JSONDecodeError, KeyError, TypeError, ValueError) as error:
         result["errors"].append({"part": "triage_status", "error": str(error)})
         return result, 2
@@ -5502,9 +5568,9 @@ def triage_list(category, repo=None, owner=None, project=None, gh=run_gh):
     subset of unlabelled issues carrying an open blocked-by edge, so it comes out
     of the same board read as ``untriaged``.
 
-    Repo categories (``needs-attention``, ``agent-closed``) read one label from
-    one repository and need ``repo``. Exits 2 on an incomplete read and returns
-    no selection then.
+    Repo categories (``needs-attention``, ``parked``, ``agent-closed``) read one
+    label from one repository and need ``repo``. Exits 2 on an incomplete read
+    and returns no selection then.
     """
     result = {"category": category, "complete": False, "errors": []}
     try:
@@ -6123,7 +6189,7 @@ def main(argv=None):
     triage_commands = triage_cmd.add_subparsers(dest="triage_command")
     triage_list_cmd = triage_commands.add_parser("list", help="List the issue selection for one sweep category.")
     triage_list_cmd.add_argument("category", choices=sorted(set(TRIAGE_BOARD_CATEGORIES) | set(TRIAGE_REPO_CATEGORIES)),
-                                 help="sweep category: untriaged and ready read the board; needs-attention, blocked, and agent-closed read one label")
+                                 help="sweep category: untriaged, blocked, and ready read the board; needs-attention, parked, and agent-closed read one label")
     triage_list_cmd.add_argument("--repo", help="OWNER/NAME for a label-based category")
     triage_list_cmd.add_argument("--owner", help="project owner login for a board-based category")
     triage_list_cmd.add_argument("--project", type=int, help="project number for a board-based category")
