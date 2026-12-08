@@ -2266,6 +2266,9 @@ def worktree_create(issue_url, branch, cwd=None, path=None, copy=(), setup=(), n
         except GhError:
             pass
         try:
+            # Check out the existing branch into the worktree. The two-argument
+            # form (`worktree add <path> <branch>`) does that; `-b` would try to
+            # create a branch that already exists and fail.
             git(["worktree", "add", "--quiet", str(target), branch], root)
             result["base_commit"] = git(["rev-parse", "HEAD"], target).strip()
         except GhError as error:
