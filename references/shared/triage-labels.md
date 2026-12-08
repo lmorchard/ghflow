@@ -51,6 +51,8 @@ Parking requires the user's intent. An agent may park on the user's decision, or
 
 State the reason in a comment. A parked issue is not closed: it records an idea or a parent's scope.
 
+An issue carried as `triage:parked` with no comment at all has no recorded reason. `triage status` reports `park.reason_recorded: false` for it, and [sweep-triage](../tasks/sweep-triage.md) reports it for the user to annotate or relabel rather than guessing why it was parked.
+
 ### What parked is not
 
 Three things look like parking and are not:

@@ -40,7 +40,7 @@ Never re-classify an issue whose `triage status` reports a fresh assessment cove
 python3 "$GHFLOW_CLI" triage status ISSUE --repo OWNER/REPO
 ```
 
-Read `bucket`, `stage`, `blockers`, `children`, `label_stale`, and `next_step` from it. This is the whole starting position; do not reconstruct it from labels.
+Read `bucket`, `stage`, `blockers`, `children`, `park`, `label_stale`, and `next_step` from it. This is the whole starting position; do not reconstruct it from labels.
 
 If `next_step.eligible` is false, act on its **reason**:
 
@@ -96,12 +96,21 @@ Note what this queue is *for* now: it is not "issues wearing the blocked label",
 
 ### `parked` — test whether the reason still holds
 
-Read the park comment and classify the park by what it recorded. The kinds differ in whether they can expire:
+List the queue, then start each issue from its status:
+
+```bash
+python3 "$GHFLOW_CLI" triage list parked --repo OWNER/REPO
+python3 "$GHFLOW_CLI" triage status ISSUE --repo OWNER/REPO
+```
+
+A park records its reason in a comment, so `park.reason_recorded: false` means the issue has no comment at all: nothing records why, and the sweep cannot repair that alone. Collect every such issue and report the set as one batch, with number and title, for the user to annotate or relabel. Do not infer a reason, do not relabel, and do not drop one from the report. A parked parent is still judged by the parent rule below; the batch is for parks that have no other classification.
+
+Read `park.reason` and classify the park by what it recorded. The kinds differ in whether they can expire:
 
 - **Parent with `triage:parked`** — the label does not belong on a container. A parent's state derives from its children rollup, and the board selection already exempts it while any child is open. Remove the label and report it. If the children have all closed, judge the parent against [Parents are not their children](../shared/triage-state.md#parents-are-not-their-children) instead of parking it again.
 - **Routing park** — the comment names a capability, model class, label, or gate being waited on. Check whether that condition still holds. If it has changed, remove the label, return the issue to `untriaged`, and name what changed. If it holds, leave it.
 - **Decision park** — needs more discussion or consideration. This does not expire. Leave it. The one exception is a concrete change that contradicts the recorded reason; raise that for the user rather than relabelling.
-- **Unexplained park** — no reason recorded. Report it. Do not invent a reason and do not relabel.
+- **Unexplained park** — `park.reason_recorded: false`. Report it in the batch. Do not invent a reason and do not relabel.
 
 Parking rules and the revisit-trigger requirement live in [Triage labels](../shared/triage-labels.md#parked-issues).
 
