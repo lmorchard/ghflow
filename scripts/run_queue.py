@@ -939,13 +939,11 @@ def observe_issue(issue_ref, cli_fn=run_cli, cwd=None):
     prs = issue.get("prs") or []
     # Only select an open PR; ignore closed/merged historical PRs so next_step doesn't get trapped
     pr = next((p for p in prs if p.get("state") == "OPEN"), None)
-    repo = (
-        repo_from_github_url(issue.get("url") or issue_ref)
-        or (facts.get("repository") or {}).get("remote")
-    )
+    issue_url = issue.get("url") or str(issue_ref)
+    repo = repo_from_github_url(issue_url) or (facts.get("repository") or {}).get("remote")
     state = {
-        "issue": issue.get("url") or str(issue_ref),
-        "url": issue.get("url") or str(issue_ref),
+        "issue": issue_url,
+        "url": issue_url,
         "number": issue_ref if isinstance(issue_ref, int) else (issue.get("number")),
         "title": issue.get("title"),
         "body": issue.get("body") or "",
@@ -960,7 +958,8 @@ def observe_issue(issue_ref, cli_fn=run_cli, cwd=None):
         "unresolved_threads": False,
     }
     if pr and pr.get("number"):
-        pr_st, _ = cli_fn("pr-state", str(pr["number"]), *([f"--repo={repo}"] if repo else []), cwd=cwd)
+        pr_repo = repo_from_github_url(pr.get("url")) or repo
+        pr_st, _ = cli_fn("pr-state", str(pr["number"]), *([f"--repo={pr_repo}"] if pr_repo else []), cwd=cwd)
         state["ci"] = pr_st.get("ci")
         state["pr"] = {
             "number": pr["number"],
@@ -1148,6 +1147,15 @@ def compose_prompt(skill_dir, handoff_prompt, step=None, remote=False):
         }
         role_name, role_skill = role_map.get(step, (f"ghflow:{step}", "SKILL.md"))
         if remote:
+            remote_rules = ""
+            if step == "review-changes":
+                slim_file = Path(skill_dir) / role_skill
+                if slim_file.is_file():
+                    content = slim_file.read_text(encoding="utf-8")
+                    marker = "## 3. What to examine"
+                    idx = content.find(marker)
+                    if idx != -1:
+                        remote_rules = "\n\n" + content[idx:].strip()
             return (
                 f"# {role_name}: {step}\n\n"
                 f"You are executing the `{step}` operation for an assigned issue on a worker "
@@ -1155,7 +1163,8 @@ def compose_prompt(skill_dir, handoff_prompt, step=None, remote=False):
                 "Execution mode: Local-model single session. Stay in this session; do not spawn subagents.\n\n"
                 "Tools:\n"
                 'GHFLOW_CLI is set in the environment; use `python3 "$GHFLOW_CLI"` and do not re-export it.\n'
-                'python3 "$GHFLOW_CLI" --help\n\n'
+                'python3 "$GHFLOW_CLI" --help'
+                f"{remote_rules}\n\n"
                 f"{handoff_prompt}"
             )
         cli_py = Path(skill_dir) / "cli" / "ghflow.py"
@@ -2439,18 +2448,18 @@ def dispatch_facts_refresh(facts_out, options, notes_dir, cli_fn=run_cli, sessio
 
     commit_msg = "chore(ghflow): refresh project facts source hashes"
     staged, code = cli_fn("exec", "--", "git", "-C", worktree["path"], "add", "--", ".ghflow/project.md",
-                          cwd=options.get("cwd"))
+                          cwd=worktree["path"])
     if code != 0:
         record["reason"] = f"The refresh could not stage .ghflow/project.md: {staged}"
         return record, None
     committed, code = cli_fn("exec", "--", "git", "-C", worktree["path"], "commit", "-m", commit_msg,
-                             cwd=options.get("cwd"))
+                             cwd=worktree["path"])
     if code != 0:
         record["reason"] = f"The refresh could not commit .ghflow/project.md: {committed}"
         return record, None
     head = git_output(["rev-parse", "HEAD"], cwd=worktree["path"])
     pushed, code = cli_fn("exec", "--", "git", "-C", worktree["path"], "push", "origin",
-                          f"HEAD:{default_branch}", cwd=options.get("cwd"))
+                          f"HEAD:{default_branch}", cwd=worktree["path"])
     if code != 0:
         record["reason"] = f"The refresh could not push to {default_branch}: {pushed}"
         return record, None
@@ -3700,11 +3709,10 @@ def main(argv=None):
                                 checkpoint += f" Run narrative: {notebook.discussion['url']}"
                             narrative.post_issue_checkpoint(run_cli, state["issue"], checkpoint, cwd=options.get("cwd"))
 
+                pr_url = (state.get("pr") or {}).get("url")
                 review_cmd = "review inspect"
-                if worker_owns_workspace(step_options):
-                    pr_url = (state.get("pr") or {}).get("url")
-                    if pr_url:
-                        review_cmd = f"review inspect {pr_url}"
+                if worker_owns_workspace(step_options) and pr_url:
+                    review_cmd = f"review inspect {pr_url}"
                 gate_instruction = (
                     f"The runner already ran `make check` at this head; use `{review_cmd} --no-gate` and do not repeat that command. "
                     "Run the remaining project gates and the issue's focused verification tests with one "
@@ -3724,8 +3732,17 @@ def main(argv=None):
                         " The OpenCode shell starts in the project checkout; cd to the task worktree or use absolute paths."
                         + (f" Worktree: {step_options['session_cwd']}." if step_options.get("session_cwd") else "")
                     )
-                model_note = (f" Post the verdict with `review verdict ... --model {step_options['model']}` or include `model={step_options['model']}` in a `pr comment` marker."
+                model_flag = f" --model {step_options['model']}" if step_options.get("model") else ""
+                model_note = (f" Pass `--model {step_options['model']}` to `review verdict` (so the review body records `model={step_options['model']}`)."
                               if step_options.get("model") else "")
+                target_pr = pr_url or "PR_URL"
+                verdict_note = (
+                    f" Post your verdict atomically as a native PR review using: "
+                    f"`python3 \"$GHFLOW_CLI\" review verdict {target_pr} --verdict clean|findings|blocked "
+                    f"--body-file \"$GHFLOW_SESSION_DIR/verdict.md\"{model_flag}`. "
+                    "Do NOT post the verdict with `pr comment` (`ghflow` only reads native PR reviews from `review verdict`). "
+                    "Include `## Summary`, `## Blocking findings` (`None` when clean), and `## Notes` sections."
+                )
                 path_note = ("Write the verdict body to `$GHFLOW_SESSION_DIR/verdict.md` before you draft it, "
                              "and pass that path with `--body-file`. The tool refuses a body outside the "
                              "session notes tree, so do not draft in /tmp.")
@@ -3740,13 +3757,13 @@ def main(argv=None):
                 if earlier_blocking > 0:
                     step_options["extra_text"] = (
                         f"{path_note} Scope: Re-review of correction on HEAD. Focus on the commit diff (`git diff HEAD~1..HEAD` or `git diff {base_ref}...HEAD`) "
-                        f"and verifying that the earlier finding is resolved. Do not re-audit unchanged components or pre-load shared reference files.{workspace_note}{model_note}{stacked_note}{verdict_rule}{background_note}{web_note}{gate_note}{guard_note} {gate_instruction}{verification_note}"
+                        f"and verifying that the earlier finding is resolved. Do not re-audit unchanged components or pre-load shared reference files.{verdict_note}{workspace_note}{model_note}{stacked_note}{verdict_rule}{background_note}{web_note}{gate_note}{guard_note} {gate_instruction}{verification_note}"
                     )
                 else:
                     step_options["extra_text"] = (
                         f"{path_note} Scope: Review committed changes on HEAD against the issue requirements (and any discussion comments on {state['issue']}). "
                         f"Inspect the commit diff (`git diff {base_ref}...HEAD`). {gate_instruction} "
-                        f"Post the verdict comment directly with `pr comment`. "
+                        f"{verdict_note.strip()} "
                         f"Do not write new end-to-end integration test suites, browser harnesses, or query session databases.{workspace_note}{model_note}{stacked_note}{verdict_rule}{background_note}{web_note}{gate_note}{guard_note}{verification_note}"
                     )
             elif step == "implement-issue" and worker_owns_workspace(step_options):
@@ -3865,7 +3882,8 @@ def main(argv=None):
                     if worker_owns_workspace(step_options):
                         branch = (step_options.get("branch")
                                   or (state.get("pr") or {}).get("head_branch"))
-                        return remote_worker_publish(state.get("repo"), branch,
+                        repo = repo_from_github_url(state.get("issue") or issue_ref) or state.get("repo")
+                        return remote_worker_publish(repo, branch,
                                                      options.get("cwd"), cli_fn=run_cli)
                     session_ref = None
                     if captured.get("log"):
