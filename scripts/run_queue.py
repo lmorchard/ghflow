@@ -771,6 +771,29 @@ def repo_from_github_url(url):
     return match.group(1) if match else None
 
 
+def checkout_repo_mismatch(checkout_repo, target_refs):
+    """Return an error when target issue refs belong to another repo than checkout_repo."""
+    checkout_norm = str(checkout_repo or "").strip()
+    if not checkout_norm:
+        return None
+    mismatched = []
+    for ref in target_refs or ():
+        if isinstance(ref, dict):
+            repo = ref.get("repo") or repo_from_github_url(ref.get("url") or ref.get("issue"))
+        else:
+            repo = repo_from_github_url(ref)
+        if repo and repo.lower() != checkout_norm.lower() and repo not in mismatched:
+            mismatched.append(repo)
+    if not mismatched:
+        return None
+    targets = ", ".join(f"`{repo}`" for repo in mismatched)
+    return (
+        f"Target repository mismatch: current checkout is `{checkout_norm}`, "
+        f"but target issue(s) belong to {targets}. "
+        "Run scripts/run_queue.py from a checkout of the target repository."
+    )
+
+
 def auto_merge_pr(pr_url, head, repo, owner=None, project=None, authorization=None,
                   cli_fn=run_cli, cwd=None):
     """Merge one merge:auto PR via ghflow pr merge-train --require-auto-label."""
@@ -916,13 +939,17 @@ def observe_issue(issue_ref, cli_fn=run_cli, cwd=None):
     prs = issue.get("prs") or []
     # Only select an open PR; ignore closed/merged historical PRs so next_step doesn't get trapped
     pr = next((p for p in prs if p.get("state") == "OPEN"), None)
+    repo = (
+        repo_from_github_url(issue.get("url") or issue_ref)
+        or (facts.get("repository") or {}).get("remote")
+    )
     state = {
         "issue": issue.get("url") or str(issue_ref),
         "url": issue.get("url") or str(issue_ref),
         "number": issue_ref if isinstance(issue_ref, int) else (issue.get("number")),
         "title": issue.get("title"),
         "body": issue.get("body") or "",
-        "repo": (facts.get("repository") or {}).get("remote"),
+        "repo": repo,
         "labels": issue.get("labels") or [],
         "blocked_by": issue.get("blocked_by") or [],
         "blocking": issue.get("blocking") or [],
@@ -933,7 +960,6 @@ def observe_issue(issue_ref, cli_fn=run_cli, cwd=None):
         "unresolved_threads": False,
     }
     if pr and pr.get("number"):
-        repo = facts.get("repository", {}).get("remote")
         pr_st, _ = cli_fn("pr-state", str(pr["number"]), *([f"--repo={repo}"] if repo else []), cwd=cwd)
         state["ci"] = pr_st.get("ci")
         state["pr"] = {
@@ -3165,6 +3191,22 @@ def main(argv=None):
     if session_monitor.stopped:
         print(f"[{time.strftime('%X')}] Monitor stop: {session_monitor.stopped}", flush=True)
         return 1
+    checkout_repo = ((facts_out or {}).get("repository") or {}).get("remote")
+    preflight_targets = []
+    if direct_issue:
+        preflight_targets.append(direct_issue)
+    if parents:
+        preflight_targets.extend(parents)
+    if args.repo:
+        preflight_targets.append({"repo": args.repo})
+    repo_mismatch = checkout_repo_mismatch(checkout_repo, preflight_targets)
+    if repo_mismatch:
+        session_monitor.add("checkout_repo", "preflight", monitor_mod.STOP, monitor_mod.FAIL,
+                            repo_mismatch, {"checkout_repo": checkout_repo})
+        session_monitor.write(force=True)
+        print(session_monitor.status_line(), flush=True)
+        print(f"[{time.strftime('%X')}] {repo_mismatch}", flush=True)
+        return 1
     stale_note = stale_facts_warning(facts_out)
     facts_refresh = None
     if stale_note:
@@ -3330,6 +3372,14 @@ def main(argv=None):
         if item is None:
             print(f"[{time.strftime('%X')}] No more actionable items.")
             break
+        item_mismatch = checkout_repo_mismatch(checkout_repo, [item])
+        if item_mismatch:
+            session_monitor.add("checkout_repo", "selection", monitor_mod.STOP, monitor_mod.FAIL,
+                                item_mismatch, {"checkout_repo": checkout_repo})
+            session_monitor.write(force=True)
+            print(session_monitor.status_line(), flush=True)
+            print(f"[{time.strftime('%X')}] {item_mismatch}", flush=True)
+            return 1
         issue_ref = item.get("url") or item.get("issue") or (str(item["number"]) if item.get("number") is not None else None)
         print(f"[{time.strftime('%X')}] Selected item: {issue_ref} - {item.get('title')}")
         attempted.add(issue_ref)

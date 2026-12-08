@@ -5162,5 +5162,125 @@ class RemoteRepairConflictTests(unittest.TestCase):
         self.assertTrue(delegate.call_args[0][0].repair_conflicts)
 
 
+class CheckoutRepoValidationTests(unittest.TestCase):
+    def test_observe_issue_prefers_repo_from_issue_url_over_cwd_remote(self):
+        calls = []
+
+        def fake_cli(*args, cwd=None):
+            calls.append(args)
+            if args[:2] == ("facts", "--issue"):
+                return {
+                    "repository": {"remote": "lmorchard/ghflow"},
+                    "issue": {
+                        "url": "https://github.com/lmorchard/decafclaw/issues/2271",
+                        "number": 2271,
+                        "title": "Fix background",
+                        "prs": [{
+                            "number": 2307,
+                            "url": "https://github.com/lmorchard/decafclaw/pull/2307",
+                            "state": "OPEN",
+                            "head": "bdb46ef",
+                            "head_branch": "issue-2271-fix",
+                            "base": "main",
+                            "is_draft": False,
+                        }],
+                    },
+                }, 0
+            if args[:2] == ("pr-state", "2307"):
+                return {"ci": "green", "head": "bdb46ef", "state": "OPEN", "mergeable": "MERGEABLE"}, 0
+            return {}, 0
+
+        state = run_queue.observe_issue(
+            "https://github.com/lmorchard/decafclaw/issues/2271",
+            cli_fn=fake_cli,
+        )
+        self.assertEqual(state["repo"], "lmorchard/decafclaw")
+        pr_state_calls = [c for c in calls if c and c[0] == "pr-state"]
+        self.assertEqual(len(pr_state_calls), 1)
+        self.assertIn("--repo=lmorchard/decafclaw", pr_state_calls[0])
+
+    def test_checkout_repo_mismatch_checks_urls_and_items(self):
+        self.assertIsNone(run_queue.checkout_repo_mismatch(None, ["https://github.com/o/r/issues/1"]))
+        self.assertIsNone(run_queue.checkout_repo_mismatch(
+            "Lmorchard/DecafClaw",
+            ["https://github.com/lmorchard/decafclaw/issues/2271"],
+        ))
+        msg = run_queue.checkout_repo_mismatch(
+            "lmorchard/ghflow",
+            [{"url": "https://github.com/lmorchard/decafclaw/issues/2271"}],
+        )
+        self.assertIsNotNone(msg)
+        self.assertIn("lmorchard/ghflow", msg)
+        self.assertIn("lmorchard/decafclaw", msg)
+
+    def test_main_stops_in_preflight_on_direct_issue_repo_mismatch(self):
+        facts = {"repository": {"remote": "lmorchard/ghflow", "default_branch": "main"}}
+
+        def fake_cli(*args, cwd=None):
+            if args == ("facts",):
+                return facts, 0
+            if args == ("identity",):
+                return {"ready": True, "login": "MokaGnome"}, 0
+            return {}, 0
+
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch("run_queue.acquire_run_lock"), \
+             patch("run_queue.check_active_runs"), \
+             patch("run_queue.dispatch_facts_refresh") as refresh, \
+             patch("run_queue.run_session") as session, \
+             patch("run_queue.run_cli", side_effect=fake_cli):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                ret = run_queue.main([
+                    "--issue", "https://github.com/lmorchard/decafclaw/issues/2271",
+                    "--model", "lmstudio/test", "--review-model", "lmstudio/review",
+                    "--no-notebook", "--no-symbol-indexing", "--notes-dir", tmp,
+                ])
+        self.assertEqual(ret, 1)
+        self.assertIn("Target repository mismatch", out.getvalue())
+        self.assertIn("lmorchard/ghflow", out.getvalue())
+        self.assertIn("lmorchard/decafclaw", out.getvalue())
+        refresh.assert_not_called()
+        session.assert_not_called()
+
+    def test_main_stops_before_session_on_board_item_repo_mismatch(self):
+        facts = {"repository": {"remote": "lmorchard/ghflow", "default_branch": "main"}}
+        board = {
+            "in_flight": [],
+            "parked": [],
+            "selection": [{
+                "number": 2271,
+                "url": "https://github.com/lmorchard/decafclaw/issues/2271",
+                "title": "Fix background",
+            }],
+        }
+
+        def fake_cli(*args, cwd=None):
+            if args == ("facts",):
+                return facts, 0
+            if args == ("identity",):
+                return {"ready": True, "login": "MokaGnome"}, 0
+            return {}, 0
+
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch("run_queue.discover_project", return_value=("lmorchard", 6)), \
+             patch("run_queue.acquire_run_lock"), \
+             patch("run_queue.check_active_runs"), \
+             patch("run_queue.observe_board", return_value=board), \
+             patch("run_queue.set_board_status") as board_move, \
+             patch("run_queue.run_session") as session, \
+             patch("run_queue.run_cli", side_effect=fake_cli):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                ret = run_queue.main([
+                    "--model", "lmstudio/test", "--review-model", "lmstudio/review",
+                    "--no-notebook", "--no-symbol-indexing", "--notes-dir", tmp,
+                ])
+        self.assertEqual(ret, 1)
+        self.assertIn("Target repository mismatch", out.getvalue())
+        board_move.assert_not_called()
+        session.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()
