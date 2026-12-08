@@ -3969,6 +3969,13 @@ class HandoffTests(unittest.TestCase):
         # It must steer the body to the injected session directory so a shared
         # filesystem cannot feed a stale body into the verdict (#320).
         self.assertIn("$GHFLOW_SESSION_DIR/verdict.md", content)
+        # The exact target path is the first thing the verdict instruction says,
+        # so the drafting prior is overridden before the model writes (#327).
+        verdict_line = next(line for line in content.splitlines() if line.startswith("Verdict:"))
+        self.assertTrue(
+            verdict_line.startswith('Verdict: Write the body to "$GHFLOW_SESSION_DIR/verdict.md"'),
+            verdict_line,
+        )
 
 
     def test_write_handoff_with_runner_tailors_scope_and_return(self):
@@ -6749,6 +6756,37 @@ class AgentInputPathTests(unittest.TestCase):
                 res, code = review_verdict("o/r", 5, "clean", body_file=str(body))
             self.assertEqual(code, 0)
             self.assertTrue(res["success"])
+
+    def test_review_verdict_scratch_file_survives_its_own_guard(self):
+        """review_verdict must not write its own scratch body outside the tree.
+
+        It assembles the final body into a scratch file and hands that path to
+        pr_review_post, which re-applies the notes-tree guard. Writing the
+        scratch under /tmp made the tool reject its own path whenever
+        GHFLOW_NOTES_DIR was set -- which the runner sets for every session --
+        so a model that followed the handoff exactly still lost the turn.
+        This test uses the real pr_review_post-side guard rather than mocking
+        it away.
+        """
+        with tempfile.TemporaryDirectory() as root:
+            inner = Path(root) / "session-review-1"
+            inner.mkdir()
+            body = inner / "verdict.md"
+            body.write_text("## Verdict: clean\n\nLooks fine.", encoding="utf-8")
+            seen = {}
+
+            def fake_post(repo, number, state, path, identity=None):
+                # Exercise the same guard pr_review_post applies.
+                seen["resolved"] = ghflow.assert_agent_input_path(path, "--body-file")
+                return {"pr": "o/r#5", "state": state, "writes": ["review"]}, 0
+
+            with patch.dict(os.environ, {"GHFLOW_NOTES_DIR": root}), \
+                 patch("ghflow.pr_state", return_value=({"head": "abcd123"}, 0)), \
+                 patch("ghflow.pr_review_post", side_effect=fake_post):
+                res, code = review_verdict("o/r", 5, "clean", body_file=str(body))
+            self.assertEqual(code, 0, res.get("errors"))
+            self.assertTrue(res["success"])
+            self.assertIn("resolved", seen, "pr_review_post was never reached")
 
 
 class SessionCommandTests(unittest.TestCase):

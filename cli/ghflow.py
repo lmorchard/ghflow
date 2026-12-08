@@ -3868,12 +3868,13 @@ def write_handoff(operation, issue_url, out, decisions=None, review_plan=None, l
         lines.append(f"This handoff: {HANDOFF_SCOPE[operation]}")
     if operation == "review-changes" and verdict:
         lines.append(
-            "Verdict: publish your review verdict as a native PR review with `python3 "
+            "Verdict: Write the body to \"$GHFLOW_SESSION_DIR/verdict.md\" before you draft it; "
+            "that literal path is the only accepted input. "
+            "Then publish it as a native PR review with `python3 "
             f"{skill_dir / 'cli' / 'ghflow.py'} review verdict PR_URL --verdict clean|findings|blocked "
             "--body-file \"$GHFLOW_SESSION_DIR/verdict.md\" --model MODEL_ID`. "
-            "Write the body to that path first; the run gives each session its own directory in "
-            "`$GHFLOW_SESSION_DIR`, and the tool refuses any body file outside the session notes "
-            "tree, so do not use /tmp or a fixed path. "
+            "The run gives each session its own directory, and the tool refuses any body file "
+            "outside the session notes tree, so do not draft in /tmp or at a fixed path. "
             "The tool writes a visible `## Verdict: ...` heading and records the reviewed head. "
             "Name only this PR in the body. "
             "List blocking findings under `## Blocking findings` and non-blocking notes under `## Notes`."
@@ -4160,7 +4161,25 @@ def review_verdict(repo, number, verdict, body=None, body_file=None, identity=No
         final_body += f"model={selected_model}\n"
     final_body += f"\n{content}\n"
 
-    with tempfile.NamedTemporaryFile("w", encoding="utf-8", delete=False) as tf:
+    # Assemble the final body into a scratch file and hand that path to
+    # pr_review_post, which re-applies the notes-tree guard. That guard exists
+    # to stop an *agent-supplied* body from escaping the session tree, but this
+    # path is the tool's own: writing it under /tmp made review_verdict reject
+    # its own file whenever GHFLOW_NOTES_DIR was set -- which the runner sets
+    # for every session. A model that followed the handoff exactly still hit a
+    # guard refusal and lost the turn. Put the scratch file inside the notes
+    # root when one is configured, so the guard passes by construction; fall
+    # back to the system temp for standalone use, where the guard is a no-op.
+    notes_dir = notes_root()
+    if notes_dir is not None:
+        try:
+            notes_dir.mkdir(parents=True, exist_ok=True)
+        except OSError as error:
+            return {"pr": f"{repo}#{number}", "state": state, "writes": [],
+                    "errors": [{"part": "body", "error": str(error)}]}, 1
+    with tempfile.NamedTemporaryFile("w", encoding="utf-8", delete=False,
+                                     dir=str(notes_dir) if notes_dir else None,
+                                     prefix="verdict-", suffix=".md") as tf:
         tf.write(final_body)
         temp_path = tf.name
 
@@ -4381,7 +4400,20 @@ def build_publish(issue=None, cwd=None, repo=None, draft=False, title=None, body
             if not closing_pattern.search(pr_body_text):
                 pr_body_text = f"Closes #{issue_num}\n\n{pr_body_text}"
 
-        with tempfile.NamedTemporaryFile("w", encoding="utf-8", delete=False) as tf:
+        # Same guard trap as review_verdict: pr_create re-applies the
+        # notes-tree check to this path, and this is the tool's own scratch
+        # file, not an agent-supplied one. Write it inside the notes root when
+        # one is configured so the guard passes, and only fall back to the
+        # system temp when the guard is a no-op.
+        publish_notes = notes_root()
+        if publish_notes is not None:
+            try:
+                publish_notes.mkdir(parents=True, exist_ok=True)
+            except OSError as error:
+                return {"success": False, "errors": [{"part": "body", "error": str(error)}]}, 1
+        with tempfile.NamedTemporaryFile("w", encoding="utf-8", delete=False,
+                                         dir=str(publish_notes) if publish_notes else None,
+                                         prefix="pr-body-", suffix=".md") as tf:
             tf.write(pr_body_text)
             temp_body_file = tf.name
 

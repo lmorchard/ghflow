@@ -1008,6 +1008,13 @@ class ProgressRuleAndLoopTests(unittest.TestCase):
         self.assertIn("Inspect the commit diff", review_opt.get("extra_text", ""))
         self.assertIn("Do not write new end-to-end integration test suites", review_opt.get("extra_text", ""))
         self.assertIn("gate --summary", review_opt.get("extra_text", ""))
+        # The session's exact verdict path leads the directive, before the scope
+        # prose, so the model reads where to write before it drafts (#327).
+        self.assertTrue(
+            review_opt.get("extra_text", "").startswith(
+                "Write the verdict body to `$GHFLOW_SESSION_DIR/verdict.md`"),
+            review_opt.get("extra_text", "")[:160],
+        )
     def test_end_to_end_reconciliation_flow(self):
         """An issue goes through implement -> review -> submit-pr to DONE."""
         states = [
