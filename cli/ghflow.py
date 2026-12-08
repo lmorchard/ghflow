@@ -2268,8 +2268,11 @@ def worktree_create(issue_url, branch, cwd=None, path=None, copy=(), setup=(), n
         try:
             # Check out the existing branch into the worktree. The two-argument
             # form (`worktree add <path> <branch>`) does that; `-b` would try to
-            # create a branch that already exists and fail.
-            git(["worktree", "add", "--quiet", str(target), branch], root)
+            # create a branch that already exists and fail. Prune clears an
+            # entry whose directory is gone, but a registration git has not
+            # noticed yet still reads as "already checked out", so force the
+            # add rather than letting a stale admin entry wedge the run.
+            git(["worktree", "add", "--quiet", "--force", str(target), branch], root)
             result["base_commit"] = git(["rev-parse", "HEAD"], target).strip()
         except GhError as error:
             result["errors"].append({"part": "worktree", "error": str(error)})
