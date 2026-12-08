@@ -8,6 +8,8 @@ Apply [Authorization](../shared/authorization.md), [Evidence](../shared/evidence
 
 Read the issue, PR, base branch, current head, and mergeability. Confirm that the PR is open and that the head is the one the caller named. Work in the PR's worktree (or create it from `origin/<branch>` in a remote worker), not the primary checkout. Preserve unrelated work.
 
+The runner dispatches this step directly when it owns a local worktree. A remote worker that owns its workspace gets a directive instead: it runs `worktree ensure` for the PR branch, merges `origin/<base>`, resolves the markers, runs the focused tests and `make check`, then commits and pushes to the same branch. Both paths park the issue with `triage:needs-attention` after the runner's `CORRECTION_LIMIT` attempts. The merge train uses the same step for each conflicting PR and requires a fresh review of the new head before it tries the merge again.
+
 ## Merge the base
 
 Fetch the base branch and merge it into the PR branch in the worktree. Keep the conflict markers for the next step. Record the conflicting paths.
