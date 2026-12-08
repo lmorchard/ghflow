@@ -3834,6 +3834,155 @@ class LocalModelTests(unittest.TestCase):
         self.assertIn("Model: implementation", summary)
 
 
+class DeploymentSettingsTests(unittest.TestCase):
+    """Deployment state resolves flag > env > config file > its absence behaviour."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        self.config = self.root / "ghflow.json"
+        patcher = patch.object(run_queue, "GHFLOW_CONFIG_PATH", self.config)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def write_config(self, data):
+        self.config.write_text(json.dumps(data), encoding="utf-8")
+
+    def test_every_setting_names_its_env_absence_and_kind(self):
+        for name, spec in run_queue.SETTINGS.items():
+            with self.subTest(name=name):
+                self.assertTrue(spec.get("env"))
+                self.assertIn(spec.get("kind"), ("str", "path", "list", "bool"))
+                self.assertTrue(spec.get("absent"))
+                self.assertTrue("default" in spec or spec.get("required"))
+
+    def test_environment_value_wins_over_the_config_file(self):
+        self.write_config({"worker_skill_dir": "/from-file"})
+        with patch.dict(os.environ, {"GHFLOW_WORKER_SKILL_DIR": "/from-env"}):
+            self.assertEqual(run_queue.setting("worker_skill_dir"), "/from-env")
+
+    def test_config_file_supplies_the_value_when_the_env_is_unset(self):
+        self.write_config({"worker_skill_dir": "/from-file"})
+        with patch.dict(os.environ, {"GHFLOW_WORKER_SKILL_DIR": ""}):
+            self.assertEqual(run_queue.setting("worker_skill_dir"), "/from-file")
+
+    def test_explicit_value_wins_over_env_and_file(self):
+        self.write_config({"worker_skill_dir": "/from-file"})
+        with patch.dict(os.environ, {"GHFLOW_WORKER_SKILL_DIR": "/from-env"}):
+            self.assertEqual(run_queue.setting("worker_skill_dir", "/from-flag"), "/from-flag")
+
+    def test_absent_optional_setting_returns_its_default(self):
+        empty = {name: "" for name in (
+            "GHFLOW_WORKER_CMD", "GHFLOW_OPENCODE_CMD", "GHFLOW_WORKER_SKILL_DIR",
+            "GHFLOW_CLI", "GHFLOW_RUNNER_LOCK", "GHFLOW_NO_MODEL_UNLOAD")}
+        with patch.dict(os.environ, empty):
+            self.assertEqual(run_queue.setting("worker_cmd"), "opencode")
+            self.assertFalse(run_queue.setting("no_model_unload"))
+            self.assertIsNone(run_queue.setting("worker_skill_dir"))
+
+    def test_blank_config_value_is_absent(self):
+        self.write_config({"worker_skill_dir": ""})
+        with patch.dict(os.environ, {"GHFLOW_WORKER_SKILL_DIR": ""}):
+            self.assertIsNone(run_queue.setting("worker_skill_dir"))
+
+    def test_required_setting_absent_raises(self):
+        with patch.dict(os.environ, {run_queue.LOCAL_MODEL_PROVIDERS_ENV: ""}):
+            with self.assertRaises(run_queue.SettingsError) as caught:
+                run_queue.setting("local_model_providers")
+        self.assertIn(run_queue.LOCAL_MODEL_PROVIDERS_ENV, str(caught.exception))
+        self.assertIn("local_model_providers", str(caught.exception))
+
+    def test_config_file_boolean_and_list_values(self):
+        self.write_config({"no_model_unload": True,
+                           "local_model_providers": ["portia-llamacpp", "lmstudio"]})
+        with patch.dict(os.environ, {"GHFLOW_NO_MODEL_UNLOAD": "",
+                                     run_queue.LOCAL_MODEL_PROVIDERS_ENV: ""}):
+            self.assertTrue(run_queue.setting("no_model_unload"))
+            self.assertEqual(run_queue.setting("local_model_providers"),
+                             ["portia-llamacpp", "lmstudio"])
+
+    def test_worker_cmd_reads_the_config_file(self):
+        self.write_config({"worker_cmd": "/opt/bin/opencode"})
+        with patch.dict(os.environ, {"GHFLOW_WORKER_CMD": "", "GHFLOW_OPENCODE_CMD": ""}):
+            self.assertEqual(run_queue.resolve_worker_cmd({}), "/opt/bin/opencode")
+            self.assertEqual(run_queue.resolve_worker_cmd({"worker_cmd": "flag"}), "flag")
+
+    def test_cli_path_reads_the_config_file(self):
+        fake = self.root / "ghflow.py"
+        fake.write_text("", encoding="utf-8")
+        self.write_config({"cli_path": str(fake)})
+        with patch.dict(os.environ, {"GHFLOW_CLI": ""}):
+            self.assertEqual(run_queue.find_cli(), fake)
+
+    def test_stale_cli_path_falls_back_to_the_repo_copy(self):
+        """A configured path that no longer exists is ignored, not fatal."""
+        self.write_config({"cli_path": str(self.root / "absent.py")})
+        expected = Path(run_queue.__file__).resolve().parent.parent / "cli" / "ghflow.py"
+        with patch.dict(os.environ, {"GHFLOW_CLI": ""}):
+            self.assertEqual(run_queue.find_cli(), expected)
+
+    def test_runner_lock_path_reads_the_config_file(self):
+        lock = self.root / "state" / "runner.lock"
+        self.write_config({"runner_lock": str(lock)})
+        with patch.dict(os.environ, {"GHFLOW_RUNNER_LOCK": ""}), \
+             patch.object(run_queue, "_RUN_LOCK", None):
+            fp = run_queue.acquire_run_lock(self.root)
+            fp.close()
+        self.assertTrue(lock.is_file())
+
+    def test_no_model_unload_reads_the_config_file(self):
+        self.write_config({"no_model_unload": True})
+        runner = MagicMock()
+        with patch.dict(os.environ, {"GHFLOW_NO_MODEL_UNLOAD": ""}):
+            result = run_queue.unload_local_models(
+                "lmstudio/qwen", runner=runner, which=MagicMock())
+        self.assertEqual(result["status"], "skipped")
+        self.assertIn("disabled", result["reason"])
+        runner.assert_not_called()
+
+    def test_worker_skill_dir_from_config_enables_remote_mode(self):
+        captured = {}
+
+        def fake_run_session(step, issue_url, notes_dir, options, cli_fn=None, log_hook=None):
+            captured.update(options)
+            return False, "stopped"
+
+        state = {"issue": "https://github.com/o/r/issues/8", "number": 8,
+                 "title": "Config mode", "repo": "o/r", "labels": ["triage:ready"], "pr": None}
+
+        def fake_cli(*args, cwd=None):
+            if args and args[0] == "exec" and "gh" in args and "pr" in args:
+                return [], 0
+            return {}, 0
+
+        self.write_config({"worker_skill_dir": "/worker/skill"})
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch.dict(os.environ, {"GHFLOW_WORKER_SKILL_DIR": ""}), \
+             patch("run_queue.discover_project", return_value=("o", 6)), \
+             patch("run_queue.check_active_runs"), \
+             patch("run_queue.acquire_run_lock"), \
+             patch("run_queue.observe_issue", return_value=state), \
+             patch("run_queue.narrative.post_issue_checkpoint"), \
+             patch("run_queue.prepare_worktree", side_effect=AssertionError("local worktree prepared")), \
+             patch("run_queue.worktree_status", side_effect=AssertionError("local worktree read")), \
+             patch("run_queue.refresh_tags", side_effect=AssertionError("local tag index")), \
+             patch("run_queue.park_issue", return_value=({}, 0)), \
+             patch("run_queue.run_session", side_effect=fake_run_session), \
+             patch("run_queue.run_cli", side_effect=fake_cli):
+            with contextlib.redirect_stdout(io.StringIO()):
+                ret = run_queue.main([
+                    "--model", "lmstudio/test", "--review-model", "lmstudio/review",
+                    "--owner", "o", "--project", "6", "--issue", state["issue"],
+                    "--once", "--no-notebook", "--no-symbol-indexing",
+                    "--notes-dir", tmp,
+                ])
+
+        self.assertEqual(ret, 0)
+        self.assertEqual(captured.get("worker_workspace"), "remote")
+        self.assertEqual(captured.get("worker_skill_dir"), "/worker/skill")
+
+
 class _StopAtValidation(Exception):
     """Sentinel that ends main() at model validation, before any worker exists."""
 
