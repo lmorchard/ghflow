@@ -14,7 +14,7 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import ghflow
-from ghflow import discussion_post, issue_comment, GhError, guard_primary_checkout, git_subcommand, is_git_write_command, audit_issue, cited_paths, pr_merge_train, review_covers_head, merge_hold_reason, worktree_prune_merged, board_set_status_guarded, budget, estimate_tokens, preamble_text, queue_items, queue_select, queue_summary, review_summary, park_delivery, review_cleanup, review_prepare, review_inspect, review_verdict, build_finish, build_publish, build_complete, run_gate, pr_body, pr_review_post, pr_comment, pr_merge, pr_merge_batch, merge_block_reason, pr_create, worktree_create, worktree_prepare, write_handoff, board_set_field, read_runtime, read_skill_source, strip_jsonc, board_set_status, identity_env, IdentityError, main, parse_facts_sources, parse_facts_worktree, parse_issue, parse_remote, parse_review_verdicts, pr_ready, pr_state, project_facts, PREAMBLE_TOKEN_BUDGET, resolve_identity, run_gh, verify_commit, triage_list, triage_status, triage_bucket, triage_open_children, triage_citations, triage_verify_citations, triage_edit_edge
+from ghflow import discussion_post, discussion_read, format_discussion_read, issue_comment, GhError, guard_primary_checkout, git_subcommand, is_git_write_command, audit_issue, cited_paths, pr_merge_train, review_covers_head, merge_hold_reason, worktree_prune_merged, board_set_status_guarded, budget, estimate_tokens, preamble_text, queue_items, queue_select, queue_summary, review_summary, park_delivery, review_cleanup, review_prepare, review_inspect, review_verdict, build_finish, build_publish, build_complete, run_gate, pr_body, pr_review_post, pr_comment, pr_merge, pr_merge_batch, merge_block_reason, pr_create, worktree_create, worktree_prepare, write_handoff, board_set_field, read_runtime, read_skill_source, strip_jsonc, board_set_status, identity_env, IdentityError, main, parse_facts_sources, parse_facts_worktree, parse_issue, parse_remote, parse_review_verdicts, pr_ready, pr_state, project_facts, PREAMBLE_TOKEN_BUDGET, resolve_identity, run_gh, verify_commit, triage_list, triage_status, triage_bucket, triage_open_children, triage_citations, triage_verify_citations, triage_edit_edge
 
 HEAD = "a" * 40
 OLD = "b" * 40
@@ -4488,12 +4488,14 @@ class FakeDiscussionGitHub:
     """Minimal GraphQL surface for the discussion and issue comment commands."""
 
     def __init__(self, enabled=True, category=True, discussions=None, title="Run notebook 2026-11-16",
-                 fail_write=None):
+                 fail_write=None, comments=None, missing=False):
         self.enabled = enabled
         self.category = category
         self.discussions = discussions or []
         self.title = title
         self.fail_write = fail_write
+        self.comments = comments or []
+        self.missing = missing
         self.body = None
         self.writes = []
 
@@ -4519,11 +4521,13 @@ class FakeDiscussionGitHub:
                 raise GhError(self.fail_write)
             self.body = fields["body"]
             self.writes.append("comment")
-            return {"data": {"addDiscussionComment": {"comment": {
+            comment = {
                 "id": "DC_1", "url": "https://github.com/o/r/discussions/5#comment-1",
                 "body": self.body, "createdAt": "2026-11-16T00:00:00Z",
                 "author": {"login": "MokaGnome"},
-            }}}}
+            }
+            self.comments.append(comment)
+            return {"data": {"addDiscussionComment": {"comment": comment}}}
         if "createDiscussion" in query:
             if self.fail_write:
                 raise GhError(self.fail_write)
@@ -4540,17 +4544,141 @@ class FakeDiscussionGitHub:
                 "author": {"login": "MokaGnome"},
             }}}
         if "on Discussion" in query:
+            if self.missing:
+                return {"data": {"node": None}}
             return {"data": {"node": {
                 "id": "D_1", "number": 5, "title": self.title,
                 "url": "https://github.com/o/r/discussions/5", "body": self.body,
+                "createdAt": "2026-11-16T00:00:00Z", "updatedAt": "2026-11-16T00:00:00Z",
+                "closed": False, "category": {"name": "Lab Notebook", "slug": "lab-notebook"},
+                "comments": {"pageInfo": {"hasNextPage": False, "endCursor": None},
+                             "nodes": self.comments},
                 "author": {"login": "MokaGnome"},
             }}}
+        if "discussion(number:" in query:
+            if self.missing:
+                return {"data": {"repository": {"discussion": None}}}
+            return {"data": {"repository": {"discussion": {
+                "id": "D_1", "number": 5, "title": self.title,
+                "url": "https://github.com/o/r/discussions/5", "body": self.body,
+                "createdAt": "2026-11-16T00:00:00Z", "updatedAt": "2026-11-16T00:00:00Z",
+                "closed": False, "category": {"name": "Lab Notebook", "slug": "lab-notebook"},
+                "comments": {"pageInfo": {"hasNextPage": False, "endCursor": None},
+                             "nodes": self.comments},
+                "author": {"login": "MokaGnome"},
+            }}}}
 
         raise AssertionError(args)
 
     def assert_graphql(self, args):
         if args[:3] != ["api", "graphql", "-f"]:
             raise AssertionError(args)
+
+
+class DiscussionReadTests(unittest.TestCase):
+    def setUp(self):
+        self.discussion = {"id": "D_1", "number": 5, "title": "Run notebook 2026-11-16",
+                           "url": "https://github.com/o/r/discussions/5", "closed": False}
+        self.comments = [
+            {"id": "DC_2", "url": "https://github.com/o/r/discussions/5#comment-2",
+             "body": "second", "createdAt": "2026-11-16T00:05:00Z", "author": {"login": "MokaGnome"}},
+            {"id": "DC_1", "url": "https://github.com/o/r/discussions/5#comment-1",
+             "body": "first", "createdAt": "2026-11-16T00:01:00Z", "author": {"login": "MokaGnome"}},
+        ]
+
+    def test_read_by_category_and_title_returns_metadata_and_ordered_comments(self):
+        fake = FakeDiscussionGitHub(discussions=[self.discussion], comments=self.comments)
+        result, status = discussion_read("o/r", category="lab-notebook", title="Run notebook 2026-11-16",
+                                         gh=fake.gh)
+        self.assertEqual(status, 0, result["errors"])
+        self.assertEqual(result["discussion"]["title"], "Run notebook 2026-11-16")
+        self.assertEqual(result["discussion"]["url"], "https://github.com/o/r/discussions/5")
+        self.assertEqual(result["discussion"]["category"], {"name": "Lab Notebook", "slug": "lab-notebook"})
+        self.assertEqual(result["discussion"]["created_at"], "2026-11-16T00:00:00Z")
+        self.assertEqual(result["discussion"]["updated_at"], "2026-11-16T00:00:00Z")
+        self.assertEqual([c["body"] for c in result["comments"]], ["first", "second"])
+        self.assertEqual(result["comments"][0]["created_at"], "2026-11-16T00:01:00Z")
+        self.assertEqual(result["comments"][0]["url"],
+                         "https://github.com/o/r/discussions/5#comment-1")
+        self.assertEqual(result["comments"][0]["author"], "MokaGnome")
+        self.assertEqual(fake.writes, [])
+
+    def test_read_by_url_returns_the_discussion(self):
+        fake = FakeDiscussionGitHub(comments=self.comments)
+        result, status = discussion_read("o/r", url="https://github.com/o/r/discussions/5",
+                                         gh=fake.gh)
+        self.assertEqual(status, 0, result["errors"])
+        self.assertEqual(result["discussion"]["number"], 5)
+        self.assertEqual(len(result["comments"]), 2)
+        self.assertEqual(fake.writes, [])
+
+    def test_missing_title_is_not_found_not_an_empty_list(self):
+        fake = FakeDiscussionGitHub(discussions=[])
+        result, status = discussion_read("o/r", category="lab-notebook", title="Run notebook 2026-11-16",
+                                         gh=fake.gh)
+        self.assertEqual(status, 4)
+        self.assertFalse(result["found"])
+        self.assertEqual(result["errors"], [])
+        self.assertEqual(fake.writes, [])
+
+    def test_missing_url_is_not_found(self):
+        fake = FakeDiscussionGitHub(missing=True)
+        result, status = discussion_read("o/r", url="https://github.com/o/r/discussions/5",
+                                         gh=fake.gh)
+        self.assertEqual(status, 4)
+        self.assertFalse(result["found"])
+
+    def test_existing_discussion_with_no_comments_is_found_and_empty(self):
+        fake = FakeDiscussionGitHub(comments=[])
+        result, status = discussion_read("o/r", url="https://github.com/o/r/discussions/5",
+                                         gh=fake.gh)
+        self.assertEqual(status, 0, result["errors"])
+        self.assertTrue(result["found"])
+        self.assertEqual(result["comments"], [])
+
+    def test_disabled_discussions_are_unavailable(self):
+        fake = FakeDiscussionGitHub(enabled=False)
+        result, status = discussion_read("o/r", category="lab-notebook", title="Run notebook 2026-11-16",
+                                         gh=fake.gh)
+        self.assertEqual(status, 3)
+        self.assertFalse(result["available"])
+        self.assertEqual(fake.writes, [])
+
+    def test_read_after_post_sees_the_posted_comment_in_order(self):
+        fake = FakeDiscussionGitHub(discussions=[self.discussion])
+        body_file = Path(tempfile.mkdtemp()) / "note.md"
+        body_file.write_text("### 12:00 — implement-issue\n\n- Started.\n", encoding="utf-8")
+        _, post_status = discussion_post("o/r", "lab-notebook", "Run notebook 2026-11-16", body_file,
+                                         gh=fake.gh, confirm=lambda: None,
+                                         identity={"login": "MokaGnome"})
+        self.assertEqual(post_status, 0)
+        result, status = discussion_read("o/r", category="lab-notebook", title="Run notebook 2026-11-16",
+                                         gh=fake.gh)
+        self.assertEqual(status, 0, result["errors"])
+        self.assertEqual(fake.writes, ["comment"])
+        self.assertEqual(result["comments"][-1]["body"], fake.body)
+
+    def test_format_discussion_read_is_a_human_digest(self):
+        fake = FakeDiscussionGitHub(comments=self.comments)
+        result, _ = discussion_read("o/r", url="https://github.com/o/r/discussions/5", gh=fake.gh)
+        digest = format_discussion_read(result)
+        self.assertIn("Run notebook 2026-11-16", digest)
+        self.assertIn("https://github.com/o/r/discussions/5", digest)
+        self.assertIn("first", digest)
+        self.assertIn("2026-11-16T00:01:00Z", digest)
+        self.assertLess(digest.index("first"), digest.index("second"))
+
+    def test_json_output_is_stable_and_machine_readable(self):
+        fake = FakeDiscussionGitHub(comments=self.comments)
+        buffer = io.StringIO()
+        with patch("ghflow.discussion_read", side_effect=lambda *a, **k: discussion_read("o/r", url="https://github.com/o/r/discussions/5", gh=fake.gh)), \
+             patch("ghflow.checkout_repo", return_value="o/r"), \
+             contextlib.redirect_stdout(buffer):
+            status = main(["discussion", "read", "--url", "https://github.com/o/r/discussions/5", "--json"])
+        self.assertEqual(status, 0)
+        payload = json.loads(buffer.getvalue())
+        self.assertEqual(payload["discussion"]["title"], "Run notebook 2026-11-16")
+        self.assertEqual([c["body"] for c in payload["comments"]], ["first", "second"])
 
 
 class DiscussionPostTests(unittest.TestCase):

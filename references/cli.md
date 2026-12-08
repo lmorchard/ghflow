@@ -79,6 +79,14 @@ Run `python3 "$GHFLOW_CLI" pr review-post PR_URL --state comment --body-file FIL
 
 `discussion post --category SLUG --title TEXT --body-file FILE` appends a note to one open discussion in that category. It reads the repository's Discussions flag and the category first, finds the discussion by exact title, creates it when it is absent, and reads the written comment back: author and body. Pass `--repo OWNER/NAME` outside a checkout. It exits 3 with `available: false` and writes nothing when Discussions are disabled, the category is missing, or the token lacks `write:discussion`, so a caller can fall back without failing its run. It exits 1 on a write error and 2 when the read-back differs.
 
+`discussion read --category SLUG --title TEXT` or `discussion read --url DISCUSSION_URL` returns one discussion and its comments without writing.
+The two commands resolve the discussion the same way and share the read code. Pass `--repo OWNER/NAME` outside a checkout.
+The output has the discussion's id, number, url, title, category, author, created and updated timestamps, and an ordered `comments` list with `{id, author, created_at, body, url}`.
+`--json` prints that structure; without it the command prints a readable digest.
+It exits 4 with `found: false` when the discussion does not exist, which a caller can tell apart from an existing discussion with an empty `comments` list (exit 0).
+It exits 3 with `available: false` when Discussions are disabled, the category is missing, or the token cannot read discussions, 1 on a request error, and 2 when part of the comments could not be read.
+It never writes or creates.
+
 `issue comment ISSUE --text FILE` posts a native checkpoint on the issue and reads back its author and body. It exits 1 without a confirmed write and 2 when the read-back differs.
 
 The queue runner uses both. It starts or reuses the day's `Run notebook YYYY-MM-DD` thread in the category, appends one note for each session, and appends the run result. One short model call summarizes each session log; when that call fails, the note states the step and outcome instead. An unavailable notebook prints its reason once and the run continues. `--narrative-category` sets the category and `--no-notebook` disables the thread. The runner comments "Work started" on the issue when implementation begins.
