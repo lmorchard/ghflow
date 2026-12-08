@@ -915,6 +915,21 @@ class ProgressRuleAndLoopTests(unittest.TestCase):
             self.assertIn("output limit exceeded", reason)
             mock_proc.terminate.assert_called()
 
+    def test_run_session_names_a_worker_exit(self):
+        mock_proc = MagicMock()
+        mock_proc.stdout = ['{"type": "step_start", "sessionID": "ses_1"}\n']
+        mock_proc.returncode = 1
+        with tempfile.TemporaryDirectory() as tmp:
+            notes_dir = Path(tmp)
+            options = {"skill_dir": str(notes_dir)}
+            with patch("subprocess.Popen", return_value=mock_proc), \
+                 patch("subprocess.run"):
+                ok, reason = run_queue.run_session("implement-issue", "https://github.com/o/r/issues/1",
+                                                   notes_dir, options, cli_fn=lambda *a, **k: ({}, 0))
+            self.assertFalse(ok)
+            self.assertIn("Worker exited with status 1", reason)
+            self.assertIn("ses_1", reason)
+
     def test_run_session_aborts_on_session_timeout(self):
         mock_proc = MagicMock()
         mock_proc.stdout = [
@@ -1212,6 +1227,44 @@ class RealStreamReaderTests(unittest.TestCase):
             log_text = next(notes.glob("session-*.log")).read_text(encoding="utf-8")
             self.assertEqual(log_text.count('"type": "step_start"'), 4)
             self.assertNotIn('"type": "runner_abort"', log_text)
+
+    def test_background_wait_gets_one_extra_idle_window(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            notes, skill = self._setup(tmp)
+            worker = self._write_worker(notes, """
+                print(json.dumps({"type": "background_wait",
+                                  "jobs": [{"id": "job_1", "kind": "shell",
+                                            "title": "make run"}]}), flush=True)
+                time.sleep(1.4)
+                """)
+
+            (ok, reason), out = self._run(notes, skill, worker,
+                                          step_idle_timeout=1, session_timeout=30)
+
+            self.assertTrue(ok, reason)
+            self.assertIn("busy on background job(s): make run (shell)", out)
+
+    def test_background_wait_abort_names_the_job_and_session(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            notes, skill = self._setup(tmp)
+            worker = self._write_worker(notes, """
+                print(json.dumps({"type": "step_start", "sessionID": "ses_bg"}), flush=True)
+                print(json.dumps({"type": "background_wait",
+                                  "jobs": [{"id": "job_1", "kind": "shell",
+                                            "title": "make run"}]}), flush=True)
+                time.sleep(30)
+                """)
+
+            (ok, reason), _ = self._run(notes, skill, worker,
+                                        step_idle_timeout=0.5, session_timeout=30)
+
+            self.assertFalse(ok)
+            self.assertIn("idle timeout", reason)
+            self.assertIn("background job(s) still listed: make run (shell)", reason)
+            self.assertIn("session ses_bg", reason)
+            log_text = next(notes.glob("session-*.log")).read_text(encoding="utf-8")
+            self.assertIn('"type": "runner_abort"', log_text)
+            self.assertIn("make run (shell)", log_text)
 
     def test_missing_or_null_output_tokens_do_not_abort(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -2236,6 +2289,7 @@ class ParentSubIssueTests(unittest.TestCase):
              patch("run_queue.run_cli", side_effect=fake_cli):
             ret = run_queue.main(["--model", "lmstudio/test", "--review-model", "lmstudio/review", "--parent", "100", "--project", "o/12", "--no-notebook",
                                   "--no-symbol-indexing", "--step-idle-timeout", "1200",
+                                  "--local-step-idle-timeout", "1200",
                                   "--context-warn-tokens", "50000",
                                   "--max-context-tokens", "90000",
                                   "--notes-dir", tmp])
@@ -2248,6 +2302,80 @@ class ParentSubIssueTests(unittest.TestCase):
         self.assertEqual(sessions[0][1]["max_context_tokens"], 90000)
         self.assertIn("grep -n x /w/a.py", sessions[1][1]["extra_text"])
         self.assertIn("first edit", sessions[1][1]["extra_text"])
+
+    def test_local_step_session_gets_the_local_idle_tier(self):
+        state = {"issue": "https://github.com/o/r/issues/102", "number": 102,
+                 "title": "Child 2", "labels": ["triage:ready"], "pr": None}
+        sessions = []
+
+        def fake_run_session(step, issue_url, notes_dir, options, cli_fn=None, log_hook=None):
+            sessions.append((step, dict(options)))
+            return True, "ses_ok"
+
+        def fake_cli(*args, cwd=None):
+            if args[:2] == ("worktree", "create"):
+                return {"path": f"/tmp/wt/{args[args.index('--branch') + 1]}",
+                        "action": "created"}, 0
+            return {}, 0
+
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch("run_queue.acquire_run_lock"), \
+             patch("run_queue.check_active_runs"), \
+             patch("run_queue.observe_issue", return_value=state), \
+             patch("run_queue.next_step", side_effect=["implement-issue", "DONE"]), \
+             patch("run_queue.run_session", side_effect=fake_run_session), \
+             patch("run_queue.publish_committed", return_value=None), \
+             patch("run_queue.run_cli", side_effect=fake_cli):
+            ret = run_queue.main(["--issue", state["issue"],
+                                  "--owner", "o", "--project", "6",
+                                  "--model", "lmstudio/test",
+                                  "--review-model", "lmstudio/review",
+                                  "--no-notebook", "--no-symbol-indexing",
+                                  "--notes-dir", tmp])
+
+        self.assertEqual(ret, 0)
+        self.assertEqual(sessions[0][1]["step_idle_timeout"],
+                         run_queue.DEFAULT_LOCAL_STEP_IDLE_TIMEOUT)
+
+    def test_park_record_names_the_session_failure_cause(self):
+        state = {"issue": "https://github.com/o/r/issues/102", "number": 102,
+                 "title": "Child 2", "labels": ["triage:ready"], "pr": None}
+        parks = []
+
+        def fake_run_session(step, issue_url, notes_dir, options, cli_fn=None, log_hook=None):
+            return False, ("Session idle timeout (1800s without stream events; "
+                           "last event 1800s ago; session ses_stalled)")
+
+        def fake_cli(*args, cwd=None):
+            if args[:2] == ("worktree", "create"):
+                return {"path": f"/tmp/wt/{args[args.index('--branch') + 1]}",
+                        "action": "created"}, 0
+            if args and args[0] == "park":
+                parks.append(args)
+            return {}, 0
+
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch("run_queue.acquire_run_lock"), \
+             patch("run_queue.check_active_runs"), \
+             patch("run_queue.observe_issue", return_value=state), \
+             patch("run_queue.next_step", return_value="implement-issue"), \
+             patch("run_queue.run_session", side_effect=fake_run_session), \
+             patch("run_queue.publish_committed", return_value=None), \
+             patch("run_queue.run_cli", side_effect=fake_cli):
+            ret = run_queue.main(["--issue", state["issue"],
+                                  "--owner", "o", "--project", "6",
+                                  "--model", "lmstudio/test",
+                                  "--review-model", "lmstudio/review",
+                                  "--no-notebook", "--no-symbol-indexing",
+                                  "--notes-dir", tmp])
+            self.assertEqual(ret, 0)
+            self.assertTrue(parks, "the step must park after both attempts fail")
+            text = Path(parks[0][parks[0].index("--text") + 1]).read_text(encoding="utf-8")
+
+        self.assertIn("failed in 2 fresh session(s)", text)
+        self.assertIn("endpoint idle", text)
+        self.assertIn("ses_stalled", text)
+        self.assertIn("last event 1800s ago", text)
 
     def test_park_record_uses_published_pr(self):
         parent_data = {
@@ -3412,6 +3540,38 @@ class ParkSuggestionTests(unittest.TestCase):
         text = self.park_text("time")
         self.assertIn("Resume with the local model", text)
 
+    def test_failure_summary_names_cause_sessions_and_age(self):
+        text = run_queue.format_session_failure("implement-issue", [
+            {"step": "implement-issue",
+             "reason": "Session idle timeout (900s without stream events; last event 900s ago; session ses_one)"},
+            {"step": "implement-issue",
+             "reason": "Session context reached 200000 tokens (cap 200000); session ses_two)"},
+        ])
+        self.assertIn("failed in 2 fresh session(s)", text)
+        self.assertIn("endpoint idle", text)
+        self.assertIn("context limit", text)
+        self.assertIn("ses_one", text)
+        self.assertIn("last event 900s ago", text)
+        self.assertIn("ses_two", text)
+
+    def test_failure_summary_names_a_background_job(self):
+        text = run_queue.format_session_failure("review-changes", [
+            {"step": "review-changes",
+             "reason": "Session idle timeout (1800s without stream events; last event 1800s ago; "
+                       "background job(s) still listed: make run (shell); session ses_bg)"},
+        ])
+        self.assertIn("background job wait", text)
+        self.assertIn("make run", text)
+        self.assertIn("ses_bg", text)
+
+    def test_failure_summary_names_a_worker_exit(self):
+        text = run_queue.format_session_failure("implement-issue", [
+            {"step": "implement-issue",
+             "reason": "Worker exited with status 1 (session ses_exit)"},
+        ])
+        self.assertIn("worker failure", text)
+        self.assertIn("ses_exit", text)
+
 
 class LocalModelTests(unittest.TestCase):
     """The local models select implementation and review."""
@@ -3420,6 +3580,15 @@ class LocalModelTests(unittest.TestCase):
     # default, so a test that expects a model accepted as local must say which
     # prefixes it treats as local, exactly as a deployment does.
     PROVIDERS = frozenset(("lmstudio", "ollama", "mlx", "rec", "llama.cpp"))
+
+    def test_local_model_steps_get_the_longer_idle_tier(self):
+        self.assertEqual(run_queue.DEFAULT_LOCAL_STEP_IDLE_TIMEOUT, 1800)
+        self.assertEqual(run_queue.resolve_step_idle_timeout(
+            "lmstudio/qwen", 900, 1800, self.PROVIDERS), 1800)
+        self.assertEqual(run_queue.resolve_step_idle_timeout(
+            "lmstudio/qwen", 3600, 1800, self.PROVIDERS), 3600)
+        self.assertEqual(run_queue.resolve_step_idle_timeout(
+            "otari/qwen", 900, 1800, self.PROVIDERS), 900)
 
     def test_accepts_local_providers(self):
         for model in ("lmstudio/qwen3.8-27b-mlx@4bit", "ollama/qwen3.8:27b",
