@@ -4897,6 +4897,16 @@ class TriageTests(unittest.TestCase):
         self.assertEqual(status, 2)
         self.assertFalse(result["complete"])
 
+    def test_parked_category_reads_the_parked_label(self):
+        """A parked sweep starts by listing the label; a missing category blocks it."""
+        repo = FakeIssueRepo([{"nodes": [issue_node(1), issue_node(2)]}])
+        result, status = triage_list("parked", repo="o/r", gh=repo)
+        self.assertEqual(status, 0)
+        self.assertEqual([e["number"] for e in result["selection"]], [1, 2])
+        query = str(repo.calls[0])
+        self.assertIn("triage:parked", query)
+        self.assertIn("states: [OPEN]", query)
+
     def test_agent_closed_reports_closed_state(self):
         repo = FakeIssueRepo([{"nodes": [issue_node(1, state="CLOSED")]}])
         result, status = triage_list("agent-closed", repo="o/r", gh=repo)
@@ -5285,10 +5295,13 @@ class TriageParkedParentTests(unittest.TestCase):
 
     def test_parked_leaf_with_no_children_is_never_stale(self):
         """A deliberate shelf is a decision; time does not undo it."""
-        gh = FakeTriageStatusGh(triage_status_issue(labels=("triage:parked",)))
+        gh = FakeTriageStatusGh(triage_status_issue(
+            labels=("triage:parked",),
+            comments=[triage_comment("Parked until the capability lands.")]))
         result, _ = triage_status("o/r", 7, gh=gh)
         self.assertEqual(result["children"]["total"], 0)
         self.assertFalse(result["children"]["all_closed"])
+        self.assertTrue(result["park"]["reason_recorded"])
         self.assertFalse(result["next_step"]["eligible"])
         self.assertIn("revisit only on request", result["next_step"]["reason"])
         self.assertIsNone(result.get("label_stale"))
@@ -5308,6 +5321,44 @@ class TriageParkedParentTests(unittest.TestCase):
             sub_issues=[{"number": 8, "state": "CLOSED", "url": "u/8"}]))
         result, _ = triage_status("o/r", 7, gh=gh)
         self.assertIsNone(result.get("label_stale"))
+
+
+class TriageParkReasonTests(unittest.TestCase):
+    """A park with no comment at all is the one kind the sweep cannot classify."""
+
+    def test_a_parked_issue_with_no_comments_reports_no_recorded_reason(self):
+        gh = FakeTriageStatusGh(triage_status_issue(labels=("triage:parked",)))
+        result, status = triage_status("o/r", 7, gh=gh)
+        self.assertEqual(status, 0)
+        self.assertEqual(result["park"],
+                         {"comments": 0, "reason_recorded": False, "reason": None})
+        self.assertFalse(result["next_step"]["eligible"])
+        self.assertIn("no recorded reason", result["next_step"]["reason"])
+        self.assertIn("report", result["next_step"]["reason"])
+
+    def test_the_latest_comment_is_the_recorded_reason_candidate(self):
+        gh = FakeTriageStatusGh(triage_status_issue(
+            labels=("triage:parked",),
+            comments=[triage_comment("Parked until impl:strong is available.", url="c/1"),
+                      triage_comment("A later note from Les.", url="c/2", author="lmorchard")]))
+        result, _ = triage_status("o/r", 7, gh=gh)
+        self.assertTrue(result["park"]["reason_recorded"])
+        self.assertEqual(result["park"]["comments"], 2)
+        self.assertEqual(result["park"]["reason"]["url"], "c/2")
+        self.assertEqual(result["park"]["reason"]["author"], "lmorchard")
+        self.assertIn("revisit only on request", result["next_step"]["reason"])
+
+    def test_an_unexplained_park_is_not_a_stale_label(self):
+        """No reason is a missing record, not a label that contradicts a relationship."""
+        gh = FakeTriageStatusGh(triage_status_issue(labels=("triage:parked",)))
+        result, _ = triage_status("o/r", 7, gh=gh)
+        self.assertEqual(result["stage"], "parked")
+        self.assertIsNone(result.get("label_stale"))
+
+    def test_a_non_parked_issue_has_no_park_report(self):
+        gh = FakeTriageStatusGh(triage_status_issue(labels=("triage:needs-attention",)))
+        result, _ = triage_status("o/r", 7, gh=gh)
+        self.assertNotIn("park", result)
 
 
 class TriageBucketHelpersTests(unittest.TestCase):
