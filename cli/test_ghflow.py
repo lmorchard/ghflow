@@ -4545,7 +4545,9 @@ class FakeDiscussionGitHub:
             }}}
         if "on Discussion" in query:
             if self.missing:
-                return {"data": {"node": None}}
+                # Verified live: data.node is null AND gh exits 1, so the error
+                # is what reaches the caller (see #277 review follow-up).
+                raise GhError("gh: Could not resolve to a node with the global id of 'D_1'")
             return {"data": {"node": {
                 "id": "D_1", "number": 5, "title": self.title,
                 "url": "https://github.com/o/r/discussions/5", "body": self.body,
@@ -4559,8 +4561,8 @@ class FakeDiscussionGitHub:
             if self.missing:
                 # The live API rejects an unknown discussion number with a
                 # GraphQL error, not a null node (see #277 review).
-                raise GhError("gh: Could not resolve to a Discussion with the number of 5. "
-                              "(repository.discussion)")
+                raise GhError(f"gh: Could not resolve to a Discussion with the number of "
+                              f"{fields.get('number')}. (repository.discussion)")
             return {"data": {"repository": {"discussion": {
                 "id": "D_1", "number": 5, "title": self.title,
                 "url": "https://github.com/o/r/discussions/5", "body": self.body,
@@ -4664,6 +4666,16 @@ class DiscussionReadTests(unittest.TestCase):
         self.assertEqual(status, 1)
         self.assertTrue(result["found"])
         self.assertEqual(result["errors"][0]["part"], "read")
+
+    def test_a_vanished_titled_discussion_is_not_found_not_a_failed_read(self):
+        """The by-id fetch has the same live behaviour as the by-number one (#277)."""
+        fake = FakeDiscussionGitHub(discussions=[self.discussion], missing=True)
+        result, status = discussion_read("o/r", category="lab-notebook",
+                                         title="Run notebook 2026-11-16", gh=fake.gh)
+        self.assertEqual(status, 4, result["errors"])
+        self.assertFalse(result["found"])
+        self.assertIsNone(result["available"])
+        self.assertIn("disappeared", result["reason"])
 
     def test_existing_discussion_with_no_comments_is_found_and_empty(self):
         fake = FakeDiscussionGitHub(comments=[])

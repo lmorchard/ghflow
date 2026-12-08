@@ -3032,10 +3032,14 @@ def discussion_unavailable(reason):
 
 # GitHub answers a missing discussion *number* with a GraphQL error, not a null
 # node: `repository.discussion(number:)` rejects an unknown number outright, so
-# the `node is None` branches never fire on the live API. Read this error as
-# "no such discussion" (exit 4), or a missing record looks like a failed read.
+# the `node is None` branches never fire on the live API. It does the same for a
+# deleted discussion read by global id ("Could not resolve to a node with the
+# global id"): `data.node` is null but `gh` still exits non-zero, so the error is
+# what reaches us. Read both as "no such discussion" (exit 4), or a missing
+# record looks like a failed read.
 DISCUSSION_NOT_FOUND_MARKERS = (
     "could not resolve to a discussion",
+    "could not resolve to a node with the global id",
 )
 
 
@@ -3378,6 +3382,8 @@ def discussion_read(repo, category=None, title=None, url=None, gh=run_gh):
         except READ_ERRORS as error:
             if discussion_unavailable(error):
                 return unavailable(error)
+            if discussion_not_found(error):
+                return not_found(f"The discussion {title!r} disappeared before it could be read.")
             result["errors"].append({"part": "read", "error": str(error)})
             return result, 1
         if node is None:
