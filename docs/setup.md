@@ -220,7 +220,8 @@ python3 /PATH/TO/ghflow/scripts/run_queue.py --project OWNER/NUMBER --hours 8 \
   --model lmstudio/qwen3.8-27b-mlx@4bit --review-model lmstudio/recursivesi/flint
 ```
 
-A local model can take minutes to process a large context. The runner logs a warning after 120 seconds without events. It stops a step after `--step-idle-timeout` seconds (default 900). Raise the value for large contexts. On macOS it runs under `caffeinate` so the machine does not sleep.
+A local model can take minutes to process a large context. The runner logs a warning after 120 seconds without events. It stops a step after `--step-idle-timeout` seconds (default 900). A local-model step uses the greater of that value and `--local-step-idle-timeout` (default 1800), because a local endpoint can stay silent for longer than the base limit. Set `--local-step-idle-timeout` to change the local tier.
+OpenCode reports a background job with a `background_wait` event. When that is the last event, the runner treats the session as busy and gives it one extra idle window before it stops the step. The abort reason names the job. A review directive also warns against starting `make run` or another command that does not exit. On macOS it runs under `caffeinate` so the machine does not sleep.
 
 When `facts` reports stale sources on `origin`, the runner creates a refresh worktree and branch, runs `python3 "$GHFLOW_CLI" facts refresh` as deterministic code before the first issue, and points every later handoff at the refreshed copy. The refresh starts no model session, so `--model` and `--review-model` do not apply to it. The runner records that it selected no model, commits the file, and pushes it to the default branch. A failed refresh continues with the stale-source note unless `--require-facts-refresh` stops the run.
 
@@ -243,7 +244,7 @@ When the repository has Discussions and a `Lab Notebook` category (slug `lab-not
 `make test-runner-integration` runs one real `opencode run` through `run_session` against `scripts/fake_model.py`, a scripted OpenAI-compatible server.
 It checks that the runner reads the session ID, counts a turn, writes the log, and deletes the session. It skips when `opencode` is absent or older than 2.x.
 It is not part of `make check`, because CI does not install OpenCode.
-In the morning, `gh pr list --author MACHINE_LOGIN` lists the delivered PRs, and the project's needs-attention view, or `gh issue list --label triage:needs-attention`, lists the parked issues with their questions as comments. The park comment names the next step: fix the preparation, or retry with a different local model or a person. Do not use a cloud model.
+In the morning, `gh pr list --author MACHINE_LOGIN` lists the delivered PRs, and the project's needs-attention view, or `gh issue list --label triage:needs-attention`, lists the parked issues with their questions as comments. The park comment names the next step: fix the preparation, or retry with a different local model or a person. Do not use a cloud model. When a step fails in both its session attempts, the park record names the observed cause (endpoint idle, background job wait, context limit, session time limit, or worker failure), the session IDs, and the last-event age.
 
 The runner runs one session at a time and deletes each OpenCode session after its step. It holds `~/.local/state/ghflow/runner.lock` for the run and refuses to start while another runner holds it. `GHFLOW_RUNNER_LOCK` names a different lock file. The runner tests use it so that they never take a live runner's lock. It also refuses to start while an unattended OpenCode session was active in the last 30 minutes; pass `--allow-concurrent` only on purpose. It starts OpenCode with `OPENCODE_DISABLE_AUTOUPDATE=1`.
 

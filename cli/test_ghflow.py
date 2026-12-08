@@ -5259,6 +5259,40 @@ class TriageStatusTests(unittest.TestCase):
         self.assertTrue(result["evidence"]["verified"])
         self.assertTrue(result["next_step"]["eligible"])
 
+    def test_a_marked_absent_path_verifies_and_keeps_the_issue_eligible(self):
+        body = ("## Triage assessment\n\nmodel=m/x\n\n"
+                "The gap is `evals/history.jsonl` (absent), which is gitignored.")
+        gh = FakeTriageStatusGh(
+            triage_status_issue(labels=(), comments=[triage_comment(body)]))
+        with tempfile.TemporaryDirectory() as tmp:
+            cwd = os.getcwd()
+            os.chdir(tmp)
+            try:
+                result, _ = triage_status("o/r", 7, verify_evidence=True, gh=gh)
+            finally:
+                os.chdir(cwd)
+        self.assertTrue(result["evidence"]["verified"])
+        self.assertTrue(result["next_step"]["eligible"])
+
+    def test_a_marked_absent_path_that_is_present_makes_the_issue_ineligible(self):
+        body = ("## Triage assessment\n\nmodel=m/x\n\n"
+                "The gap is `evals/history.jsonl` (absent), which is gitignored.")
+        gh = FakeTriageStatusGh(
+            triage_status_issue(labels=(), comments=[triage_comment(body)]))
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "evals" / "history.jsonl"
+            path.parent.mkdir(parents=True)
+            path.write_text("x\n")
+            cwd = os.getcwd()
+            os.chdir(tmp)
+            try:
+                result, _ = triage_status("o/r", 7, verify_evidence=True, gh=gh)
+            finally:
+                os.chdir(cwd)
+        self.assertFalse(result["evidence"]["verified"])
+        self.assertFalse(result["next_step"]["eligible"])
+        self.assertIn("present, but cited as absent", result["next_step"]["reason"])
+
     def test_needs_attention_is_never_eligible_for_an_autonomous_pass(self):
         """An issue waiting on the user's attention is not work an agent can advance."""
         gh = FakeTriageStatusGh(triage_status_issue(labels=("triage:needs-attention",)))
@@ -5424,6 +5458,88 @@ class TriageBucketHelpersTests(unittest.TestCase):
 
     def test_verification_of_no_citations_is_not_a_pass(self):
         self.assertFalse(triage_verify_citations([], "o/r", gh=FakeTriageStatusGh())["verified"])
+
+
+class TriageCitationVerificationTests(unittest.TestCase):
+    def verify_in(self, directory, citations, gh=None):
+        """Resolve citations against a temporary checkout."""
+        cwd = os.getcwd()
+        os.chdir(directory)
+        try:
+            return triage_verify_citations(citations, "o/r", gh=gh or FakeTriageStatusGh(),
+                                           git=lambda args, cwd: "commit")
+        finally:
+            os.chdir(cwd)
+
+    def test_absence_marker_types_the_path_as_path_absent(self):
+        body = "`evals/history.jsonl` (absent) is gitignored; `src/r/a.py` exists."
+        keys = [(item["kind"], item["citation"]) for item in triage_citations(body)]
+        self.assertIn(("path-absent", "evals/history.jsonl"), keys)
+        self.assertIn(("path", "src/r/a.py"), keys)
+
+    def test_absence_marker_inside_the_code_span_also_marks_the_path_absent(self):
+        body = "`evals/history.jsonl (absent)` is gitignored."
+        keys = [(item["kind"], item["citation"]) for item in triage_citations(body)]
+        self.assertIn(("path-absent", "evals/history.jsonl"), keys)
+
+    def test_an_unmarked_path_is_still_an_existence_claim(self):
+        body = "`evals/history.jsonl` is gitignored."
+        keys = [(item["kind"], item["citation"]) for item in triage_citations(body)]
+        self.assertIn(("path", "evals/history.jsonl"), keys)
+
+    def test_a_near_miss_marker_is_not_recognized(self):
+        body = "`evals/history.jsonl` (missing)."
+        keys = [(item["kind"], item["citation"]) for item in triage_citations(body)]
+        self.assertIn(("path", "evals/history.jsonl"), keys)
+
+    def test_a_marked_absent_path_passes_when_the_path_is_absent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            result = self.verify_in(tmp, [{"citation": "evals/history.jsonl", "kind": "path-absent"}])
+        self.assertTrue(result["verified"])
+        self.assertTrue(result["citations"][0]["ok"])
+
+    def test_a_marked_absent_path_that_exists_fails_with_the_inverted_message(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "evals" / "history.jsonl"
+            path.parent.mkdir(parents=True)
+            path.write_text("x\n")
+            result = self.verify_in(tmp, [{"citation": "evals/history.jsonl", "kind": "path-absent"}])
+        self.assertFalse(result["verified"])
+        item = result["citations"][0]
+        self.assertFalse(item["ok"])
+        self.assertIn("present, but cited as absent", item["detail"])
+
+    def test_an_unmarked_absent_path_still_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            result = self.verify_in(tmp, [{"citation": "evals/history.jsonl", "kind": "path"}])
+        self.assertFalse(result["verified"])
+        self.assertFalse(result["citations"][0]["ok"])
+
+    def test_an_unmarked_present_path_still_passes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "src" / "r" / "a.py"
+            path.parent.mkdir(parents=True)
+            path.write_text("x = 1\n")
+            result = self.verify_in(tmp, [{"citation": "src/r/a.py", "kind": "path"}])
+        self.assertTrue(result["verified"])
+
+    def test_mixed_citations_require_every_kind_to_pass(self):
+        citations = [
+            {"citation": "src/r/real.py", "kind": "path"},
+            {"citation": "evals/history.jsonl", "kind": "path-absent"},
+            {"citation": "deadbeef", "kind": "commit"},
+            {"citation": "#11", "kind": "issue"},
+        ]
+        gh = FakeTriageStatusGh(issues={"11": {"number": 11, "state": "OPEN"}})
+        with tempfile.TemporaryDirectory() as tmp:
+            real = Path(tmp) / "src" / "r"
+            real.mkdir(parents=True)
+            (real / "real.py").write_text("x\n")
+            self.assertTrue(self.verify_in(tmp, citations, gh=gh)["verified"])
+            # A path present but cited as absent flips the whole verdict.
+            (Path(tmp) / "evals").mkdir()
+            (Path(tmp) / "evals" / "history.jsonl").write_text("x\n")
+            self.assertFalse(self.verify_in(tmp, citations, gh=gh)["verified"])
 
 
 def summary_issue(labels=(), prs=(), status="In review", project=6):

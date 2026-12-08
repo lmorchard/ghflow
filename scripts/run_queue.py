@@ -34,6 +34,11 @@ DEFAULT_MAX_TURNS = 150
 _live_workers: "list[subprocess.Popen]" = []
 DEFAULT_SESSION_TIMEOUT = 5400
 DEFAULT_STEP_IDLE_TIMEOUT = 900
+# A local model can take minutes to start a long-context request. In the
+# 2026-11-23 run one issue survived a 629s silence while two others died at
+# 900s and were parked (#245). Local-model steps therefore get a longer idle
+# tier; a remote provider keeps the base limit.
+DEFAULT_LOCAL_STEP_IDLE_TIMEOUT = 1800
 # Context thresholds are measured by step_context_tokens(), which sums uncached
 # input plus cache reads plus cache writes. On a long agentic session most of
 # that total is cache traffic, so a 100k warning fired on ordinary work: the
@@ -261,6 +266,20 @@ def is_local_model(model, providers=None):
     value = str(model)
     provider = value.split("/", 1)[0] if "/" in value else ""
     return provider in (providers if providers is not None else local_model_providers())
+
+
+def resolve_step_idle_timeout(model, base, local=DEFAULT_LOCAL_STEP_IDLE_TIMEOUT,
+                              providers=None):
+    """Return the idle limit for one step, with a longer tier for local models.
+
+    The base limit is a floor, not a cap: ``--step-idle-timeout 900`` still
+    gives a local step the local tier, so a scheduled run that names the old
+    value keeps the fix (#245). Set ``--local-step-idle-timeout`` to change the
+    local tier itself.
+    """
+    if model and is_local_model(model, providers):
+        return max(base, local)
+    return base
 
 
 def select_models(implementation, review, provider=None, allow_remote=False, local_providers=None):
@@ -1108,6 +1127,80 @@ def slow_step_warning(now, last_event_ts, step_idle_timeout, warned):
             f"waiting up to {step_idle_timeout}s")
 
 
+def format_background_jobs(jobs, limit=3):
+    """Render OpenCode ``background_wait`` jobs for an operator."""
+    parts = []
+    for job in jobs or []:
+        if not isinstance(job, dict):
+            continue
+        title = str(job.get("title") or job.get("id") or "job").strip()
+        kind = job.get("kind")
+        parts.append(f"{title} ({kind})" if kind else title)
+    if len(parts) > limit:
+        extra = len(parts) - limit
+        parts = parts[:limit] + [f"and {extra} more"]
+    return ", ".join(parts) or "unknown job"
+
+
+# A runner failure reason maps to a cause an operator can act on. The order
+# matters: a background-job abort also says "idle timeout", so it is tested
+# first. A reason with no match is an ordinary worker exit (#245).
+FAILURE_CAUSES = (
+    ("Handoff creation failed", "handoff failure",
+     "the runner could not create the session handoff"),
+    ("background job", "background job wait",
+     "the session was waiting on a shell job it started"),
+    ("idle timeout", "endpoint idle",
+     "the model stream sent no events for the idle limit"),
+    ("exceeded timeout", "session time limit",
+     "the session reached its wall-clock limit"),
+    ("context reached", "context limit",
+     "the step reached its context limit"),
+    ("turn limit", "turn limit",
+     "the step reached its turn limit"),
+    ("output limit", "output limit",
+     "the model response was truncated"),
+    ("reasoning loop", "reasoning loop",
+     "the model repeated reasoning without output"),
+)
+
+
+def describe_session_failure(reason):
+    """Return the cause label and a plain description for a failure reason."""
+    text = str(reason or "")
+    for needle, cause, detail in FAILURE_CAUSES:
+        if needle.lower() in text.lower():
+            return cause, detail
+    return "worker failure", "the session process exited without a runner-detected limit"
+
+
+def format_session_failure(step, attempts):
+    """Name the observed causes, sessions, and last-event ages in a park record.
+
+    ``attempts`` holds one ``{"step", "reason"}`` mapping per fresh session.
+    Each reason already carries the session ID and, for an idle timeout, the
+    last-event age. The summary names the cause so a park does not read like a
+    code failure when the endpoint stayed silent (#245).
+    """
+    step_attempts = [a for a in attempts if a.get("step") == step] or list(attempts)
+    if not step_attempts:
+        return f"`{step}` failed without a recorded session reason."
+    described = [describe_session_failure(a.get("reason")) for a in step_attempts]
+    causes = []
+    for cause, _detail in described:
+        if cause not in causes:
+            causes.append(cause)
+    label = "cause" if len(causes) == 1 else "causes"
+    lines = [f"`{step}` failed in {len(step_attempts)} fresh session(s).",
+             f"Observed {label}: {', '.join(causes)}."]
+    if len(causes) == 1:
+        lines.append(f"{described[0][1].capitalize()}.")
+    for index, (attempt, (cause, _detail)) in enumerate(zip(step_attempts, described), start=1):
+        reason = attempt.get("reason") or "no reason recorded"
+        lines.append(f"- Attempt {index} ({cause}): {reason}")
+    return "\n".join(lines)
+
+
 def context_warning(context_tokens, warn_tokens, warned, tokens=None):
     """Describe a session that reached the context warning threshold."""
     if warned or not warn_tokens or context_tokens < warn_tokens:
@@ -1447,6 +1540,12 @@ def run_session(step, issue_url, notes_dir, options, cli_fn=run_cli, log_hook=No
     max_context_tokens = options.get("max_context_tokens", DEFAULT_MAX_CONTEXT_TOKENS)
     context_warned = False
     last_context_tokens = None
+    # The latest OpenCode background_wait report. OpenCode emits one only when
+    # it enters a wait, so the runner treats "the last event was a job report"
+    # as busy, not idle, and gives one extra idle window (#245).
+    background_jobs = []
+    last_event_background_wait = False
+    background_grace_used = False
     monitor_interval = options.get("monitor_interval", monitor_mod.DEFAULT_INTERVAL_SECONDS)
     last_sample = start_ts
 
@@ -1470,8 +1569,11 @@ def run_session(step, issue_url, notes_dir, options, cli_fn=run_cli, log_hook=No
 
     def process_line(line_str):
         nonlocal session_id, step_num, abort_reason, last_event_ts, slow_step_warned, context_warned, last_context_tokens
+        nonlocal background_jobs, last_event_background_wait, background_grace_used
         last_event_ts = time.time()
         slow_step_warned = False
+        last_event_background_wait = False
+        background_grace_used = False
         log_fp.write(line_str)
         log_fp.flush()
         stripped = line_str.strip()
@@ -1490,6 +1592,11 @@ def run_session(step, issue_url, notes_dir, options, cli_fn=run_cli, log_hook=No
             step_num += 1
             if step_num > max_turns:
                 abort_reason = f"Session exceeded turn limit ({max_turns})"
+        elif ev_type == "background_wait":
+            background_jobs = [job for job in (event.get("jobs") or []) if isinstance(job, dict)]
+            last_event_background_wait = True
+            print(f"[{time.strftime('%X')}] Waiting on background job(s): "
+                  f"{format_background_jobs(background_jobs)}", flush=True)
         elif ev_type == "tool" or part.get("type") == "tool":
             tool_name = part.get("name") or part.get("tool") or event.get("name") or "tool"
             tool_in = (part.get("state") or {}).get("input") or {}
@@ -1563,9 +1670,21 @@ def run_session(step, issue_url, notes_dir, options, cli_fn=run_cli, log_hook=No
                 abort_reason = (f"Session exceeded timeout ({timeout_sec}s; "
                                 f"last event {int(now - last_event_ts)}s ago)")
                 break
-            if now - last_event_ts > step_idle_timeout:
-                abort_reason = (f"Session idle timeout ({step_idle_timeout}s without stream events; "
-                                f"last event {int(now - last_event_ts)}s ago)")
+            idle_elapsed = now - last_event_ts
+            if (not background_grace_used and last_event_background_wait and background_jobs
+                    and idle_elapsed >= step_idle_timeout):
+                background_grace_used = True
+                print(f"[{time.strftime('%X')}] Session is busy on background job(s): "
+                      f"{format_background_jobs(background_jobs)}; "
+                      f"giving one extra idle window (up to {step_idle_timeout * 2:g}s)", flush=True)
+            effective_idle = step_idle_timeout * (2 if background_grace_used else 1)
+            if idle_elapsed > effective_idle:
+                abort_reason = (f"Session idle timeout ({effective_idle:g}s without stream events; "
+                                f"last event {int(idle_elapsed)}s ago")
+                if last_event_background_wait and background_jobs:
+                    abort_reason += (f"; background job(s) still listed: "
+                                     f"{format_background_jobs(background_jobs)}")
+                abort_reason += ")"
                 break
             message = slow_step_warning(now, last_event_ts, step_idle_timeout, slow_step_warned)
             if message:
@@ -1585,6 +1704,8 @@ def run_session(step, issue_url, notes_dir, options, cli_fn=run_cli, log_hook=No
                 continue
             process_line(line)
         if abort_reason:
+            if session_id:
+                abort_reason = f"{abort_reason}; session {session_id}"
             print(f"[{time.strftime('%X')}] {abort_reason}. Terminating session...", flush=True)
             terminate_worker_tree(proc)
         else:
@@ -1619,13 +1740,20 @@ def run_session(step, issue_url, notes_dir, options, cli_fn=run_cli, log_hook=No
             print(f"[{time.strftime('%X')}] Warning: the primary checkout changed during the session. "
                   f"Work only in the task worktree.", flush=True)
     success = proc.returncode == 0 and not abort_reason
+    failure_reason = abort_reason
+    if not success and not failure_reason:
+        failure_reason = f"Worker exited with status {proc.returncode}"
+        if session_id:
+            failure_reason += f" (session {session_id})"
     if session_monitor is not None:
-        session_monitor.session_end(step, success, abort_reason or "", session_id, session_log)
+        session_monitor.session_end(step, success, failure_reason or "", session_id, session_log)
         session_monitor.write(force=True)
         print(session_monitor.status_line(), flush=True)
     if abort_reason:
         return False, abort_reason
-    return success, session_id or ""
+    if not success:
+        return False, failure_reason
+    return True, session_id or ""
 
 
 def issue_branch_name(issue_url, title):
@@ -2126,9 +2254,21 @@ def dispatch_facts_refresh(facts_out, options, notes_dir, cli_fn=run_cli, sessio
         print(f"[{time.strftime('%X')}] Project facts already current; nothing to write.", flush=True)
         return record, str(refreshed)
 
-    changed = git_output(["diff", "--name-only", f"origin/{default_branch}...HEAD"],
+    # The refresh rewrites the working tree and does not commit. Compare the
+    # working tree with origin, not `origin/...HEAD`, which sees commits only
+    # and therefore never shows this edit (ghflow#326).
+    changed = git_output(["diff", "--name-only", f"origin/{default_branch}"],
                          cwd=worktree["path"])
     files = sorted(line.strip() for line in (changed or "").splitlines() if line.strip())
+    if isinstance(out, dict) and out.get("changed") and not files:
+        # The refresh claims an edit, but the tree equals origin: treat a genuine
+        # empty diff as the no-op it is instead of a failed refresh.
+        record.update(status="current", remaining_stale_sources=[],
+                      reason=("The refresh reported a change but left no diff against "
+                              f"origin/{default_branch}; treated as a no-op."))
+        print(f"[{time.strftime('%X')}] Project facts refresh was a no-op against "
+              f"origin/{default_branch}; nothing to write.", flush=True)
+        return record, str(refreshed)
     if files != [".ghflow/project.md"]:
         record["reason"] = ("The refresh branch changes "
                             f"{', '.join(files) or 'no files'}; only .ghflow/project.md is allowed.")
@@ -2689,7 +2829,9 @@ def main(argv=None):
                         help="maximum turns per session (default 150)")
     parser.add_argument("--session-timeout", type=int, default=DEFAULT_SESSION_TIMEOUT, help="maximum seconds per session (default 5400)")
     parser.add_argument("--step-idle-timeout", type=int, default=DEFAULT_STEP_IDLE_TIMEOUT,
-                        help=f"maximum idle seconds without stream events before session abort (default {DEFAULT_STEP_IDLE_TIMEOUT})")
+                        help=f"maximum idle seconds without stream events before session abort (default {DEFAULT_STEP_IDLE_TIMEOUT}); a local-model step uses the greater of this value and --local-step-idle-timeout")
+    parser.add_argument("--local-step-idle-timeout", type=int, default=DEFAULT_LOCAL_STEP_IDLE_TIMEOUT,
+                        help=f"minimum idle seconds for a local-model step; takes the greater of this and --step-idle-timeout (default {DEFAULT_LOCAL_STEP_IDLE_TIMEOUT})")
     parser.add_argument("--context-warn-tokens", type=int, default=DEFAULT_CONTEXT_WARN_TOKENS,
                         help=f"warn when a step reaches this input and cached-prompt token count (default {DEFAULT_CONTEXT_WARN_TOKENS})")
     parser.add_argument("--max-context-tokens", type=int, default=DEFAULT_MAX_CONTEXT_TOKENS,
@@ -2827,6 +2969,7 @@ def main(argv=None):
         "deadline": deadline_str, "cwd": os.getcwd(), "standalone": True,
         "max_turns": args.max_turns, "session_timeout": args.session_timeout,
         "step_idle_timeout": args.step_idle_timeout,
+        "local_step_idle_timeout": args.local_step_idle_timeout,
         "context_warn_tokens": args.context_warn_tokens,
         "max_context_tokens": args.max_context_tokens,
         "no_precompute_gates": args.no_precompute_gates,
@@ -3192,6 +3335,9 @@ def main(argv=None):
             if selected_models:
                 step_options["model"] = (selected_models["review"] if step == "review-changes"
                                          else selected_models["implementation"])
+            step_options["step_idle_timeout"] = resolve_step_idle_timeout(
+                step_options.get("model"), options["step_idle_timeout"],
+                options["local_step_idle_timeout"], local_providers)
             earlier_blocking = sum(1 for r in (state.get("reviews") or []) if r.get("state") == "CHANGES_REQUESTED") + \
                                sum(1 for v in (state.get("review_verdicts") or []) if is_verdict_blocking(v))
             verification = verification_lines(state.get("body"))
@@ -3350,6 +3496,8 @@ def main(argv=None):
                 step_options["review_base"] = base_ref
                 stacked_note = f" This PR is stacked on base `{stack_base['branch']}`; hosted CI does not run for non-main targets on this repo. Use local worktree gate checks for the review, and keep the PR a draft until hosted checks run." if stack_base else ""
                 verdict_rule = " Verdict rules: if '## Blocking findings' is empty or None, verdict MUST be 'clean', even if non-blocking notes or follow-up ideas appear under '## Notes'. Use 'findings' only for actionable blocking defects."
+                background_note = (" Do not start `make run` or another unbounded server or full-suite command; "
+                                   "a background job that does not exit blocks the session and can hit the idle limit.")
 
                 gate_note = ""
                 if not options.get("no_precompute_gates", False) and not worker_owns_workspace(step_options):
@@ -3411,14 +3559,14 @@ def main(argv=None):
                 if earlier_blocking > 0:
                     step_options["extra_text"] = (
                         f"{path_note} Scope: Re-review of correction on HEAD. Focus on the commit diff (`git diff HEAD~1..HEAD` or `git diff {base_ref}...HEAD`) "
-                        f"and verifying that the earlier finding is resolved. Do not re-audit unchanged components or pre-load shared reference files.{workspace_note}{model_note}{stacked_note}{verdict_rule}{gate_note}{guard_note} {gate_instruction}{verification_note}"
+                        f"and verifying that the earlier finding is resolved. Do not re-audit unchanged components or pre-load shared reference files.{workspace_note}{model_note}{stacked_note}{verdict_rule}{background_note}{gate_note}{guard_note} {gate_instruction}{verification_note}"
                     )
                 else:
                     step_options["extra_text"] = (
                         f"{path_note} Scope: Review committed changes on HEAD against the issue requirements (and any discussion comments on {state['issue']}). "
                         f"Inspect the commit diff (`git diff {base_ref}...HEAD`). {gate_instruction} "
                         f"Post the verdict comment directly with `pr comment`. "
-                        f"Do not write new end-to-end integration test suites, browser harnesses, or query session databases.{workspace_note}{model_note}{stacked_note}{verdict_rule}{gate_note}{guard_note}{verification_note}"
+                        f"Do not write new end-to-end integration test suites, browser harnesses, or query session databases.{workspace_note}{model_note}{stacked_note}{verdict_rule}{background_note}{gate_note}{guard_note}{verification_note}"
                     )
             elif step == "implement-issue" and worker_owns_workspace(step_options):
                 worktree = None
@@ -3578,8 +3726,10 @@ def main(argv=None):
                     print(f"[{time.strftime('%X')}] Model unload failed: {unload.get('reason')}", flush=True)
                 last_model = step_model
             print(f"[{time.strftime('%X')}] Starting {step} session for {issue_ref}...")
+            attempts = []
             success, info = run_session(step, state["issue"], notes_dir, step_options,
                                         log_hook=lambda path: captured.update(log=path))
+            attempts.append({"step": step, "reason": info})
             print(f"[{time.strftime('%X')}] Session finished (success={success}, id={info})")
             note_session(step, state["issue"], success, info, captured.get("log"), state)
             published_pr = publish_step_work() or published_pr
@@ -3598,6 +3748,7 @@ def main(argv=None):
                 captured = {}
                 success, info = run_session(step, state["issue"], notes_dir, step_options,
                                             log_hook=lambda path: captured.update(log=path))
+                attempts.append({"step": step, "reason": info})
                 note_session(step, state["issue"], success, info, captured.get("log"), state)
                 published_pr = publish_step_work() or published_pr
                 pending["entry"] = {"step": step, "success": success, "info": info,
@@ -3608,7 +3759,7 @@ def main(argv=None):
                     break
                 if not success:
                     pr_url = parked_pr_url(state, published_pr, cli_fn=run_cli, cwd=options.get("cwd"))
-                    record_park(state["issue"], pr_url, f"Session failed repeatedly: {info}")
+                    record_park(state["issue"], pr_url, format_session_failure(step, attempts))
                     delivered.append(issue_ref)
                     delivery_records.append({"issue": state.get("issue") or issue_ref, "pr": pr_url, "endpoint": "parked", "models": selected_models})
                     final_states.append(dict(state))
