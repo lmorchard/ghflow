@@ -2254,9 +2254,21 @@ def dispatch_facts_refresh(facts_out, options, notes_dir, cli_fn=run_cli, sessio
         print(f"[{time.strftime('%X')}] Project facts already current; nothing to write.", flush=True)
         return record, str(refreshed)
 
-    changed = git_output(["diff", "--name-only", f"origin/{default_branch}...HEAD"],
+    # The refresh rewrites the working tree and does not commit. Compare the
+    # working tree with origin, not `origin/...HEAD`, which sees commits only
+    # and therefore never shows this edit (ghflow#326).
+    changed = git_output(["diff", "--name-only", f"origin/{default_branch}"],
                          cwd=worktree["path"])
     files = sorted(line.strip() for line in (changed or "").splitlines() if line.strip())
+    if isinstance(out, dict) and out.get("changed") and not files:
+        # The refresh claims an edit, but the tree equals origin: treat a genuine
+        # empty diff as the no-op it is instead of a failed refresh.
+        record.update(status="current", remaining_stale_sources=[],
+                      reason=("The refresh reported a change but left no diff against "
+                              f"origin/{default_branch}; treated as a no-op."))
+        print(f"[{time.strftime('%X')}] Project facts refresh was a no-op against "
+              f"origin/{default_branch}; nothing to write.", flush=True)
+        return record, str(refreshed)
     if files != [".ghflow/project.md"]:
         record["reason"] = ("The refresh branch changes "
                             f"{', '.join(files) or 'no files'}; only .ghflow/project.md is allowed.")
