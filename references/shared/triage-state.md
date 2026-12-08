@@ -196,7 +196,16 @@ A citation must be **mechanically resolvable**, because `triage status --verify-
 |---|---|---|
 | commit | 7–40 hex chars | `git cat-file -t <sha>` reports `commit` |
 | path | `src/…`, `tests/…`, `docs/…`, `scripts/…`, `contrib/…`, `references/…`, `skills/…`, `evals/…` | the path exists in the checkout |
+| path-absent | a path followed immediately by ` (absent)` | the path does **not** exist in the checkout |
 | issue | `#NNN` | the issue exists in the repository |
+
+An issue can be about a file that is absent by design, such as a gitignored artifact. Mark that path with ` (absent)` so the assessment can name it:
+
+```text
+The defect is that `evals/history.jsonl` (absent) is gitignored.
+```
+
+A marked path passes when the path is absent and fails when it is present: `evals/history.jsonl — present, but cited as absent`. A claim that a present file is missing is as wrong as the reverse. The marker is exact; an unmarked path stays an existence claim and fails when it is absent. decafclaw#2014 is the motivating case: its assessment about the gitignored `evals/history.jsonl` had to avoid naming the file to verify.
 
 Verification is a gate, not advice. `--verify-evidence` returns `verified: false` when any citation fails to resolve, and `next_step` then reports the issue ineligible: a definition resting on a commit that does not exist is indistinguishable from one resting on a commit that does, unless something checks.
 

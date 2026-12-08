@@ -5353,21 +5353,25 @@ def triage_eligibility(stage, bucket, blockers, evidence, children=None):
 CITATION_SHA = re.compile(r"\b([0-9a-f]{7,40})\b")
 CITATION_PATH = re.compile(r"\b((?:src|tests|docs|scripts|contrib|references|skills|evals)/[\w./-]+\.\w+)\b")
 CITATION_ISSUE = re.compile(r"(?:^|\s)#(\d+)\b")
+# An absent path is marked explicitly, so a claim that a file is missing stays
+# an exact token rather than an inference from prose.
+CITATION_ABSENT = re.compile(r"`? \(absent\)")
 
 
 def triage_citations(body):
     """Extract the verifiable citations from an assessment body.
 
-    Only three citation kinds are checked, because only those three can be
-    resolved mechanically: a commit SHA, a repository path, and an issue number.
-    Prose claims are left to the reviewer.
+    Only four citation kinds are checked, because only those four can be
+    resolved mechanically: a commit SHA, a repository path, an absent path, and
+    an issue number. Prose claims are left to the reviewer.
     """
     body = body or ""
     found = []
     for match in CITATION_SHA.finditer(body):
         found.append({"citation": match.group(1), "kind": "commit"})
     for match in CITATION_PATH.finditer(body):
-        found.append({"citation": match.group(1), "kind": "path"})
+        kind = "path-absent" if CITATION_ABSENT.match(body, match.end()) else "path"
+        found.append({"citation": match.group(1), "kind": kind})
     for match in CITATION_ISSUE.finditer(body):
         found.append({"citation": f"#{match.group(1)}", "kind": "issue"})
     seen, unique = set(), []
@@ -5400,6 +5404,10 @@ def triage_verify_citations(citations, repo, gh=run_gh, git=None):
             elif kind == "path":
                 ok = Path(value).exists()
                 detail = "path exists" if ok else "no such path in this checkout"
+            elif kind == "path-absent":
+                present = Path(value).exists()
+                ok = not present
+                detail = "present, but cited as absent" if present else "path is absent as cited"
             elif kind == "issue":
                 number = value.lstrip("#")
                 data = gh(["issue", "view", number, "--repo", repo, "--json", "number,state"])
