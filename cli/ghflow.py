@@ -2249,6 +2249,7 @@ def worktree_create(issue_url, branch, cwd=None, path=None, copy=(), setup=(), n
     target = Path(path) if path else root / ".claude" / "worktrees" / branch
     result.update(path=str(target), base=f"origin/{base_name}")
     existing = git(["branch", "--list", "--all", branch, f"origin/{branch}"], root).strip()
+    recreated = False
     if target.exists() or existing:
         result.update(action="exists", reason="The branch or path already exists; resume from it instead of creating another.")
         # "Reuse" is only valid when the worktree directory is still on disk.
@@ -2277,7 +2278,10 @@ def worktree_create(issue_url, branch, cwd=None, path=None, copy=(), setup=(), n
         except GhError as error:
             result["errors"].append({"part": "worktree", "error": str(error)})
             return result, 1
-        existing = ""
+        # The recreate above already put the worktree on disk. Fall through past
+        # the creation block below, which would otherwise run `worktree add -b`
+        # and fail with "a branch named X already exists".
+        recreated = True
     setup_source = "arguments" if (copy or setup) else "none"
     generated = []
     if not copy and not setup:
@@ -2299,14 +2303,15 @@ def worktree_create(issue_url, branch, cwd=None, path=None, copy=(), setup=(), n
                 setup_source = "project_facts"
     result["worktree_setup"] = {"source": setup_source, "copy": list(copy), "setup": list(setup),
                                 "generated": list(generated)}
-    try:
-        git(["fetch", "--quiet", "origin", base_name], root)
-        git(["worktree", "add", "--quiet", "-b", branch, str(target), f"origin/{base_name}"], root)
-        result["base_commit"] = git(["rev-parse", "HEAD"], target).strip()
-    except GhError as error:
-        result["errors"].append({"part": "worktree", "error": str(error)})
-        return result, 1
-    result["action"] = "created"
+    if not recreated:
+        try:
+            git(["fetch", "--quiet", "origin", base_name], root)
+            git(["worktree", "add", "--quiet", "-b", branch, str(target), f"origin/{base_name}"], root)
+            result["base_commit"] = git(["rev-parse", "HEAD"], target).strip()
+        except GhError as error:
+            result["errors"].append({"part": "worktree", "error": str(error)})
+            return result, 1
+        result["action"] = "created"
     result["copied"] = []
     for name in copy:
         source = root / name
