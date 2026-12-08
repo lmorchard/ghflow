@@ -2251,7 +2251,27 @@ def worktree_create(issue_url, branch, cwd=None, path=None, copy=(), setup=(), n
     existing = git(["branch", "--list", "--all", branch, f"origin/{branch}"], root).strip()
     if target.exists() or existing:
         result.update(action="exists", reason="The branch or path already exists; resume from it instead of creating another.")
-        return result, 3
+        # "Reuse" is only valid when the worktree directory is still on disk.
+        # A branch can outlive its worktree -- pruned, removed by hand, or left
+        # behind by a container that no longer exists -- and reporting the
+        # last-known path for a directory that is gone hands a dead cwd to the
+        # caller's subprocess. Observed 2026-12-08: the runner logged "Worktree
+        # reused at ..." and then died in Popen with FileNotFoundError, losing
+        # ~5h40m of remaining burndown budget. Recreate it when the path is gone.
+        if target.exists():
+            return result, 3
+        result.update(action="recreate", reason="The branch exists but its worktree directory does not; recreating it.")
+        try:
+            git(["worktree", "prune"], root)
+        except GhError:
+            pass
+        try:
+            git(["worktree", "add", "--quiet", str(target), branch], root)
+            result["base_commit"] = git(["rev-parse", "HEAD"], target).strip()
+        except GhError as error:
+            result["errors"].append({"part": "worktree", "error": str(error)})
+            return result, 1
+        existing = ""
     setup_source = "arguments" if (copy or setup) else "none"
     generated = []
     if not copy and not setup:

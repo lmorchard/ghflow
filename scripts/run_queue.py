@@ -1716,6 +1716,19 @@ def prepare_worktree(issue_url, title, owner, project, options, cli_fn=run_cli, 
     elif code not in (0, 3) or not path:
         print(f"[{time.strftime('%X')}] Worktree preparation failed (exit {code}): {out}", flush=True)
         return None
+    # Exit 3 means "reuse the existing worktree", but the reported path is not
+    # proof the directory is still there. A worktree registered in .git can be
+    # pruned, removed by hand, or left behind by a container that no longer
+    # exists, and the reuse branch reports the last known path either way.
+    # Trusting it hands a dead cwd to subprocess.Popen, which raises
+    # FileNotFoundError and kills the whole run -- observed 2026-12-08 on
+    # ghflow#326, where a reused worktree path had already been removed and the
+    # runner died with ~5h40m of budget left. Refuse the worktree instead so
+    # the issue parks and the queue continues.
+    if path and not Path(path).is_dir():
+        print(f"[{time.strftime('%X')}] Worktree path {path} does not exist "
+              f"(exit {code}); refusing to run the session in it", flush=True)
+        return None
     setup = (out or {}).get("worktree_setup") if isinstance(out, dict) else None
     print(f"[{time.strftime('%X')}] Worktree {'created' if code == 0 else 'reused'} at {path}", flush=True)
     for warning in ((out or {}).get("warnings") or []) if isinstance(out, dict) else []:
