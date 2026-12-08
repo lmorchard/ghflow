@@ -2053,7 +2053,11 @@ def dispatch_facts_refresh(facts_out, options, notes_dir, cli_fn=run_cli, sessio
     root = checkout.get("primary_root") or checkout.get("root") or options.get("cwd")
     default_branch = repository.get("default_branch") or "main"
     record = {"status": "failed", "stale_sources": stale_names, "remaining_stale_sources": [],
-              "reason": None, "pr": None, "branch": None, "path": None, "head": None}
+              "reason": None, "pr": None, "branch": None, "path": None, "head": None,
+              # The refresh runs deterministic code, not a model session, so it
+              # selects no model. The empty value records that fact; it is not an
+              # unresolved default that a run model may replace (ghflow#244).
+              "model": None}
     if not root:
         record["reason"] = "The subject checkout is unknown."
         return record, None
@@ -2567,6 +2571,7 @@ def format_run_summary(records, park_failures, notes_dir, start_time, cwd=None, 
         else:
             stale = ", ".join(facts_refresh.get("stale_sources") or []) or "none reported"
             lines.append(f"- Failed: {facts_refresh.get('reason')} Stale sources: {stale}.")
+        lines.append("- Model: none. The refresh runs deterministic code, not a model session.")
         lines.append("")
     if records:
         lines += ["| Issue | PR | Endpoint | Models (impl / review) | Worktree dirty |",
@@ -2851,7 +2856,8 @@ def main(argv=None):
     stale_note = stale_facts_warning(facts_out)
     facts_refresh = None
     if stale_note:
-        print(f"[{time.strftime('%X')}] Dispatching the project facts refresh before the first issue...", flush=True)
+        print(f"[{time.strftime('%X')}] Refreshing project facts before the first issue "
+              "(deterministic code, no model session)...", flush=True)
         facts_refresh, refreshed_facts_path = dispatch_facts_refresh(facts_out, options, notes_dir, cli_fn=run_cli)
         if facts_refresh.get("status") in ("refreshed", "current"):
             options["facts_path"] = refreshed_facts_path
