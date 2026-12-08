@@ -19,7 +19,11 @@ is not the expected commit, and 2 when a write happened but a read-back failed.
 discussion post exits 3 when the notebook is unavailable: Discussions are disabled,
 the category is missing, or the token cannot write discussions. It wrote nothing
 then, so a caller can fall back without failing its run. It exits 2 when a write
-happened but a read-back failed. issue comment exits 2 on a failed read-back.
+happened but a read-back failed. discussion read exits 4 with "found": false when
+the discussion does not exist, so a caller can tell "no record yet" from an
+existing discussion with no comments. It exits 3 when the notebook is
+unavailable and 2 when part of the comments could not be read. It never writes.
+issue comment exits 2 on a failed read-back.
 queue select exits 1 on incomplete discovery and then returns no selection.
 queue summary exits 2 when an issue, or part of its linked PR's check or review
 state, could not be read. triage exits 2 when the board or repository issues could
@@ -2977,6 +2981,39 @@ DISCUSSION_NODE_QUERY = """query($id: ID!) {
   }
 }"""
 
+DISCUSSION_READ_FIELDS = """id
+      number
+      title
+      url
+      body
+      createdAt
+      updatedAt
+      closed
+      category { name slug }
+      author { login }
+      comments(first: 100, after: $after) {
+        pageInfo { hasNextPage endCursor }
+        nodes { id url body createdAt author { login } }
+      }"""
+
+DISCUSSION_READ_BY_ID_QUERY = f"""query($id: ID!, $after: String) {{
+  node(id: $id) {{
+    ... on Discussion {{
+      {DISCUSSION_READ_FIELDS}
+    }}
+  }}
+}}"""
+
+DISCUSSION_READ_BY_NUMBER_QUERY = f"""query($owner: String!, $name: String!, $number: Int!, $after: String) {{
+  repository(owner: $owner, name: $name) {{
+    discussion(number: $number) {{
+      {DISCUSSION_READ_FIELDS}
+    }}
+  }}
+}}"""
+
+DISCUSSION_URL_PATTERN = r"https://github\.com/([^/]+/[^/]+)/discussions/(\d+)"
+
 # GitHub reports these when the write cannot happen because the feature or scope
 # is missing. The runner treats them as "notebook unavailable" and keeps running.
 DISCUSSION_UNAVAILABLE_MARKERS = (
@@ -2993,10 +3030,37 @@ def discussion_unavailable(reason):
     return any(marker in lowered for marker in DISCUSSION_UNAVAILABLE_MARKERS)
 
 
+# GitHub answers a missing discussion *number* with a GraphQL error, not a null
+# node: `repository.discussion(number:)` rejects an unknown number outright, so
+# the `node is None` branches never fire on the live API. It does the same for a
+# deleted discussion read by global id ("Could not resolve to a node with the
+# global id"): `data.node` is null but `gh` still exits non-zero, so the error is
+# what reaches us. Read both as "no such discussion" (exit 4), or a missing
+# record looks like a failed read.
+DISCUSSION_NOT_FOUND_MARKERS = (
+    "could not resolve to a discussion",
+    "could not resolve to a node with the global id",
+)
+
+
+def discussion_not_found(reason):
+    lowered = str(reason or "").lower()
+    return any(marker in lowered for marker in DISCUSSION_NOT_FOUND_MARKERS)
+
+
+class DiscussionUnavailable(Exception):
+    """The notebook cannot be used: discussions disabled, missing category, or scope."""
+
+
+class DiscussionBadRepo(ValueError):
+    """The repo argument is not OWNER/NAME."""
+
+
 def _graphql(payload, gh, **variables):
     args = ["api", "graphql", "-f", f"query={payload}"]
     for key, value in variables.items():
-        args += ["-f", f"{key}={value}"]
+        flag = "-F" if isinstance(value, int) else "-f"
+        args += [flag, f"{key}={value}"]
     return gh(args)
 
 
@@ -3010,6 +3074,59 @@ def _graphql_node(response, label):
     data = response_type(response, dict, "The GraphQL response")
     body = response_type(data.get("data"), dict, "The GraphQL data")
     return response_type(body.get("node"), dict, label)
+
+
+def _discussion_lookup(repo, category, gh):
+    """Read the repository's Discussions flag and category for ``category``.
+
+    Returns ``(owner, name, repository, category_node)``. Raises
+    ``DiscussionUnavailable`` when Discussions are disabled, the category is
+    missing, or the token cannot read discussions.
+    """
+    if "/" not in repo:
+        raise DiscussionBadRepo(f"Give OWNER/NAME, not {repo!r}.")
+    owner, name = repo.split("/", 1)
+    try:
+        repository = _graphql_repository(_graphql(DISCUSSION_LOOKUP_QUERY, gh,
+                                                  owner=owner, name=name, slug=category))
+    except READ_ERRORS as error:
+        if discussion_unavailable(error):
+            raise DiscussionUnavailable(str(error))
+        raise
+    if not repository.get("hasDiscussionsEnabled"):
+        raise DiscussionUnavailable(f"Discussions are disabled on {repo}; enable them in repository settings.")
+    category_node = repository.get("discussionCategory")
+    if not isinstance(category_node, dict):
+        raise DiscussionUnavailable(f"The {repo} repository has no discussion category {category!r}.")
+    return owner, name, repository, category_node
+
+
+def _find_open_discussion(owner, name, category_id, title, gh):
+    """Find one open discussion by exact title inside a category, or return None."""
+    found = None
+    cursor = None
+    for _ in range(10):
+        variables = {"owner": owner, "name": name, "categoryId": category_id}
+        if cursor:
+            variables["after"] = cursor
+        try:
+            page = _graphql_repository(_graphql(DISCUSSION_LIST_QUERY, gh, **variables))
+            discussions = response_type(page.get("discussions"), dict, "The discussions connection")
+            nodes = response_type(discussions.get("nodes"), list, "The discussion list")
+        except READ_ERRORS as error:
+            if discussion_unavailable(error):
+                raise DiscussionUnavailable(str(error))
+            raise
+        for node in nodes:
+            if isinstance(node, dict) and node.get("title") == title and not node.get("closed"):
+                found = node
+                break
+        page_info = discussions.get("pageInfo") if isinstance(discussions.get("pageInfo"), dict) else {}
+        next_cursor = page_info.get("endCursor")
+        if found or not page_info.get("hasNextPage") or not next_cursor:
+            break
+        cursor = next_cursor
+    return found
 
 
 def discussion_post(repo, category, title, body_file, gh=run_gh, confirm=confirm_write_identity,
@@ -3037,23 +3154,16 @@ def discussion_post(repo, category, title, body_file, gh=run_gh, confirm=confirm
     if not body.strip():
         result["errors"].append({"part": "body", "error": "The body file is empty."})
         return result, 1
-    if "/" not in repo:
-        result["errors"].append({"part": "repo", "error": f"Give OWNER/NAME, not {repo!r}."})
-        return result, 1
-    owner, name = repo.split("/", 1)
     try:
-        repository = _graphql_repository(_graphql(DISCUSSION_LOOKUP_QUERY, gh,
-                                                  owner=owner, name=name, slug=category))
+        owner, name, repository, category_node = _discussion_lookup(repo, category, gh)
+    except DiscussionBadRepo as error:
+        result["errors"].append({"part": "repo", "error": str(error)})
+        return result, 1
+    except DiscussionUnavailable as error:
+        return unavailable(error)
     except READ_ERRORS as error:
-        if discussion_unavailable(error):
-            return unavailable(error)
         result["errors"].append({"part": "read", "error": str(error)})
         return result, 1
-    if not repository.get("hasDiscussionsEnabled"):
-        return unavailable(f"Discussions are disabled on {repo}; enable them in repository settings.")
-    category_node = repository.get("discussionCategory")
-    if not isinstance(category_node, dict):
-        return unavailable(f"The {repo} repository has no discussion category {category!r}.")
     try:
         repository_id = response_string(repository.get("id"), "The repository id")
         category_id = response_string(category_node.get("id"), "The category id")
@@ -3061,30 +3171,13 @@ def discussion_post(repo, category, title, body_file, gh=run_gh, confirm=confirm
         result["errors"].append({"part": "read", "error": str(error)})
         return result, 1
 
-    found = None
-    cursor = None
-    for _ in range(10):
-        variables = {"owner": owner, "name": name, "categoryId": category_id}
-        if cursor:
-            variables["after"] = cursor
-        try:
-            page = _graphql_repository(_graphql(DISCUSSION_LIST_QUERY, gh, **variables))
-            discussions = response_type(page.get("discussions"), dict, "The discussions connection")
-            nodes = response_type(discussions.get("nodes"), list, "The discussion list")
-        except READ_ERRORS as error:
-            if discussion_unavailable(error):
-                return unavailable(error)
-            result["errors"].append({"part": "read", "error": str(error)})
-            return result, 1
-        for node in nodes:
-            if isinstance(node, dict) and node.get("title") == title and not node.get("closed"):
-                found = node
-                break
-        page_info = discussions.get("pageInfo") if isinstance(discussions.get("pageInfo"), dict) else {}
-        next_cursor = page_info.get("endCursor")
-        if found or not page_info.get("hasNextPage") or not next_cursor:
-            break
-        cursor = next_cursor
+    try:
+        found = _find_open_discussion(owner, name, category_id, title, gh)
+    except DiscussionUnavailable as error:
+        return unavailable(error)
+    except READ_ERRORS as error:
+        result["errors"].append({"part": "read", "error": str(error)})
+        return result, 1
 
     try:
         confirm()
@@ -3160,6 +3253,199 @@ def discussion_post(repo, category, title, body_file, gh=run_gh, confirm=confirm
     if not all(result["readback"].values()):
         return result, 2
     return result, 2 if result["errors"] else 0
+
+
+def _discussion_node_by_id(gh, discussion_id, after=None):
+    variables = {"id": discussion_id}
+    if after:
+        variables["after"] = after
+    data = response_type(_graphql(DISCUSSION_READ_BY_ID_QUERY, gh, **variables), dict,
+                         "The GraphQL response").get("data")
+    body = response_type(data, dict, "The GraphQL data")
+    node = body.get("node")
+    return node if isinstance(node, dict) else None
+
+
+def _discussion_node_by_number(gh, owner, name, number, after=None):
+    variables = {"owner": owner, "name": name, "number": number}
+    if after:
+        variables["after"] = after
+    page = _graphql_repository(_graphql(DISCUSSION_READ_BY_NUMBER_QUERY, gh, **variables))
+    node = page.get("discussion")
+    return node if isinstance(node, dict) else None
+
+
+def _discussion_comments(fetch, node):
+    """Collect every comment from the first node page and its follow-up pages."""
+    comments = []
+    for _ in range(20):
+        connection = node.get("comments")
+        if not isinstance(connection, dict):
+            break
+        comments.extend(item for item in (connection.get("nodes") or []) if isinstance(item, dict))
+        page_info = connection.get("pageInfo") if isinstance(connection.get("pageInfo"), dict) else {}
+        if not page_info.get("hasNextPage") or not page_info.get("endCursor"):
+            break
+        node = fetch(page_info["endCursor"])
+        if node is None:
+            break
+    return comments
+
+
+def discussion_read(repo, category=None, title=None, url=None, gh=run_gh):
+    """Read one discussion and its comments without writing anything.
+
+    Resolve by an exact ``title`` inside ``category``, or by a discussion URL. A
+    bare number is accepted through ``repo``, matching ``discussion post``.
+    Exit 4 means the discussion does not exist; exit 3 means the notebook is
+    unavailable (Discussions disabled, missing category, or missing scope). An
+    exit 0 result with an empty ``comments`` list is an existing discussion with
+    no comments. ``found`` separates "no record yet" from "no comments".
+    """
+    result = {"repo": repo, "found": True, "available": None, "discussion": None,
+              "comments": [], "writes": [], "errors": []}
+
+    def unavailable(reason):
+        result["available"] = False
+        result["found"] = False
+        result["reason"] = str(reason)
+        return result, 3
+
+    def not_found(reason):
+        result["found"] = False
+        result["reason"] = str(reason)
+        return result, 4
+
+    if url and (title or category):
+        result["errors"].append({"part": "target", "error": "Give --url, or --category and --title, not both."})
+        return result, 1
+    if title and not category:
+        result["errors"].append({"part": "category", "error": "Give --category with --title."})
+        return result, 1
+
+    number = None
+    if url:
+        match = re.match(DISCUSSION_URL_PATTERN, url)
+        if match:
+            repo, number = match.group(1), int(match.group(2))
+        elif url.isdigit() and repo:
+            number = int(url)
+        else:
+            result["errors"].append({"part": "url",
+                                     "error": "Give a discussion URL, or a discussion number with --repo OWNER/NAME."})
+            return result, 1
+        if "/" not in repo:
+            result["errors"].append({"part": "repo", "error": f"Give OWNER/NAME, not {repo!r}."})
+            return result, 1
+        owner, name = repo.split("/", 1)
+        result["repo"] = repo
+        try:
+            node = _discussion_node_by_number(gh, owner, name, number)
+        except READ_ERRORS as error:
+            if discussion_unavailable(error):
+                return unavailable(error)
+            if discussion_not_found(error):
+                return not_found(f"The {repo} repository has no discussion number {number}.")
+            result["errors"].append({"part": "read", "error": str(error)})
+            return result, 1
+        if node is None:
+            return not_found(f"The {repo} repository has no discussion number {number}.")
+        fetch = lambda after: _discussion_node_by_number(gh, owner, name, number, after)
+    else:
+        if not title or not category:
+            result["errors"].append({"part": "target",
+                                     "error": "Give --category and --title, or --url DISCUSSION_URL."})
+            return result, 1
+        try:
+            owner, name, _repository, category_node = _discussion_lookup(repo, category, gh)
+        except DiscussionBadRepo as error:
+            result["errors"].append({"part": "repo", "error": str(error)})
+            return result, 1
+        except DiscussionUnavailable as error:
+            return unavailable(error)
+        except READ_ERRORS as error:
+            result["errors"].append({"part": "read", "error": str(error)})
+            return result, 1
+        try:
+            category_id = response_string(category_node.get("id"), "The category id")
+            found = _find_open_discussion(owner, name, category_id, title, gh)
+        except DiscussionUnavailable as error:
+            return unavailable(error)
+        except READ_ERRORS as error:
+            result["errors"].append({"part": "read", "error": str(error)})
+            return result, 1
+        if not found:
+            return not_found(f"No open discussion titled {title!r} in {repo} category {category!r}.")
+        discussion_id = response_string(found.get("id"), "The discussion id")
+        try:
+            node = _discussion_node_by_id(gh, discussion_id)
+        except READ_ERRORS as error:
+            if discussion_unavailable(error):
+                return unavailable(error)
+            if discussion_not_found(error):
+                return not_found(f"The discussion {title!r} disappeared before it could be read.")
+            result["errors"].append({"part": "read", "error": str(error)})
+            return result, 1
+        if node is None:
+            return not_found(f"The discussion {title!r} disappeared before it could be read.")
+        fetch = lambda after: _discussion_node_by_id(gh, discussion_id, after)
+
+    try:
+        comments = _discussion_comments(fetch, node)
+    except READ_ERRORS as error:
+        result["errors"].append({"part": "comments", "error": str(error)})
+        return result, 2
+
+    category_node = node.get("category") if isinstance(node.get("category"), dict) else {}
+    author = (node.get("author") or {}).get("login") if isinstance(node.get("author"), dict) else None
+    result["discussion"] = {
+        "id": node.get("id"),
+        "number": node.get("number"),
+        "title": node.get("title"),
+        "url": node.get("url"),
+        "category": {"name": category_node.get("name"), "slug": category_node.get("slug")},
+        "author": author,
+        "created_at": node.get("createdAt"),
+        "updated_at": node.get("updatedAt"),
+        "closed": bool(node.get("closed")),
+    }
+    result["comments"] = sorted(
+        ({"id": comment.get("id"),
+          "author": (comment.get("author") or {}).get("login")
+          if isinstance(comment.get("author"), dict) else None,
+          "created_at": comment.get("createdAt"),
+          "body": comment.get("body"),
+          "url": comment.get("url")} for comment in comments),
+        key=lambda comment: comment["created_at"] or "")
+    return result, 2 if result["errors"] else 0
+
+
+def format_discussion_read(result):
+    """Render a discussion read as a readable digest for a human."""
+    discussion = result.get("discussion") or {}
+    lines = [f"# {discussion.get('title')}", ""]
+    lines.append(f"- URL: {discussion.get('url')}")
+    category = discussion.get("category") or {}
+    if category.get("slug"):
+        lines.append(f"- Category: {category.get('slug')}")
+    lines.append(f"- Created: {discussion.get('created_at')}")
+    lines.append(f"- Updated: {discussion.get('updated_at')}")
+    if discussion.get("closed"):
+        lines.append("- Closed: yes")
+    lines.append("")
+    comments = result.get("comments") or []
+    if not comments:
+        lines.append("No comments.")
+        return "\n".join(lines).rstrip()
+    for comment in comments:
+        lines.append(f"## {comment.get('author')} — {comment.get('created_at')}")
+        lines.append("")
+        lines.append((comment.get("body") or "").rstrip())
+        lines.append("")
+        if comment.get("url"):
+            lines.append(comment["url"])
+            lines.append("")
+    return "\n".join(lines).rstrip()
 
 
 def pr_merge(repo, number, method, expect_head, gh=run_gh, gh_text=run_gh_text,
@@ -6141,13 +6427,19 @@ def main(argv=None):
                               help="record a conflicting PR in conflicts and merge the remaining independent PRs")
     pr_train_cmd.add_argument("--require-auto-label", action="store_true",
                               help="require a linked closing issue labeled merge:auto before merging")
-    discussion_group = commands.add_parser("discussion", help="Discussion notebook writes with read-backs.")
+    discussion_group = commands.add_parser("discussion", help="Discussion notebook reads and writes.")
     discussion_commands = discussion_group.add_subparsers(dest="discussion_command", required=True)
     disc_post = discussion_commands.add_parser("post", help="Append a note to a titled discussion in a category, creating it once, and read the write back.")
     disc_post.add_argument("--repo", help="OWNER/NAME; defaults to the current checkout")
     disc_post.add_argument("--category", required=True, help="discussion category slug, such as lab-notebook")
     disc_post.add_argument("--title", required=True, help="exact discussion title to find or create")
     disc_post.add_argument("--body-file", required=True, metavar="FILE", help="UTF-8 file with the note body")
+    disc_read = discussion_commands.add_parser("read", help="Read a titled discussion and its comments without writing.")
+    disc_read.add_argument("--repo", help="OWNER/NAME; defaults to the current checkout")
+    disc_read.add_argument("--category", help="discussion category slug, such as lab-notebook")
+    disc_read.add_argument("--title", help="exact discussion title to read")
+    disc_read.add_argument("--url", help="discussion URL, or discussion number with --repo")
+    disc_read.add_argument("--json", action="store_true", help="print structured JSON instead of a readable digest")
     issue_group = commands.add_parser("issue", help="Issue write operations with read-backs.")
     issue_commands = issue_group.add_subparsers(dest="issue_command", required=True)
     issue_comment_cmd = issue_commands.add_parser("comment", help="Post an issue comment from a file, and read it back.")
@@ -6422,8 +6714,15 @@ def main(argv=None):
         repo = args.repo or checkout_repo()
         if not repo:
             parser.error("Give --repo OWNER/NAME, or run inside a checkout.")
-        result, status = discussion_post(repo, args.category, args.title, args.body_file,
-                                         identity=resolve_identity_or_none())
+        if args.discussion_command == "post":
+            result, status = discussion_post(repo, args.category, args.title, args.body_file,
+                                             identity=resolve_identity_or_none())
+        else:
+            result, status = discussion_read(repo, category=args.category, title=args.title,
+                                             url=args.url)
+            if not args.json:
+                text_output = (format_discussion_read(result) if result.get("discussion")
+                               else result.get("reason") or "No discussion found.")
     elif args.command == "issue":
         repo, number = parse_issue(args.issue, args.repo)
         result, status = issue_comment(repo, number, args.text, identity=resolve_identity_or_none())
