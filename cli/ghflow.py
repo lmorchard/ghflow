@@ -3868,12 +3868,13 @@ def write_handoff(operation, issue_url, out, decisions=None, review_plan=None, l
         lines.append(f"This handoff: {HANDOFF_SCOPE[operation]}")
     if operation == "review-changes" and verdict:
         lines.append(
-            "Verdict: publish your review verdict as a native PR review with `python3 "
+            "Verdict: Write the body to \"$GHFLOW_SESSION_DIR/verdict.md\" before you draft it; "
+            "that literal path is the only accepted input. "
+            "Then publish it as a native PR review with `python3 "
             f"{skill_dir / 'cli' / 'ghflow.py'} review verdict PR_URL --verdict clean|findings|blocked "
             "--body-file \"$GHFLOW_SESSION_DIR/verdict.md\" --model MODEL_ID`. "
-            "Write the body to that path first; the run gives each session its own directory in "
-            "`$GHFLOW_SESSION_DIR`, and the tool refuses any body file outside the session notes "
-            "tree, so do not use /tmp or a fixed path. "
+            "The run gives each session its own directory, and the tool refuses any body file "
+            "outside the session notes tree, so do not draft in /tmp or at a fixed path. "
             "The tool writes a visible `## Verdict: ...` heading and records the reviewed head. "
             "Name only this PR in the body. "
             "List blocking findings under `## Blocking findings` and non-blocking notes under `## Notes`."

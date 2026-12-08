@@ -3969,6 +3969,13 @@ class HandoffTests(unittest.TestCase):
         # It must steer the body to the injected session directory so a shared
         # filesystem cannot feed a stale body into the verdict (#320).
         self.assertIn("$GHFLOW_SESSION_DIR/verdict.md", content)
+        # The exact target path is the first thing the verdict instruction says,
+        # so the drafting prior is overridden before the model writes (#327).
+        verdict_line = next(line for line in content.splitlines() if line.startswith("Verdict:"))
+        self.assertTrue(
+            verdict_line.startswith('Verdict: Write the body to "$GHFLOW_SESSION_DIR/verdict.md"'),
+            verdict_line,
+        )
 
 
     def test_write_handoff_with_runner_tailors_scope_and_return(self):

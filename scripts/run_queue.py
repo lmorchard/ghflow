@@ -3397,8 +3397,9 @@ def main(argv=None):
                     )
                 model_note = (f" Post the verdict with `review verdict ... --model {step_options['model']}` or include `model={step_options['model']}` in a `pr comment` marker."
                               if step_options.get("model") else "")
-                path_note = (" Write the verdict body to `$GHFLOW_SESSION_DIR/verdict.md` and pass it with "
-                             "`--body-file`; the tool refuses a body outside the session notes tree, so do not use /tmp.")
+                path_note = ("Write the verdict body to `$GHFLOW_SESSION_DIR/verdict.md` before you draft it, "
+                             "and pass that path with `--body-file`. The tool refuses a body outside the "
+                             "session notes tree, so do not draft in /tmp.")
                 guard_note = ""
                 guard_paths = guard_touching_paths(state, step_options, cli_fn=run_cli, cwd=options.get("cwd"))
                 if guard_paths:
@@ -3409,15 +3410,15 @@ def main(argv=None):
                                   "and the builder cannot resolve it. Say plainly which protection the diff removes.")
                 if earlier_blocking > 0:
                     step_options["extra_text"] = (
-                        f"Scope: Re-review of correction on HEAD. Focus on the commit diff (`git diff HEAD~1..HEAD` or `git diff {base_ref}...HEAD`) "
-                        f"and verifying that the earlier finding is resolved. Do not re-audit unchanged components or pre-load shared reference files.{workspace_note}{model_note}{path_note}{stacked_note}{verdict_rule}{gate_note}{guard_note} {gate_instruction}{verification_note}"
+                        f"{path_note} Scope: Re-review of correction on HEAD. Focus on the commit diff (`git diff HEAD~1..HEAD` or `git diff {base_ref}...HEAD`) "
+                        f"and verifying that the earlier finding is resolved. Do not re-audit unchanged components or pre-load shared reference files.{workspace_note}{model_note}{stacked_note}{verdict_rule}{gate_note}{guard_note} {gate_instruction}{verification_note}"
                     )
                 else:
                     step_options["extra_text"] = (
-                        f"Scope: Review committed changes on HEAD against the issue requirements (and any discussion comments on {state['issue']}). "
+                        f"{path_note} Scope: Review committed changes on HEAD against the issue requirements (and any discussion comments on {state['issue']}). "
                         f"Inspect the commit diff (`git diff {base_ref}...HEAD`). {gate_instruction} "
                         f"Post the verdict comment directly with `pr comment`. "
-                        f"Do not write new end-to-end integration test suites, browser harnesses, or query session databases.{workspace_note}{model_note}{path_note}{stacked_note}{verdict_rule}{gate_note}{guard_note}{verification_note}"
+                        f"Do not write new end-to-end integration test suites, browser harnesses, or query session databases.{workspace_note}{model_note}{stacked_note}{verdict_rule}{gate_note}{guard_note}{verification_note}"
                     )
             elif step == "implement-issue" and worker_owns_workspace(step_options):
                 worktree = None
