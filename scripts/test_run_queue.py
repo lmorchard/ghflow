@@ -5224,6 +5224,7 @@ class CheckoutRepoValidationTests(unittest.TestCase):
             return {}, 0
 
         with tempfile.TemporaryDirectory() as tmp, \
+             patch("run_queue.discover_project", return_value=("lmorchard", 6)), \
              patch("run_queue.acquire_run_lock"), \
              patch("run_queue.check_active_runs"), \
              patch("run_queue.dispatch_facts_refresh") as refresh, \
