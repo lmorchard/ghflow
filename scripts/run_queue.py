@@ -2676,8 +2676,15 @@ def main(argv=None):
                         help="eagerly merge DONE issues carrying the merge:auto label")
     parser.add_argument("--merge-train", action="store_true",
                         help="run merge-train with sequential conflict repair + review before re-merging")
+    repair = parser.add_mutually_exclusive_group()
+    repair.add_argument("--repair-conflicts", dest="repair_conflicts", action="store_true",
+                        default=None,
+                        help="repair conflicting PRs after the clean merges (the --merge-train default)")
+    repair.add_argument("--no-repair-conflicts", dest="repair_conflicts", action="store_false",
+                        help="merge the clean PRs and report conflicts without repairing them")
     parser.add_argument("--pr", action="append", default=[], metavar="PR[=HEAD]",
-                        help="PR ref or PR=HEAD to include in --merge-train; repeatable")
+                        help="PR ref or PR=HEAD to include in --merge-train; repeatable; "
+                             "omit to use the board's In review PRs")
     parser.add_argument("--method", default="squash", choices=("merge", "squash", "rebase"),
                         help="merge method for --merge-train (default squash)")
     parser.add_argument("--authorization",

@@ -4626,6 +4626,26 @@ class RemoteRepairConflictTests(unittest.TestCase):
         self.assertEqual(ret, 0)
         delegate.assert_called_once()
 
+    def test_merge_train_repair_conflicts_flag_reaches_the_coordinator(self):
+        with patch("merge_train.run_from_queue_args", return_value=0) as delegate:
+            ret = run_queue.main([
+                "--merge-train", "--pr", "10", "--no-repair-conflicts",
+                "--authorization", "User authorized",
+                "--model", "lmstudio/test", "--review-model", "lmstudio/review",
+                "--local-provider", "lmstudio",
+            ])
+        self.assertEqual(ret, 0)
+        self.assertFalse(delegate.call_args[0][0].repair_conflicts)
+
+        with patch("merge_train.run_from_queue_args", return_value=0) as delegate:
+            ret = run_queue.main([
+                "--merge-train", "--pr", "10", "--repair-conflicts",
+                "--authorization", "User authorized",
+                "--model", "lmstudio/test", "--review-model", "lmstudio/review",
+                "--local-provider", "lmstudio",
+            ])
+        self.assertEqual(ret, 0)
+        self.assertTrue(delegate.call_args[0][0].repair_conflicts)
 
 
 if __name__ == "__main__":
