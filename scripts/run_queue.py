@@ -61,6 +61,50 @@ LOCAL_MODEL_PROVIDERS_ENV = "GHFLOW_LOCAL_MODEL_PROVIDERS"
 # state (which hosts this machine runs, where its binaries live) rather than
 # per-run arguments. One file, many keys, resolved flag > env > file.
 GHFLOW_CONFIG_PATH = Path.home() / ".config" / "ghflow" / "ghflow.json"
+# The one registry for deployment-state settings. Each entry names the
+# environment variable that mirrors the key, how to coerce a value from either
+# source, and what absence means. Add a key here plus one ``setting()`` call at
+# its use site; the precedence and file lookup are shared. The absence text is
+# also the contract documented in docs/setup.md.
+SETTINGS = {
+    "local_model_providers": {
+        "env": LOCAL_MODEL_PROVIDERS_ENV,
+        "kind": "list",
+        "required": True,
+        "absent": "the runner stops at startup unless --allow-remote-models is passed",
+    },
+    "worker_cmd": {
+        "env": "GHFLOW_WORKER_CMD",
+        "env_aliases": ("GHFLOW_OPENCODE_CMD",),
+        "kind": "str",
+        "default": "opencode",
+        "absent": "falls back to `opencode` on PATH",
+    },
+    "worker_skill_dir": {
+        "env": "GHFLOW_WORKER_SKILL_DIR",
+        "kind": "path",
+        "default": None,
+        "absent": "no-op: the worker runs in the controller's filesystem",
+    },
+    "cli_path": {
+        "env": "GHFLOW_CLI",
+        "kind": "path",
+        "default": None,
+        "absent": "falls back to cli/ghflow.py beside the runner",
+    },
+    "runner_lock": {
+        "env": "GHFLOW_RUNNER_LOCK",
+        "kind": "path",
+        "default": None,
+        "absent": "defaults to ~/.local/state/ghflow/runner.lock",
+    },
+    "no_model_unload": {
+        "env": "GHFLOW_NO_MODEL_UNLOAD",
+        "kind": "bool",
+        "default": False,
+        "absent": "no-op: models unload normally",
+    },
+}
 SLOW_STEP_WARN_SECONDS = 120
 MAX_DEGENERATE_REASONING = 10000
 PRIORITY_ORDER = ("P0", "P1")
@@ -74,17 +118,15 @@ def resolve_worker_cmd(options=None):
     Precedence:
     1. options["worker_cmd"]
     2. options["opencode_cmd"] (deprecated alias)
-    3. GHFLOW_WORKER_CMD environment variable
-    4. GHFLOW_OPENCODE_CMD environment variable (deprecated alias)
-    5. "opencode" default
+    3. GHFLOW_WORKER_CMD, then GHFLOW_OPENCODE_CMD (deprecated alias), then the
+       ``worker_cmd`` key of the deployment settings file
+    4. "opencode" default
     """
     opts = options or {}
     return (
         opts.get("worker_cmd")
         or opts.get("opencode_cmd")
-        or os.environ.get("GHFLOW_WORKER_CMD")
-        or os.environ.get("GHFLOW_OPENCODE_CMD")
-        or "opencode"
+        or setting("worker_cmd")
     )
 
 
@@ -109,14 +151,20 @@ def worker_owns_workspace(options=None):
 
 
 def find_cli():
-    """Locate cli/ghflow.py."""
-    env_cli = os.environ.get("GHFLOW_CLI")
-    if env_cli and Path(env_cli).is_file():
-        return Path(env_cli)
+    """Locate cli/ghflow.py: GHFLOW_CLI or the file's cli_path, then the repo copy.
+
+    A configured path that does not exist falls through to the copy beside this
+    runner, so a stale settings entry cannot make every CLI call fail.
+    """
+    configured = setting("cli_path")
+    if configured and Path(configured).is_file():
+        return Path(configured)
     repo_cli = Path(__file__).resolve().parent.parent / "cli" / "ghflow.py"
     if repo_cli.is_file():
         return repo_cli
-    raise FileNotFoundError("Could not locate cli/ghflow.py. Set GHFLOW_CLI.")
+    raise FileNotFoundError(
+        "Could not locate cli/ghflow.py. Set GHFLOW_CLI or write \"cli_path\" in "
+        f"{GHFLOW_CONFIG_PATH}.")
 
 
 def parse_worker_major(version):
@@ -239,24 +287,88 @@ def load_config(path=None):
     return data
 
 
+class SettingsError(Exception):
+    """A required deployment setting is absent."""
+
+
+def _coerce_setting(kind, value):
+    """Return one raw setting value in the shape its key declares."""
+    if kind == "bool":
+        # Environment variables are presence switches: any non-empty value is
+        # on. The config file should hold a JSON boolean.
+        if isinstance(value, bool):
+            return value
+        return bool(str(value).strip())
+    if kind == "list":
+        if isinstance(value, (list, tuple)):
+            return [str(item).strip() for item in value if str(item).strip()]
+        return [item.strip() for item in str(value).split(",") if item.strip()]
+    text = str(value).strip()
+    if kind == "path":
+        # A settings file may write ~/bin/opencode; expand it once here so every
+        # caller sees the same absolute path.
+        return str(Path(text).expanduser()) if text else ""
+    return text
+
+
+def setting_from_sources(name):
+    """Return one setting from the environment, then the config file, or None.
+
+    No default and no requirement: this is for callers that can proceed without
+    a value and decide later, such as local_model_providers with
+    --allow-remote-models. ``setting`` applies the key's absence behaviour.
+    """
+    spec = SETTINGS[name]
+    for env_name in (spec["env"], *spec.get("env_aliases", ())):
+        raw = os.environ.get(env_name)
+        if raw not in (None, ""):
+            return _coerce_setting(spec["kind"], raw)
+    raw = load_config().get(name)
+    if raw is not None:
+        value = _coerce_setting(spec["kind"], raw)
+        if value not in (None, "", []):
+            return value
+    return None
+
+
+def setting(name, explicit=None):
+    """Return one deployment setting, resolved flag > env > config file > default.
+
+    All keys share one file and one precedence chain, so a setting's durable
+    home is ``~/.config/ghflow/ghflow.json`` and a schedule or container can
+    still pin a value for one run. An absent optional key returns its declared
+    default (often None, a no-op). A required key raises SettingsError, so a
+    missing value stops the process at startup instead of surfacing later as a
+    confusing refusal.
+    """
+    spec = SETTINGS[name]
+    if explicit not in (None, ""):
+        return _coerce_setting(spec["kind"], explicit)
+    value = setting_from_sources(name)
+    if value is not None:
+        return value
+    if spec.get("required"):
+        aliases = spec.get("env_aliases") or ()
+        alias_note = f" (deprecated alias: {', '.join(aliases)})" if aliases else ""
+        raise SettingsError(
+            f"{name} is required: set {spec['env']}{alias_note} or write "
+            f"\"{name}\" in {GHFLOW_CONFIG_PATH}.")
+    return spec.get("default")
+
+
 def local_model_providers(extra=None):
     """Return the set of provider prefixes treated as local.
 
-    Resolved in precedence order: the ``--local-provider`` values in ``extra``,
-    then ``GHFLOW_LOCAL_MODEL_PROVIDERS`` (comma-separated), then the
-    ``local_model_providers`` key of the deployment settings file. There is no
-    built-in default: a provider name is deployment state, so nothing declared
-    anywhere yields an empty set and every model needs ``--allow-remote-models``
-    — the honest signal that the operator never declared their local fleet.
+    Resolved in precedence order: ``GHFLOW_LOCAL_MODEL_PROVIDERS``
+    (comma-separated), then the ``local_model_providers`` key of the deployment
+    settings file. The ``--local-provider`` values in ``extra`` add to that set,
+    so a flag names one more provider without losing the configured fleet. There
+    is no built-in default: a provider name is deployment state, so nothing
+    declared anywhere yields an empty set and every model needs
+    ``--allow-remote-models`` — the honest signal that the operator never
+    declared their local fleet.
     """
-    raw = os.environ.get(LOCAL_MODEL_PROVIDERS_ENV, "")
-    names = [name.strip() for name in raw.split(",") if name.strip()]
-    if not names:
-        from_config = load_config().get("local_model_providers")
-        if isinstance(from_config, list):
-            names.extend(str(name).strip() for name in from_config if str(name).strip())
-        elif isinstance(from_config, str):
-            names.extend(name.strip() for name in from_config.split(",") if name.strip())
+    names = list(setting_from_sources("local_model_providers") or [])
     names.extend(str(name).strip() for name in (extra or []) if str(name).strip())
     return frozenset(names)
 
@@ -327,7 +439,7 @@ def format_models(models):
 
 def unload_local_models(model, runner=None, which=None, home=None):
     """Unload local models (LM Studio or Ollama) before a session that uses another model."""
-    if os.environ.get("GHFLOW_NO_MODEL_UNLOAD"):
+    if setting("no_model_unload"):
         return {"status": "skipped", "reason": "disabled"}
     value = str(model)
     provider = value.split("/", 1)[0] if "/" in value else ""
@@ -394,7 +506,8 @@ def acquire_run_lock(notes_dir, target=None, lock_path=None):
     the operating system when the process exits, so a crash does not require a stale
     PID cleanup.
 
-    Without ``lock_path``, ``GHFLOW_RUNNER_LOCK`` names the file, and the default is
+    Without ``lock_path``, the ``runner_lock`` setting (``GHFLOW_RUNNER_LOCK``
+    or the config file) names the file, and the default is
     ``~/.local/state/ghflow/runner.lock``. Tests set the variable so that they never
     take a live runner's lock.
     """
@@ -413,7 +526,7 @@ def acquire_run_lock(notes_dir, target=None, lock_path=None):
         }) + "\n")
         fp.flush()
         return fp
-    path = Path(lock_path or os.environ.get("GHFLOW_RUNNER_LOCK")
+    path = Path(lock_path or setting("runner_lock")
                 or Path.home() / ".local/state/ghflow/runner.lock")
     path.parent.mkdir(parents=True, exist_ok=True)
     fp = open(path, "a+", encoding="utf-8")
@@ -444,7 +557,7 @@ def acquire_run_lock(notes_dir, target=None, lock_path=None):
 
 def read_run_lock_holder(lock_path=None):
     """Return the current lock holder record, or an error record."""
-    path = Path(lock_path or os.environ.get("GHFLOW_RUNNER_LOCK")
+    path = Path(lock_path or setting("runner_lock")
                 or Path.home() / ".local/state/ghflow/runner.lock")
     try:
         holder = json.loads(path.read_text(encoding="utf-8").strip() or "{}")
@@ -2819,11 +2932,10 @@ def main(argv=None):
     parser.add_argument("--once", action="store_true", help="drive exactly one item to desired state and exit")
     parser.add_argument("--allow-concurrent", action="store_true", help="bypass active session check")
     parser.add_argument("--skill-dir", default=str(Path(__file__).resolve().parent.parent), help="path to ghflow skill root")
-    parser.add_argument("--worker-skill-dir",
-                        default=os.environ.get("GHFLOW_WORKER_SKILL_DIR"),
+    parser.add_argument("--worker-skill-dir", default=None,
                         help="path to ghflow skill root inside the worker's filesystem; "
                              "enables remote worker mode where the worker owns its workspace "
-                             "(default: GHFLOW_WORKER_SKILL_DIR)")
+                             "(default: GHFLOW_WORKER_SKILL_DIR or the config file's worker_skill_dir)")
     parser.add_argument("--notes-dir", help="custom task notes directory")
     parser.add_argument("--max-turns", type=int, default=None,
                         help="maximum turns per session (default 150)")
@@ -2873,6 +2985,7 @@ def main(argv=None):
                         help="user authorization required for --merge-train and recorded on --auto-merge")
     parser.add_argument("--repo", help="OWNER/NAME repository for --merge-train")
     args = parser.parse_args(argv)
+    args.worker_skill_dir = args.worker_skill_dir or setting("worker_skill_dir")
     if args.authorization is not None and not args.authorization.strip():
         parser.error("--authorization must not be empty")
     if args.context_warn_tokens < 0 or args.max_context_tokens < 0:

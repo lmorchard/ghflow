@@ -209,10 +209,22 @@ When the remaining time is below `--floor` minutes, the runner stops before a lo
 { "local_model_providers": ["portia-llamacpp", "lmstudio"] }
 ```
 
-The file is the durable home — it survives a restart and a fresh shell, so a manual run and the scheduled run agree. Environment and flag override it, so a schedule or container can pin a value for one run. Any model whose provider is not declared is refused, as is a cloud provider such as `otari/` or `google-vertex/`. The runner stops at startup, before any session, when no provider is declared and `--allow-remote-models` is absent.
+The file is the durable home — it survives a restart and a fresh shell, so a manual run and the scheduled run agree. The environment variable overrides it, so a schedule or container can pin the file value for one run; `--local-provider` adds one more prefix to the declared set. Any model whose provider is not declared is refused, as is a cloud provider such as `otari/` or `google-vertex/`. The runner stops at startup, before any session, when no provider is declared and `--allow-remote-models` is absent.
+The same file holds the other deployment-state settings. Precedence is flag, then environment variable, then file, except that `--local-provider` adds to the declared provider set rather than replacing it. An absent optional key is a no-op with the fallback in this table:
+
+| Key | Environment variable | Absence |
+|---|---|---|
+| `local_model_providers` | `GHFLOW_LOCAL_MODEL_PROVIDERS` | Required: the runner stops at startup unless `--allow-remote-models` is passed. |
+| `worker_cmd` | `GHFLOW_WORKER_CMD` (deprecated alias: `GHFLOW_OPENCODE_CMD`) | Falls back to `opencode` on `PATH`. |
+| `worker_skill_dir` | `GHFLOW_WORKER_SKILL_DIR` | No-op: the worker runs in the controller's filesystem. |
+| `cli_path` | `GHFLOW_CLI` | Falls back to `cli/ghflow.py` beside the runner; a configured path that no longer exists is ignored. |
+| `runner_lock` | `GHFLOW_RUNNER_LOCK` | Defaults to `~/.local/state/ghflow/runner.lock`. |
+| `no_model_unload` | `GHFLOW_NO_MODEL_UNLOAD` | No-op: models unload normally. A JSON `true`, or any non-empty environment value, skips the unload. |
+
+A key that is required and unset stops the runner at startup, before any session. Optional keys never stop a run; they change one behavior or keep their fallback. Each key is one entry in the runner's `SETTINGS` registry plus one resolver call.
 Local models are the default for a reason: an unattended run should not bill a cloud API on its own. When a task needs a homelab gateway such as Otari, or a cloud provider on purpose, pass `--allow-remote-models`. The run then accepts any `provider/model` and prints a startup line naming the non-local models and noting that they may incur cost. Local stays the normal path; the flag marks the exception.
 The runner loads one model at a time. It loads `--model` for implementation, then loads `--review-model` for review. The swap takes time. If both flags name the same local model, the review is a fresh same-model session. Record the waiver in the run summary.
-The runner unloads the LM Studio models with `lms unload --all` before a step that uses a different local model. The unload costs a reload. Set `GHFLOW_NO_MODEL_UNLOAD=1` to skip the unload in tests or on a shared server.
+The runner unloads the LM Studio models with `lms unload --all` before a step that uses a different local model. The unload costs a reload. Set the `no_model_unload` key to `true`, or set `GHFLOW_NO_MODEL_UNLOAD=1`, to skip the unload in tests or on a shared server.
 Check the installed local models with `lms ls` and the OpenCode names with `opencode models`. Use `--provider lmstudio` with a bare model ID. For example:
 
 ```sh
@@ -246,7 +258,7 @@ It checks that the runner reads the session ID, counts a turn, writes the log, a
 It is not part of `make check`, because CI does not install OpenCode.
 In the morning, `gh pr list --author MACHINE_LOGIN` lists the delivered PRs, and the project's needs-attention view, or `gh issue list --label triage:needs-attention`, lists the parked issues with their questions as comments. The park comment names the next step: fix the preparation, or retry with a different local model or a person. Do not use a cloud model. When a step fails in both its session attempts, the park record names the observed cause (endpoint idle, background job wait, context limit, session time limit, or worker failure), the session IDs, and the last-event age.
 
-The runner runs one session at a time and deletes each OpenCode session after its step. It holds `~/.local/state/ghflow/runner.lock` for the run and refuses to start while another runner holds it. `GHFLOW_RUNNER_LOCK` names a different lock file. The runner tests use it so that they never take a live runner's lock. It also refuses to start while an unattended OpenCode session was active in the last 30 minutes; pass `--allow-concurrent` only on purpose. It starts OpenCode with `OPENCODE_DISABLE_AUTOUPDATE=1`.
+The runner runs one session at a time and deletes each OpenCode session after its step. It holds `~/.local/state/ghflow/runner.lock` for the run and refuses to start while another runner holds it. Set the `runner_lock` key, or `GHFLOW_RUNNER_LOCK`, to name a different lock file. The runner tests use it so that they never take a live runner's lock. It also refuses to start while an unattended OpenCode session was active in the last 30 minutes; pass `--allow-concurrent` only on purpose. It starts OpenCode with `OPENCODE_DISABLE_AUTOUPDATE=1`.
 
 To keep the transcripts, run `scripts/export-opencode-sessions.py "Queue runner"` from the project checkout after the run ends. It exports sessions with `opencode export` and writes `session-ID.json` files into `opencode-sessions/` or the `--out` directory.
 `scripts/trial_stats.py DIR` summarizes those exports for a trial record. It reports each session's times, output tokens, largest context, reference reads before the worktree, other reads, shell commands by kind, amends, and force pushes, and the coordinator's dispatch timeline. `--watch TEXT` counts mentions of a string, such as the configured default model, and `--json` prints the raw figures. It reads OpenCode 1.x and 2.x exports.
