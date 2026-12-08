@@ -4027,7 +4027,7 @@ class RemoteWorkerTests(unittest.TestCase):
         def close(self):
             pass
 
-    def _run_session_env(self, options):
+    def _run_session_env(self, options, dispatch_prompt="do it", step="implement-issue"):
         captured = {}
 
         def fake_popen(cmd, **kwargs):
@@ -4037,7 +4037,7 @@ class RemoteWorkerTests(unittest.TestCase):
                                    wait=MagicMock(return_value=0), returncode=0)
 
         def fake_cli(*args, cwd=None):
-            return {"dispatch_prompt": "do it"}, 0
+            return {"dispatch_prompt": dispatch_prompt}, 0
 
         with tempfile.TemporaryDirectory() as tmp:
             notes = Path(tmp)
@@ -4047,7 +4047,7 @@ class RemoteWorkerTests(unittest.TestCase):
                  patch("run_queue.subprocess.Popen", side_effect=fake_popen), \
                  patch("run_queue.subprocess.run"):
                 with contextlib.redirect_stdout(io.StringIO()):
-                    run_queue.run_session("implement-issue", "https://github.com/o/r/issues/1",
+                    run_queue.run_session(step, "https://github.com/o/r/issues/1",
                                           notes, options, cli_fn=fake_cli)
         return captured
 
@@ -4063,8 +4063,27 @@ class RemoteWorkerTests(unittest.TestCase):
             })
         self.assertEqual(captured["kwargs"]["env"]["GHFLOW_CLI"],
                          "/worker/skill/cli/ghflow.py")
-        self.assertEqual(captured["kwargs"]["cwd"], str(Path(captured["kwargs"]["cwd"])))
-        self.assertFalse(captured["kwargs"]["cwd"].endswith("/controller/worktree"))
+        # A remote worker owns its workspace: never hand it a controller path as
+        # its working directory. The wrapper chooses the container-side cwd.
+        self.assertIsNone(captured["kwargs"]["cwd"])
+
+    def test_every_remote_step_gets_a_prompt_without_controller_paths(self):
+        controller_path = "/home/lmorchard/.decafclaw/references/tasks"
+        for step in ("implement-issue", "review-changes", "address-pr-review",
+                     "repair-conflict", "prepare-project-facts"):
+            with self.subTest(step=step):
+                captured = self._run_session_env({
+                    "session_cwd": "/controller/worktree",
+                    "skill_dir": "/controller/skill",
+                    "worker_skill_dir": "/worker/skill",
+                    "extra_text": "",
+                    "model": None, "standalone": False,
+                }, dispatch_prompt=f"Read {controller_path}/{step}.md; use CLI /home/lmorchard/.decafclaw/cli/ghflow.py.",
+                   step=step)
+                prompt = captured["cmd"][-1]
+                self.assertIn(f"`{step}`", prompt)
+                self.assertIn("on a worker that owns its workspace", prompt)
+                self.assertNotIn("/home/lmorchard/.decafclaw", prompt)
 
     def test_skill_dir_sets_ghflow_cli_in_local_mode(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -4542,6 +4561,16 @@ class RemoteRepairConflictTests(unittest.TestCase):
         self.assertIn("`repair-conflict`", prompt)
         self.assertIn("GHFLOW_CLI", prompt)
         self.assertIn("Resolve conflict in worktree", prompt)
+
+    def test_remote_address_pr_review_directive_owns_the_workspace(self):
+        text = run_queue.remote_address_pr_review_directive(
+            "https://github.com/o/r/issues/7", "https://github.com/o/r/pull/8",
+            "issue-7-fix", base_branch="main",
+        )
+        self.assertIn("worktree ensure https://github.com/o/r/issues/7 --branch issue-7-fix --base main", text)
+        self.assertIn("pr-state PR_URL", text)
+        self.assertIn("git push origin HEAD:issue-7-fix", text)
+        self.assertIn("Do not merge.", text)
 
     def test_remote_worker_repair_conflict_dispatches_without_local_worktree(self):
         facts = {
