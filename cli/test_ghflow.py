@@ -6661,7 +6661,7 @@ class AgentInputPathTests(unittest.TestCase):
 
             def fake_post(repo, number, state, path, identity=None):
                 # Exercise the same guard pr_review_post applies.
-                seen["resolved"] = assert_agent_input_path(path, "--body-file")
+                seen["resolved"] = ghflow.assert_agent_input_path(path, "--body-file")
                 return {"pr": "o/r#5", "state": state, "writes": ["review"]}, 0
 
             with patch.dict(os.environ, {"GHFLOW_NOTES_DIR": root}), \
