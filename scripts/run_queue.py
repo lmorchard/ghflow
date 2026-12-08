@@ -2059,8 +2059,9 @@ def remote_implement_directive(issue_url, branch, base_branch=None, stack_base=N
         "worktree declaration, and prints the worktree path and `cd_command`. Change to "
         "that directory before you read or edit files; never edit the primary checkout. "
         f"Issue: {issue_url}. Branch: `{branch}`. Base: {base_note}. "
-        "Read the issue description AND any discussion comments on the issue (e.g. via `gh issue view "
-        f"{issue_url} --comments` or web) for crucial design updates, clarifications, or criteria added after creation. "
+        "Read the issue description AND any discussion comments on the issue (via `gh issue view "
+        f"{issue_url} --comments`) for crucial design updates, clarifications, or criteria added after creation. "
+        "Web tools (Web Search and webfetch) are unavailable in this run; do not call them. "
         "Edit files in the worktree, and iterate until the issue's focused "
         "verification tests pass. While you iterate, run only those focused tests. "
         "`GHFLOW_CLI` is already set in the environment; use `python3 \"$GHFLOW_CLI\"` and "
@@ -3532,8 +3533,8 @@ def main(argv=None):
             verification_note = (
                 " Issue verification: " + " ".join(verification) +
                 " Run these focused tests during iteration; before finishing, run the project gates once with "
-                "`python3 \"$GHFLOW_CLI\" gate --summary --cmd \"make check\" --cmd \"make test\"` "
-                "(use the project facts gate commands)."
+                "`python3 \"$GHFLOW_CLI\" gate --summary --cmd ...` using the gate commands declared in "
+                "`.ghflow/project.md` (for example `make check` and `make check-tests` when browser suites are excluded)."
                 if verification else ""
             )
             if step == "submit-pr" and options.get("deterministic_pr", True):
@@ -3718,8 +3719,9 @@ def main(argv=None):
                     "Run the remaining project gates and the issue's focused verification tests with one "
                     "`gate --summary --cmd ...` call."
                     if gate_note else
-                    f"Run `{review_cmd}`; run the project gates once with "
-                    "`gate --summary --cmd \"make check\" --cmd \"make test\"` (use the project facts gate commands)."
+                    f"Run `{review_cmd}`; run the project gates declared in `.ghflow/project.md` once with "
+                    "`gate --summary --cmd ...` (for example `--cmd \"make check\" --cmd \"make check-tests\"` "
+                    "when browser suites are excluded; do not run browser suites in a headless container unless required)."
                 )
                 if worker_owns_workspace(step_options):
                     workspace_note = (
@@ -3793,8 +3795,9 @@ def main(argv=None):
                     "For symbol lookups, run `python3 \"$GHFLOW_CLI\" tags brief SYMBOL...` before `grep` or a full read. Use `tags outline FILE` to choose line ranges. "
                     "The task worktree is already prepared; do not run `worktree prepare`. "
                     "Focus solely on editing files in the worktree and passing the project gates. "
-                    "Run the gate sequence once with `python3 \"$GHFLOW_CLI\" gate --summary --cmd \"make check\" --cmd \"make test\"` "
-                    "(use the project facts gate commands); do not repeat a command the helper already ran. "
+                    "Run the gate sequence declared in `.ghflow/project.md` once with `python3 \"$GHFLOW_CLI\" gate --summary --cmd ...` "
+                    "(for example `--cmd \"make check\" --cmd \"make check-tests\"` when browser suites are excluded); "
+                    "do not repeat a command the helper already ran. "
                     "Do not push to remote or create pull requests; the runner publishes all worktree progress and handles PR creation automatically."
                 )
                 if worktree:

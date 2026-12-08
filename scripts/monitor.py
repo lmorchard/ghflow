@@ -474,6 +474,10 @@ class Monitor:
 
     def phase_start(self, name, issue=None, step=None, remaining_minutes=None):
         self.phase = name
+        if issue != self.context.get("issue"):
+            self.context.pop("head", None)
+            self.context.pop("ci", None)
+            self.context.pop("review", None)
         self.context.update({"issue": issue, "step": step})
         if remaining_minutes is not None:
             self.budget["remaining_minutes"] = round(remaining_minutes, 1)
