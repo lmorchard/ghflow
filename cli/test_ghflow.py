@@ -4612,6 +4612,13 @@ class DiscussionReadTests(unittest.TestCase):
         self.assertEqual(len(result["comments"]), 2)
         self.assertEqual(fake.writes, [])
 
+    def test_read_by_url_uses_the_repo_in_the_url(self):
+        fake = FakeDiscussionGitHub(comments=self.comments)
+        result, status = discussion_read("other/repo", url="https://github.com/o/r/discussions/5",
+                                         gh=fake.gh)
+        self.assertEqual(status, 0, result["errors"])
+        self.assertEqual(result["repo"], "o/r")
+
     def test_missing_title_is_not_found_not_an_empty_list(self):
         fake = FakeDiscussionGitHub(discussions=[])
         result, status = discussion_read("o/r", category="lab-notebook", title="Run notebook 2026-11-16",

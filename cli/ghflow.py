@@ -3309,12 +3309,7 @@ def discussion_read(repo, category=None, title=None, url=None, gh=run_gh):
     if url:
         match = re.match(DISCUSSION_URL_PATTERN, url)
         if match:
-            url_repo, number = match.group(1), int(match.group(2))
-            if repo and repo != url_repo:
-                result["errors"].append({"part": "url",
-                                         "error": f"The URL is for {url_repo}, not {repo}."})
-                return result, 1
-            repo = url_repo
+            repo, number = match.group(1), int(match.group(2))
         elif url.isdigit() and repo:
             number = int(url)
         else:
