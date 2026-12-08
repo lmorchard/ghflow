@@ -1968,6 +1968,7 @@ class ParentSubIssueTests(unittest.TestCase):
             self.assertEqual(record["status"], "refreshed", record)
             self.assertEqual(record["mode"], "direct")
             self.assertEqual(record["stale_sources"], ["Makefile"])
+            self.assertIsNone(record["model"], "the refresh selects no model")
             self.assertEqual(path, str(Path(record["path"]) / ".ghflow" / "project.md"))
             # No model session: the refresh is a deterministic frontmatter rewrite.
             self.assertEqual(sessions, [])
@@ -2031,6 +2032,7 @@ class ParentSubIssueTests(unittest.TestCase):
             self.assertIsNone(path)
             self.assertIn("facts refresh failed", record["reason"])
             self.assertEqual(record["stale_sources"], ["AGENTS.md"])
+            self.assertIsNone(record["model"], "a failed refresh still selects no model")
 
     def test_dispatch_facts_refresh_refuses_a_branch_changing_other_files(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -2076,6 +2078,8 @@ class ParentSubIssueTests(unittest.TestCase):
         self.assertIn("pushed to `facts-refresh-x`", summary)
         self.assertIn("abcdef12", summary)
         self.assertIn("/tmp/facts.md", summary)
+        self.assertIn("Model: none", summary)
+        self.assertIn("not a model session", summary)
         self.assertNotIn("PR ", summary, "a facts refresh no longer opens a pull request")
 
     def test_run_summary_reports_an_already_current_facts_refresh(self):
@@ -2083,6 +2087,7 @@ class ParentSubIssueTests(unittest.TestCase):
         summary = run_queue.format_run_summary([], [], Path("."), 0, facts_refresh=refresh)
         self.assertIn("Already current", summary)
         self.assertIn("/tmp/facts.md", summary)
+        self.assertIn("Model: none", summary)
 
     def test_run_summary_lists_followups(self):
         with tempfile.TemporaryDirectory() as tmp:
