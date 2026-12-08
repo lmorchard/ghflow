@@ -1162,6 +1162,8 @@ FAILURE_CAUSES = (
      "the model response was truncated"),
     ("reasoning loop", "reasoning loop",
      "the model repeated reasoning without output"),
+    ("cancelled a request for input", "unsupported tool",
+     "the model requested an input this run cannot answer"),
 )
 
 
@@ -1535,6 +1537,12 @@ def run_session(step, issue_url, notes_dir, options, cli_fn=run_cli, log_hook=No
     start_ts = time.time()
     last_event_ts = time.time()
     abort_reason = None
+    # A terminal session error that is not a runner limit. OpenCode cancels the
+    # whole request when the model asks for an input an unattended run cannot
+    # answer (for example Web Search), then exits. Keeping the message lets the
+    # failure name the cancelled input instead of an empty or generic exit
+    # (#325).
+    last_error = None
     slow_step_warned = False
     context_warn_tokens = options.get("context_warn_tokens", DEFAULT_CONTEXT_WARN_TOKENS)
     max_context_tokens = options.get("max_context_tokens", DEFAULT_MAX_CONTEXT_TOKENS)
@@ -1569,7 +1577,7 @@ def run_session(step, issue_url, notes_dir, options, cli_fn=run_cli, log_hook=No
 
     def process_line(line_str):
         nonlocal session_id, step_num, abort_reason, last_event_ts, slow_step_warned, context_warned, last_context_tokens
-        nonlocal background_jobs, last_event_background_wait, background_grace_used
+        nonlocal background_jobs, last_event_background_wait, background_grace_used, last_error
         last_event_ts = time.time()
         slow_step_warned = False
         last_event_background_wait = False
@@ -1637,8 +1645,11 @@ def run_session(step, issue_url, notes_dir, options, cli_fn=run_cli, log_hook=No
                                 f"(output={out_tok}, reasoning={reason_tok}, reason={reason})")
         elif ev_type == "error":
             err = event.get("error") or part.get("error") or {}
+            message = err.get("message") if isinstance(err, dict) else str(err or "")
             if isinstance(err, dict) and err.get("type") == "output-limit":
                 abort_reason = f"Session output limit exceeded: {err.get('message', 'output truncated')}"
+            elif message:
+                last_error = message
 
     sample_session()
     event_queue = queue.Queue()
@@ -1739,12 +1750,17 @@ def run_session(step, issue_url, notes_dir, options, cli_fn=run_cli, log_hook=No
         if change:
             print(f"[{time.strftime('%X')}] Warning: the primary checkout changed during the session. "
                   f"Work only in the task worktree.", flush=True)
-    success = proc.returncode == 0 and not abort_reason
+    success = proc.returncode == 0 and not abort_reason and not last_error
     failure_reason = abort_reason
     if not success and not failure_reason:
-        failure_reason = f"Worker exited with status {proc.returncode}"
+        if proc.returncode:
+            failure_reason = f"Worker exited with status {proc.returncode}"
+        else:
+            failure_reason = "Session ended with an error"
         if session_id:
             failure_reason += f" (session {session_id})"
+        if last_error:
+            failure_reason += f"; last error: {last_error}"
     if session_monitor is not None:
         session_monitor.session_end(step, success, failure_reason or "", session_id, session_log)
         session_monitor.write(force=True)
@@ -3498,6 +3514,8 @@ def main(argv=None):
                 verdict_rule = " Verdict rules: if '## Blocking findings' is empty or None, verdict MUST be 'clean', even if non-blocking notes or follow-up ideas appear under '## Notes'. Use 'findings' only for actionable blocking defects."
                 background_note = (" Do not start `make run` or another unbounded server or full-suite command; "
                                    "a background job that does not exit blocks the session and can hit the idle limit.")
+                web_note = (" Web tools (Web Search and webfetch) are unavailable in this run; do not call them. "
+                            "Use the issue text, the diff, and local `gh` reads instead.")
 
                 gate_note = ""
                 if not options.get("no_precompute_gates", False) and not worker_owns_workspace(step_options):
@@ -3559,14 +3577,14 @@ def main(argv=None):
                 if earlier_blocking > 0:
                     step_options["extra_text"] = (
                         f"{path_note} Scope: Re-review of correction on HEAD. Focus on the commit diff (`git diff HEAD~1..HEAD` or `git diff {base_ref}...HEAD`) "
-                        f"and verifying that the earlier finding is resolved. Do not re-audit unchanged components or pre-load shared reference files.{workspace_note}{model_note}{stacked_note}{verdict_rule}{background_note}{gate_note}{guard_note} {gate_instruction}{verification_note}"
+                        f"and verifying that the earlier finding is resolved. Do not re-audit unchanged components or pre-load shared reference files.{workspace_note}{model_note}{stacked_note}{verdict_rule}{background_note}{web_note}{gate_note}{guard_note} {gate_instruction}{verification_note}"
                     )
                 else:
                     step_options["extra_text"] = (
                         f"{path_note} Scope: Review committed changes on HEAD against the issue requirements (and any discussion comments on {state['issue']}). "
                         f"Inspect the commit diff (`git diff {base_ref}...HEAD`). {gate_instruction} "
                         f"Post the verdict comment directly with `pr comment`. "
-                        f"Do not write new end-to-end integration test suites, browser harnesses, or query session databases.{workspace_note}{model_note}{stacked_note}{verdict_rule}{background_note}{gate_note}{guard_note}{verification_note}"
+                        f"Do not write new end-to-end integration test suites, browser harnesses, or query session databases.{workspace_note}{model_note}{stacked_note}{verdict_rule}{background_note}{web_note}{gate_note}{guard_note}{verification_note}"
                     )
             elif step == "implement-issue" and worker_owns_workspace(step_options):
                 worktree = None

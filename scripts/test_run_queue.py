@@ -915,6 +915,46 @@ class ProgressRuleAndLoopTests(unittest.TestCase):
             self.assertIn("output limit exceeded", reason)
             mock_proc.terminate.assert_called()
 
+    def test_run_session_names_a_cancelled_web_request(self):
+        mock_proc = MagicMock()
+        mock_proc.stdout = [
+            '{"type": "step_start", "sessionID": "ses_web"}\n',
+            '{"type": "error", "error": {"type": "unknown", "message": '
+            '"Cancelled a request for input this run cannot answer: Web Search"}}\n',
+        ]
+        mock_proc.returncode = 1
+        with tempfile.TemporaryDirectory() as tmp:
+            notes_dir = Path(tmp)
+            options = {"skill_dir": str(notes_dir)}
+            with patch("subprocess.Popen", return_value=mock_proc), \
+                 patch("subprocess.run"):
+                ok, reason = run_queue.run_session("implement-issue", "https://github.com/o/r/issues/1",
+                                                   notes_dir, options, cli_fn=lambda *a, **k: ({}, 0))
+            self.assertFalse(ok)
+            self.assertIn("Web Search", reason)
+            self.assertIn("last error", reason)
+            self.assertIn("ses_web", reason)
+
+    def test_run_session_fails_a_terminal_error_even_on_a_zero_exit(self):
+        """A cancelled request is a failure, not a silent success (#325)."""
+        mock_proc = MagicMock()
+        mock_proc.stdout = [
+            '{"type": "step_start", "sessionID": "ses_web"}\n',
+            '{"type": "error", "error": {"type": "unknown", "message": '
+            '"Cancelled a request for input this run cannot answer: Web Search"}}\n',
+        ]
+        mock_proc.returncode = 0
+        with tempfile.TemporaryDirectory() as tmp:
+            notes_dir = Path(tmp)
+            options = {"skill_dir": str(notes_dir)}
+            with patch("subprocess.Popen", return_value=mock_proc), \
+                 patch("subprocess.run"):
+                ok, reason = run_queue.run_session("implement-issue", "https://github.com/o/r/issues/1",
+                                                   notes_dir, options, cli_fn=lambda *a, **k: ({}, 0))
+            self.assertFalse(ok)
+            self.assertIn("Session ended with an error", reason)
+            self.assertIn("Web Search", reason)
+
     def test_run_session_names_a_worker_exit(self):
         mock_proc = MagicMock()
         mock_proc.stdout = ['{"type": "step_start", "sessionID": "ses_1"}\n']
@@ -1008,6 +1048,8 @@ class ProgressRuleAndLoopTests(unittest.TestCase):
         self.assertIn("Inspect the commit diff", review_opt.get("extra_text", ""))
         self.assertIn("Do not write new end-to-end integration test suites", review_opt.get("extra_text", ""))
         self.assertIn("gate --summary", review_opt.get("extra_text", ""))
+        self.assertIn("Web Search", review_opt.get("extra_text", ""))
+        self.assertIn("webfetch", review_opt.get("extra_text", ""))
         # The session's exact verdict path leads the directive, before the scope
         # prose, so the model reads where to write before it drafts (#327).
         self.assertTrue(
@@ -1930,6 +1972,7 @@ class ParentSubIssueTests(unittest.TestCase):
         review = next(options for step, options in captured if step == "review-changes")
         self.assertIn("git diff origin/issue-101-base...HEAD", review["extra_text"])
         self.assertIn("keep the PR a draft", review["extra_text"])
+        self.assertIn("Web Search", review["extra_text"])
 
     def test_published_pr_state_builds_a_draft_view(self):
         seeded = run_queue.published_pr_state({
@@ -3664,6 +3707,16 @@ class ParkSuggestionTests(unittest.TestCase):
         ])
         self.assertIn("worker failure", text)
         self.assertIn("ses_exit", text)
+
+    def test_failure_summary_names_a_cancelled_web_request(self):
+        text = run_queue.format_session_failure("review-changes", [
+            {"step": "review-changes",
+             "reason": "Worker exited with status 1 (session ses_web); last error: "
+                       "Cancelled a request for input this run cannot answer: Web Search"},
+        ])
+        self.assertIn("unsupported tool", text)
+        self.assertIn("Web Search", text)
+        self.assertIn("ses_web", text)
 
 
 class LocalModelTests(unittest.TestCase):
