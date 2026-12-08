@@ -258,6 +258,35 @@ class WeekendReplayTests(unittest.TestCase):
         self.assertEqual(report["counts"]["selected"], 4)
         self.assertEqual(report["counts"]["draft"], 2)
 
+    def test_phase_start_clears_stale_issue_fields_when_issue_changes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            mon = monitor.Monitor(tmp, clock=lambda: 1000.0, write=False)
+            mon.after_step(
+                "implement-issue",
+                {
+                    "issue": "https://github.com/o/r/issues/1",
+                    "ci": "green",
+                    "pr": {"url": "https://github.com/o/r/pull/10", "head": "abcdef123456"},
+                    "review_verdicts": [{"head": "abcdef123456", "verdict": "clean"}],
+                },
+                success=True,
+            )
+            self.assertEqual(mon.context.get("head"), "abcdef123456")
+            self.assertEqual(mon.context.get("ci"), "green")
+            self.assertEqual(mon.context.get("review"), "clean")
+
+            # Same issue transition preserves fields
+            mon.phase_start("session", issue="https://github.com/o/r/issues/1", step="review-changes")
+            self.assertEqual(mon.context.get("head"), "abcdef123456")
+            self.assertEqual(mon.context.get("ci"), "green")
+            self.assertEqual(mon.context.get("review"), "clean")
+
+            # New issue transition clears stale head/ci/review
+            mon.phase_start("issue", issue="https://github.com/o/r/issues/2")
+            self.assertIsNone(mon.context.get("head"))
+            self.assertIsNone(mon.context.get("ci"))
+            self.assertIsNone(mon.context.get("review"))
+
 
 if __name__ == "__main__":
     unittest.main()

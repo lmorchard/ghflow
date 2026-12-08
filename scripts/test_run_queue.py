@@ -5411,6 +5411,61 @@ class CheckoutRepoValidationTests(unittest.TestCase):
         board_move.assert_not_called()
         session.assert_not_called()
 
+    def test_remote_implement_directive_forbids_web_tools(self):
+        directive = run_queue.remote_implement_directive(
+            "https://github.com/o/r/issues/10", "issue-10-fix",
+        )
+        self.assertNotIn("or web)", directive)
+        self.assertIn("Web tools (Web Search and webfetch) are unavailable", directive)
+
+    def test_review_changes_directive_does_not_hardcode_make_test(self):
+        state = {
+            "issue": "https://github.com/o/r/issues/57", "number": 57,
+            "title": "Check gate", "repo": "o/r", "labels": ["triage:ready"],
+            "pr": {"number": 58, "url": "https://github.com/o/r/pull/58",
+                   "head": "abc1234", "head_branch": "issue-57-check-gate",
+                   "base": "main", "is_draft": False, "state": "OPEN"},
+            "ci": "green", "review_verdicts": [], "pending_review_requests": [],
+        }
+        done_state = dict(state, review_verdicts=[{"head": "abc1234", "verdict": "clean"}])
+        observed = iter([state, done_state])
+        captured = []
+
+        def fake_session(step, issue_url, notes_dir, step_options, **kwargs):
+            captured.append((step, step_options.get("extra_text", "")))
+            return True, "ses_rev"
+
+        def fake_cli(*args, cwd=None):
+            if args and args[0] == "facts":
+                return {"repository": {"remote": "o/r", "default_branch": "main"}}, 0
+            if args and args[0] == "identity":
+                return {"login": "MokaGnome", "ready": True}, 0
+            if args and args[0] == "exec":
+                return {"login": "MokaGnome"}, 0
+            return {}, 0
+
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch("run_queue.discover_project", return_value=("o", 6)), \
+             patch("run_queue.acquire_run_lock"), \
+             patch("run_queue.check_active_runs"), \
+             patch("run_queue.observe_issue", side_effect=lambda *a, **k: next(observed)), \
+             patch("run_queue.run_session", side_effect=fake_session), \
+             patch("run_queue.set_board_status"), \
+             patch("run_queue.run_cli", side_effect=fake_cli):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                ret = run_queue.main([
+                    "--issue", state["issue"], "--model", "lmstudio/test",
+                    "--review-model", "lmstudio/review",
+                    "--worker-skill-dir", "/workspace/ghflow",
+                    "--once", "--no-notebook", "--no-symbol-indexing",
+                    "--notes-dir", tmp,
+                ])
+        self.assertEqual(ret, 0)
+        extra = captured[0][1]
+        self.assertNotIn('--cmd "make test"', extra)
+        self.assertIn(".ghflow/project.md", extra)
+
 
 if __name__ == "__main__":
     unittest.main()
