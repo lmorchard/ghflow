@@ -1291,13 +1291,31 @@ class ParentSubIssueTests(unittest.TestCase):
         self.assertIn("issue-41-base", calls[0])
 
     def test_prepare_worktree_reuses_existing_branch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            existing = Path(tmp) / "issue-7-x"
+            existing.mkdir()
+
+            def fake_cli(*args, cwd=None):
+                return {"path": str(existing), "action": "exists"}, 3
+
+            res = run_queue.prepare_worktree("https://github.com/o/r/issues/7", "x", None, None,
+                                             {"cwd": "/repo"}, cli_fn=fake_cli)
+        self.assertEqual(res["created"], False)
+        self.assertEqual(res["branch"], "issue-7-x")
+
+    def test_prepare_worktree_refuses_a_reuse_path_that_is_gone(self):
+        """A reused path that no longer exists must not become the session cwd.
+
+        Popen on a missing cwd raises FileNotFoundError and kills the run;
+        2026-12-08 that lost ~5h40m of burndown budget. Park the issue instead.
+        """
         def fake_cli(*args, cwd=None):
             return {"path": "/repo/.claude/worktrees/issue-7-x", "action": "exists"}, 3
 
-        res = run_queue.prepare_worktree("https://github.com/o/r/issues/7", "x", None, None,
-                                         {"cwd": "/repo"}, cli_fn=fake_cli)
-        self.assertEqual(res["created"], False)
-        self.assertEqual(res["branch"], "issue-7-x")
+        with contextlib.redirect_stdout(io.StringIO()):
+            res = run_queue.prepare_worktree("https://github.com/o/r/issues/7", "x", None, None,
+                                             {"cwd": "/repo"}, cli_fn=fake_cli)
+        self.assertIsNone(res)
 
     def test_prepare_worktree_returns_none_on_failure(self):
         def fake_cli(*args, cwd=None):
@@ -2609,9 +2627,12 @@ class ParentSubIssueTests(unittest.TestCase):
         state = {"issue": "https://github.com/o/r/issues/7", "number": 7, "title": "Fix it",
                  "labels": ["triage:ready"], "pr": None}
 
+        reuse_dir = tempfile.TemporaryDirectory()
+        Path(reuse_dir.name, "issue-7-fix-it").mkdir()
+
         def fake_cli(*args, cwd=None):
             if args and args[0] == "worktree" and args[1] == "create":
-                return {"path": "/repo/.claude/worktrees/issue-7-fix-it", "action": "exists"}, 3
+                return {"path": str(Path(reuse_dir.name, "issue-7-fix-it")), "action": "exists"}, 3
             return {}, 0
 
         board = {"in_flight": [], "parked": [], "selection": [{"number": 7, "issue": state["issue"]}]}

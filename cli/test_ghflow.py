@@ -3623,6 +3623,39 @@ class WorktreeCreateTests(unittest.TestCase):
         self.assertEqual((status, result["action"]), (3, "exists"))
         self.assertFalse((Path(result["path"]) / "second.txt").exists())
 
+    def test_branch_without_its_worktree_directory_is_recreated(self):
+        """A branch that outlived its worktree must not be reported as reusable.
+
+        Exit 3 tells the caller "resume in this path". When the branch exists
+        but the directory is gone -- pruned, removed by hand, or left by a
+        container that no longer exists -- that path is dead, and the caller's
+        Popen on it raises FileNotFoundError and kills the whole run. Observed
+        2026-12-08: the burndown logged "Worktree reused at ..." and then died,
+        losing ~5h40m of remaining budget.
+        """
+        created, status = self.create()
+        self.assertEqual(status, 0, created["errors"])
+        path = Path(created["path"])
+
+        # Remove the worktree directory the way a prune or a dead container
+        # would, leaving the branch behind.
+        subprocess.run(["git", "worktree", "remove", "--force", str(path)],
+                       cwd=self.clone, check=True, capture_output=True)
+        self.assertFalse(path.exists())
+
+        again, status = self.create()
+        self.assertIn(status, (0, 2), again.get("errors"))
+        self.assertEqual(again["action"], "recreate")
+        self.assertTrue(Path(again["path"]).is_dir(), "the worktree directory must exist again")
+
+    def test_branch_and_worktree_present_is_still_reused(self):
+        """The recreate path must not disturb the ordinary resume case."""
+        created, status = self.create()
+        self.assertEqual(status, 0, created["errors"])
+        self.assertTrue(Path(created["path"]).is_dir())
+        again, status = self.create()
+        self.assertEqual((status, again["action"]), (3, "exists"))
+
     def test_failed_setup_stops_and_exits_2(self):
         result, status = self.create(setup=["exit 4", "touch later.txt"], board=("o", 6))
         self.assertEqual(status, 2)

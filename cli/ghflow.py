@@ -2249,9 +2249,39 @@ def worktree_create(issue_url, branch, cwd=None, path=None, copy=(), setup=(), n
     target = Path(path) if path else root / ".claude" / "worktrees" / branch
     result.update(path=str(target), base=f"origin/{base_name}")
     existing = git(["branch", "--list", "--all", branch, f"origin/{branch}"], root).strip()
+    recreated = False
     if target.exists() or existing:
         result.update(action="exists", reason="The branch or path already exists; resume from it instead of creating another.")
-        return result, 3
+        # "Reuse" is only valid when the worktree directory is still on disk.
+        # A branch can outlive its worktree -- pruned, removed by hand, or left
+        # behind by a container that no longer exists -- and reporting the
+        # last-known path for a directory that is gone hands a dead cwd to the
+        # caller's subprocess. Observed 2026-12-08: the runner logged "Worktree
+        # reused at ..." and then died in Popen with FileNotFoundError, losing
+        # ~5h40m of remaining burndown budget. Recreate it when the path is gone.
+        if target.exists():
+            return result, 3
+        result.update(action="recreate", reason="The branch exists but its worktree directory does not; recreating it.")
+        try:
+            git(["worktree", "prune"], root)
+        except GhError:
+            pass
+        try:
+            # Check out the existing branch into the worktree. The two-argument
+            # form (`worktree add <path> <branch>`) does that; `-b` would try to
+            # create a branch that already exists and fail. Prune clears an
+            # entry whose directory is gone, but a registration git has not
+            # noticed yet still reads as "already checked out", so force the
+            # add rather than letting a stale admin entry wedge the run.
+            git(["worktree", "add", "--quiet", "--force", str(target), branch], root)
+            result["base_commit"] = git(["rev-parse", "HEAD"], target).strip()
+        except GhError as error:
+            result["errors"].append({"part": "worktree", "error": str(error)})
+            return result, 1
+        # The recreate above already put the worktree on disk. Fall through past
+        # the creation block below, which would otherwise run `worktree add -b`
+        # and fail with "a branch named X already exists".
+        recreated = True
     setup_source = "arguments" if (copy or setup) else "none"
     generated = []
     if not copy and not setup:
@@ -2273,14 +2303,15 @@ def worktree_create(issue_url, branch, cwd=None, path=None, copy=(), setup=(), n
                 setup_source = "project_facts"
     result["worktree_setup"] = {"source": setup_source, "copy": list(copy), "setup": list(setup),
                                 "generated": list(generated)}
-    try:
-        git(["fetch", "--quiet", "origin", base_name], root)
-        git(["worktree", "add", "--quiet", "-b", branch, str(target), f"origin/{base_name}"], root)
-        result["base_commit"] = git(["rev-parse", "HEAD"], target).strip()
-    except GhError as error:
-        result["errors"].append({"part": "worktree", "error": str(error)})
-        return result, 1
-    result["action"] = "created"
+    if not recreated:
+        try:
+            git(["fetch", "--quiet", "origin", base_name], root)
+            git(["worktree", "add", "--quiet", "-b", branch, str(target), f"origin/{base_name}"], root)
+            result["base_commit"] = git(["rev-parse", "HEAD"], target).strip()
+        except GhError as error:
+            result["errors"].append({"part": "worktree", "error": str(error)})
+            return result, 1
+        result["action"] = "created"
     result["copied"] = []
     for name in copy:
         source = root / name
