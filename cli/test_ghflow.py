@@ -4557,7 +4557,10 @@ class FakeDiscussionGitHub:
             }}}
         if "discussion(number:" in query:
             if self.missing:
-                return {"data": {"repository": {"discussion": None}}}
+                # The live API rejects an unknown discussion number with a
+                # GraphQL error, not a null node (see #277 review).
+                raise GhError("gh: Could not resolve to a Discussion with the number of 5. "
+                              "(repository.discussion)")
             return {"data": {"repository": {"discussion": {
                 "id": "D_1", "number": 5, "title": self.title,
                 "url": "https://github.com/o/r/discussions/5", "body": self.body,
@@ -4634,6 +4637,33 @@ class DiscussionReadTests(unittest.TestCase):
                                          gh=fake.gh)
         self.assertEqual(status, 4)
         self.assertFalse(result["found"])
+
+    def test_missing_number_reports_not_found_for_the_live_graphql_error(self):
+        """GitHub errors on an unknown number; that is "no record", not a failed read (#277)."""
+        fake = FakeDiscussionGitHub(missing=True)
+        result, status = discussion_read("o/r", url="https://github.com/o/r/discussions/999999",
+                                         gh=fake.gh)
+        self.assertEqual(status, 4, result["errors"])
+        self.assertFalse(result["found"])
+        self.assertIsNone(result["available"])
+        self.assertEqual(result["errors"], [])
+        self.assertIn("no discussion number", result["reason"])
+        self.assertEqual(fake.writes, [])
+
+    def test_a_bare_number_reports_not_found_the_same_way(self):
+        fake = FakeDiscussionGitHub(missing=True)
+        result, status = discussion_read("o/r", url="999999", gh=fake.gh)
+        self.assertEqual(status, 4, result["errors"])
+        self.assertFalse(result["found"])
+
+    def test_a_real_read_error_is_still_a_failure_not_a_missing_record(self):
+        """Only GitHub's "could not resolve" maps to exit 4; anything else stays exit 1."""
+        def gh(args):
+            raise GhError("gh: HTTP 502 Bad Gateway")
+        result, status = discussion_read("o/r", url="https://github.com/o/r/discussions/5", gh=gh)
+        self.assertEqual(status, 1)
+        self.assertTrue(result["found"])
+        self.assertEqual(result["errors"][0]["part"], "read")
 
     def test_existing_discussion_with_no_comments_is_found_and_empty(self):
         fake = FakeDiscussionGitHub(comments=[])
