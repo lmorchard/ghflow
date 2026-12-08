@@ -5243,6 +5243,7 @@ class TriageStatusTests(unittest.TestCase):
         self.assertFalse(result["next_step"]["eligible"])
         self.assertIn("present, but cited as absent", result["next_step"]["reason"])
 
+    def test_needs_attention_is_never_eligible_for_an_autonomous_pass(self):
         """An issue waiting on the user's attention is not work an agent can advance."""
         gh = FakeTriageStatusGh(triage_status_issue(labels=("triage:needs-attention",)))
         result, _ = triage_status("o/r", 7, gh=gh)
@@ -5448,7 +5449,6 @@ class TriageCitationVerificationTests(unittest.TestCase):
             (Path(tmp) / "evals").mkdir()
             (Path(tmp) / "evals" / "history.jsonl").write_text("x\n")
             self.assertFalse(self.verify_in(tmp, citations, gh=gh)["verified"])
-
 
 
 def summary_issue(labels=(), prs=(), status="In review", project=6):
