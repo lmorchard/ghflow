@@ -3083,6 +3083,8 @@ class FactsRefreshProtectedBranchTests(unittest.TestCase):
             self._git(["push", "-q", "origin", "main"], seed)
         primary = root / "primary"
         self._git(["clone", "-q", str(remote), str(primary)], root)
+        self._git(["config", "user.email", "t@example.com"], primary)
+        self._git(["config", "user.name", "Test"], primary)
         return primary, remote
 
     def _facts(self, primary):
