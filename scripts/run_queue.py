@@ -21,6 +21,7 @@ if str(_ROOT) not in sys.path:
 
 import monitor as monitor_mod
 import narrative
+from cli.scheduler import auto_merge_eligible, is_verdict_blocking, next_step
 
 DEFAULT_FLOOR_MINUTES = 30
 CORRECTION_LIMIT = 2
@@ -673,105 +674,7 @@ def check_active_runs(worker_cmd=None, process_checker=None):
               "but no active runner or worker process is alive. Proceeding.", flush=True)
 
 
-def is_verdict_blocking(verdict_entry):
-    """Determine whether a review verdict entry contains blocking feedback."""
-    if not verdict_entry:
-        return False
-    v = verdict_entry.get("verdict")
-    if v == "blocked":
-        return True
-    if v != "findings":
-        return False
-    body = verdict_entry.get("body") or ""
-    m = re.search(r"##\s*Blocking findings[ \t]*\n(.*?)(?:\n##|\Z)",
-                  body, re.IGNORECASE | re.DOTALL)
-    if m:
-        val = m.group(1).strip().lower().rstrip(".")
-        if val in ("", "none", "no blocking findings", "no blockers",
-                   "none —", "none -", "- none", "- no blocking findings"):
-            return False
-    return True
-
-
-def next_step(state, correction_limit=CORRECTION_LIMIT, machine_login="MokaGnome",
-              waive_needs_attention=False):
-    """Pure function returning the next operation for an observed issue state.
-
-    ``triage:needs-attention`` normally parks an issue: a human flagged it, so the
-    runner must not touch it. A conflict repair is the one caller that waives that
-    veto, because the label it is looking at was applied by the merge train's own
-    ``park`` for the very conflict this run set out to repair. Without the waiver
-    the repair re-reads the train's park label and parks the issue again, so the
-    train can never repair what it parks. See merge_train.run_repair.
-    """
-    labels = state.get("labels") or []
-    if "triage:needs-attention" in labels and not waive_needs_attention:
-        return "PARKED"
-    pr = state.get("pr")
-    if not pr or not pr.get("url"):
-        return "implement-issue"
-
-    current_head = pr.get("head")
-    is_draft = pr.get("is_draft", pr.get("draft", False))
-    if pr.get("mergeable") == "CONFLICTING":
-        return "repair-conflict"
-    reviews = state.get("reviews") or []
-    rev_summary = state.get("review_summary") or {}
-
-    # Native GitHub reviews covering the current head
-    head_reviews = [r for r in reviews if r.get("covers_head") or r.get("commit") == current_head]
-    changes_requested = rev_summary.get("changes_requested") or [
-        r.get("author") for r in head_reviews if r.get("state") == "CHANGES_REQUESTED"
-    ]
-    approved = (rev_summary.get("state") == "approved") or any(r.get("state") == "APPROVED" for r in head_reviews)
-
-    # Also check review verdicts (fallback for automated inter-agent comment markers)
-    verdicts = state.get("review_verdicts") or []
-    head_verdict = next((v for v in reversed(verdicts) if v.get("head") == current_head), None)
-    verdict_blocking = is_verdict_blocking(head_verdict)
-    verdict_clean = head_verdict and (head_verdict.get("verdict") == "clean" or not verdict_blocking)
-
-    has_blocking_feedback = bool(changes_requested) or verdict_blocking
-    earlier_blocking = sum(1 for r in reviews if r.get("state") == "CHANGES_REQUESTED") + \
-                       sum(1 for v in verdicts if is_verdict_blocking(v))
-
-    if is_draft:
-        if not head_reviews and not head_verdict:
-            return "review-changes"
-        if has_blocking_feedback:
-            return "park-blocker" if earlier_blocking >= correction_limit else "address-pr-review"
-        if approved or verdict_clean or head_reviews:
-            return "submit-pr"
-        return "review-changes"
-
-    # PR is ready (not a draft)
-    ci = (state.get("ci") or "").lower()
-    if ci in ("pending", "", "incomplete"):
-        return "wait-ci"
-    if ci in ("failing", "failed", "error", "missing") or state.get("unresolved_threads"):
-        return "address-pr-review"
-    if has_blocking_feedback:
-        return "park-blocker" if earlier_blocking >= correction_limit else "address-pr-review"
-    if state.get("pending_review_requests"):
-        return "WAITING"
-    if ci in ("green", "passed"):
-        # Require a review covering the current head. Without a clean verdict
-        # or approval on the current head, request a review instead of declaring success.
-        return "DONE" if (verdict_clean or approved) else "review-changes"
-    if ci == "none":
-        # No hosted checks are configured. A clean review on the current head is the
-        # evidence; without it, request a review instead of declaring success.
-        return "DONE" if verdict_clean else "review-changes"
-    return "WAITING"
-
-
 CHEAP_BELOW_FLOOR_STEPS = ("DONE", "PARKED", "park-blocker")
-
-
-def auto_merge_eligible(state):
-    """Return True when an issue carries merge:auto and not merge:hold."""
-    labels = set((state or {}).get("labels") or [])
-    return "merge:auto" in labels and "merge:hold" not in labels
 
 
 def repo_from_github_url(url):
