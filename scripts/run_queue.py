@@ -2344,6 +2344,270 @@ def stale_facts_warning(facts):
             f"Workers branch from origin and may read an outdated file.")
 
 
+FACTS_REFRESH_BRANCH_PREFIX = "facts-refresh-"
+FACTS_REFRESH_TITLE = "chore(ghflow): refresh project facts"
+FACTS_REFRESH_COMMIT = "chore(ghflow): refresh project facts source hashes"
+# Only the required-PR / required-check refusal is a protected default branch.
+# A bare GH013, a network or auth failure, or a non-fast-forward rejection is
+# not: opening a PR cannot repair it, so it stays an error (ghflow#362).
+PROTECTED_BRANCH_REFUSAL_MARKERS = (
+    "changes must be made through a pull request",
+    "required status check",
+)
+
+
+def push_refusal_text(output):
+    """Return the text of a failed push for the protected-branch check."""
+    if isinstance(output, dict):
+        parts = [output.get("stderr"), output.get("error"), output.get("raw")]
+        return " ".join(str(part) for part in parts if part)
+    return str(output or "")
+
+
+def is_protected_branch_refusal(output):
+    """Return True only for the required-PR / required-check refusal text."""
+    text = push_refusal_text(output).lower()
+    return any(marker in text for marker in PROTECTED_BRANCH_REFUSAL_MARKERS)
+
+
+def read_facts_at_ref(ref, cwd):
+    """Return .ghflow/project.md committed at ``ref``, or None when unreadable."""
+    return git_output(["show", f"{ref}:.ghflow/project.md"], cwd=cwd)
+
+
+def list_refresh_prs(repo, default_branch, cwd, cli_fn=run_cli):
+    """Return open facts-refresh PRs targeting the default branch, or an error.
+
+    A failed read is an error instead of an empty list: creating a PR on an
+    unread list would duplicate an existing refresh (ghflow#362).
+    """
+    if not repo:
+        return None, "the subject repository is unknown"
+    out, code = cli_fn("exec", "--", "gh", "pr", "list", "--repo", repo, "--state", "open",
+                       "--json", "number,url,headRefName,baseRefName,headRefOid",
+                       "--limit", "100", cwd=cwd)
+    if code != 0 or not isinstance(out, list):
+        return None, f"the open refresh PR list could not be read (exit {code}): {out}"
+    return [pr for pr in out
+            if isinstance(pr, dict)
+            and str(pr.get("headRefName") or "").startswith(FACTS_REFRESH_BRANCH_PREFIX)
+            and pr.get("baseRefName") == default_branch], None
+
+
+def refresh_pr_files(pr, default_branch, cwd):
+    """Return the files an open refresh PR changes, or None when unreadable."""
+    branch = pr.get("headRefName")
+    changed = git_output(["diff", "--name-only", f"origin/{default_branch}...origin/{branch}"],
+                         cwd=cwd)
+    if changed is None:
+        return None
+    return sorted(line.strip() for line in changed.splitlines() if line.strip())
+
+
+def read_refresh_pr(url, cwd, cli_fn=run_cli):
+    """Read back a refresh PR's live URL, state, head, and base."""
+    out, code = cli_fn("exec", "--", "gh", "pr", "view", url, "--json",
+                       "url,state,headRefOid,baseRefName", cwd=cwd)
+    if code != 0 or not isinstance(out, dict):
+        return None
+    return out
+
+
+def commit_facts_refresh(path, cli_fn=run_cli):
+    """Stage and commit .ghflow/project.md in a refresh worktree."""
+    staged, code = cli_fn("exec", "--", "git", "-C", path, "add", "--", ".ghflow/project.md",
+                          cwd=path)
+    if code != 0:
+        return None, f"The refresh could not stage .ghflow/project.md: {staged}"
+    committed, code = cli_fn("exec", "--", "git", "-C", path, "commit", "-m", FACTS_REFRESH_COMMIT,
+                             cwd=path)
+    if code != 0:
+        return None, f"The refresh could not commit .ghflow/project.md: {committed}"
+    head = git_output(["rev-parse", "HEAD"], cwd=path)
+    if not head:
+        return None, "The refresh commit head could not be read."
+    return head, None
+
+
+def create_refresh_pr(repo, default_branch, worktree, notes_dir, cli_fn=run_cli):
+    """Push the refresh branch and open the one ready PR for a protected branch."""
+    path, branch = worktree["path"], worktree["branch"]
+    pushed, code = cli_fn("exec", "--", "git", "-C", path, "push", "-u", "origin", branch,
+                          cwd=path)
+    if code != 0:
+        return None, f"the refresh branch could not be pushed: {pushed}"
+    head = git_output(["rev-parse", "HEAD"], cwd=path)
+    if not head:
+        return None, "the refresh branch head could not be read"
+    body_file = Path(notes_dir) / f"{branch}.md"
+    body_file.parent.mkdir(parents=True, exist_ok=True)
+    body_file.write_text("\n".join([
+        f"Deterministic project-facts refresh for `{repo}`.",
+        "",
+        f"The default branch `{default_branch}` refused a direct push because it requires a "
+        "pull request and/or status checks. This is the protected-branch fallback: the branch "
+        "changes only `.ghflow/project.md`, and origin remains stale until this PR merges.",
+        "",
+        "Merge this PR after the repository's checks pass.",
+        "",
+    ]), encoding="utf-8")
+    out, code = cli_fn("pr", "create", "--repo", repo, "--head", branch, "--base", default_branch,
+                       "--title", FACTS_REFRESH_TITLE, "--body-file", str(body_file),
+                       "--expect-head", head, cwd=path)
+    if code != 0:
+        return None, f"the refresh PR could not be created: {out}"
+    url = (out or {}).get("url") if isinstance(out, dict) else None
+    published_head = (out or {}).get("head") if isinstance(out, dict) else None
+    if not url or not published_head:
+        return None, "the refresh PR creation returned no confirmed URL and head"
+    if published_head != head:
+        return None, (f"the published refresh PR head {str(published_head)[:8]} does not match "
+                      f"the pushed head {head[:8]}")
+    return {"pr": url, "head": head, "branch": branch, "base": default_branch,
+            "mode": "pr-created", "duplicates": []}, None
+
+
+def update_refresh_pr(pr, default_branch, worktree, local, cli_fn=run_cli):
+    """Integrate the default branch into one eligible refresh PR branch and push it.
+
+    The merge is a normal fast-forward of the PR branch. A conflict or an unsafe
+    branch is an error: the caller reports it instead of creating a duplicate PR.
+    """
+    branch = pr.get("headRefName")
+    update_path = Path(worktree["path"]).parent / f"{branch}-update-{time.strftime('%Y%m%d-%H%M%S')}"
+    out, code = cli_fn("exec", "--", "git", "-C", worktree["path"], "worktree", "add", "--detach",
+                       str(update_path), f"origin/{branch}", cwd=worktree["path"])
+    if code != 0:
+        return None, f"the refresh PR branch `{branch}` could not be checked out: {out}"
+    merged, code = cli_fn("exec", "--", "git", "-C", str(update_path), "merge", "--no-edit",
+                          f"origin/{default_branch}", cwd=str(update_path))
+    if code != 0:
+        conflicts = git_output(["diff", "--name-only", "--diff-filter=U"],
+                               cwd=str(update_path)) or ""
+        names = ", ".join(conflicts.split())
+        if names:
+            return None, f"the refresh PR branch `{branch}` conflicts with `{default_branch}`: {names}"
+        return None, (f"the refresh PR branch `{branch}` could not integrate `{default_branch}`: "
+                      f"{push_refusal_text(merged) or merged}")
+    changed = git_output(["diff", "--name-only", f"origin/{default_branch}"],
+                         cwd=str(update_path))
+    files = sorted(line.strip() for line in (changed or "").splitlines() if line.strip())
+    if files != [".ghflow/project.md"]:
+        return None, (f"the refresh PR branch `{branch}` changes "
+                      f"{', '.join(files) or 'no files'} beyond .ghflow/project.md; "
+                      "not updating it")
+    out, code = cli_fn("facts", "refresh", "--path", str(update_path), cwd=str(update_path))
+    if code != 0:
+        return None, f"the refresh PR branch `{branch}` could not be refreshed (exit {code}): {out}"
+    verified, code = cli_fn("facts", cwd=str(update_path))
+    local_facts = ((verified or {}).get("project_facts") or {}) if isinstance(verified, dict) else {}
+    if code != 0 or not local_facts.get("present") or local_facts.get("stale_sources"):
+        return None, f"the updated refresh PR branch `{branch}` still reports stale or missing sources"
+    changed = git_output(["diff", "--name-only"], cwd=str(update_path))
+    files = sorted(line.strip() for line in (changed or "").splitlines() if line.strip())
+    if files and files != [".ghflow/project.md"]:
+        return None, (f"the updated refresh PR branch `{branch}` changes "
+                      f"{', '.join(files)} beyond .ghflow/project.md; not updating it")
+    content = read_facts_at_ref("HEAD", str(update_path))
+    if files == [".ghflow/project.md"]:
+        head, error = commit_facts_refresh(str(update_path), cli_fn=cli_fn)
+        if error:
+            return None, error
+    elif content == local:
+        head = pr.get("headRefOid")
+        if not head:
+            return None, f"the refresh PR head for `{branch}` could not be read"
+        view = read_refresh_pr(pr.get("url"), str(update_path), cli_fn=cli_fn)
+        if not view or view.get("headRefOid") != head or view.get("baseRefName") != default_branch:
+            return None, f"the reused refresh PR `{pr.get('url')}` does not match its head and base"
+        return {"pr": pr.get("url"), "head": head, "branch": branch, "base": default_branch,
+                "mode": "pr-reused"}, None
+    else:
+        return None, (f"the integrated refresh PR branch `{branch}` does not match the verified "
+                      "refresh copy")
+    pushed, code = cli_fn("exec", "--", "git", "-C", str(update_path), "push", "origin",
+                          f"HEAD:refs/heads/{branch}", cwd=str(update_path))
+    if code != 0:
+        return None, f"the updated refresh PR branch `{branch}` could not be pushed: {pushed}"
+    if read_facts_at_ref("HEAD", str(update_path)) != local:
+        return None, f"the updated refresh PR branch `{branch}` does not match the verified refresh copy"
+    view = read_refresh_pr(pr.get("url"), str(update_path), cli_fn=cli_fn)
+    if not view:
+        return None, f"the updated refresh PR `{pr.get('url')}` could not be read back"
+    if view.get("headRefOid") != head:
+        return None, (f"the updated refresh PR head {str(view.get('headRefOid'))[:8]} does not "
+                      f"match the pushed head {head[:8]}")
+    if view.get("baseRefName") != default_branch:
+        return None, f"the updated refresh PR base is not `{default_branch}`"
+    return {"pr": pr.get("url"), "head": head, "branch": branch, "base": default_branch,
+            "mode": "pr-updated"}, None
+
+
+def publish_facts_refresh_pr(repo, default_branch, worktree, notes_dir, cli_fn=run_cli):
+    """Publish the verified refresh through one ready PR after protection refuses a push.
+
+    It reuses an eligible `facts-refresh-` PR whose committed copy matches, updates
+    that same branch when the sources moved, or creates one ready PR. An unreadable
+    list or copy, a conflict, or an unsafe branch is an error and never a reason to
+    create a duplicate (ghflow#362).
+    """
+    worktree_path = worktree["path"]
+    candidates, error = list_refresh_prs(repo, default_branch, worktree_path, cli_fn=cli_fn)
+    if error:
+        return None, error
+    local = read_facts_at_ref("HEAD", worktree_path)
+    if local is None:
+        return None, "the refreshed copy could not be read from the refresh branch"
+    eligible = []
+    unsafe = []
+    for pr in sorted(candidates, key=lambda item: item.get("number") or 0):
+        branch = pr.get("headRefName")
+        fetched, code = cli_fn("exec", "--", "git", "-C", worktree_path, "fetch", "origin",
+                               default_branch, branch, cwd=worktree_path)
+        if code != 0:
+            return None, (f"the refresh PR branch `{branch}` could not be fetched "
+                          f"(exit {code}): {fetched}")
+        files = refresh_pr_files(pr, default_branch, worktree_path)
+        if files is None:
+            return None, f"the files in the refresh PR branch `{branch}` could not be read"
+        content = read_facts_at_ref(f"origin/{branch}", worktree_path)
+        if content is None:
+            return None, (f"the committed facts file in the refresh PR branch `{branch}` "
+                          "could not be read")
+        if files != [".ghflow/project.md"]:
+            unsafe.append(pr)
+            continue
+        eligible.append((pr, content))
+    if not eligible:
+        if unsafe:
+            urls = ", ".join(str(pr.get("url")) for pr in unsafe)
+            return None, ("open refresh PRs exist but none changes only .ghflow/project.md "
+                          f"({urls}); not creating a replacement")
+        return create_refresh_pr(repo, default_branch, worktree, notes_dir, cli_fn=cli_fn)
+    for pr, content in eligible:
+        if content == local:
+            head = pr.get("headRefOid")
+            if not head:
+                return None, f"the reused refresh PR `{pr.get('url')}` head could not be read"
+            view = read_refresh_pr(pr.get("url"), worktree_path, cli_fn=cli_fn)
+            if (not view or view.get("headRefOid") != head
+                    or view.get("baseRefName") != default_branch):
+                return None, (f"the reused refresh PR `{pr.get('url')}` does not match its "
+                              "recorded head and base")
+            duplicates = ([other.get("url") for other, _ in eligible if other is not pr]
+                          + [other.get("url") for other in unsafe])
+            return {"pr": pr.get("url"), "head": head, "branch": pr.get("headRefName"),
+                    "base": default_branch, "mode": "pr-reused",
+                    "duplicates": duplicates}, None
+    selected = eligible[0][0]
+    updated, error = update_refresh_pr(selected, default_branch, worktree, local, cli_fn=cli_fn)
+    if error:
+        return None, error
+    updated["duplicates"] = ([other.get("url") for other, _ in eligible if other is not selected]
+                             + [other.get("url") for other in unsafe])
+    return updated, None
+
+
 def prepare_facts_worktree(repo_root, default_branch, cli_fn=run_cli):
     """Create the refresh branch and worktree the runner hands to the facts session."""
     stamp = time.strftime("%Y%m%d-%H%M%S")
@@ -2409,6 +2673,7 @@ def dispatch_facts_refresh(facts_out, options, notes_dir, cli_fn=run_cli, sessio
     repository = (facts_out or {}).get("repository") or {}
     checkout = (facts_out or {}).get("checkout") or {}
     root = checkout.get("primary_root") or checkout.get("root") or options.get("cwd")
+    repo = repository.get("remote")
     default_branch = repository.get("default_branch") or "main"
     record = {"status": "failed", "stale_sources": stale_names, "remaining_stale_sources": [],
               "reason": None, "pr": None, "branch": None, "path": None, "head": None,
@@ -2439,6 +2704,7 @@ def dispatch_facts_refresh(facts_out, options, notes_dir, cli_fn=run_cli, sessio
     if not refreshed.is_file():
         record["reason"] = "The refresh wrote no .ghflow/project.md."
         return record, None
+    record["copy"] = str(refreshed)
     if isinstance(out, dict) and not out.get("changed"):
         record.update(status="current", remaining_stale_sources=[])
         print(f"[{time.strftime('%X')}] Project facts already current; nothing to write.", flush=True)
@@ -2472,7 +2738,7 @@ def dispatch_facts_refresh(facts_out, options, notes_dir, cli_fn=run_cli, sessio
         record["reason"] = "The refreshed copy still reports stale or missing sources."
         return record, None
 
-    commit_msg = "chore(ghflow): refresh project facts source hashes"
+    commit_msg = FACTS_REFRESH_COMMIT
     staged, code = cli_fn("exec", "--", "git", "-C", worktree["path"], "add", "--", ".ghflow/project.md",
                           cwd=worktree["path"])
     if code != 0:
@@ -2486,12 +2752,29 @@ def dispatch_facts_refresh(facts_out, options, notes_dir, cli_fn=run_cli, sessio
     head = git_output(["rev-parse", "HEAD"], cwd=worktree["path"])
     pushed, code = cli_fn("exec", "--", "git", "-C", worktree["path"], "push", "origin",
                           f"HEAD:{default_branch}", cwd=worktree["path"])
-    if code != 0:
+    if code == 0:
+        record.update(status="refreshed", head=head, mode="direct")
+        print(f"[{time.strftime('%X')}] Project facts refreshed and pushed to {default_branch} at {head[:8]}.",
+              flush=True)
+        return record, str(refreshed)
+    if not is_protected_branch_refusal(pushed):
         record["reason"] = f"The refresh could not push to {default_branch}: {pushed}"
         return record, None
-    record.update(status="refreshed", head=head, mode="direct")
-    print(f"[{time.strftime('%X')}] Project facts refreshed and pushed to {default_branch} at {head[:8]}.",
-          flush=True)
+    record["protection_reason"] = push_refusal_text(pushed).strip()
+    published, error = publish_facts_refresh_pr(repo, default_branch, worktree, notes_dir,
+                                                cli_fn=cli_fn)
+    if not published:
+        record["reason"] = (f"The refresh could not push to {default_branch}: {pushed}. "
+                            f"The refresh PR fallback also failed: {error}.")
+        return record, None
+    record.update(status="pending", head=published.get("head"), branch=published.get("branch"),
+                  pr=published.get("pr"), base=published.get("base"),
+                  mode=published.get("mode"),
+                  duplicates=published.get("duplicates") or [])
+    print(f"[{time.strftime('%X')}] Project facts refresh is pending PR {record['pr']} at "
+          f"{(record['head'] or 'unknown')[:8]} on {record['branch']}; origin remains stale "
+          f"until it merges. Merge it after the repository's checks pass. Handoffs use "
+          f"{record['copy']}.", flush=True)
     return record, str(refreshed)
 
 
@@ -2946,12 +3229,23 @@ def format_run_summary(records, park_failures, notes_dir, start_time, cwd=None, 
         lines.append("")
     if facts_refresh:
         lines += ["## Project facts refresh", ""]
+        copy = facts_refresh.get("copy") or facts_refresh.get("path")
         if facts_refresh.get("status") == "refreshed":
             lines.append(f"- Refreshed: pushed to `{facts_refresh.get('branch') or 'the default branch'}` "
                          f"at `{(facts_refresh.get('head') or 'unknown')[:8]}`; handoffs used "
-                         f"`{facts_refresh.get('path')}`.")
+                         f"`{copy}`.")
         elif facts_refresh.get("status") == "current":
-            lines.append(f"- Already current: nothing to write; handoffs used `{facts_refresh.get('path')}`.")
+            lines.append(f"- Already current: nothing to write; handoffs used `{copy}`.")
+        elif facts_refresh.get("status") == "pending":
+            lines.append(f"- Pending PR: {facts_refresh.get('pr')} at "
+                         f"`{(facts_refresh.get('head') or 'unknown')[:8]}` on "
+                         f"`{facts_refresh.get('branch') or 'unknown'}` targeting "
+                         f"`{facts_refresh.get('base') or 'the default branch'}`. Origin remains "
+                         f"stale until this PR merges; merge it after the repository's checks "
+                         f"pass. Handoffs used `{copy}`.")
+            duplicates = facts_refresh.get("duplicates") or []
+            if duplicates:
+                lines.append(f"- Other open refresh PRs left untouched: {', '.join(duplicates)}.")
         else:
             stale = ", ".join(facts_refresh.get("stale_sources") or []) or "none reported"
             lines.append(f"- Failed: {facts_refresh.get('reason')} Stale sources: {stale}.")
@@ -3439,26 +3733,44 @@ def main(argv=None):
         print(f"[{time.strftime('%X')}] Refreshing project facts before the first issue "
               "(deterministic code, no model session)...", flush=True)
         facts_refresh, refreshed_facts_path = dispatch_facts_refresh(facts_out, options, notes_dir, cli_fn=run_cli)
-        if facts_refresh.get("status") in ("refreshed", "current"):
+        refresh_status = facts_refresh.get("status")
+        if refresh_status in ("refreshed", "current"):
             options["facts_path"] = refreshed_facts_path
             stale_note = None
-            if facts_refresh.get("status") == "refreshed":
+            if refresh_status == "refreshed":
                 print(f"[{time.strftime('%X')}] Project facts refreshed at {refreshed_facts_path}, "
                       f"pushed to the default branch; handoffs point at that copy.", flush=True)
             else:
                 print(f"[{time.strftime('%X')}] Project facts already current at {refreshed_facts_path}; "
                       "handoffs point at that copy.", flush=True)
+        elif refresh_status == "pending":
+            # The copy is current, but origin is not: the refresh PR still needs
+            # its merge, so the stale-source warning stays visible (ghflow#362).
+            options["facts_path"] = refreshed_facts_path
+            print(f"[{time.strftime('%X')}] Project facts refresh is pending PR "
+                  f"{facts_refresh.get('pr')} at {(facts_refresh.get('head') or 'unknown')[:8]}; "
+                  f"origin remains stale until it merges. Merge it after the repository's checks "
+                  f"pass. Handoffs point at {refreshed_facts_path}.", flush=True)
         else:
             print(f"[{time.strftime('%X')}] Project facts refresh failed: {facts_refresh.get('reason')} "
                   "Continuing with the stale-source note.", flush=True)
             if args.require_facts_refresh:
                 print(f"[{time.strftime('%X')}] Stopping: --require-facts-refresh and the refresh failed.", flush=True)
                 return 1
-        if facts_refresh.get("status") in ("refreshed", "current"):
+        if refresh_status in ("refreshed", "current"):
             session_monitor.add("facts_refresh", "preflight", monitor_mod.ALERT, monitor_mod.PASS,
-                                f"Project facts {facts_refresh.get('status')} from origin "
+                                f"Project facts {refresh_status} from origin "
                                 f"({(facts_refresh.get('head') or 'no change')[:8]}).",
-                                {"head": facts_refresh.get("head"), "path": facts_refresh.get("path")})
+                                {"head": facts_refresh.get("head"), "path": facts_refresh.get("copy")})
+        elif refresh_status == "pending":
+            session_monitor.add("facts_refresh", "preflight", monitor_mod.ALERT, monitor_mod.PASS,
+                                f"Project facts pending PR {facts_refresh.get('pr')} at "
+                                f"{(facts_refresh.get('head') or 'unknown')[:8]}; merge it to "
+                                "refresh origin.",
+                                {"pr": facts_refresh.get("pr"), "head": facts_refresh.get("head"),
+                                 "branch": facts_refresh.get("branch"),
+                                 "base": facts_refresh.get("base"),
+                                 "path": facts_refresh.get("copy")})
         else:
             session_monitor.add("facts_refresh", "preflight", monitor_mod.ALERT, monitor_mod.FAIL,
                                 f"Project facts refresh failed: {facts_refresh.get('reason')}",
@@ -4088,9 +4400,16 @@ def main(argv=None):
                     )
                 step_options["extra_text"] = directive
             if stale_note:
+                note = stale_note
+                if facts_refresh and facts_refresh.get("status") == "pending":
+                    note += (f" The verified copy at "
+                             f"{facts_refresh.get('copy') or options.get('facts_path')} is current; "
+                             f"origin stays stale until {facts_refresh.get('pr')} merges.")
+                else:
+                    note += (" Read the current files in your worktree and do not rely on the "
+                             "stale facts sections.")
                 step_options["extra_text"] = (
-                    (step_options.get("extra_text") or "") + " " + stale_note +
-                    " Read the current files in your worktree and do not rely on the stale facts sections."
+                    (step_options.get("extra_text") or "") + " " + note
                 ).strip()
             captured = {}
 
