@@ -121,6 +121,27 @@ class NextStepTableTests(unittest.TestCase):
         state = {"labels": ["triage:needs-attention"], "pr": None}
         self.assertEqual(run_queue.next_step(state), "PARKED")
 
+    def test_needs_input_waived_for_conflict_repair_reaches_the_repair(self):
+        # The merge train parks a conflicting PR with triage:needs-attention, then
+        # repairs it via --conflict-repair. Without the waiver the repair re-reads
+        # its own park label and parks again, so it can never repair the conflict.
+        state = {
+            "labels": ["triage:needs-attention"],
+            "pr": {"url": "https://github.com/o/r/pull/1", "head": "abc", "is_draft": False,
+                   "mergeable": "CONFLICTING"},
+            "ci": "green",
+        }
+        self.assertEqual(run_queue.next_step(state), "PARKED")
+        self.assertEqual(
+            run_queue.next_step(state, waive_needs_attention=True), "repair-conflict")
+
+    def test_needs_input_waiver_only_lifts_the_veto(self):
+        # Waiving the veto must not invent work: an issue with no PR and no other
+        # signal still starts at implement-issue, exactly as it would unlabelled.
+        state = {"labels": ["triage:needs-attention"], "pr": None}
+        self.assertEqual(
+            run_queue.next_step(state, waive_needs_attention=True), "implement-issue")
+
     def test_no_pr_is_implement(self):
         state = {"labels": ["triage:ready"], "pr": None}
         self.assertEqual(run_queue.next_step(state), "implement-issue")

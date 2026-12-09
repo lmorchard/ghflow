@@ -228,6 +228,7 @@ def build_repair_command(args, issue_url):
     if floor is None:
         floor = 15
     cmd = [sys.executable, str(RUNNER), "--issue", issue_url, "--once",
+           "--conflict-repair",
            "--model", args.model, "--review-model", args.review_model,
            "--hours", str(args.hours), "--floor", str(floor),
            "--step-idle-timeout", str(args.step_idle_timeout),
