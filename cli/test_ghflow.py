@@ -14,8 +14,16 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import ghflow
-from ghflow import discussion_post, discussion_read, format_discussion_read, issue_comment, GhError, guard_primary_checkout, git_subcommand, is_git_write_command, audit_issue, cited_paths, pr_merge_train, review_covers_head, merge_hold_reason, worktree_prune_merged, board_set_status_guarded, budget, estimate_tokens, preamble_text, queue_items, queue_select, queue_summary, queue_preflight, queue_status, park_delivery, review_cleanup, review_prepare, review_inspect, review_verdict, build_finish, build_publish, build_complete, run_gate, pr_body, pr_review_post, pr_comment, pr_merge, pr_merge_batch, merge_block_reason, pr_create, worktree_create, worktree_prepare, write_handoff, board_set_field, read_runtime, read_skill_source, strip_jsonc, board_set_status, identity_env, IdentityError, main, parse_facts_sources, parse_facts_worktree, parse_issue, parse_remote, pr_ready, project_facts, PREAMBLE_TOKEN_BUDGET, resolve_identity, run_gh, triage_list, triage_status, triage_bucket, triage_open_children, triage_citations, triage_verify_citations, triage_edit_edge
+from ghflow import discussion_post, discussion_read, format_discussion_read, issue_comment, GhError, guard_primary_checkout, git_subcommand, is_git_write_command, audit_issue, cited_paths, worktree_prune_merged, board_set_status_guarded, budget, estimate_tokens, preamble_text, queue_items, queue_select, queue_summary, queue_preflight, queue_status, park_delivery, review_cleanup, review_prepare, review_inspect, review_verdict, build_finish, build_publish, build_complete, run_gate, pr_body, pr_review_post, pr_comment, pr_create, worktree_create, worktree_prepare, write_handoff, board_set_field, read_runtime, read_skill_source, strip_jsonc, board_set_status, identity_env, IdentityError, main, parse_facts_sources, parse_facts_worktree, parse_issue, parse_remote, pr_ready, project_facts, PREAMBLE_TOKEN_BUDGET, resolve_identity, run_gh, triage_list, triage_status, triage_bucket, triage_open_children, triage_citations, triage_verify_citations, triage_edit_edge
 from observe import parse_review_verdicts, pr_state, review_summary, verify_commit
+from merge import pr_merge, pr_merge_batch, pr_merge_train, merge_block_reason, review_covers_head, merge_hold_reason
+
+# The merge module takes the entrypoint's PR write guard and reference parsers
+# as explicit dependencies, so tests supply the same callables the CLI does.
+MERGE_DEPS = {"open_pr_guard": ghflow._open_pr_guard,
+              "parse_pr": ghflow.parse_pr,
+              "parse_issue": ghflow.parse_issue,
+              "board_write": ghflow.board_set_status}
 
 HEAD = "a" * 40
 OLD = "b" * 40
@@ -1876,7 +1884,8 @@ class PrWriteCommandTests(unittest.TestCase):
                           confirm=lambda: None, identity=self.identity)
 
     def merge(self, fake, method="squash", expect_head="a" * 40):
-        return pr_merge("o/r", 7, method, expect_head, gh=fake.gh, gh_text=fake.gh_text, confirm=lambda: None)
+        return pr_merge("o/r", 7, method, expect_head, gh=fake.gh, gh_text=fake.gh_text,
+                        confirm=lambda: None, open_pr_guard=ghflow._open_pr_guard)
 
     def test_review_post_submits_from_file_and_reads_back(self):
         fake = FakeReviewGitHub()
@@ -1988,7 +1997,7 @@ class PrMergeBatchTests(unittest.TestCase):
         items = items or [{"pr": "7", "head": self.HEAD}, {"pr": "8", "head": self.HEAD}]
         result, status = pr_merge_batch(
             "o/r", items, "merge", self.AUTHORIZATION if authorization is None else authorization,
-            state=state, merge_fn=merge, **kwargs)
+            state=state, merge_fn=merge, **{**MERGE_DEPS, **kwargs})
         return result, status, calls
 
     def test_merges_in_order_and_reports_each_board_move(self):
@@ -2058,7 +2067,7 @@ class PrMergeBatchTests(unittest.TestCase):
 
         result, status = pr_merge_batch(
             "o/r", [{"pr": "7", "head": self.HEAD}, {"pr": "8", "head": self.HEAD}],
-            "merge", self.AUTHORIZATION, state=state, merge_fn=merge)
+            "merge", self.AUTHORIZATION, state=state, merge_fn=merge, **MERGE_DEPS)
         self.assertEqual(status, 2)
         self.assertEqual(result["stopped_at"], "o/r#7")
         self.assertEqual(result["remaining"], ["o/r#8"])
@@ -2066,7 +2075,8 @@ class PrMergeBatchTests(unittest.TestCase):
     def test_requires_an_authorization_without_reading_any_pr(self):
         result, status = pr_merge_batch(
             "o/r", [{"pr": "7", "head": self.HEAD}], "merge", "   ",
-            state=lambda *a, **k: (_ for _ in ()).throw(AssertionError("no read")))
+            state=lambda *a, **k: (_ for _ in ()).throw(AssertionError("no read")),
+            **MERGE_DEPS)
         self.assertEqual(status, 1)
         self.assertEqual(result["errors"][0]["part"], "authorization")
 
@@ -2085,7 +2095,7 @@ class PrMergeBatchTests(unittest.TestCase):
         self.assertEqual(result["items"][0]["board"]["items"][0]["status"], "failed")
 
     def test_cli_parses_items_in_order(self):
-        with patch("ghflow.pr_merge_batch", return_value=({"merged": []}, 0)) as batch, \
+        with patch("ghflow.merge.pr_merge_batch", return_value=({"merged": []}, 0)) as batch, \
              patch("sys.stdout", new=io.StringIO()):
             status = main(["pr", "merge-batch", "--repo", "o/r", "--method", "merge",
                            "--authorization", self.AUTHORIZATION,
@@ -7504,6 +7514,7 @@ class MergeTrainTests(unittest.TestCase):
             gh=fake_gh,
             sleep=lambda _s: None,
             now=lambda: 0,
+            **MERGE_DEPS,
         )
 
         self.assertEqual(status, 0)
@@ -7530,6 +7541,7 @@ class MergeTrainTests(unittest.TestCase):
             "o/r", [{"pr": "1", "head": self.HEAD_A}], "squash", "authorized",
             state=fake_state, merge_fn=lambda *a, **k: ({"merge_commit": "x"}, 0), gh=fake_gh,
             sleep=lambda _s: None, now=lambda: 0,
+            **MERGE_DEPS,
         )
 
         self.assertEqual(status, 0)
@@ -7551,6 +7563,7 @@ class MergeTrainTests(unittest.TestCase):
             "o/r", [{"pr": "1", "head": self.HEAD_A}], "squash", "authorized",
             state=fake_state, merge_fn=lambda *a, **k: ({"merge_commit": "x"}, 0), gh=fake_gh,
             sleep=lambda _s: None, now=lambda: 0,
+            **MERGE_DEPS,
         )
 
         self.assertEqual(status, 3)
@@ -7570,6 +7583,7 @@ class MergeTrainTests(unittest.TestCase):
             "o/r", [{"pr": "1", "head": self.HEAD_A}], "squash", "authorized",
             state=fake_state, merge_fn=lambda *a, **k: ({"merge_commit": "x"}, 0), gh=fake_gh,
             sleep=lambda _s: None, now=lambda: 0,
+            **MERGE_DEPS,
         )
 
         self.assertEqual(status, 3)
@@ -7591,6 +7605,7 @@ class MergeTrainTests(unittest.TestCase):
             "o/r", [{"pr": "1", "head": self.HEAD_A}], "squash", "authorized",
             state=fake_state, merge_fn=lambda *a, **k: ({"merge_commit": "x"}, 0), gh=fake_gh,
             sleep=lambda _s: None, now=lambda: 0,
+            **MERGE_DEPS,
         )
 
         self.assertEqual(status, 3)
@@ -7622,6 +7637,7 @@ class MergeTrainTests(unittest.TestCase):
             "squash", "authorized",
             state=fake_state, merge_fn=fake_merge, gh=fake_gh,
             sleep=lambda _s: None, now=lambda: 0, continue_on_conflict=True,
+            **MERGE_DEPS,
         )
 
         self.assertEqual(status, 3)
@@ -7649,6 +7665,7 @@ class MergeTrainTests(unittest.TestCase):
             "o/r", [{"pr": "1", "head": self.HEAD_A}], "squash", "authorized",
             state=fake_state, merge_fn=lambda *a, **k: ({"merge_commit": "x"}, 0), gh=fake_gh,
             sleep=lambda _s: None, now=lambda: 0,
+            **MERGE_DEPS,
         )
 
         self.assertEqual(status, 3)
@@ -7696,6 +7713,7 @@ class MergeTrainTests(unittest.TestCase):
             "o/r", [{"pr": "1", "head": self.HEAD_A}], "squash", "authorized",
             state=fake_state, merge_fn=lambda *a, **k: ({"merge_commit": "m1", "merged_at": "now"}, 0),
             gh=fake_gh, sleep=lambda _s: None, now=lambda: 0, require_auto_label=True,
+            **MERGE_DEPS,
         )
 
         self.assertEqual(status, 0)
@@ -7716,6 +7734,7 @@ class MergeTrainTests(unittest.TestCase):
             "o/r", [{"pr": "1", "head": self.HEAD_A}], "squash", "authorized",
             state=fake_state, merge_fn=lambda *a, **k: ({"merge_commit": "m1"}, 0),
             gh=fake_gh, sleep=lambda _s: None, now=lambda: 0, require_auto_label=True,
+            **MERGE_DEPS,
         )
 
         self.assertEqual(status, 3)
@@ -7737,6 +7756,7 @@ class MergeTrainTests(unittest.TestCase):
             "o/r", [{"pr": "1", "head": self.HEAD_A}], "squash", "authorized",
             state=fake_state, merge_fn=lambda *a, **k: ({"merge_commit": "m1"}, 0),
             gh=fake_gh, sleep=lambda _s: None, now=lambda: 0, require_auto_label=True,
+            **MERGE_DEPS,
         )
 
         self.assertEqual(status, 3)

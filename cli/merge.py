@@ -1,0 +1,492 @@
+"""Merge operations and their policy for the ghflow CLI.
+
+This module owns the merge commands: the single-PR merge, the batch, the
+merge train, and the policy predicates they share. Read-only PR observation
+comes from ``observe``; GitHub transport and identity come from ``transport``.
+Callers pass the PR write guard and the PR/issue reference parsers as explicit
+dependencies, so this module never imports the script entrypoint.
+"""
+
+import json
+import re
+import time
+
+try:
+    import observe
+except ImportError:
+    from cli import observe
+
+try:
+    import transport
+except ImportError:
+    from cli import transport
+
+GhError = transport.GhError
+IdentityError = transport.IdentityError
+response_type = transport.response_type
+run_gh = transport.run_gh
+run_gh_text = transport.run_gh_text
+run_gh_paginated = transport.run_gh_paginated
+confirm_write_identity = transport.confirm_write_identity
+
+# Merge reads consume only transport responses and their decoded values. The
+# entrypoint's InputPathError covers agent file inputs that this module never
+# reads, so it is not part of these merge error tuples.
+READ_ERRORS = (GhError, OSError, json.JSONDecodeError, TypeError, KeyError,
+               ValueError, UnicodeDecodeError)
+
+
+def pr_merge(repo, number, method, expect_head, *, open_pr_guard,
+             gh=run_gh, gh_text=run_gh_text, confirm=confirm_write_identity):
+    """Merge a PR with a verified head and read the merged state back.
+
+    ``method`` is "merge", "squash", or "rebase". ``expect_head`` must be the
+    reviewed head; the command refuses a moved head, a draft, a closed PR, and a
+    non-mergeable PR without writing anything.
+    """
+    result = {"pr": f"{repo}#{number}", "method": method, "writes": [], "errors": []}
+    if method not in ("merge", "squash", "rebase"):
+        result["errors"].append({"part": "method", "error": f"Unknown merge method {method!r}."})
+        return result, 1
+    pr, status = open_pr_guard(repo, number, "state,isDraft,headRefOid,mergeable", result, gh)
+    if pr is None:
+        return result, status
+    if pr.get("isDraft"):
+        result["errors"].append({"part": "pr", "error": "The PR is a draft; nothing was written."})
+        return result, 3
+    if pr.get("mergeable") != "MERGEABLE":
+        result["errors"].append({"part": "pr", "error": f"The PR is {pr.get('mergeable')}; nothing was written."})
+        return result, 3
+    head = pr.get("headRefOid")
+    if not isinstance(head, str) or not head or head != expect_head:
+        result["errors"].append({"part": "head", "error": f"The current head {head} is not the expected {expect_head}; nothing was written."})
+        return result, 3
+    try:
+        confirm()
+    except IdentityError as error:
+        result["errors"].append({"part": "identity", "error": str(error)})
+        return result, 1
+    try:
+        gh_text(["pr", "merge", str(number), "--repo", repo, f"--{method}", "--match-head-commit", expect_head])
+        result["writes"].append("merge")
+    except READ_ERRORS as error:
+        result["errors"].append({"part": "write", "error": str(error)})
+        return result, 1
+    try:
+        data = response_type(gh(["pr", "view", str(number), "--repo", repo, "--json", "state,mergedAt,mergeCommit"]), dict, "The PR response")
+        merged = data.get("state") == "MERGED" and bool(data.get("mergedAt")) and bool((data.get("mergeCommit") or {}).get("oid"))
+        result["merge_commit"] = (data.get("mergeCommit") or {}).get("oid") if isinstance(data.get("mergeCommit"), dict) else None
+        result["merged_at"] = data.get("mergedAt")
+        result["readback"] = {"merged": merged}
+    except READ_ERRORS as error:
+        result["errors"].append({"part": "readback", "error": str(error)})
+        return result, 2
+    if not result["readback"]["merged"]:
+        return result, 2
+    return result, 2 if result["errors"] else 0
+
+
+def merge_block_reason(observed, expected_head):
+    """Return why one PR cannot enter an authorized batch merge, or None.
+
+    The checks mirror the merge policy: exact reviewed head, open and
+    mergeable, green required checks, a base that contains its tip, and an
+    affirmative review at that head. A ghflow comment verdict of ``clean``
+    counts as the agent-PR review evidence. A ``findings`` verdict with an
+    empty ``## Blocking findings`` section is non-blocking.
+    """
+    if not isinstance(observed, dict) or not observed.get("head"):
+        return "The PR state could not be read."
+    head = observed["head"]
+    if not (head == expected_head or (len(expected_head) >= 7 and head.startswith(expected_head))):
+        return f"The current head {head} is not the expected {expected_head}."
+    if observed.get("state") != "OPEN":
+        return f"The PR is {observed.get('state')}, not OPEN."
+    if observed.get("is_draft"):
+        return "The PR is a draft."
+    if observed.get("mergeable") != "MERGEABLE":
+        return f"The PR is {observed.get('mergeable') or 'not read as mergeable'}."
+    if observed.get("ci") != "green":
+        return f"The required checks are {observed.get('ci') or 'unread'}, not green."
+    if observed.get("base_behind_by") != 0:
+        return f"The head is behind the base by {observed.get('base_behind_by')!r}, not 0."
+    summary = observed.get("review_summary") or {}
+    if summary.get("state") in (None, "incomplete"):
+        return "The review state is incomplete."
+    if summary.get("changes_requested"):
+        return "A current-head review requests changes."
+    if summary.get("state") == "approved":
+        return None
+    verdicts = observed.get("review_verdicts")
+    if verdicts is None:
+        return "The review comments could not be read, so no clean verdict is available."
+    for verdict in reversed(verdicts):
+        if ((verdict.get("verdict") == "clean" or not verdict_is_blocking(verdict))
+                and verdict.get("head") and head.startswith(verdict["head"])):
+            return None
+    return "No approved review or non-blocking ghflow verdict covers the current head."
+
+
+def merge_batch_board(repo, number, owner, project, *, parse_issue, board_write,
+                      gh=run_gh):
+    """Move the issues a merged PR closes to Done, reporting each board result."""
+    try:
+        data = response_type(gh(["pr", "view", str(number), "--repo", repo,
+                                 "--json", "closingIssuesReferences"]), dict, "The PR response")
+        refs = response_type(data.get("closingIssuesReferences"), list, "The closing issues")
+    except READ_ERRORS as error:
+        return {"part": "board", "error": str(error), "items": []}
+    items = []
+    for ref in refs:
+        response_type(ref, dict, "A closing issue")
+        url = ref.get("url")
+        if not url:
+            repository = (ref.get("repository") or {}).get("nameWithOwner")
+            if not repository or ref.get("number") is None:
+                items.append({"issue": None, "status": "unread"})
+                continue
+            url = f"https://github.com/{repository}/issues/{ref['number']}"
+        try:
+            issue_repo, issue_number = parse_issue(url, None)
+        except (SystemExit, ValueError, TypeError):
+            items.append({"issue": url, "status": "unread"})
+            continue
+        result, status = board_write(issue_repo, issue_number, owner, project, "Done")
+        items.append({"issue": url, "status": "done" if status == 0 else "failed", "result": result})
+    return {"items": items, "linked": len(items)}
+
+
+def pr_merge_batch(repo, items, method, authorization, owner=None, project=None, *,
+                   open_pr_guard, parse_pr, parse_issue, board_write,
+                   gh=run_gh, gh_text=run_gh_text, confirm=confirm_write_identity,
+                   state=observe.pr_state, merge_fn=pr_merge,
+                   gh_paginated=run_gh_paginated, identity=None):
+    """Merge a reviewed list of PRs under one user authorization, in order.
+
+    Every item is parsed before the first write. Each PR is then checked at its
+    expected head, and the command stops at the first failure. The board move
+    runs after each merge and does not fail the batch.
+    """
+    result = {"repo": repo, "method": method, "authorization": authorization,
+              "items": [], "merged": [], "stopped_at": None, "remaining": [],
+              "errors": []}
+    if not isinstance(authorization, str) or not authorization.strip():
+        result["errors"].append({"part": "authorization",
+                                 "error": "A batch merge needs the user authorization that covers it; nothing was written."})
+        return result, 1
+    if method not in ("merge", "squash", "rebase"):
+        result["errors"].append({"part": "method", "error": f"Unknown merge method {method!r}."})
+        return result, 1
+    if not items:
+        result["errors"].append({"part": "items", "error": "The batch has no pull requests."})
+        return result, 1
+
+    parsed = []
+    for item in items:
+        ref = str(item.get("pr") or "").strip()
+        expected = str(item.get("head") or "").strip()
+        if len(expected) < 7:
+            result["errors"].append({"part": "item",
+                                     "error": f"{ref or 'An item'} needs a head of at least 7 characters; nothing was written."})
+            return result, 1
+        try:
+            item_repo, number = parse_pr(ref, repo)
+        except SystemExit as error:
+            result["errors"].append({"part": "item", "error": f"{ref!r}: {error}"})
+            return result, 1
+        parsed.append({"repo": item_repo, "number": number, "head": expected})
+
+    for index, item in enumerate(parsed):
+        record = {"pr": f"{item['repo']}#{item['number']}", "expected_head": item["head"]}
+        observed, read_status = state(item["repo"], item["number"], gh=gh,
+                                      gh_paginated=gh_paginated, identity=identity)
+        head = observed.get("head") if isinstance(observed, dict) else None
+        record.update({"head": head,
+                       "ci": (observed or {}).get("ci") if isinstance(observed, dict) else None,
+                       "base_behind_by": (observed or {}).get("base_behind_by") if isinstance(observed, dict) else None,
+                       "review": (observed or {}).get("review_summary") if isinstance(observed, dict) else None})
+        reason = merge_block_reason(observed, item["head"])
+        if reason:
+            record.update(result="refused", reason=reason)
+            result["items"].append(record)
+            result["stopped_at"] = record["pr"]
+            result["remaining"] = [f"{entry['repo']}#{entry['number']}" for entry in parsed[index + 1:]]
+            return result, 1 if read_status == 1 else 3
+
+        merge_result, merge_status = merge_fn(item["repo"], item["number"], method, head,
+                                              gh=gh, gh_text=gh_text, confirm=confirm,
+                                              open_pr_guard=open_pr_guard)
+        record["merge"] = merge_result
+        if merge_status != 0:
+            record.update(result="merge-failed", reason=(merge_result or {}).get("errors"))
+            result["items"].append(record)
+            result["stopped_at"] = record["pr"]
+            result["remaining"] = [f"{entry['repo']}#{entry['number']}" for entry in parsed[index + 1:]]
+            return result, merge_status
+        record.update(result="merged", merge_commit=(merge_result or {}).get("merge_commit"),
+                      merged_at=(merge_result or {}).get("merged_at"))
+        result["merged"].append({"pr": record["pr"], "merge_commit": record["merge_commit"]})
+        if owner and project:
+            record["board"] = merge_batch_board(item["repo"], item["number"], owner, project,
+                                                parse_issue=parse_issue, gh=gh, board_write=board_write)
+        result["items"].append(record)
+
+    return result, 0
+
+
+def verdict_is_blocking(verdict):
+    """True when a ghflow verdict entry carries a blocking finding.
+
+    A ``findings`` verdict with an empty ``## Blocking findings`` section is
+    non-blocking: the reviewer recorded notes only.
+    """
+    if not verdict:
+        return False
+    state = verdict.get("verdict")
+    if state == "blocked":
+        return True
+    if state != "findings":
+        return False
+    body = verdict.get("body") or ""
+    match = re.search(r"##\s*Blocking findings[ \t]*\n(.*?)(?:\n##|\Z)",
+                      body, re.IGNORECASE | re.DOTALL)
+    if match:
+        value = match.group(1).strip().lower().rstrip(".")
+        if value in ("", "none", "no blocking findings", "no blockers",
+                     "none —", "none -", "- none", "- no blocking findings"):
+            return False
+    return True
+
+
+def review_covers_head(observed, reviewed_head):
+    """True when an approved review or a non-blocking ghflow verdict covers the reviewed head."""
+    summary = observed.get("review_summary") or {}
+    if summary.get("changes_requested"):
+        return False
+    if summary.get("state") == "approved":
+        return True
+    for verdict in observed.get("review_verdicts") or []:
+        if (verdict.get("verdict") == "clean" or not verdict_is_blocking(verdict)) \
+                and verdict.get("head") and reviewed_head.startswith(verdict["head"]):
+            return True
+    return False
+
+
+def merge_hold_reason(repo, number, gh=run_gh):
+    """Return why a linked issue vetoes merging, or None."""
+    try:
+        data = response_type(gh(["pr", "view", str(number), "--repo", repo,
+                                 "--json", "closingIssuesReferences"]), dict, "The PR response")
+        refs = data.get("closingIssuesReferences") or []
+    except READ_ERRORS as error:
+        return f"Could not read the linked issues: {error}"
+    for ref in refs:
+        if not isinstance(ref, dict):
+            continue
+        issue_repo = (ref.get("repository") or {}).get("nameWithOwner") or repo
+        issue_number = ref.get("number")
+        if not issue_number:
+            continue
+        try:
+            issue = response_type(gh(["issue", "view", str(issue_number), "--repo", issue_repo,
+                                      "--json", "labels"]), dict, "The issue response")
+        except READ_ERRORS as error:
+            return f"Could not read {issue_repo}#{issue_number} labels: {error}"
+        labels = [entry.get("name") for entry in issue.get("labels") or [] if isinstance(entry, dict)]
+        if "merge:hold" in labels:
+            return f"Linked issue {issue_repo}#{issue_number} is labeled merge:hold."
+    return None
+
+
+def merge_auto_reason(repo, number, gh=run_gh):
+    """Return why a PR is not eligible for opt-in merge:auto, or None."""
+    try:
+        data = response_type(gh(["pr", "view", str(number), "--repo", repo,
+                                 "--json", "closingIssuesReferences"]), dict, "The PR response")
+        refs = data.get("closingIssuesReferences") or []
+    except READ_ERRORS as error:
+        return f"Could not read the linked issues: {error}"
+    saw_auto = False
+    for ref in refs:
+        if not isinstance(ref, dict):
+            continue
+        issue_repo = (ref.get("repository") or {}).get("nameWithOwner") or repo
+        issue_number = ref.get("number")
+        if not issue_number:
+            continue
+        try:
+            issue = response_type(gh(["issue", "view", str(issue_number), "--repo", issue_repo,
+                                      "--json", "labels"]), dict, "The issue response")
+        except READ_ERRORS as error:
+            return f"Could not read {issue_repo}#{issue_number} labels: {error}"
+        labels = [entry.get("name") for entry in issue.get("labels") or [] if isinstance(entry, dict)]
+        if "merge:hold" in labels:
+            return f"Linked issue {issue_repo}#{issue_number} is labeled merge:hold."
+        if "merge:auto" in labels:
+            saw_auto = True
+    if not saw_auto:
+        return "No linked issue is labeled merge:auto."
+    return None
+
+
+def wait_for_train_checks(repo, number, *, state=observe.pr_state, gh=run_gh, gh_paginated=run_gh_paginated,
+                          identity=None, timeout=1800, poll_interval=15, sleep=time.sleep, now=time.time):
+    """Poll an updated PR until its required checks are green or the deadline passes."""
+    deadline = now() + timeout
+    observed = {}
+    while True:
+        observed, _status = state(repo, number, gh=gh, gh_paginated=gh_paginated, identity=identity)
+        if isinstance(observed, dict):
+            if observed.get("ci") == "failed":
+                return False, "The required checks failed after the branch update.", observed
+            if (observed.get("ci") == "green" and observed.get("base_behind_by") == 0
+                    and observed.get("mergeable") == "MERGEABLE"):
+                return True, "", observed
+        if now() >= deadline:
+            return False, f"Timed out after {timeout}s waiting for checks on the updated head.", observed
+        sleep(poll_interval)
+
+
+def pr_merge_train(repo, items, method, authorization, owner=None, project=None, *,
+                   open_pr_guard, parse_pr, parse_issue, board_write,
+                   gh=run_gh, gh_text=run_gh_text, confirm=confirm_write_identity,
+                   state=observe.pr_state, merge_fn=pr_merge,
+                   gh_paginated=run_gh_paginated, identity=None,
+                   timeout=1800, poll_interval=15, mergeability_timeout=120,
+                   sleep=time.sleep, now=time.time, continue_on_conflict=False,
+                   require_auto_label=False):
+    """Merge green, self-reviewed PRs in order, updating each onto the new base first.
+
+    Each item is checked at its reviewed head, including the ``merge:hold``
+    veto. A PR behind its base is updated; the train waits for the required
+    checks on the new head and accepts the reviewed head's clean verdict (a
+    clean base update adds no change of its own). It stops at the first failure.
+    With ``continue_on_conflict``, a conflicting PR is recorded in ``conflicts``
+    and skipped so independent PRs later in the train still merge.
+    """
+    result = {"repo": repo, "method": method, "authorization": authorization,
+              "items": [], "merged": [], "conflicts": [], "stopped_at": None,
+              "remaining": [], "errors": []}
+    if not isinstance(authorization, str) or not authorization.strip():
+        result["errors"].append({"part": "authorization",
+                                 "error": "A merge train needs the user authorization that covers it; nothing was written."})
+        return result, 1
+    if method not in ("merge", "squash", "rebase"):
+        result["errors"].append({"part": "method", "error": f"Unknown merge method {method!r}."})
+        return result, 1
+    if not items:
+        result["errors"].append({"part": "items", "error": "The train has no pull requests."})
+        return result, 1
+
+    parsed = []
+    for item in items:
+        ref = str(item.get("pr") or "").strip()
+        expected = str(item.get("head") or "").strip()
+        if len(expected) < 7:
+            result["errors"].append({"part": "item",
+                                     "error": f"{ref or 'An item'} needs a head of at least 7 characters; nothing was written."})
+            return result, 1
+        try:
+            item_repo, number = parse_pr(ref, repo)
+        except SystemExit as error:
+            result["errors"].append({"part": "item", "error": f"{ref!r}: {error}"})
+            return result, 1
+        parsed.append({"repo": item_repo, "number": number, "head": expected})
+
+    def stop(record, status):
+        result["items"].append(record)
+        result["stopped_at"] = record["pr"]
+        return result, status
+
+    for index, item in enumerate(parsed):
+        record = {"pr": f"{item['repo']}#{item['number']}", "expected_head": item["head"]}
+        result["remaining"] = [f"{entry['repo']}#{entry['number']}" for entry in parsed[index + 1:]]
+
+        observed, read_status = state(item["repo"], item["number"], gh=gh,
+                                      gh_paginated=gh_paginated, identity=identity)
+        # GitHub recomputes mergeability asynchronously after a base merge; the
+        # next item is briefly UNKNOWN. Poll briefly instead of refusing, but
+        # still stop with the clear reason if it never settles (#261).
+        mergeability_deadline = now() + mergeability_timeout
+        while (isinstance(observed, dict) and observed.get("mergeable") == "UNKNOWN"
+               and now() < mergeability_deadline):
+            sleep(poll_interval)
+            observed, read_status = state(item["repo"], item["number"], gh=gh,
+                                          gh_paginated=gh_paginated, identity=identity)
+        record.update({"head": (observed or {}).get("head") if isinstance(observed, dict) else None,
+                       "ci": (observed or {}).get("ci") if isinstance(observed, dict) else None,
+                       "base_behind_by": (observed or {}).get("base_behind_by") if isinstance(observed, dict) else None,
+                       "review": (observed or {}).get("review_summary") if isinstance(observed, dict) else None})
+
+        hold = merge_hold_reason(item["repo"], item["number"], gh=gh)
+        if hold:
+            record.update(result="refused", reason=hold)
+            return stop(record, 3)
+        if require_auto_label:
+            auto_reason = merge_auto_reason(item["repo"], item["number"], gh=gh)
+            if auto_reason:
+                record.update(result="refused", reason=auto_reason)
+                return stop(record, 3)
+
+        if isinstance(observed, dict) and observed.get("mergeable") == "CONFLICTING":
+            record.update(result="conflict", reason="The PR conflicts with its base.")
+            result["conflicts"].append(record)
+            if continue_on_conflict:
+                result["items"].append(record)
+                continue
+            return stop(record, 3)
+
+        check = dict(observed) if isinstance(observed, dict) else {}
+        check["base_behind_by"] = 0  # the update step below is allowed to resolve this
+        reason = merge_block_reason(check, item["head"])
+        if reason:
+            record.update(result="refused", reason=reason)
+            return stop(record, 1 if read_status == 1 else 3)
+
+        if (observed or {}).get("base_behind_by"):
+            try:
+                gh(["api", "-X", "PUT", f"repos/{item['repo']}/pulls/{item['number']}/update-branch",
+                    "-f", f"expected_head_sha={observed.get('head')}"])
+            except READ_ERRORS as error:
+                retried, _ = state(item["repo"], item["number"], gh=gh,
+                                   gh_paginated=gh_paginated, identity=identity)
+                if isinstance(retried, dict) and retried.get("mergeable") == "CONFLICTING":
+                    record.update(result="conflict", reason="The PR conflicts with its base.")
+                    result["conflicts"].append(record)
+                    if continue_on_conflict:
+                        result["items"].append(record)
+                        continue
+                    return stop(record, 3)
+                record.update(result="update-failed", reason=str(error))
+                return stop(record, 1)
+            ok, wait_reason, observed = wait_for_train_checks(
+                item["repo"], item["number"], state=state, gh=gh, gh_paginated=gh_paginated,
+                identity=identity, timeout=timeout, poll_interval=poll_interval, sleep=sleep, now=now)
+            if not ok:
+                record.update(result="checks-failed", reason=wait_reason)
+                return stop(record, 3)
+            if not review_covers_head(observed, item["head"]):
+                record.update(result="refused",
+                              reason="No clean review covers the reviewed head after the branch update.")
+                return stop(record, 3)
+            record.update({"head": observed.get("head"), "ci": observed.get("ci"),
+                           "base_behind_by": observed.get("base_behind_by"), "updated": True})
+
+        head = (observed or {}).get("head")
+        merge_result, merge_status = merge_fn(item["repo"], item["number"], method, head,
+                                              gh=gh, gh_text=gh_text, confirm=confirm,
+                                              open_pr_guard=open_pr_guard)
+        record["merge"] = merge_result
+        if merge_status != 0:
+            record.update(result="merge-failed", reason=(merge_result or {}).get("errors"))
+            return stop(record, merge_status)
+        record.update(result="merged", merge_commit=(merge_result or {}).get("merge_commit"),
+                      merged_at=(merge_result or {}).get("merged_at"))
+        result["merged"].append({"pr": record["pr"], "merge_commit": record["merge_commit"]})
+        if owner and project:
+            record["board"] = merge_batch_board(item["repo"], item["number"], owner, project,
+                                                parse_issue=parse_issue, gh=gh, board_write=board_write)
+        result["items"].append(record)
+
+    result["remaining"] = []
+    return result, 3 if result["conflicts"] else 0
