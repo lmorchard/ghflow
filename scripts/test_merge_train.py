@@ -2,6 +2,7 @@ import argparse
 import contextlib
 import io
 import json
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -10,6 +11,11 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import merge_train
+
+
+def _proc(returncode, stdout, stderr=""):
+    return subprocess.CompletedProcess(args=[], returncode=returncode,
+                                       stdout=stdout, stderr=stderr)
 
 
 class MergeTrainCoordinatorTests(unittest.TestCase):
@@ -173,6 +179,114 @@ class MergeTrainCoordinatorTests(unittest.TestCase):
                 park_fn=lambda *_a: {},
             )
         self.assertEqual(len(attempts), merge_train.correction_limit())
+
+    def test_sync_checkout_for_repair_fetches_then_fast_forwards(self):
+        calls = []
+
+        def fake_run(argv, **kwargs):
+            calls.append(argv)
+            tail = argv[3:]  # after ["git", "-C", root]
+            if tail == ["symbolic-ref", "--short", "HEAD"]:
+                return _proc(0, "main\n", "")
+            if tail == ["status", "--porcelain"]:
+                return _proc(0, "", "")
+            if tail == ["fetch", "origin"]:
+                return _proc(0, "", "")
+            if tail == ["rev-parse", "HEAD"]:
+                return _proc(0, "oldhead\n", "")
+            if tail == ["merge", "--ff-only", "origin/main"]:
+                return _proc(0, "", "")
+            return _proc(1, "", "unexpected")
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            root = merge_train.sync_checkout_for_repair(
+                self._args(), checkout="/repo", run=fake_run)
+
+        self.assertEqual(root, "/repo")
+        self.assertIn(["git", "-C", "/repo", "fetch", "origin"], calls)
+        self.assertIn(["git", "-C", "/repo", "merge", "--ff-only", "origin/main"], calls)
+
+    def test_sync_checkout_for_repair_skips_a_dirty_checkout(self):
+        calls = []
+
+        def fake_run(argv, **kwargs):
+            calls.append(argv)
+            tail = argv[3:]
+            if tail == ["symbolic-ref", "--short", "HEAD"]:
+                return _proc(0, "main\n", "")
+            if tail == ["status", "--porcelain"]:
+                return _proc(0, " M file.py\n", "")
+            return _proc(0, "", "")
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            root = merge_train.sync_checkout_for_repair(
+                self._args(), checkout="/repo", run=fake_run)
+
+        self.assertIsNone(root)
+        self.assertNotIn(["git", "-C", "/repo", "fetch", "origin"], calls)
+
+    def test_sync_checkout_for_repair_leaves_a_non_ff_checkout_alone(self):
+        def fake_run(argv, **kwargs):
+            tail = argv[3:]
+            if tail == ["symbolic-ref", "--short", "HEAD"]:
+                return _proc(0, "main\n", "")
+            if tail == ["status", "--porcelain"]:
+                return _proc(0, "", "")
+            if tail == ["fetch", "origin"]:
+                return _proc(0, "", "")
+            if tail == ["rev-parse", "HEAD"]:
+                return _proc(0, "diverged\n", "")
+            if tail == ["merge", "--ff-only", "origin/main"]:
+                return _proc(1, "", "Not possible to fast-forward\n")
+            return _proc(1, "", "unexpected")
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            root = merge_train.sync_checkout_for_repair(
+                self._args(), checkout="/repo", run=fake_run)
+
+        self.assertIsNone(root)
+        self.assertIn("not fast-forwardable", out.getvalue())
+
+    def test_sync_checkout_for_repair_reports_a_failed_fetch(self):
+        def fake_run(argv, **kwargs):
+            tail = argv[3:]
+            if tail == ["symbolic-ref", "--short", "HEAD"]:
+                return _proc(0, "main\n", "")
+            if tail == ["status", "--porcelain"]:
+                return _proc(0, "", "")
+            if tail == ["fetch", "origin"]:
+                return _proc(1, "", "could not resolve host\n")
+            return _proc(1, "", "unexpected")
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            root = merge_train.sync_checkout_for_repair(
+                self._args(), checkout="/repo", run=fake_run)
+
+        self.assertIsNone(root)
+        self.assertIn("fetch failed", out.getvalue())
+
+    def test_run_repair_syncs_the_checkout_before_spawning(self):
+        events = []
+
+        def fake_sync(args, *, run=subprocess.run):
+            events.append("sync")
+
+        def fake_run(cmd, **kwargs):
+            events.append("repair")
+            return _proc(0, "", "")
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = merge_train.run_repair(
+                self._args(), "https://github.com/o/r/issues/5",
+                run=fake_run, sync_fn=fake_sync)
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(events, ["sync", "repair"])
 
 
 class BoardDiscoveryTests(unittest.TestCase):
