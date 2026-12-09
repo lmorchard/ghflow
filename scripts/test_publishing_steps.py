@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).parent))
 
+import runner_action
 import run_queue
 
 
@@ -21,10 +22,10 @@ class PublishingStepsTests(unittest.TestCase):
         correctly and the head stayed at 321725db (#303).
         """
         building = {"implement-issue", "repair-conflict", "address-pr-review"}
-        self.assertEqual(set(run_queue.PUBLISHING_STEPS), building)
+        self.assertEqual(set(runner_action.PUBLISHING_STEPS), building)
 
     def test_address_pr_review_is_in_the_publish_set(self):
-        self.assertIn("address-pr-review", run_queue.PUBLISHING_STEPS)
+        self.assertIn("address-pr-review", runner_action.PUBLISHING_STEPS)
 
     def test_publish_set_matches_the_slim_build_roles(self):
         """The publishing steps and the ghflow-build-slim roles must not drift apart.
@@ -40,13 +41,13 @@ class PublishingStepsTests(unittest.TestCase):
             directive = run_queue.compose_prompt(skill_dir, "HANDOFF", step=step, remote=True)
             if "ghflow-build-slim" in directive:
                 found.add(step)
-        self.assertEqual(found, set(run_queue.PUBLISHING_STEPS))
+        self.assertEqual(found, set(runner_action.PUBLISHING_STEPS))
 
     def test_every_publishing_step_is_a_first_class_step(self):
         """A publishable step must also be dispatchable, or the guard is inert."""
         from pathlib import Path as _Path
         skill_dir = str(_Path(__file__).parent.parent)
-        for step in run_queue.PUBLISHING_STEPS:
+        for step in runner_action.PUBLISHING_STEPS:
             directive = run_queue.compose_prompt(skill_dir, "HANDOFF", step=step, remote=True)
             self.assertIn(step, directive, f"{step} has no role in the directive map")
 

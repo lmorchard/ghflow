@@ -21,6 +21,7 @@ if str(_ROOT) not in sys.path:
 
 import monitor as monitor_mod
 import narrative
+import runner_action
 from cli.scheduler import auto_merge_eligible, is_verdict_blocking, next_step
 
 DEFAULT_FLOOR_MINUTES = 30
@@ -134,7 +135,52 @@ def resolve_worker_cmd(options=None):
 # Steps whose sessions produce commits that must reach the PR head. Every step that
 # edits code belongs here; omitting one leaves its commit local, so the head never
 # changes and the loop re-dispatches the same step until it parks (#303).
-PUBLISHING_STEPS = ("implement-issue", "repair-conflict", "address-pr-review")
+def action_deps():
+    """Bind this runner's helpers for one action-executor call.
+
+    The action module never imports the entrypoint. Calling this inside the run
+    (not at import time) also keeps test patch targets on this module effective.
+    """
+    return runner_action.RunnerDeps(
+        worker_owns_workspace=worker_owns_workspace,
+        issue_branch_name=issue_branch_name,
+        find_base_pr=find_base_pr,
+        repo_from_github_url=repo_from_github_url,
+        prepare_worktree=prepare_worktree,
+        sync_worktree_with_base=sync_worktree_with_base,
+        run_precomputed_gate=run_precomputed_gate,
+        git_output=git_output,
+        prepare_conflict_merge=prepare_conflict_merge,
+        worktree_snapshot=worktree_snapshot,
+        remote_implement_directive=remote_implement_directive,
+        remote_repair_conflict_directive=remote_repair_conflict_directive,
+        remote_address_pr_review_directive=remote_address_pr_review_directive,
+        extract_candidate_symbols=extract_candidate_symbols,
+        find_subsystem_symbols=find_subsystem_symbols,
+        format_symbol_index=format_symbol_index,
+        verification_lines=verification_lines,
+        is_verdict_blocking=is_verdict_blocking,
+        resolve_step_idle_timeout=resolve_step_idle_timeout,
+        issue_turn_limit=issue_turn_limit,
+        unload_local_models=unload_local_models,
+        run_session=run_session,
+        session_reference=session_reference,
+        recent_session_actions=recent_session_actions,
+        retry_directive=retry_directive,
+        publish_committed=publish_committed,
+        remote_worker_publish=remote_worker_publish,
+        remote_outcome_unknown=remote_outcome_unknown,
+        find_open_pr=find_open_pr,
+        parked_pr_url=parked_pr_url,
+        format_session_failure=format_session_failure,
+        worker_unreachable_reason=worker_unreachable_reason,
+        execute_submit_pr=execute_submit_pr,
+        guard_touching_paths=guard_touching_paths,
+        published_pr_state=published_pr_state,
+        session_token_totals=session_token_totals,
+        observe_issue=observe_issue,
+        run_cli=run_cli,
+    )
 
 
 def worker_owns_workspace(options=None):
@@ -3628,6 +3674,10 @@ def main(argv=None):
     session_monitor = monitor_mod.Monitor(notes_dir)
     options["monitor"] = session_monitor
     options["monitor_interval"] = args.monitor_interval
+    # Bind the action's helper functions once per run. Binding inside main keeps
+    # test patch targets on this module effective and passes one explicit
+    # dependency object instead of a mutable service locator.
+    deps = action_deps()
 
     if direct_issue:
         target = f"issue {direct_issue}"
@@ -3754,39 +3804,6 @@ def main(argv=None):
     notebook.start(target=target, model=model,
                    hours=args.hours, notes_dir=notes_dir)
 
-    def note_session(step, issue_url, success, info, log_path, state):
-        """Summarize one session attempt and append it to the run notebook."""
-        if not notebook.available:
-            return
-        summary, source = narrative.summarize_session(step, issue_url, success, info,
-                                                      log_path or "", options)
-        telemetry_str = None
-        if log_path:
-            try:
-                from cli.session import parse_session_log, format_tokens
-                p = parse_session_log(log_path)
-                if p.get("total_turns"):
-                    totals = session_token_totals(p)
-                    telemetry_str = (
-                        f"{p['total_turns']} turns, "
-                        f"{format_tokens(totals['input'])} in, "
-                        f"{format_tokens(totals['cache_read'])} cached read, "
-                        f"{format_tokens(p['current_context_tokens'])} context, "
-                        f"{format_tokens(p['total_output_tokens'])} out, "
-                        f"{format_tokens(p['total_reasoning_tokens'])} reasoning "
-                        f"(peak {format_tokens(p['peak_reasoning_tokens'])})"
-                    )
-            except Exception:
-                pass
-
-        pr = state.get("pr") or {}
-        posted = notebook.step(step, issue_url, summary, pr_url=pr.get("url"), head=pr.get("head"),
-                               telemetry=telemetry_str)
-        if posted is not None:
-            source_desc = f"{source} summary"
-            if telemetry_str:
-                source_desc += f"; {telemetry_str}"
-            print(f"[{time.strftime('%X')}] Notebook step note posted ({source_desc})", flush=True)
     def record_park(issue_url, pr_url, text, kind="blocker"):
         """Park an issue and keep a failed park visible in the run result."""
         out, code = park_issue(issue_url, pr_url, kind, text, notes_dir, cli_fn=run_cli)
@@ -3901,15 +3918,11 @@ def main(argv=None):
         print(f"[{time.strftime('%X')}] Selected item: {issue_ref} - {item.get('title')}")
         attempted.add(issue_ref)
         published_pr = None
-        pending = {}
         repair_attempts = 0
 
         def flush_monitor(state, step, phase_end=False):
-            entry = pending.pop("entry", None)
-            if entry:
-                session_monitor.after_step(entry["step"], state, success=entry["success"],
-                                           info=entry["info"], published=entry["published"],
-                                           worktree=entry["worktree"])
+            # The action flushed its own pending monitor entry before returning;
+            # this records only the issue phase boundary for the caller.
             if phase_end:
                 session_monitor.phase_end("issue", issue=state.get("issue") or issue_ref, step=step,
                                           state=state,
@@ -3922,12 +3935,15 @@ def main(argv=None):
         session_monitor.write(force=True)
         print(session_monitor.status_line(), flush=True)
         # Issue reconciliation loop
+        state = None
+        worktree = None
         while True:
-            state = observe_issue(issue_ref)
-            if not state.get("pr"):
-                seeded = published_pr_state(published_pr)
-                if seeded:
-                    state["pr"] = seeded
+            if state is None:
+                state = observe_issue(issue_ref)
+                if not state.get("pr"):
+                    seeded = published_pr_state(published_pr)
+                    if seeded:
+                        state["pr"] = seeded
             step = next_step(state, waive_needs_attention=args.conflict_repair)
             remaining_minutes = (deadline_time - time.time()) / 60
             flush_monitor(state, step, phase_end=step in ("DONE", "PARKED", "WAITING"))
@@ -4003,6 +4019,8 @@ def main(argv=None):
                 break
             if step == "wait-ci":
                 time.sleep(15)
+                # No action crossed this wait; re-read the issue when it ends.
+                state = None
                 continue
 
             prev = previous_states.get(issue_ref)
@@ -4019,567 +4037,70 @@ def main(argv=None):
             if step == "implement-issue":
                 set_board_status(issue_ref, "In progress", owner, project, cli_fn=run_cli, cwd=options.get("cwd"))
 
-            worktree = None
-            base_pr = find_base_pr(issue_ref, parent_children, cli_fn=run_cli,
-                                   cwd=options.get("cwd"), child_state=state) if parent_children else None
-            pr_base = (state.get("pr") or {}).get("base")
-            stack_base = (base_pr if base_pr and (not pr_base or pr_base == base_pr["branch"])
-                          else None)
-            worktree_base = pr_base or (stack_base["branch"] if stack_base else None)
-            review_base = f"origin/{worktree_base}" if worktree_base else "origin/main"
-            step_options = dict(options)
-            step_options["max_turns"] = issue_turn_limit(args.max_turns)
-            if selected_models:
-                step_options["model"] = (selected_models["review"] if step == "review-changes"
-                                         else selected_models["implementation"])
-            step_options["step_idle_timeout"] = resolve_step_idle_timeout(
-                step_options.get("model"), options["step_idle_timeout"],
-                options["local_step_idle_timeout"], local_providers)
-            earlier_blocking = sum(1 for r in (state.get("reviews") or []) if r.get("state") == "CHANGES_REQUESTED") + \
-                               sum(1 for v in (state.get("review_verdicts") or []) if is_verdict_blocking(v))
-            verification = verification_lines(state.get("body"))
-            verification_note = (
-                " Issue verification: " + " ".join(verification) +
-                " Run these focused tests during iteration; before finishing, run the project gates once with "
-                "`python3 \"$GHFLOW_CLI\" gate --summary --cmd ...` using the gate commands declared in "
-                "`.ghflow/project.md` (for example `make check` and `make check-tests` when browser suites are excluded)."
-                if verification else ""
+            action = runner_action.run_action(
+                state, step, issue_ref=issue_ref, options=options, deps=deps,
+                monitor=session_monitor, notebook=notebook, owner=owner, project=project,
+                notes_dir=notes_dir, published=published_pr,
+                repair_attempts=repair_attempts, last_model=last_model,
+                parent_children=parent_children, max_turns=args.max_turns,
+                selected_models=selected_models, local_providers=local_providers,
+                stale_note=stale_note, facts_refresh=facts_refresh,
+                generated_paths=generated_paths, remaining_minutes=remaining_minutes,
+                correction_limit=CORRECTION_LIMIT,
+                deadline_time=deadline_time, floor_minutes=args.floor,
             )
-            if step == "submit-pr" and options.get("deterministic_pr", True):
-                print(f"[{time.strftime('%X')}] Submitting PR for {issue_ref} deterministically...", flush=True)
-                success, info = execute_submit_pr(state, owner, project, notes_dir, step_options, cli_fn=run_cli)
-                print(f"[{time.strftime('%X')}] PR submission {'succeeded' if success else 'failed'}: {info}", flush=True)
-                checkpoint = f"**PR submitted** — `{step}` for {state['issue']}."
-                if notebook.discussion and notebook.discussion.get("url"):
-                    checkpoint += f" Run narrative: {notebook.discussion['url']}"
-                narrative.post_issue_checkpoint(run_cli, state["issue"], checkpoint, cwd=options.get("cwd"))
-                note_session(step, state["issue"], success, "deterministic", None, state)
-                if success:
-                    pr = state.setdefault("pr", {})
-                    pr["is_draft"] = False
-                    if isinstance(info, dict) and info.get("url"):
-                        pr["url"] = pr.get("url") or info["url"]
-                pending["entry"] = {"step": "submit-pr", "success": success, "info": info,
-                                    "published": info if isinstance(info, dict) else None,
-                                    "worktree": worktree_snapshot(state["issue"], step_options,
-                                                                  cwd=options.get("cwd"))}
-                if not success:
-                    pr_url = parked_pr_url(state, published_pr, cli_fn=run_cli, cwd=options.get("cwd"))
-                    record_park(state["issue"], pr_url, f"Deterministic PR submission failed: {info}")
-                    delivered.append(issue_ref)
-                    delivery_records.append({"issue": state.get("issue") or issue_ref, "pr": pr_url, "endpoint": "parked", "models": selected_models})
-                    final_states.append(dict(state))
-                    flush_monitor(state, step, phase_end=True)
-                    break
-                if (deadline_time - time.time()) / 60 < args.floor:
-                    pr_url = info.get("url") if isinstance(info, dict) else None
-                    delivered.append(issue_ref)
-                    delivery_records.append({"issue": state.get("issue") or issue_ref,
-                                             "pr": pr_url or (state.get("pr") or {}).get("url"),
-                                             "endpoint": "ready", "models": selected_models})
-                    if args.auto_merge and auto_merge_eligible(state):
-                        pending_auto_merge.append({
-                            "issue": state.get("issue") or issue_ref,
-                            "pr": pr_url or (state.get("pr") or {}).get("url"),
-                        })
-                    print(f"[{time.strftime('%X')}] {issue_ref} is ready; stopping below the floor before the CI wait.", flush=True)
-                    final_states.append(dict(state))
-                    flush_monitor(state, step, phase_end=True)
-                    break
+            published_pr = action.published
+            repair_attempts = action.repair_attempts
+            last_model = action.last_model
+            worktree = action.worktree
+            if action.observed:
+                # Consume the action's post-action observation as the next
+                # reconciliation input; do not re-observe across this boundary.
+                state = action.observation
+            if action.outcome == "continue":
+                if action.observation_error:
+                    # A failed observation is not a step outcome. Preserve the
+                    # previous behavior: the caller reads the state itself.
+                    state = observe_issue(issue_ref)
+                    if not state.get("pr"):
+                        seeded = published_pr_state(published_pr)
+                        if seeded:
+                            state["pr"] = seeded
+                if action.worker_ok:
+                    unreachable_streak = 0
+                    unreachable_issues = []
                 continue
-            elif step == "address-pr-review":
-                existing = worktree_snapshot(state["issue"], step_options, cwd=options.get("cwd"))
-                if existing.get("path"):
-                    step_options["session_cwd"] = existing["path"]
-                if worker_owns_workspace(step_options):
-                    pr_info = state.get("pr") or {}
-                    branch = (pr_info.get("head_branch")
-                              or issue_branch_name(state["issue"], state.get("title")))
-                    step_options["branch"] = branch
-                    step_options["extra_text"] = remote_address_pr_review_directive(
-                        state["issue"], pr_info.get("url"), branch,
-                        base_branch=worktree_base or pr_info.get("base"),
-                    )
-            elif step == "repair-conflict":
-                pr_info = state.get("pr") or {}
-                pr_url = pr_info.get("url")
-                base_name = worktree_base or pr_info.get("base") or "main"
-                if worker_owns_workspace(step_options):
-                    branch = pr_info.get("head_branch") or issue_branch_name(state["issue"], state.get("title"))
-                    repair_attempts += 1
-                    if repair_attempts > CORRECTION_LIMIT:
-                        record_park(state["issue"], pr_url,
-                                    "Conflict repair did not settle within the correction limit.")
-                        delivered.append(issue_ref)
-                        delivery_records.append({"issue": state.get("issue") or issue_ref,
-                                                 "pr": pr_url, "endpoint": "parked",
-                                                 "models": selected_models})
-                        final_states.append(dict(state))
-                        flush_monitor(state, step, phase_end=True)
-                        break
-                    step_options["branch"] = branch
-                    step_options["extra_text"] = remote_repair_conflict_directive(
-                        state["issue"], pr_url, branch, base_branch=base_name,
-                    )
-                else:
-                    existing = worktree_snapshot(state["issue"], step_options, cwd=options.get("cwd"))
-                    path = existing.get("path")
-                    if not path:
-                        # A repair is often the first step of a run to touch this
-                        # PR: the merge train parks a conflict and hands it here
-                        # with no task worktree on disk. Parking with "no task
-                        # worktree to repair" parked every repairable conflict in
-                        # the 2026-12-09 burndown. Create the worktree on the PR's
-                        # own head branch instead, then re-probe and repair it.
-                        # ``worktree ensure`` checks out an existing branch via
-                        # the two-argument ``worktree add``, so this lands on the
-                        # PR head, not a fresh branch off the base.
-                        repair_branch = (pr_info.get("head_branch")
-                                         or issue_branch_name(state["issue"], state.get("title")))
-                        run_cli("worktree", "ensure", state["issue"],
-                                "--branch", repair_branch, "--base", base_name,
-                                cwd=options.get("cwd"))
-                        existing = worktree_snapshot(state["issue"], step_options, cwd=options.get("cwd"))
-                        path = existing.get("path")
-                    branch = git_output(["rev-parse", "--abbrev-ref", "HEAD"], cwd=path) if path else None
-                    if not path or not branch:
-                        record_park(state["issue"], pr_url,
-                                    "The conflicting PR has no task worktree to repair.")
-                        delivered.append(issue_ref)
-                        delivery_records.append({"issue": state.get("issue") or issue_ref,
-                                                 "pr": pr_url, "endpoint": "parked",
-                                                 "models": selected_models})
-                        final_states.append(dict(state))
-                        flush_monitor(state, step, phase_end=True)
-                        break
-                    repair_attempts += 1
-                    if repair_attempts > CORRECTION_LIMIT:
-                        record_park(state["issue"], pr_url,
-                                    "Conflict repair did not settle within the correction limit.")
-                        delivered.append(issue_ref)
-                        delivery_records.append({"issue": state.get("issue") or issue_ref,
-                                                 "pr": pr_url, "endpoint": "parked",
-                                                 "models": selected_models})
-                        final_states.append(dict(state))
-                        flush_monitor(state, step, phase_end=True)
-                        break
-                    worktree = {"path": path, "branch": branch, "base": f"origin/{base_name}",
-                                "setup": {"generated": generated_paths}}
-                    step_options["session_cwd"] = path
-                    step_options["branch"] = branch
-                    merge_state = prepare_conflict_merge(path, base_name)
-                    files = merge_state.get("files") or []
-                    if not merge_state.get("ok") and not files:
-                        record_park(state["issue"], pr_url,
-                                    f"The base merge failed without conflict files: {merge_state.get('reason')}")
-                        delivered.append(issue_ref)
-                        delivery_records.append({"issue": state.get("issue") or issue_ref,
-                                                 "pr": pr_url, "endpoint": "parked",
-                                                 "models": selected_models})
-                        final_states.append(dict(state))
-                        flush_monitor(state, step, phase_end=True)
-                        break
-                    if files:
-                        step_options["extra_text"] = (
-                            f"The runner merged `origin/{base_name}` into this worktree and left conflicts in: "
-                            f"{', '.join(files)}. Resolve every conflict marker. Preserve both intents; do not "
-                            "drop either side to make the merge quiet. Keep the issue scope. Run the focused "
-                            "tests and the project gate once. Commit the merge and push to the same branch "
-                            "with `python3 \"$GHFLOW_CLI\" exec -- git ...`."
-                        )
-                    else:
-                        step_options["extra_text"] = (
-                            f"The runner merged `origin/{base_name}` cleanly. Run the focused tests, commit "
-                            "any remaining change, and push to the same branch."
-                        )
-            elif step == "submit-pr":
-                existing = worktree_snapshot(state["issue"], step_options, cwd=options.get("cwd"))
-                if existing.get("path"):
-                    step_options["session_cwd"] = existing["path"]
-                target_base = f"Target base branch `{stack_base['branch']}`. " if stack_base else ""
-                step_options["extra_text"] = (
-                    f"Direct submission: do not read shared reference files or re-verify code. {target_base}"
-                    "Compose the final description with `pr body` and mark the PR ready with `pr ready --expect-head` immediately. "
-                    "Be direct and concise."
-                )
-            elif step == "review-changes":
-                existing = worktree_snapshot(state["issue"], step_options, cwd=options.get("cwd"))
-                if existing.get("path"):
-                    step_options["session_cwd"] = existing["path"]
-                base_ref = review_base
-                step_options["review_base"] = base_ref
-                stacked_note = f" This PR is stacked on base `{stack_base['branch']}`; hosted CI does not run for non-main targets on this repo. Use local worktree gate checks for the review, and keep the PR a draft until hosted checks run." if stack_base else ""
-                verdict_rule = " Verdict rules: if '## Blocking findings' is empty or None, verdict MUST be 'clean', even if non-blocking notes or follow-up ideas appear under '## Notes'. Use 'findings' only for actionable blocking defects."
-                background_note = (" Do not start `make run` or another unbounded server or full-suite command; "
-                                   "a background job that does not exit blocks the session and can hit the idle limit.")
-                web_note = (" Web tools (Web Search and webfetch) are unavailable in this run; do not call them. "
-                            "Use the issue text, the diff, and local `gh` reads instead.")
-
-                gate_note = ""
-                if not options.get("no_precompute_gates", False) and not worker_owns_workspace(step_options):
-                    review_wt = prepare_worktree(state["issue"], state.get("title"), owner, project, step_options,
-                                                 cli_fn=run_cli,
-                                                 base_branch=worktree_base)
-                    if review_wt and review_wt.get("path"):
-                        step_options["session_cwd"] = review_wt["path"]
-                        # CI tests this branch merged with its base, so review the same
-                        # commit CI would. Skipping this makes a drifted branch fail on
-                        # defects the base already fixed, and no reviewer can tell that
-                        # apart from a real one without redoing the merge by hand.
-                        sync_worktree_with_base(review_wt["path"], base_ref=review_base)
-                        gate_res = run_precomputed_gate(review_wt["path"], generated_paths=generated_paths)
-                        if gate_res and gate_res.get("text"):
-                            gate_note = f" {gate_res['text']}"
-                            checkpoint = f"**Gate check** — `{step}` for {state['issue']}: {gate_res['summary']}."
-                            if notebook.discussion and notebook.discussion.get("url"):
-                                checkpoint += f" Run narrative: {notebook.discussion['url']}"
-                            narrative.post_issue_checkpoint(run_cli, state["issue"], checkpoint, cwd=options.get("cwd"))
-
-                pr_url = (state.get("pr") or {}).get("url")
-                review_cmd = "review inspect"
-                if worker_owns_workspace(step_options) and pr_url:
-                    review_cmd = f"review inspect {pr_url}"
-                gate_instruction = (
-                    f"The runner already ran `make check` at this head; use `{review_cmd} --no-gate` and do not repeat that command. "
-                    "Run the remaining project gates and the issue's focused verification tests with one "
-                    "`gate --summary --cmd ...` call."
-                    if gate_note else
-                    f"Run `{review_cmd}`; run the project gates declared in `.ghflow/project.md` once with "
-                    "`gate --summary --cmd ...` (for example `--cmd \"make check\" --cmd \"make check-tests\"` "
-                    "when browser suites are excluded; do not run browser suites in a headless container unless required)."
-                )
-                if worker_owns_workspace(step_options):
-                    workspace_note = (
-                        " The worker owns its workspace; the code under review is in the worktree"
-                        f" `{review_cmd}` prints under the target repo, not the ghflow checkout."
-                        " Use that worktree and its absolute paths."
-                    )
-                else:
-                    workspace_note = (
-                        " The OpenCode shell starts in the project checkout; cd to the task worktree or use absolute paths."
-                        + (f" Worktree: {step_options['session_cwd']}." if step_options.get("session_cwd") else "")
-                    )
-                model_flag = f" --model {step_options['model']}" if step_options.get("model") else ""
-                model_note = (f" Pass `--model {step_options['model']}` to `review verdict` (so the review body records `model={step_options['model']}`)."
-                              if step_options.get("model") else "")
-                target_pr = pr_url or "PR_URL"
-                verdict_note = (
-                    f" Post your verdict atomically as a native PR review using: "
-                    f"`python3 \"$GHFLOW_CLI\" review verdict {target_pr} --verdict clean|findings|blocked "
-                    f"--body-file \"$GHFLOW_SESSION_DIR/verdict.md\"{model_flag}`. "
-                    "Do NOT post the verdict with `pr comment` (`ghflow` only reads native PR reviews from `review verdict`). "
-                    "Include `## Summary`, `## Blocking findings` (`None` when clean), and `## Notes` sections."
-                )
-                path_note = ("Write the verdict body to `$GHFLOW_SESSION_DIR/verdict.md` before you draft it, "
-                             "and pass that path with `--body-file`. The tool refuses a body outside the "
-                             "session notes tree, so do not draft in /tmp.")
-                guard_note = ""
-                guard_paths = guard_touching_paths(state, step_options, cli_fn=run_cli, cwd=options.get("cwd"))
-                if guard_paths:
-                    guard_note = (f" Guard watch: this diff touches {', '.join(guard_paths)}. "
-                                  "If it removes or weakens a refusal, allowlist entry, symlink or redirect check, "
-                                  "confirmation gate, or permission boundary, the verdict MUST be `blocked`, not "
-                                  "`clean` or `findings` — the user decides whether that protection is removed, "
-                                  "and the builder cannot resolve it. Say plainly which protection the diff removes.")
-                if earlier_blocking > 0:
-                    step_options["extra_text"] = (
-                        f"{path_note} Scope: Re-review of correction on HEAD. Focus on the commit diff (`git diff HEAD~1..HEAD` or `git diff {base_ref}...HEAD`) "
-                        f"and verifying that the earlier finding is resolved. Do not re-audit unchanged components or pre-load shared reference files.{verdict_note}{workspace_note}{model_note}{stacked_note}{verdict_rule}{background_note}{web_note}{gate_note}{guard_note} {gate_instruction}{verification_note}"
-                    )
-                else:
-                    step_options["extra_text"] = (
-                        f"{path_note} Scope: Review committed changes on HEAD against the issue requirements (and any discussion comments on {state['issue']}). "
-                        f"Inspect the commit diff (`git diff {base_ref}...HEAD`). {gate_instruction} "
-                        f"{verdict_note.strip()} "
-                        f"Do not write new end-to-end integration test suites, browser harnesses, or query session databases.{workspace_note}{model_note}{stacked_note}{verdict_rule}{background_note}{web_note}{gate_note}{guard_note}{verification_note}"
-                    )
-            elif step == "implement-issue" and worker_owns_workspace(step_options):
-                worktree = None
-                branch = issue_branch_name(state["issue"], state.get("title"))
-                step_options["branch"] = branch
-                directive = remote_implement_directive(state["issue"], branch, worktree_base, stack_base)
-                checkpoint = (f"**Work started** — `{step}` for {state['issue']}. "
-                              f"Branch `{branch}` in the worker's workspace.")
-                if notebook.discussion and notebook.discussion.get("url"):
-                    checkpoint += f" Run narrative: {notebook.discussion['url']}"
-                narrative.post_issue_checkpoint(run_cli, state["issue"], checkpoint,
-                                                cwd=options.get("cwd"))
-                step_options["extra_text"] = directive
-            elif step == "implement-issue":
-                worktree = prepare_worktree(state["issue"], state.get("title"), owner, project, step_options,
-                                            cli_fn=run_cli,
-                                            base_branch=worktree_base)
-                if worktree:
-                    step_options["session_cwd"] = worktree["path"]
-                directive = (
-                    "Workspace: the runner prepared the task worktree. The OpenCode shell starts in the project checkout, "
-                    "so prefix each shell command with `cd <worktree>` or use absolute paths. "
-                    "Do not edit the primary checkout, and do not survey the code with `git show origin/...` or "
-                    "`git grep origin/...` instead of the worktree: those reads publish nothing. "
-                    "`GHFLOW_CLI` is already set in the environment; use `python3 \"$GHFLOW_CLI\"` and do not re-export it. "
-                    "For symbol lookups, run `python3 \"$GHFLOW_CLI\" tags brief SYMBOL...` before `grep` or a full read. Use `tags outline FILE` to choose line ranges. "
-                    "The task worktree is already prepared; do not run `worktree prepare`. "
-                    "Focus solely on editing files in the worktree and passing the project gates. "
-                    "Run the gate sequence declared in `.ghflow/project.md` once with `python3 \"$GHFLOW_CLI\" gate --summary --cmd ...` "
-                    "(for example `--cmd \"make check\" --cmd \"make check-tests\"` when browser suites are excluded); "
-                    "do not repeat a command the helper already ran. "
-                    "Do not push to remote or create pull requests; the runner publishes all worktree progress and handles PR creation automatically."
-                )
-                if worktree:
-                    step_options["branch"] = worktree["branch"]
-                    if worktree["created"]:
-                        directive += (
-                            f" Worktree: {worktree['path']} on branch {worktree['branch']}, created now."
-                            " Do the project's worktree setup there, then read and edit the files in it."
-                        )
-                    else:
-                        directive += (
-                            f" Worktree: {worktree['path']} on branch {worktree['branch']}, reused from an earlier attempt."
-                            " Read its uncommitted changes and its task notes first, and continue that work instead of"
-                            " starting a competing implementation or resetting the branch."
-                        )
-                    setup = worktree.get("setup") or {}
-                    if setup.get("source") == "project_facts":
-                        directive += (
-                            " The runner applied the project facts worktree declaration"
-                            f" (copy: {', '.join(setup.get('copy') or []) or 'none'};"
-                            f" setup: {', '.join(setup.get('setup') or []) or 'none'})."
-                            " Do not repeat those steps; check only where a command did not apply."
-                        )
-                    elif not worktree["created"]:
-                        directive += (
-                            " Do the project's worktree setup only where it is still missing,"
-                            " so an existing configuration is not overwritten."
-                        )
-                else:
-                    directive += (
-                        " No worktree was prepared, so create it with `worktree create ISSUE_URL --branch BRANCH`, "
-                        "which bases the branch on `origin/<default-branch>`."
-                    )
-                if stack_base:
-                    directive += (
-                        f" Stacked PR: base child #{stack_base['number']} has an open PR #{stack_base['pr']} on branch "
-                        f"`{stack_base['branch']}`. "
-                        + ("The runner created this worktree from that branch. " if worktree else
-                           f"Create the worktree with `worktree create ISSUE_URL --branch BRANCH --base {stack_base['branch']}`. ")
-                        + f"Set `--base {stack_base['branch']}` when the draft PR is created. "
-                        + f"Name the stack and PR #{stack_base['pr']} in the PR body."
-                    )
-                if not options.get("no_symbol_indexing", False):
-                    symbols = extract_candidate_symbols(state.get("title"), state.get("body", ""))
-                    if symbols and worktree and worktree.get("path"):
-                        sym_matches = find_subsystem_symbols(symbols, cwd=worktree["path"])
-                        sym_text = format_symbol_index(sym_matches)
-                        if sym_text:
-                            directive += f"\n\n{sym_text}"
-                checkpoint = f"**Work started** — `{step}` for {state['issue']}."
-                if worktree:
-                    checkpoint += f" Branch `{worktree['branch']}` in `{worktree['path']}`."
-                if notebook.discussion and notebook.discussion.get("url"):
-                    checkpoint += f" Run narrative: {notebook.discussion['url']}"
-                narrative.post_issue_checkpoint(run_cli, state["issue"], checkpoint,
-                                                cwd=options.get("cwd"))
-                directive += verification_note
-                directive += (
-                    " Commit a checkpoint as soon as the change is coherent and the focused tests pass, "
-                    "before the full gate run. If the full gate finds a fix, make a follow-up commit."
-                )
-                if generated_paths:
-                    directive += (
-                        " The project facts list generated paths: " + ", ".join(generated_paths) +
-                        ". If `make check` regenerates them, restore them with "
-                        "`git restore -- <paths>` before committing; do not commit generated drift."
-                    )
-                step_options["extra_text"] = directive
-            if stale_note:
-                note = stale_note
-                if facts_refresh and facts_refresh.get("status") == "pending":
-                    note += (f" The verified copy at "
-                             f"{facts_refresh.get('copy') or options.get('facts_path')} is current; "
-                             f"origin stays stale until {facts_refresh.get('pr')} merges.")
-                else:
-                    note += (" Read the current files in your worktree and do not rely on the "
-                             "stale facts sections.")
-                step_options["extra_text"] = (
-                    (step_options.get("extra_text") or "") + " " + note
-                ).strip()
-            captured = {}
-
-            def publish_step_work():
-                """Publish committed work that the session left unpublished.
-
-                Every step that commits must be listed here. A step that commits but
-                is omitted leaves its work on the worktree, so the PR head never
-                changes, the loop re-reads the same finding, and it re-dispatches the
-                same step until it parks for "no progress" (#303).
-                """
-                if step in PUBLISHING_STEPS:
-                    if worker_owns_workspace(step_options):
-                        branch = (step_options.get("branch")
-                                  or (state.get("pr") or {}).get("head_branch"))
-                        repo = repo_from_github_url(state.get("issue") or issue_ref) or state.get("repo")
-                        return remote_worker_publish(repo, branch,
-                                                     options.get("cwd"), cli_fn=run_cli)
-                    session_ref = None
-                    if captured.get("log"):
-                        session_ref = session_reference(notes_dir, Path(captured["log"]))
-                    return publish_committed(state["issue"], state.get("title"), worktree, state.get("repo"),
-                                             notes_dir, step_options,
-                                             base_branch=stack_base["branch"] if stack_base else None,
-                                             stack=stack_base, session_ref=session_ref, cli_fn=run_cli)
-                return None
-
-            def park_if_remote_outcome_unknown(step, success):
-                """Fail with a named reason when a remote worker's publish is unreadable."""
-                if not (success and worker_owns_workspace(step_options)
-                        and step in PUBLISHING_STEPS):
-                    return False
-                if published_pr:
-                    return False
-                branch = (step_options.get("branch")
-                          or (state.get("pr") or {}).get("head_branch"))
-                reason = remote_outcome_unknown(step, branch)
-                pr_url = parked_pr_url(state, published_pr, cli_fn=run_cli, cwd=options.get("cwd"))
-                print(f"[{time.strftime('%X')}] {reason}", flush=True)
-                record_park(state["issue"], pr_url, reason)
+            if action.outcome == "ready":
                 delivered.append(issue_ref)
-                delivery_records.append({"issue": state.get("issue") or issue_ref, "pr": pr_url,
-                                         "endpoint": "parked", "models": selected_models})
+                delivery_records.append({"issue": state.get("issue") or issue_ref,
+                                         "pr": action.pr_url or (state.get("pr") or {}).get("url"),
+                                         "endpoint": "ready", "models": selected_models})
+                if args.auto_merge and auto_merge_eligible(state):
+                    pending_auto_merge.append({
+                        "issue": state.get("issue") or issue_ref,
+                        "pr": action.pr_url or (state.get("pr") or {}).get("url"),
+                    })
                 final_states.append(dict(state))
                 flush_monitor(state, step, phase_end=True)
-                return True
-
-            def pr_head_after_publish(published_attempt):
-                """Read the PR head that a publishing step left (#348)."""
-                if isinstance(published_attempt, dict) and published_attempt.get("head"):
-                    return published_attempt["head"]
-                branch = (step_options.get("branch")
-                          or (state.get("pr") or {}).get("head_branch"))
-                repo = repo_from_github_url(state.get("issue") or issue_ref) or state.get("repo")
-                pr = find_open_pr(repo, branch, options.get("cwd"), cli_fn=run_cli)
-                return (pr or {}).get("headRefOid")
-
-            def park_if_publishing_step_left_the_head(step, success, before_head, published_attempt):
-                """Park a publishing step that finished without moving the PR head.
-
-                ``published_pr`` is sticky, and a remote publish only looks the PR up
-                by branch, so a session that reported a commit but pushed nothing
-                looks the same as a successful one (#348). Read the head instead of
-                trusting the session's report, and name what happened: a publish
-                failure reports its reason, while a genuine no-op keeps the
-                no-commit reason (#383).
-                """
-                if not (success and step in PUBLISHING_STEPS and before_head):
-                    return False
-                after_head = pr_head_after_publish(published_attempt)
-                if not after_head or after_head != before_head:
-                    return False
-                outcome = published_attempt.get("outcome") if isinstance(published_attempt, dict) else None
-                if outcome == "failed":
-                    reason = (f"{step} failed to publish "
-                              f"({published_attempt.get('reason') or 'unknown error'}); "
-                              f"PR head still {before_head[:7]}")
-                else:
-                    reason = f"{step} produced no commit; PR head still {before_head[:7]}"
-                print(f"[{time.strftime('%X')}] {reason}", flush=True)
-                pr_url = parked_pr_url(state, published_pr, cli_fn=run_cli, cwd=options.get("cwd"))
-                record_park(state["issue"], pr_url, reason)
-                delivered.append(issue_ref)
-                delivery_records.append({"issue": state.get("issue") or issue_ref, "pr": pr_url,
-                                         "endpoint": "parked", "models": selected_models})
-                final_states.append(dict(state))
+                break
+            if action.outcome == "stop":
+                unreachable_streak += 1
+                unreachable_issues.append(state["issue"])
+                session_monitor.add("worker_unreachable", "session", monitor_mod.STOP,
+                                    monitor_mod.FAIL,
+                                    format_worker_unreachable_halt(
+                                        unreachable_streak, 1, action.failure, unreachable_issues))
                 flush_monitor(state, step, phase_end=True)
-                return True
-
-            session_monitor.phase_start("session", issue=state["issue"], step=step,
-                                        remaining_minutes=remaining_minutes)
-            step_model = step_options.get("model")
-            if step_model != last_model:
-                unload = unload_local_models(step_model)
-                if unload.get("status") == "unloaded":
-                    print(f"[{time.strftime('%X')}] Unloaded previous local models before {step}: {unload.get('reason')}", flush=True)
-                elif unload.get("status") == "failed":
-                    print(f"[{time.strftime('%X')}] Model unload failed: {unload.get('reason')}", flush=True)
-                last_model = step_model
-            print(f"[{time.strftime('%X')}] Starting {step} session for {issue_ref}...")
-            attempts = []
-            success, info = run_session(step, state["issue"], notes_dir, step_options,
-                                        log_hook=lambda path: captured.update(log=path))
-            attempts.append({"step": step, "reason": info})
-            print(f"[{time.strftime('%X')}] Session finished (success={success}, id={info})")
-            note_session(step, state["issue"], success, info, captured.get("log"), state)
-            # Read the head once for the whole step. A failed first attempt can
-            # push, so re-reading before the retry would compare a no-op retry
-            # against its own push and park with a false "no commit" reason.
-            before_head = ((published_pr or {}).get("head")
-                           or (state.get("pr") or {}).get("head"))
-            published_attempt = publish_step_work()
-            if isinstance(published_attempt, dict) and published_attempt.get("url"):
-                published_pr = published_attempt
-            pending["entry"] = {"step": step, "success": success, "info": info,
-                                "published": published_pr,
-                                "worktree": worktree_snapshot(state["issue"], step_options,
-                                                              cwd=options.get("cwd"))}
-            if park_if_remote_outcome_unknown(step, success):
                 break
-            if park_if_publishing_step_left_the_head(step, success, before_head, published_attempt):
-                break
-            if not success:
-                lost_worker = worker_unreachable_reason(info)
-                if lost_worker:
-                    # The worker itself is gone. Retrying a dead container wastes
-                    # the budget and would park an issue that was never worked, so
-                    # stop the run instead (#391).
-                    unreachable_streak += 1
-                    unreachable_issues.append(state["issue"])
-                    session_monitor.add("worker_unreachable", "session", monitor_mod.STOP,
-                                        monitor_mod.FAIL,
-                                        format_worker_unreachable_halt(
-                                            unreachable_streak, 1, lost_worker, unreachable_issues))
-                    flush_monitor(state, step, phase_end=True)
-                    break
-                print(f"[{time.strftime('%X')}] Session failed, retrying once in fresh session...")
-                prior_actions = recent_session_actions(captured.get("log"))
-                if prior_actions:
-                    step_options["extra_text"] = retry_directive(step_options.get("extra_text"),
-                                                                prior_actions, step=step)
-                captured = {}
-                success, info = run_session(step, state["issue"], notes_dir, step_options,
-                                            log_hook=lambda path: captured.update(log=path))
-                attempts.append({"step": step, "reason": info})
-                note_session(step, state["issue"], success, info, captured.get("log"), state)
-                published_attempt = publish_step_work()
-                if isinstance(published_attempt, dict) and published_attempt.get("url"):
-                    published_pr = published_attempt
-                pending["entry"] = {"step": step, "success": success, "info": info,
-                                    "published": published_pr,
-                                    "worktree": worktree_snapshot(state["issue"], step_options,
-                                                                  cwd=options.get("cwd"))}
-                if park_if_remote_outcome_unknown(step, success):
-                    break
-                if park_if_publishing_step_left_the_head(step, success, before_head, published_attempt):
-                    break
-                if not success:
-                    lost_worker = worker_unreachable_reason(info)
-                    if lost_worker:
-                        unreachable_streak += 1
-                        unreachable_issues.append(state["issue"])
-                        session_monitor.add("worker_unreachable", "session", monitor_mod.STOP,
-                                            monitor_mod.FAIL,
-                                            format_worker_unreachable_halt(
-                                                unreachable_streak, 1, lost_worker, unreachable_issues))
-                        flush_monitor(state, step, phase_end=True)
-                        break
-                    pr_url = parked_pr_url(state, published_pr, cli_fn=run_cli, cwd=options.get("cwd"))
-                    record_park(state["issue"], pr_url, format_session_failure(step, attempts))
-                    delivered.append(issue_ref)
-                    delivery_records.append({"issue": state.get("issue") or issue_ref, "pr": pr_url, "endpoint": "parked", "models": selected_models})
-                    final_states.append(dict(state))
-                    flush_monitor(state, step, phase_end=True)
-                    break
-            else:
-                unreachable_streak = 0
-                unreachable_issues = []
+            # The action parked the issue with a named cause.
+            record_park(state["issue"], action.pr_url, action.failure)
+            delivered.append(issue_ref)
+            delivery_records.append({"issue": state.get("issue") or issue_ref,
+                                     "pr": action.pr_url, "endpoint": "parked",
+                                     "models": selected_models})
+            final_states.append(dict(state))
+            flush_monitor(state, step, phase_end=True)
+            break
         if args.once or direct_issue:
             break
 

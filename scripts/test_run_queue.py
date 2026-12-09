@@ -8,12 +8,14 @@ import signal
 import subprocess
 import tempfile
 import textwrap
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import monitor
+import runner_action
 import run_queue
 
 os.environ.setdefault("GHFLOW_NO_MODEL_UNLOAD", "1")
@@ -5628,6 +5630,296 @@ class RemoteWorkerTests(unittest.TestCase):
         self.assertEqual(captured.get("worker_skill_dir"), "/worker/skill")
 
 
+class RunnerActionTests(unittest.TestCase):
+    """The action executor owns one complete step and returns before the next."""
+
+    issue = "https://github.com/o/r/issues/1"
+    pr = "https://github.com/o/r/pull/9"
+
+    def state(self, **overrides):
+        state = {"issue": self.issue, "number": 1, "title": "Fix it", "body": "",
+                 "repo": "o/r", "labels": ["triage:ready"], "pr": None,
+                 "review_verdicts": [], "reviews": []}
+        state.update(overrides)
+        return state
+
+    def worktree(self):
+        return {"path": "/tmp/wt", "branch": "issue-1-fix", "base": "origin/main",
+                "created": True}
+
+    def deps(self, **overrides):
+        defaults = dict(
+            worker_owns_workspace=lambda options=None: False,
+            issue_branch_name=lambda issue, title: "issue-1-fix",
+            find_base_pr=lambda *a, **k: None,
+            repo_from_github_url=lambda url: "o/r",
+            prepare_worktree=lambda *a, **k: self.worktree(),
+            sync_worktree_with_base=lambda *a, **k: None,
+            run_precomputed_gate=lambda *a, **k: None,
+            git_output=lambda *a, **k: None,
+            prepare_conflict_merge=lambda *a, **k: {"ok": True, "files": []},
+            worktree_snapshot=lambda *a, **k: {"path": "/tmp/wt", "dirty": 0},
+            remote_implement_directive=lambda *a, **k: "remote implement",
+            remote_repair_conflict_directive=lambda *a, **k: "remote repair",
+            remote_address_pr_review_directive=lambda *a, **k: "remote address",
+            extract_candidate_symbols=lambda *a, **k: [],
+            find_subsystem_symbols=lambda *a, **k: [],
+            format_symbol_index=lambda *a, **k: "",
+            verification_lines=lambda *a, **k: [],
+            is_verdict_blocking=lambda verdict: False,
+            resolve_step_idle_timeout=lambda model, base, local, providers: base,
+            issue_turn_limit=lambda explicit=None: explicit or 150,
+            unload_local_models=lambda *a, **k: {"status": "skipped"},
+            run_session=lambda *a, **k: (True, "ses_1"),
+            session_reference=lambda *a, **k: "runner/session",
+            recent_session_actions=lambda *a, **k: [],
+            retry_directive=lambda text, actions, step=None: text,
+            publish_committed=lambda *a, **k: None,
+            remote_worker_publish=lambda *a, **k: None,
+            remote_outcome_unknown=lambda step, branch: f"remote-outcome-unknown: {step} {branch}",
+            find_open_pr=lambda *a, **k: None,
+            parked_pr_url=lambda *a, **k: "https://github.com/o/r/pull/5",
+            format_session_failure=lambda step, attempts: f"{step} failed in {len(attempts)} session(s)",
+            worker_unreachable_reason=lambda info: None,
+            execute_submit_pr=lambda *a, **k: (True, {"url": self.pr}),
+            guard_touching_paths=lambda *a, **k: [],
+            published_pr_state=lambda published: None,
+            session_token_totals=lambda parsed: {"input": 0, "cache_read": 0,
+                                                 "cache_write": 0, "output": 0,
+                                                 "reasoning": 0},
+            observe_issue=lambda ref: dict(self.state()),
+            run_cli=lambda *a, **k: ({}, 0),
+        )
+        defaults.update(overrides)
+        return SimpleNamespace(**defaults)
+
+    def options(self, **overrides):
+        options = {"cwd": "/repo", "step_idle_timeout": 900,
+                   "local_step_idle_timeout": 1800, "deterministic_pr": True,
+                   "no_symbol_indexing": True, "no_precompute_gates": True}
+        options.update(overrides)
+        return options
+
+    def notebook(self, notes=None):
+        notes = notes if notes is not None else []
+
+        def step(step_name, issue_url, summary, pr_url=None, head=None, telemetry=None):
+            notes.append({"step": step_name, "issue": issue_url, "summary": summary,
+                          "head": head, "telemetry": telemetry})
+            return {}
+
+        return SimpleNamespace(available=True, discussion=None, step=step)
+
+    def run_step(self, deps, monitor, step="implement-issue", **kwargs):
+        fields = dict(issue_ref=self.issue, options=self.options(), deps=deps,
+                      monitor=monitor, notebook=kwargs.pop("notebook", self.notebook()),
+                      owner="o", project=12, notes_dir=Path("/tmp"),
+                      max_turns=150, selected_models={"implementation": "lmstudio/test",
+                                                      "review": "lmstudio/review"},
+                      local_providers=["lmstudio"], remaining_minutes=480,
+                      correction_limit=2, deadline_time=time.time() + 3600,
+                      floor_minutes=30)
+        fields.update(kwargs)
+        state = fields.pop("state", None) or self.state()
+        return runner_action.run_action(state, step, **fields)
+
+    def test_successful_action_runs_one_step_and_flushes_its_entry(self):
+        events = []
+        observation = self.state(pr={"url": self.pr, "head": "new1", "is_draft": True})
+
+        def prepare(*args, **kwargs):
+            events.append("prepare")
+            return self.worktree()
+
+        def session(step, issue, notes, options, log_hook=None, cli_fn=None):
+            events.append("session")
+            return True, "ses_1"
+
+        def publish(*args, **kwargs):
+            events.append("publish")
+            return {"url": self.pr, "head": "new1"}
+
+        def observe(ref):
+            events.append("observe")
+            return dict(observation)
+
+        deps = self.deps(prepare_worktree=prepare, run_session=session,
+                         publish_committed=publish, observe_issue=observe)
+        with tempfile.TemporaryDirectory() as tmp:
+            mon = monitor.Monitor(Path(tmp), write=False)
+            result = self.run_step(deps, mon)
+
+        self.assertEqual(result.outcome, "continue")
+        self.assertTrue(result.observed)
+        self.assertEqual(result.observation["pr"]["url"], self.pr)
+        self.assertEqual(result.published["url"], self.pr)
+        self.assertEqual(events, ["prepare", "session", "publish", "observe"],
+                         "the action returns after observing; it starts no second step")
+        post_step = [check for check in mon.checks if check["phase"] == "post-step"]
+        self.assertTrue(post_step)
+        published = next(check for check in post_step if check["name"] == "published")
+        self.assertEqual(published["evidence"]["issue"], self.issue)
+        self.assertEqual(published["evidence"]["step"], "implement-issue")
+        self.assertEqual(published["evidence"]["head"], "new1")
+
+    def test_failed_attempt_publishes_before_the_retry(self):
+        events, captured = [], []
+        runs = [(False, "boom"), (False, "boom2")]
+
+        def session(step, issue, notes, options, log_hook=None, cli_fn=None):
+            events.append("session")
+            captured.append(dict(options))
+            return runs.pop(0)
+
+        def publish(*args, **kwargs):
+            events.append("publish")
+            return {"url": self.pr, "head": "pushed1"}
+
+        deps = self.deps(
+            run_session=session, publish_committed=publish,
+            recent_session_actions=lambda log: [{"action": "edit"}],
+            retry_directive=lambda text, actions, step=None: "RETRY",
+            format_session_failure=lambda step, attempts: "named: failed twice",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            mon = monitor.Monitor(Path(tmp), write=False)
+            result = self.run_step(deps, mon)
+
+        self.assertEqual(result.outcome, "park")
+        self.assertEqual(result.failure, "named: failed twice")
+        self.assertEqual(result.pr_url, "https://github.com/o/r/pull/5")
+        self.assertEqual(events, ["session", "publish", "session", "publish"])
+        self.assertEqual(captured[1]["extra_text"], "RETRY")
+
+    def test_unreadable_remote_publish_is_named_and_not_observed(self):
+        observed = []
+
+        def observe(ref):
+            observed.append(ref)
+            return self.state()
+
+        deps = self.deps(worker_owns_workspace=lambda options=None: True,
+                         remote_worker_publish=lambda *a, **k: None,
+                         observe_issue=observe,
+                         remote_outcome_unknown=lambda step, branch:
+                             f"remote-outcome-unknown: {step} {branch}")
+        with tempfile.TemporaryDirectory() as tmp:
+            mon = monitor.Monitor(Path(tmp), write=False)
+            result = self.run_step(deps, mon)
+
+        self.assertEqual(result.outcome, "park")
+        self.assertIn("remote-outcome-unknown", result.failure)
+        self.assertIn("implement-issue issue-1-fix", result.failure)
+        self.assertEqual(observed, [], "a parked action does not take a post-action observation")
+
+    def test_unchanged_head_parks_and_attributes_the_entry_to_its_step(self):
+        state = self.state(pr={"url": self.pr, "head": "abc1234def",
+                               "head_branch": "issue-1-fix", "state": "OPEN"})
+        deps = self.deps(
+            publish_committed=lambda *a, **k: {"outcome": "failed", "reason": "push failed"},
+            find_open_pr=lambda *a, **k: {"headRefOid": "abc1234def"},
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            mon = monitor.Monitor(Path(tmp), write=False)
+            result = self.run_step(deps, mon, step="address-pr-review", state=state)
+
+        self.assertEqual(result.outcome, "park")
+        self.assertIn("address-pr-review failed to publish (push failed)", result.failure)
+        post_step = [check for check in mon.checks if check["phase"] == "post-step"]
+        self.assertTrue(post_step)
+        for check in post_step:
+            self.assertEqual(check["evidence"]["step"], "address-pr-review")
+            self.assertEqual(check["evidence"]["issue"], self.issue)
+
+    def test_deterministic_submission_below_the_floor_returns_ready_without_observing(self):
+        observed = []
+
+        def observe(ref):
+            observed.append(ref)
+            return self.state()
+
+        deps = self.deps(execute_submit_pr=lambda *a, **k: (True, {"url": self.pr}),
+                         observe_issue=observe)
+        with tempfile.TemporaryDirectory() as tmp:
+            mon = monitor.Monitor(Path(tmp), write=False)
+            result = self.run_step(
+                deps, mon, step="submit-pr",
+                state=self.state(pr={"url": self.pr, "head": "c1", "is_draft": True}),
+                deadline_time=time.time() - 60, floor_minutes=30)
+
+        self.assertEqual(result.outcome, "ready")
+        self.assertFalse(result.observed)
+        self.assertEqual(result.pr_url, self.pr)
+        self.assertEqual(observed, [])
+
+    def test_deterministic_submission_above_the_floor_observes_once(self):
+        observed = []
+        observation = self.state(pr={"url": self.pr, "head": "c1", "is_draft": False})
+
+        def observe(ref):
+            observed.append(ref)
+            return dict(observation)
+
+        deps = self.deps(execute_submit_pr=lambda *a, **k: (True, {"url": self.pr}),
+                         observe_issue=observe)
+        with tempfile.TemporaryDirectory() as tmp:
+            mon = monitor.Monitor(Path(tmp), write=False)
+            result = self.run_step(
+                deps, mon, step="submit-pr",
+                state=self.state(pr={"url": self.pr, "head": "c1", "is_draft": True}))
+
+        self.assertEqual(result.outcome, "continue")
+        self.assertTrue(result.observed)
+        self.assertEqual(result.observation["pr"]["url"], self.pr)
+        self.assertEqual(len(observed), 1)
+
+    def test_repair_correction_limit_parks_without_running_a_session(self):
+        sessions = []
+        state = self.state(pr={"url": self.pr, "head": "old", "head_branch": "issue-1-fix",
+                               "state": "OPEN", "mergeable": "CONFLICTING"})
+        deps = self.deps(worker_owns_workspace=lambda options=None: True,
+                         run_session=lambda *a, **k: sessions.append(a) or (True, "ses"))
+        with tempfile.TemporaryDirectory() as tmp:
+            mon = monitor.Monitor(Path(tmp), write=False)
+            result = self.run_step(deps, mon, step="repair-conflict", state=state,
+                              repair_attempts=2)
+
+        self.assertEqual(result.outcome, "park")
+        self.assertEqual(result.repair_attempts, 3)
+        self.assertIn("correction limit", result.failure)
+        self.assertEqual(sessions, [])
+
+    def test_notebook_notes_keep_both_failed_and_successful_attempts(self):
+        notes = []
+        runs = [(False, "boom"), (True, "ses_1")]
+
+        def session(step, issue, notes_dir, options, log_hook=None, cli_fn=None):
+            log = Path(notes_dir) / "session-implement-issue.log"
+            log.write_text(
+                '{"type": "step_start"}\n'
+                '{"type": "step_finish", "part": {"tokens": {"input": 11, "output": 3, '
+                '"reasoning": 1, "cache": {"read": 2, "write": 0}}}}\n',
+                encoding="utf-8")
+            if log_hook:
+                log_hook(str(log))
+            return runs.pop(0)
+
+        deps = self.deps(run_session=session,
+                         session_token_totals=run_queue.session_token_totals)
+        with tempfile.TemporaryDirectory() as tmp:
+            mon = monitor.Monitor(Path(tmp), write=False)
+            with patch("runner_action.narrative.summarize_session",
+                       return_value=("Summary bullet.", "model")):
+                result = self.run_step(deps, mon, notes_dir=Path(tmp), notebook=self.notebook(notes))
+
+        self.assertEqual(result.outcome, "continue")
+        self.assertEqual([note["summary"] for note in notes],
+                         ["Summary bullet.", "Summary bullet."])
+        self.assertIn("11 in", notes[1]["telemetry"])
+        self.assertIn("3 out", notes[1]["telemetry"])
+        self.assertIn("1 reasoning", notes[1]["telemetry"])
+
+
 class MonitorIntegrationTests(unittest.TestCase):
     def test_main_writes_monitor_reports_and_status_line(self):
         facts = {
@@ -5681,6 +5973,64 @@ class MonitorIntegrationTests(unittest.TestCase):
             self.assertTrue(report["checks"])
             self.assertIn("Monitor:", out.getvalue())
             self.assertIn("monitor.md", out.getvalue())
+
+    def test_early_park_attributes_the_pending_entry_to_the_originating_step(self):
+        facts = {
+            "identity": {"login": "MokaGnome", "ready": True},
+            "checkout": {"branch": "main", "head": "a", "dirty": False},
+            "repository": {"local_default_head": "a", "origin_default_head": "a"},
+            "skill_source": {"head": "a", "up_to_date": True},
+            "base_ci": {"commit": "a", "summary": "green",
+                        "checks": [{"name": "check", "state": "passed"}]},
+            "project_facts": {"present": True, "origin": {"present": True, "stale_sources": []}},
+        }
+        state = {"issue": "https://github.com/o/r/issues/7", "number": 7,
+                 "title": "Fix it", "body": "", "labels": ["triage:ready"], "pr": None}
+        board = {"in_flight": [], "parked": [],
+                 "selection": [{"number": 7, "issue": state["issue"]}]}
+
+        def fake_cli(*args, cwd=None):
+            if args and args[0] == "facts":
+                return facts, 0
+            if args and args[0] == "identity":
+                return {"login": "MokaGnome", "ready": True}, 0
+            if args and args[0] == "exec":
+                return {"login": "MokaGnome"}, 0
+            if args and args[0] == "queue":
+                return {"rows": [{"issue": "o/r#7"}]}, 0
+            return {}, 0
+
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch("run_queue.discover_project", return_value=("o", 12)), \
+             patch("run_queue.acquire_run_lock"), \
+             patch("run_queue.check_active_runs"), \
+             patch("run_queue.observe_board", return_value=board), \
+             patch("run_queue.observe_issue", return_value=state), \
+             patch("run_queue.prepare_worktree", return_value={
+                 "path": "/tmp/wt", "branch": "issue-7-fix-it", "created": True}), \
+             patch("run_queue.run_session", return_value=(False, "boom")), \
+             patch("run_queue.publish_committed", return_value=None), \
+             patch("run_queue.set_board_status"), \
+             patch("run_queue.run_cli", side_effect=fake_cli):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                ret = run_queue.main(["--model", "lmstudio/test", "--review-model", "lmstudio/review",
+                                      "--once", "--no-notebook", "--no-symbol-indexing",
+                                      "--notes-dir", tmp])
+            report = json.loads((Path(tmp) / "monitor.json").read_text(encoding="utf-8"))
+
+        self.assertEqual(ret, 0)
+        post_step = [check for check in report["checks"] if check.get("phase") == "post-step"]
+        self.assertTrue(post_step, "the early park still records its session outcome")
+        for check in post_step:
+            self.assertEqual(check["evidence"]["step"], "implement-issue")
+            self.assertEqual(check["evidence"]["issue"], state["issue"])
+        session_starts = [event for event in report["events"]
+                          if event.get("event") == "phase_start"
+                          and event.get("name") == "session"]
+        self.assertTrue(session_starts)
+        self.assertTrue(all(event.get("step") == "implement-issue"
+                            for event in session_starts))
 
 
 
