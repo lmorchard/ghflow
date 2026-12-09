@@ -1399,6 +1399,21 @@ def is_token_count(value):
     return isinstance(value, (int, float)) and not isinstance(value, bool)
 
 
+def step_token_totals(tokens):
+    """Return a step's input, cache, output, and reasoning token counts."""
+    return monitor_mod.normalize_tokens(tokens)
+
+
+def session_token_totals(parsed):
+    """Sum a parsed session log's per-turn token counts."""
+    totals = {name: 0 for name in monitor_mod.TOKEN_FIELDS}
+    for turn in parsed.get("turns") or []:
+        values = monitor_mod.normalize_tokens(turn.get("tokens"))
+        for name in monitor_mod.TOKEN_FIELDS:
+            totals[name] += values[name]
+    return totals
+
+
 SESSION_TRAILER_KEY = "Ghflow-Session"
 SESSION_HOOK = "prepare-commit-msg"
 SESSION_HOOK_SCRIPT = """#!/bin/sh
@@ -1696,6 +1711,9 @@ def run_session(step, issue_url, notes_dir, options, cli_fn=run_cli, log_hook=No
     max_context_tokens = options.get("max_context_tokens", DEFAULT_MAX_CONTEXT_TOKENS)
     context_warned = False
     last_context_tokens = None
+    # Per-session token spend, accumulated from every step_finish event so the
+    # monitor can report input and cached-read volume per issue (#337).
+    session_tokens = {name: 0 for name in monitor_mod.TOKEN_FIELDS}
     # The latest OpenCode background_wait report. OpenCode emits one only when
     # it enters a wait, so the runner treats "the last event was a job report"
     # as busy, not idle, and gives one extra idle window (#245).
@@ -1762,6 +1780,8 @@ def run_session(step, issue_url, notes_dir, options, cli_fn=run_cli, log_hook=No
             print(f"[{time.strftime('%X')}] [turn {step_num}] Tool: {tool_name}{cmd_summary}", flush=True)
         elif ev_type == "step_finish" or part.get("type") == "step-finish":
             tokens = part.get("tokens") or {}
+            for name, value in step_token_totals(tokens).items():
+                session_tokens[name] += value
             in_tok = tokens.get("input", 0)
             out_tok = tokens.get("output")
             reason_tok = tokens.get("reasoning")
@@ -1910,6 +1930,8 @@ def run_session(step, issue_url, notes_dir, options, cli_fn=run_cli, log_hook=No
         if last_error:
             failure_reason += f"; last error: {last_error}"
     if session_monitor is not None:
+        session_monitor.record_tokens(issue_url, session_tokens, step=step,
+                                      session_id=session_id)
         session_monitor.session_end(step, success, failure_reason or "", session_id, session_log)
         session_monitor.write(force=True)
         print(session_monitor.status_line(), flush=True)
@@ -2907,6 +2929,20 @@ def format_run_summary(records, park_failures, notes_dir, start_time, cwd=None, 
                   f"- Reports: `{snapshot['reports']['json']}` and `{snapshot['reports']['markdown']}`."]
         for alert in snapshot["alerts"]:
             lines.append(f"- {alert['name']} ({alert['phase']}): {alert['message']}")
+        token_issues = (snapshot.get("tokens") or {}).get("issues") or {}
+        if token_issues:
+            lines += ["", "## Token spend", "",
+                      "| Issue | Sessions | Input | Cached read | Cache write | Output | Reasoning |",
+                      "| --- | --- | --- | --- | --- | --- | --- |"]
+            for issue in sorted(token_issues):
+                row = token_issues[issue]
+                cells = [issue, str(row["sessions"])] + [
+                    monitor_mod.format_token_count(row[name]) for name in monitor_mod.TOKEN_FIELDS]
+                lines.append("| " + " | ".join(cells) + " |")
+            run = snapshot["tokens"]["run"]
+            cells = ["**Total**", str(run["sessions"])] + [
+                monitor_mod.format_token_count(run[name]) for name in monitor_mod.TOKEN_FIELDS]
+            lines.append("| " + " | ".join(cells) + " |")
         lines.append("")
     if facts_refresh:
         lines += ["## Project facts refresh", ""]
@@ -2950,8 +2986,14 @@ def format_run_summary(records, park_failures, notes_dir, start_time, cwd=None, 
         turns = sum(p.get("total_turns", 0) for p in totals)
         output = sum(p.get("total_output_tokens", 0) for p in totals)
         reasoning = sum(p.get("total_reasoning_tokens", 0) for p in totals)
+        token_rows = [session_token_totals(p) for p in totals]
+        input_tokens = sum(row["input"] for row in token_rows)
+        cache_read = sum(row["cache_read"] for row in token_rows)
         if logs:
-            lines += ["", f"Sessions: {len(logs)}, turns: {turns}, output: {format_tokens(output)}, "
+            lines += ["", f"Sessions: {len(logs)}, turns: {turns}, "
+                          f"input: {format_tokens(input_tokens)}, "
+                          f"cached read: {format_tokens(cache_read)}, "
+                          f"output: {format_tokens(output)}, "
                           f"reasoning: {format_tokens(reasoning)}"]
     except Exception:
         pass
@@ -3443,8 +3485,11 @@ def main(argv=None):
                 from cli.session import parse_session_log, format_tokens
                 p = parse_session_log(log_path)
                 if p.get("total_turns"):
+                    totals = session_token_totals(p)
                     telemetry_str = (
                         f"{p['total_turns']} turns, "
+                        f"{format_tokens(totals['input'])} in, "
+                        f"{format_tokens(totals['cache_read'])} cached read, "
                         f"{format_tokens(p['current_context_tokens'])} context, "
                         f"{format_tokens(p['total_output_tokens'])} out, "
                         f"{format_tokens(p['total_reasoning_tokens'])} reasoning "

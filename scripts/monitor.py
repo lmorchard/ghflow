@@ -31,6 +31,47 @@ FAIL = "alert"
 UNKNOWN = "unknown"
 SKIP = "skip"
 
+# The token fields a session reports. ``cache_read`` and ``cache_write`` fall
+# back to the OpenCode ``tokens.cache`` mapping, and an omitted or null field
+# counts as zero so an older or partial runner still renders cleanly.
+TOKEN_FIELDS = ("input", "cache_read", "cache_write", "output", "reasoning")
+
+
+def _token_count(value):
+    """Return a token count, treating a missing or unusable value as zero."""
+    try:
+        return int(value or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def normalize_tokens(tokens):
+    """Return the five token totals from a step or session token mapping."""
+    tokens = tokens if isinstance(tokens, dict) else {}
+    cache = tokens.get("cache")
+    if not isinstance(cache, dict):
+        cache = {}
+    return {
+        "input": _token_count(tokens.get("input")),
+        "cache_read": _token_count(tokens.get("cache_read", cache.get("read"))),
+        "cache_write": _token_count(tokens.get("cache_write", cache.get("write"))),
+        "output": _token_count(tokens.get("output")),
+        "reasoning": _token_count(tokens.get("reasoning")),
+    }
+
+
+def empty_token_totals():
+    """Return a token bucket with every counter at zero."""
+    totals = {name: 0 for name in TOKEN_FIELDS}
+    totals["sessions"] = 0
+    return totals
+
+
+def format_token_count(value):
+    """Format a token count for a table cell."""
+    return f"{_token_count(value):,}"
+
+
 def _iso(seconds):
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(seconds))
 
@@ -133,6 +174,7 @@ class Monitor:
         self.context = {}
         self.counts = {}
         self.budget = {}
+        self.tokens = {"run": empty_token_totals(), "issues": {}}
         self._write_enabled = write
         self._last_write = 0.0
         self._finished = False
@@ -154,6 +196,24 @@ class Monitor:
 
     def alerts(self):
         return [check for check in self.checks if check["state"] == FAIL]
+
+    def record_tokens(self, issue, tokens, step=None, session_id=None):
+        """Add one session's token spend to its issue and the run total."""
+        values = normalize_tokens(tokens)
+        key = str(issue or "unknown")
+        bucket = self.tokens["issues"].setdefault(key, empty_token_totals())
+        for name in TOKEN_FIELDS:
+            bucket[name] += values[name]
+            self.tokens["run"][name] += values[name]
+        bucket["sessions"] += 1
+        self.tokens["run"]["sessions"] += 1
+        self.event("tokens", issue=key, step=step, session=session_id, **values)
+        return bucket
+
+    def tokens_snapshot(self):
+        """Return a copy of the per-issue and run token totals."""
+        return {"run": dict(self.tokens["run"]),
+                "issues": {key: dict(value) for key, value in self.tokens["issues"].items()}}
 
     # -- preflight -----------------------------------------------------
 
@@ -593,6 +653,10 @@ class Monitor:
 
         record_numbers = {_issue_number(record.get("issue")) for record in records}
         record_numbers.discard(None)
+        for record in records:
+            total = self.tokens["issues"].get(str(record.get("issue") or "unknown"))
+            if total:
+                record["tokens"] = dict(total)
         self.processed_numbers = set(record_numbers)
         selected_numbers = _numbers(selection)
         state_by_number = {_issue_number(state.get("issue") or state.get("number")): state
@@ -716,6 +780,7 @@ class Monitor:
             "stopped": self.stopped,
             "counts": self.counts,
             "budget": self.budget,
+            "tokens": self.tokens_snapshot(),
             "alerts": alerts,
             "checks": self.checks,
             "events": self.events,
@@ -741,6 +806,20 @@ class Monitor:
                 if alert["evidence"]:
                     lines.append(f"  Evidence: `{json.dumps(alert['evidence'], sort_keys=True)}`")
             lines.append("")
+        issues = snapshot["tokens"]["issues"]
+        if issues:
+            lines += ["## Tokens", "",
+                      "| Issue | Sessions | Input | Cached read | Cache write | Output | Reasoning |",
+                      "| --- | --- | --- | --- | --- | --- | --- |"]
+            for issue in sorted(issues):
+                row = issues[issue]
+                cells = [issue, str(row["sessions"])] + [format_token_count(row[name])
+                                                          for name in TOKEN_FIELDS]
+                lines.append("| " + " | ".join(cells) + " |")
+            run = snapshot["tokens"]["run"]
+            cells = ["**Total**", str(run["sessions"])] + [format_token_count(run[name])
+                                                           for name in TOKEN_FIELDS]
+            lines += ["| " + " | ".join(cells) + " |", ""]
         lines += ["## Checks", ""]
         phases = []
         for check in self.checks:

@@ -136,6 +136,57 @@ class SessionTests(unittest.TestCase):
             self.assertEqual(names["handoff_model"]["state"], monitor.FAIL)
 
 
+class TokenTests(unittest.TestCase):
+    def test_tokens_accumulate_per_issue_and_run(self):
+        running = monitor.Monitor(".", write=False)
+        first = "https://github.com/o/r/issues/1"
+        running.record_tokens(first, {"input": 100, "cache": {"read": 1000, "write": 10},
+                                      "output": 20, "reasoning": 5}, step="implement-issue")
+        running.record_tokens(first, {"input": 50, "cache_read": 500, "output": 7})
+        running.record_tokens("https://github.com/o/r/issues/2", {"input": 1, "output": 2})
+
+        totals = running.snapshot()["tokens"]
+        self.assertEqual(totals["issues"][first]["input"], 150)
+        self.assertEqual(totals["issues"][first]["cache_read"], 1500)
+        self.assertEqual(totals["issues"][first]["cache_write"], 10)
+        self.assertEqual(totals["issues"][first]["output"], 27)
+        self.assertEqual(totals["issues"][first]["sessions"], 2)
+        self.assertEqual(totals["run"]["input"], 151)
+        self.assertEqual(totals["run"]["cache_read"], 1500)
+        self.assertEqual(totals["run"]["sessions"], 3)
+
+    def test_omitted_and_null_cache_fields_count_as_zero(self):
+        self.assertEqual(monitor.normalize_tokens({"input": 5, "cache": {"read": None},
+                                                   "output": None}),
+                         {"input": 5, "cache_read": 0, "cache_write": 0,
+                          "output": 0, "reasoning": 0})
+
+    def test_json_and_markdown_render_per_issue_and_run_totals(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            running = monitor.Monitor(tmp, write=True)
+            running.record_tokens("o/r#1", {"input": 1200, "cache_read": 34000,
+                                            "output": 90, "reasoning": 7})
+            running.write(force=True)
+
+            written = json.loads((Path(tmp) / "monitor.json").read_text(encoding="utf-8"))
+            self.assertEqual(written["tokens"]["issues"]["o/r#1"]["cache_read"], 34000)
+            self.assertEqual(written["tokens"]["run"]["output"], 90)
+
+            text = running.render_markdown()
+            self.assertIn("## Tokens", text)
+            self.assertIn("o/r#1", text)
+            self.assertIn("34,000", text)
+            self.assertIn("**Total**", text)
+
+    def test_finish_attaches_issue_tokens_to_the_delivery_record(self):
+        running = monitor.Monitor(".", write=False)
+        issue = "https://github.com/o/r/issues/1"
+        running.record_tokens(issue, {"input": 10, "cache_read": 20})
+        record = {"issue": issue, "endpoint": "DONE"}
+        running.finish(records=[record], selection=[{"number": 1}], states=[])
+        self.assertEqual(record["tokens"]["cache_read"], 20)
+
+
 class StepTests(unittest.TestCase):
     def test_missing_checks_and_a_draft_boundary_are_distinct_alerts(self):
         running = monitor.Monitor(".", write=False)
