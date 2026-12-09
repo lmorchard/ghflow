@@ -14,7 +14,9 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import ghflow
-from ghflow import discussion_post, discussion_read, format_discussion_read, issue_comment, GhError, guard_primary_checkout, git_subcommand, is_git_write_command, audit_issue, cited_paths, worktree_prune_merged, board_set_status_guarded, budget, estimate_tokens, preamble_text, queue_items, queue_select, queue_summary, queue_preflight, queue_status, park_delivery, review_cleanup, review_prepare, review_inspect, review_verdict, build_finish, build_publish, build_complete, run_gate, pr_body, pr_review_post, pr_comment, pr_create, worktree_create, worktree_prepare, write_handoff, board_set_field, read_runtime, read_skill_source, strip_jsonc, board_set_status, identity_env, IdentityError, main, parse_facts_sources, parse_facts_worktree, parse_issue, parse_remote, pr_ready, project_facts, PREAMBLE_TOKEN_BUDGET, resolve_identity, run_gh, triage_list, triage_status, triage_bucket, triage_open_children, triage_citations, triage_verify_citations, triage_edit_edge
+from ghflow import discussion_post, discussion_read, format_discussion_read, issue_comment, GhError, guard_primary_checkout, git_subcommand, is_git_write_command, worktree_prune_merged, board_set_status_guarded, budget, estimate_tokens, preamble_text, queue_items, queue_select, queue_summary, queue_preflight, queue_status, park_delivery, review_cleanup, review_prepare, review_inspect, review_verdict, build_finish, build_publish, build_complete, run_gate, pr_body, pr_review_post, pr_comment, pr_create, worktree_create, worktree_prepare, write_handoff, board_set_field, board_set_status, identity_env, IdentityError, main, parse_issue, pr_ready, PREAMBLE_TOKEN_BUDGET, resolve_identity, run_gh, triage_list, triage_status, triage_bucket, triage_open_children, triage_citations, triage_verify_citations, triage_edit_edge
+from facts import (audit_issue, cited_paths, parse_facts_sources, parse_facts_worktree, parse_remote,
+                   project_facts, read_runtime, read_skill_source, strip_jsonc)
 from observe import parse_review_verdicts, pr_state, review_summary, verify_commit
 from merge import pr_merge, pr_merge_batch, pr_merge_train, merge_block_reason, review_covers_head, merge_hold_reason
 
@@ -7435,7 +7437,8 @@ class AuditIssueTests(unittest.TestCase):
                     "errors": [],
                 }, 0
 
-            result = audit_issue("https://github.com/o/r/issues/1", cwd=repo, facts_reader=fake_facts)
+            result = audit_issue("https://github.com/o/r/issues/1", cwd=repo, facts_reader=fake_facts,
+                                 parse_issue=parse_issue)
 
             paths = {entry["path"]: entry for entry in result["cited_paths"]}
             self.assertTrue(paths["src/a.py"]["exists"])
