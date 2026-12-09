@@ -5247,6 +5247,10 @@ def queue_preflight(owner, project, checkout, out, worker_cmd=None, fast_forward
 
     if worker_cmd:
         worker_path = Path(worker_cmd).expanduser()
+        if os.sep not in worker_cmd and (os.altsep is None or os.altsep not in worker_cmd):
+            resolved = shutil.which(worker_cmd)
+            if resolved:
+                worker_path = Path(resolved)
         exists = worker_path.is_file()
         executable = exists and os.access(worker_path, os.X_OK)
         worker_detail = {"path": str(worker_path), "exists": exists, "executable": executable}

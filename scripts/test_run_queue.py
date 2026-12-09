@@ -3074,6 +3074,23 @@ class DetachLaunchTests(unittest.TestCase):
         self.assertEqual(result["errors"][0]["part"], "active_pid")
         self.assertFalse((self.out / "latest.json").exists())
 
+    def test_a_refused_detach_leaves_no_runner_notes_directory(self):
+        home = Path(self.tmpdir.name) / "home"
+        home.mkdir()
+        refused = ({"started": False,
+                    "errors": [{"part": "active_pid", "error": "a runner is active"}]}, 3)
+        with patch.dict(os.environ, {"HOME": str(home)}, clear=False), \
+                patch("run_queue.run_cli", return_value=({}, 1)), \
+                patch("run_queue.launch_detached", return_value=refused), \
+                contextlib.redirect_stdout(io.StringIO()):
+            status = run_queue.main(["--project", "o/12", "--detach",
+                                     "--out", str(self.out),
+                                     "--model", "lmstudio/test",
+                                     "--review-model", "lmstudio/review"])
+        self.assertEqual(status, 3)
+        notes_root = home / ".local/state/ghflow/notes"
+        self.assertEqual(list(notes_root.glob("runner-*")) if notes_root.exists() else [], [])
+
     def test_stale_pid_does_not_block_and_is_replaced(self):
         self.out.mkdir(parents=True)
         (self.out / "run.pid").write_text("4000000\n", encoding="utf-8")

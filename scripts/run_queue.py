@@ -3240,7 +3240,6 @@ def main(argv=None):
     deadline_time = start_time + args.hours * 3600
     deadline_str = time.strftime("%Y-%m-%d %H:%M %Z", time.localtime(deadline_time))
     notes_dir = Path(args.notes_dir) if args.notes_dir else Path.home() / ".local/state/ghflow/notes" / f"runner-{time.strftime('%Y%m%d-%H%M%S')}"
-    notes_dir.mkdir(parents=True, exist_ok=True)
 
     local_providers = local_model_providers(args.local_provider)
     if not local_providers and not args.allow_remote_models:
@@ -3285,6 +3284,7 @@ def main(argv=None):
         print(json.dumps(launched, indent=2), flush=True)
         return launch_status
 
+    notes_dir.mkdir(parents=True, exist_ok=True)
     resolved_cmd = resolve_worker_cmd({"worker_cmd": args.worker_cmd})
     if args.merge_train:
         scripts_dir = str(Path(__file__).resolve().parent)

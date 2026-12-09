@@ -4962,6 +4962,59 @@ class QueuePreflightTests(unittest.TestCase):
         self.assertEqual(result["failed"], "worker_cmd")
         self.assertFalse(result["checks"][-1]["detail"]["executable"])
 
+    def test_resolves_a_bare_worker_command_through_path(self):
+        bindir = Path(self.tmp) / "bin"
+        bindir.mkdir()
+        worker = bindir / "fake-worker"
+        worker.write_text("#!/bin/sh\n", encoding="utf-8")
+        worker.chmod(0o700)
+        with patch.dict(os.environ, {"PATH": str(bindir)}, clear=False):
+            result, status = queue_preflight("o", 6, self.checkout, self.out,
+                                             worker_cmd="fake-worker",
+                                             identity_fn=lambda: self.identity,
+                                             select_fn=self.select(), run=self.fake_run())
+        self.assertEqual(status, 0)
+        detail = [check for check in result["checks"]
+                  if check["name"] == "worker_cmd"][0]["detail"]
+        self.assertEqual(detail["path"], str(worker))
+        self.assertTrue(detail["executable"])
+
+    def ff_run(self, pull_status=0):
+        base = self.fake_run()
+
+        def run(args, **kwargs):
+            if args[:4] == ["git", "-C", str(self.checkout), "pull"]:
+                stdout = "Updating abc..def\n" if pull_status == 0 else ""
+                stderr = "" if pull_status == 0 else "fatal: not a fast-forward\n"
+                return subprocess.CompletedProcess(args, pull_status, stdout, stderr)
+            return base(args, **kwargs)
+        return run
+
+    def test_fast_forward_pulls_the_checkout(self):
+        skill = Path(self.tmp) / "skill"
+        skill.mkdir()
+        result, status = queue_preflight("o", 6, self.checkout, self.out, fast_forward=True,
+                                         identity_fn=lambda: self.identity,
+                                         select_fn=self.select(), run=self.ff_run(),
+                                         skill_checkout=skill)
+        self.assertEqual(status, 0)
+        self.assertTrue(result["ok"])
+        detail = [check for check in result["checks"]
+                  if check["name"] == "fast_forward"][0]["detail"]
+        self.assertEqual([pull["path"] for pull in detail["pulls"]], [str(self.checkout)])
+        self.assertEqual(detail["pulls"][0]["exit"], 0)
+
+    def test_a_failed_fast_forward_stops_the_preflight(self):
+        skill = Path(self.tmp) / "skill"
+        skill.mkdir()
+        result, status = queue_preflight("o", 6, self.checkout, self.out, fast_forward=True,
+                                         identity_fn=lambda: self.identity,
+                                         select_fn=self.select(), run=self.ff_run(1),
+                                         skill_checkout=skill)
+        self.assertEqual(status, 3)
+        self.assertEqual(result["failed"], "fast_forward")
+        self.assertEqual([check["name"] for check in result["checks"]][-1], "fast_forward")
+
     def test_rejects_a_dirty_checkout(self):
         result, status = queue_preflight("o", 6, self.checkout, self.out,
                                          identity_fn=lambda: self.identity,
