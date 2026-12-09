@@ -7793,6 +7793,20 @@ class WorktreePruneTests(unittest.TestCase):
             self.assertIn("dirty", result["worktrees"][0]["reason"])
             self.assertTrue(worktree.exists())
 
+    def test_cli_dry_run_needs_no_owner_or_project(self):
+        # The prune-merged subparser declares neither --owner nor --project;
+        # the shared worktree dispatch must not read them (issue #381).
+        with tempfile.TemporaryDirectory() as temp:
+            repo, worktree = self._repo(temp)
+            harness = FakeGhHarness(replies={
+                "pr.list:o/r": {"out": [{"number": 1, "url": "https://github.com/o/r/pull/1"}]},
+            })
+            result, out, _ = harness.run(["worktree", "prune-merged"], cwd=str(repo))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertNotIn("AttributeError", result.stderr)
+            self.assertEqual(out["worktrees"][0]["result"], "would-remove")
+            self.assertTrue(worktree.exists())
+
 
 class WorktreeEnsureRemoteBranchTests(unittest.TestCase):
     def test_worktree_prepare_checks_out_existing_origin_branch(self):
