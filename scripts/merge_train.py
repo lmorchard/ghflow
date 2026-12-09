@@ -251,7 +251,59 @@ def build_repair_command(args, issue_url):
     return cmd
 
 
-def run_repair(args, issue_url, *, run=subprocess.run):
+def sync_checkout_for_repair(args, *, checkout=None, run=subprocess.run):
+    """Fast-forward the controller checkout to origin before a repair sub-run.
+
+    The merge train advances ``origin/<default>`` by merging PRs, but the
+    controller checkout stays where it was. Every repair is a fresh
+    ``run_queue --issue ... --once`` whose preflight stops on
+    ``checkout_current`` ("The local default branch is not at origin"), so
+    without this the first merge makes every later repair fail preflight and
+    the conflicts park. Fetch, then advance the local default branch only by
+    fast-forward -- a rewrite or a dirty tree is left untouched and reported.
+
+    Returns the checkout path it synced, or None when it could not (the repair
+    then fails preflight exactly as it did before, with the guard's clear
+    reason -- never worse than the pre-fix behaviour).
+    """
+    root = str(checkout or os.getcwd())
+
+    def git(*argv):
+        return run(["git", "-C", root, *argv], capture_output=True, text=True)
+
+    ref = git("symbolic-ref", "--short", "HEAD")
+    branch = ref.stdout.strip() if ref.returncode == 0 else ""
+    if not branch:
+        print(f"[merge-train] checkout sync skipped: no branch at {root}.", flush=True)
+        return None
+
+    dirty = git("status", "--porcelain")
+    if dirty.returncode == 0 and dirty.stdout.strip():
+        print(f"[merge-train] checkout sync skipped: {root} has uncommitted changes.", flush=True)
+        return None
+
+    fetched = git("fetch", "origin")
+    if fetched.returncode != 0:
+        print(f"[merge-train] checkout sync: fetch failed for {root}: "
+              f"{fetched.stderr.strip()}", flush=True)
+        return None
+
+    before = git("rev-parse", "HEAD").stdout.strip()
+    ff = git("merge", "--ff-only", f"origin/{branch}")
+    after = git("rev-parse", "HEAD").stdout.strip()
+    if ff.returncode != 0:
+        print(f"[merge-train] checkout sync: {root} not fast-forwardable to "
+              f"origin/{branch}; repair will run against the current head. "
+              f"{ff.stderr.strip()}", flush=True)
+        return None
+    if before != after:
+        print(f"[merge-train] checkout sync: {root} advanced "
+              f"{before[:12]} -> {after[:12]} (origin/{branch}).", flush=True)
+    return root
+
+
+def run_repair(args, issue_url, *, run=subprocess.run, sync_fn=sync_checkout_for_repair):
+    sync_fn(args, run=run)
     cmd = build_repair_command(args, issue_url)
     env = os.environ.copy()
     env["GHFLOW_CLI"] = str(CLI)
