@@ -6956,8 +6956,12 @@ def main(argv=None):
         else:
             result, status = board_set_status_guarded(repo, number, args.owner, args.project, args.status, args.allow_backward)
     elif args.command == "worktree":
-        board = (args.owner, args.project) if args.owner and args.project is not None else None
-        if (args.owner or args.project is not None) and board is None:
+        # prune-merged declares neither --owner nor --project; only the
+        # subcommands that declare them may be read here.
+        owner = getattr(args, "owner", None)
+        project = getattr(args, "project", None)
+        board = (owner, project) if owner and project is not None else None
+        if (owner or project is not None) and board is None:
             parser.error("--owner and --project are required together for a board move.")
         if args.worktree_command == "prune-merged":
             result, status = worktree_prune_merged(apply=args.apply)
