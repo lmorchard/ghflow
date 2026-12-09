@@ -135,9 +135,6 @@ def resolve_worker_cmd(options=None):
 # Steps whose sessions produce commits that must reach the PR head. Every step that
 # edits code belongs here; omitting one leaves its commit local, so the head never
 # changes and the loop re-dispatches the same step until it parks (#303).
-PUBLISHING_STEPS = runner_action.PUBLISHING_STEPS
-
-
 def action_deps():
     """Bind this runner's helpers for one action-executor call.
 
@@ -4049,6 +4046,7 @@ def main(argv=None):
                 selected_models=selected_models, local_providers=local_providers,
                 stale_note=stale_note, facts_refresh=facts_refresh,
                 generated_paths=generated_paths, remaining_minutes=remaining_minutes,
+                correction_limit=CORRECTION_LIMIT,
                 deadline_time=deadline_time, floor_minutes=args.floor,
             )
             published_pr = action.published

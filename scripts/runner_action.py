@@ -27,7 +27,6 @@ import narrative
 
 
 PUBLISHING_STEPS = ("implement-issue", "repair-conflict", "address-pr-review")
-CORRECTION_LIMIT = 2
 
 
 @dataclass(frozen=True)
@@ -169,7 +168,7 @@ def run_action(state, step, *, issue_ref, options, deps, monitor, notebook, owne
                last_model=None, parent_children=None, max_turns=None,
                selected_models=None, local_providers=None, stale_note=None,
                facts_refresh=None, generated_paths=None, remaining_minutes=None,
-               deadline_time=None, floor_minutes=0):
+               correction_limit=2, deadline_time=None, floor_minutes=0):
     """Run one complete selected controller action and return its result.
 
     The caller owns selection, reconciliation, endpoint decisions, and run-level
@@ -275,7 +274,7 @@ def run_action(state, step, *, issue_ref, options, deps, monitor, notebook, owne
         if deps.worker_owns_workspace(step_options):
             branch = pr_info.get("head_branch") or deps.issue_branch_name(issue, state.get("title"))
             repair_attempts += 1
-            if repair_attempts > CORRECTION_LIMIT:
+            if repair_attempts > correction_limit:
                 return finish_park("Conflict repair did not settle within the correction limit.",
                                    pr_url=pr_url)
             step_options["branch"] = branch
@@ -305,7 +304,7 @@ def run_action(state, step, *, issue_ref, options, deps, monitor, notebook, owne
                 return finish_park("The conflicting PR has no task worktree to repair.",
                                    pr_url=pr_url)
             repair_attempts += 1
-            if repair_attempts > CORRECTION_LIMIT:
+            if repair_attempts > correction_limit:
                 return finish_park("Conflict repair did not settle within the correction limit.",
                                    pr_url=pr_url)
             worktree = {"path": path, "branch": branch, "base": f"origin/{base_name}",
