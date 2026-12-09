@@ -5055,6 +5055,7 @@ class RemoteRepairConflictTests(unittest.TestCase):
         self.assertIn("worktree ensure https://github.com/o/r/issues/7 --branch issue-7-fix --base main", text)
         self.assertIn("pr-state PR_URL", text)
         self.assertIn("git push origin HEAD:issue-7-fix", text)
+        self.assertIn("the runner does not push this branch for you", text)
         self.assertIn("Do not merge.", text)
 
     def test_remote_worker_repair_conflict_dispatches_without_local_worktree(self):
@@ -5291,6 +5292,103 @@ class RemoteRepairConflictTests(unittest.TestCase):
                 self.assertNotEqual(used_cwd, str(primary_root))
 
 
+class PublishingStepHeadGuardTests(unittest.TestCase):
+    def _state(self, head="abc1234def5678"):
+        return {"issue": "https://github.com/o/r/issues/102", "number": 102,
+                "title": "Child 2", "body": "", "labels": ["triage:ready"], "repo": "o/r",
+                "pr": {"url": "https://github.com/o/r/pull/52", "number": 52, "head": head,
+                       "head_branch": "issue-102-feat", "state": "OPEN", "is_draft": False},
+                "ci": "green", "pending_review_requests": [], "review_verdicts": []}
+
+    def _run_local(self, head_after):
+        state = self._state()
+        sessions, parks = [], []
+
+        def fake_run_session(step, issue_url, notes_dir, options, cli_fn=None, log_hook=None):
+            sessions.append(step)
+            return True, "ses_id"
+
+        def fake_cli(*args, cwd=None):
+            if args[:3] == ("exec", "--", "gh") and "pr" in args and "list" in args:
+                return [{"url": "https://github.com/o/r/pull/52", "number": 52,
+                         "headRefOid": head_after, "isDraft": False, "baseRefName": "main"}], 0
+            if args and args[0] == "park":
+                parks.append(args)
+            return {}, 0
+
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch("run_queue.acquire_run_lock"), \
+             patch("run_queue.check_active_runs"), \
+             patch("run_queue.observe_issue", return_value=state), \
+             patch("run_queue.next_step", side_effect=["address-pr-review", "DONE"]), \
+             patch("run_queue.run_session", side_effect=fake_run_session), \
+             patch("run_queue.publish_committed", return_value=None), \
+             patch("run_queue.run_cli", side_effect=fake_cli):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                ret = run_queue.main(["--issue", state["issue"], "--owner", "o", "--project", "6",
+                                      "--model", "lmstudio/test", "--review-model", "lmstudio/review",
+                                      "--no-notebook", "--no-symbol-indexing", "--notes-dir", tmp])
+            texts = []
+            for args in parks:
+                texts.append(Path(args[args.index("--text") + 1]).read_text(encoding="utf-8"))
+        return ret, sessions, texts
+
+    def test_local_publish_that_moves_nothing_parks_with_the_cause(self):
+        ret, sessions, texts = self._run_local("abc1234def5678")
+        self.assertEqual(ret, 0)
+        self.assertEqual(sessions, ["address-pr-review"])
+        self.assertTrue(texts, "an unchanged PR head must park the issue")
+        self.assertIn("address-pr-review produced no commit; PR head still abc1234", texts[0])
+        self.assertNotIn("No progress made in session", texts[0])
+
+    def test_local_publish_that_moves_the_head_continues(self):
+        ret, sessions, texts = self._run_local("newhead99")
+        self.assertEqual(ret, 0)
+        self.assertEqual(sessions, ["address-pr-review"])
+        self.assertFalse(texts, "a moved PR head must not park")
+
+    def test_remote_publish_that_reports_the_same_head_parks_with_the_cause(self):
+        state = self._state("oldsha1")
+        state["pr"]["mergeable"] = "CONFLICTING"
+        sessions, parks = [], []
+
+        def fake_run_session(step, issue_url, notes_dir, options, **kwargs):
+            sessions.append(step)
+            return True, "ses_repair"
+
+        def fake_cli(*args, cwd=None):
+            if args[:3] == ("exec", "--", "gh") and "pr" in args and "list" in args:
+                return [{"url": "https://github.com/o/r/pull/52", "number": 52,
+                         "headRefOid": "oldsha1", "isDraft": False, "baseRefName": "main"}], 0
+            if args and args[0] == "park":
+                parks.append(args)
+            return {}, 0
+
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch("run_queue.discover_project", return_value=("o", 6)), \
+             patch("run_queue.acquire_run_lock"), \
+             patch("run_queue.check_active_runs"), \
+             patch("run_queue.observe_issue", return_value=state), \
+             patch("run_queue.next_step", return_value="repair-conflict"), \
+             patch("run_queue.run_session", side_effect=fake_run_session), \
+             patch("run_queue.set_board_status"), \
+             patch("run_queue.run_cli", side_effect=fake_cli):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                ret = run_queue.main(["--issue", state["issue"], "--model", "lmstudio/test",
+                                      "--review-model", "lmstudio/review",
+                                      "--worker-skill-dir", "/workspace/ghflow",
+                                      "--once", "--no-notebook", "--no-symbol-indexing",
+                                      "--notes-dir", tmp])
+            texts = [Path(args[args.index("--text") + 1]).read_text(encoding="utf-8")
+                     for args in parks]
+        self.assertEqual(ret, 0)
+        self.assertEqual(sessions, ["repair-conflict"])
+        self.assertTrue(texts, "a remote publish of the same head must park the issue")
+        self.assertIn("repair-conflict produced no commit; PR head still oldsha1", texts[0])
+
+
 class CheckoutRepoValidationTests(unittest.TestCase):
     def test_observe_issue_prefers_repo_from_issue_url_over_cwd_remote(self):
         calls = []
@@ -5417,6 +5515,7 @@ class CheckoutRepoValidationTests(unittest.TestCase):
         )
         self.assertNotIn("or web)", directive)
         self.assertIn("Web tools (Web Search and webfetch) are unavailable", directive)
+        self.assertIn("the runner does not push this branch for you", directive)
 
     def test_review_changes_directive_does_not_hardcode_make_test(self):
         state = {

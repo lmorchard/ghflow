@@ -2075,6 +2075,7 @@ def remote_implement_directive(issue_url, branch, base_branch=None, stack_base=N
         "`python3 \"$GHFLOW_CLI\" build complete --message \"...\" --body-file summary.md`. "
         "It runs the full project checks, commits with your message (omitting summary.md from git history), "
         "pushes, and opens or updates the pull request with your title and description in one step. "
+        "That push publishes your work; the runner does not push this branch for you. "
         "If it fails, report the failing step and the error instead of retrying its "
         "steps separately."
     )
@@ -2105,6 +2106,7 @@ def remote_repair_conflict_directive(issue_url, pr_url, branch, base_branch=None
         'with `python3 "$GHFLOW_CLI" gate --summary --cmd "make check"`. '
         'Commit the merge resolution (`git add -A && python3 "$GHFLOW_CLI" exec -- git commit --no-edit`) '
         f'and push to the PR branch (`python3 "$GHFLOW_CLI" exec -- git push origin HEAD:{branch}`). '
+        "Your push publishes this branch; the runner does not push it for you. "
         "Do not merge; a fresh review must cover the repaired head."
     )
 
@@ -2124,6 +2126,7 @@ def remote_address_pr_review_directive(issue_url, pr_url, branch, base_branch=No
         'gate once with `python3 "$GHFLOW_CLI" gate --summary --cmd "make check"`. '
         'Commit the corrections (`git add -A && python3 "$GHFLOW_CLI" exec -- git commit -m "..."`) '
         f'and push to the PR branch (`python3 "$GHFLOW_CLI" exec -- git push origin HEAD:{branch}`). '
+        "Your push publishes the commit; the runner does not push this branch for you. "
         "Do not merge."
     )
 
@@ -3917,6 +3920,41 @@ def main(argv=None):
                 flush_monitor(state, step, phase_end=True)
                 return True
 
+            def pr_head_after_publish(published_attempt):
+                """Read the PR head that a publishing step left (#348)."""
+                if isinstance(published_attempt, dict) and published_attempt.get("head"):
+                    return published_attempt["head"]
+                branch = (step_options.get("branch")
+                          or (state.get("pr") or {}).get("head_branch"))
+                repo = repo_from_github_url(state.get("issue") or issue_ref) or state.get("repo")
+                pr = find_open_pr(repo, branch, options.get("cwd"), cli_fn=run_cli)
+                return (pr or {}).get("headRefOid")
+
+            def park_if_publishing_step_left_the_head(step, success, before_head, published_attempt):
+                """Park a publishing step that finished without moving the PR head.
+
+                ``published_pr`` is sticky, and a remote publish only looks the PR up
+                by branch, so a session that reported a commit but pushed nothing
+                looks the same as a successful one (#348). Read the head instead of
+                trusting the session's report, and name the step that produced
+                nothing.
+                """
+                if not (success and step in PUBLISHING_STEPS and before_head):
+                    return False
+                after_head = pr_head_after_publish(published_attempt)
+                if not after_head or after_head != before_head:
+                    return False
+                reason = f"{step} produced no commit; PR head still {before_head[:7]}"
+                print(f"[{time.strftime('%X')}] {reason}", flush=True)
+                pr_url = parked_pr_url(state, published_pr, cli_fn=run_cli, cwd=options.get("cwd"))
+                record_park(state["issue"], pr_url, reason)
+                delivered.append(issue_ref)
+                delivery_records.append({"issue": state.get("issue") or issue_ref, "pr": pr_url,
+                                         "endpoint": "parked", "models": selected_models})
+                final_states.append(dict(state))
+                flush_monitor(state, step, phase_end=True)
+                return True
+
             session_monitor.phase_start("session", issue=state["issue"], step=step,
                                         remaining_minutes=remaining_minutes)
             step_model = step_options.get("model")
@@ -3934,12 +3972,17 @@ def main(argv=None):
             attempts.append({"step": step, "reason": info})
             print(f"[{time.strftime('%X')}] Session finished (success={success}, id={info})")
             note_session(step, state["issue"], success, info, captured.get("log"), state)
-            published_pr = publish_step_work() or published_pr
+            before_head = ((published_pr or {}).get("head")
+                           or (state.get("pr") or {}).get("head"))
+            published_attempt = publish_step_work()
+            published_pr = published_attempt or published_pr
             pending["entry"] = {"step": step, "success": success, "info": info,
                                 "published": published_pr,
                                 "worktree": worktree_snapshot(state["issue"], step_options,
                                                               cwd=options.get("cwd"))}
             if park_if_remote_outcome_unknown(step, success):
+                break
+            if park_if_publishing_step_left_the_head(step, success, before_head, published_attempt):
                 break
             if not success:
                 print(f"[{time.strftime('%X')}] Session failed, retrying once in fresh session...")
@@ -3952,12 +3995,17 @@ def main(argv=None):
                                             log_hook=lambda path: captured.update(log=path))
                 attempts.append({"step": step, "reason": info})
                 note_session(step, state["issue"], success, info, captured.get("log"), state)
-                published_pr = publish_step_work() or published_pr
+                before_head = ((published_pr or {}).get("head")
+                               or (state.get("pr") or {}).get("head"))
+                published_attempt = publish_step_work()
+                published_pr = published_attempt or published_pr
                 pending["entry"] = {"step": step, "success": success, "info": info,
                                     "published": published_pr,
                                     "worktree": worktree_snapshot(state["issue"], step_options,
                                                                   cwd=options.get("cwd"))}
                 if park_if_remote_outcome_unknown(step, success):
+                    break
+                if park_if_publishing_step_left_the_head(step, success, before_head, published_attempt):
                     break
                 if not success:
                     pr_url = parked_pr_url(state, published_pr, cli_fn=run_cli, cwd=options.get("cwd"))
