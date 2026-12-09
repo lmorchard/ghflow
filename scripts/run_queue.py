@@ -1351,6 +1351,54 @@ def format_session_failure(step, attempts):
     return "\n".join(lines)
 
 
+# A worker that cannot be reached reports a transport failure, not a task
+# failure: the adapter's exec found no container, or the SSH/connection to the
+# host failed. These are not signs the issue is hard; they mean the run has lost
+# its worker and every further session will fail the same way. Matched against
+# the session failure reason string.
+WORKER_UNREACHABLE_SIGNATURES = (
+    "no container with name or ID",
+    "is not running",
+    "worker exited with status 125",
+    "cannot connect to the docker daemon",
+    "cannot connect to podman",
+    "connection refused",
+    "no route to host",
+    "host key verification failed",
+    "operation timed out",
+)
+
+
+def worker_unreachable_reason(info):
+    """Return a short cause when a session failure looks like a lost worker.
+
+    ``None`` when the failure is an ordinary task failure, so the caller parks the
+    issue as before. This deliberately checks the *reason string* the adapter and
+    worker surfaced (``Worker exited with status 125``, ``no container with name
+    or ID``) rather than guessing from an exit code: a nonzero exit alone is a
+    task failure, and treating it as infrastructure would stop healthy runs.
+    """
+    text = str(info or "").lower()
+    for signature in WORKER_UNREACHABLE_SIGNATURES:
+        if signature.lower() in text:
+            return signature
+    return None
+
+
+def format_worker_unreachable_halt(count, limit, reason, issues):
+    """Describe a run halted because the worker container was unreachable.
+
+    Named so the operator can tell a lost worker from a genuinely hard issue: the
+    issues here were *not* parked, and must be re-selected once the worker is back.
+    """
+    listed = ", ".join(issues) if issues else "none"
+    return (
+        f"Worker unreachable ({reason}) — halted after {count} consecutive failed "
+        f"session(s); no issues were parked. Re-check the worker container "
+        f"(scavenger env / SSH host) and re-run. Affected: {listed}."
+    )
+
+
 def context_warning(context_tokens, warn_tokens, warned, tokens=None):
     """Describe a session that reached the context warning threshold."""
     if warned or not warn_tokens or context_tokens < warn_tokens:
@@ -3519,6 +3567,12 @@ def main(argv=None):
     monitor_selection = []
     final_states = []
     throughput_marks = []
+    # Consecutive sessions that failed because the worker could not be reached.
+    # A single such failure may be a transient blip; repeated ones mean the run
+    # has lost its worker and must stop rather than park issues it never touched
+    # (#391). Reset by any healthy session.
+    unreachable_streak = 0
+    unreachable_issues = []
 
     def mark_throughput():
         done = sum(1 for record in delivery_records if record.get("endpoint") == "DONE")
@@ -4204,6 +4258,19 @@ def main(argv=None):
             if park_if_publishing_step_left_the_head(step, success, before_head, published_attempt):
                 break
             if not success:
+                lost_worker = worker_unreachable_reason(info)
+                if lost_worker:
+                    # The worker itself is gone. Retrying a dead container wastes
+                    # the budget and would park an issue that was never worked, so
+                    # stop the run instead (#391).
+                    unreachable_streak += 1
+                    unreachable_issues.append(state["issue"])
+                    session_monitor.add("worker_unreachable", "session", monitor_mod.STOP,
+                                        monitor_mod.FAIL,
+                                        format_worker_unreachable_halt(
+                                            unreachable_streak, 1, lost_worker, unreachable_issues))
+                    flush_monitor(state, step, phase_end=True)
+                    break
                 print(f"[{time.strftime('%X')}] Session failed, retrying once in fresh session...")
                 prior_actions = recent_session_actions(captured.get("log"))
                 if prior_actions:
@@ -4225,6 +4292,16 @@ def main(argv=None):
                 if park_if_publishing_step_left_the_head(step, success, before_head, published_attempt):
                     break
                 if not success:
+                    lost_worker = worker_unreachable_reason(info)
+                    if lost_worker:
+                        unreachable_streak += 1
+                        unreachable_issues.append(state["issue"])
+                        session_monitor.add("worker_unreachable", "session", monitor_mod.STOP,
+                                            monitor_mod.FAIL,
+                                            format_worker_unreachable_halt(
+                                                unreachable_streak, 1, lost_worker, unreachable_issues))
+                        flush_monitor(state, step, phase_end=True)
+                        break
                     pr_url = parked_pr_url(state, published_pr, cli_fn=run_cli, cwd=options.get("cwd"))
                     record_park(state["issue"], pr_url, format_session_failure(step, attempts))
                     delivered.append(issue_ref)
@@ -4232,6 +4309,9 @@ def main(argv=None):
                     final_states.append(dict(state))
                     flush_monitor(state, step, phase_end=True)
                     break
+            else:
+                unreachable_streak = 0
+                unreachable_issues = []
         if args.once or direct_issue:
             break
 

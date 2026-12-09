@@ -3866,6 +3866,34 @@ class ParkSuggestionTests(unittest.TestCase):
         self.assertIn("Web Search", text)
         self.assertIn("ses_web", text)
 
+    def test_worker_unreachable_detects_a_missing_container(self):
+        self.assertEqual(
+            run_queue.worker_unreachable_reason(
+                "Worker exited with status 125; no container with name or ID "
+                "\"scavenger-env-ghflow-worker\" found"),
+            "no container with name or ID")
+
+    def test_worker_unreachable_detects_an_unreachable_host(self):
+        self.assertEqual(
+            run_queue.worker_unreachable_reason("ssh: connect to host underberg port 22: No route to host"),
+            "no route to host")
+
+    def test_worker_unreachable_is_none_for_an_ordinary_task_failure(self):
+        """A nonzero exit from a hard issue must not be misread as infrastructure."""
+        self.assertIsNone(run_queue.worker_unreachable_reason(
+            "Worker exited with status 1 (session ses_exit)"))
+        self.assertIsNone(run_queue.worker_unreachable_reason(""))
+        self.assertIsNone(run_queue.worker_unreachable_reason(None))
+
+    def test_worker_unreachable_halt_message_is_explicit(self):
+        """The halt text must say no issues were parked, so the operator re-runs."""
+        text = run_queue.format_worker_unreachable_halt(
+            2, 2, "no container with name or ID", ["https://github.com/o/r/issues/1"])
+        self.assertIn("Worker unreachable", text)
+        self.assertIn("no container with name or ID", text)
+        self.assertIn("no issues were parked", text)
+        self.assertIn("issues/1", text)
+
 
 class LocalModelTests(unittest.TestCase):
     """The local models select implementation and review."""
