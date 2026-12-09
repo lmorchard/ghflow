@@ -3152,6 +3152,248 @@ class DetachLaunchTests(unittest.TestCase):
         self.assertTrue(latest["stop_time"])
 
 
+class NotebookMergeTests(unittest.TestCase):
+    """Successful runner merges must appear in the run notebook discussion.
+
+    These drive ``main`` through the three merge call sites: the eager branch
+    after DONE, the deferred drain between queue items, and the deferred drain
+    at completion.
+    """
+
+    issue = "https://github.com/o/r/issues/1"
+    pr = "https://github.com/o/r/pull/10"
+
+    def make_state(self, issue=None, number=1, pr_url=None, labels=("triage:ready", "merge:auto"),
+                   ci="green", head="prhead-1", pending=(), pr_state="OPEN"):
+        state = {"issue": issue or self.issue, "number": number, "title": "Merge notes",
+                 "labels": list(labels), "ci": ci,
+                 "pending_review_requests": list(pending),
+                 "review_verdicts": [{"head": head, "verdict": "clean"}]}
+        if pr_url:
+            state["pr"] = {"url": pr_url, "head": head, "is_draft": False,
+                           "state": pr_state}
+        return state
+
+    def run_main(self, board, observe, merge_train, extra_args=(), discussion_code=0,
+                 discussion_unavailable=False):
+        calls, bodies, comments, board_moves = [], [], [], []
+
+        def fake_cli(*args, cwd=None):
+            calls.append(args)
+            if args and args[0] == "facts":
+                return {"base_ci": {"commit": "a", "summary": "green",
+                                    "checks": [{"name": "check", "state": "passed"}]},
+                        "project_facts": {"present": True,
+                                          "origin": {"present": True, "stale_sources": []}}}, 0
+            if args and args[0] == "identity":
+                return {"login": "MokaGnome", "ready": True}, 0
+            if args and args[0] == "exec":
+                return {"login": "MokaGnome"}, 0
+            if args[:2] == ("discussion", "post"):
+                body = Path(args[args.index("--body-file") + 1]).read_text(encoding="utf-8")
+                bodies.append(body)
+                if discussion_unavailable:
+                    return {"available": False, "reason": "Discussions are disabled."}, 3
+                if discussion_code and "— merged —" in body:
+                    return {"errors": [{"part": "write", "error": "boom"}]}, discussion_code
+                return {"discussion": {"url": "https://github.com/o/r/discussions/3"}}, 0
+            if args[:2] == ("issue", "comment"):
+                comments.append(Path(args[args.index("--text") + 1]).read_text(encoding="utf-8"))
+                return {"url": "https://github.com/o/r/issues/1#comment"}, 0
+            if args[:2] == ("pr", "merge-train"):
+                return merge_train()
+            if args and args[0] == "queue":
+                return {"rows": []}, 0
+            return {}, 0
+
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch("run_queue.discover_project", return_value=("o", 12)), \
+             patch("run_queue.acquire_run_lock"), \
+             patch("run_queue.check_active_runs"), \
+             patch("run_queue.observe_board", return_value=board), \
+             patch("run_queue.observe_issue", side_effect=observe), \
+             patch("run_queue.set_board_status",
+                   side_effect=lambda *a, **k: board_moves.append(a[1])), \
+             patch("run_queue.run_cli", side_effect=fake_cli):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                ret = run_queue.main([
+                    "--model", "lmstudio/test", "--review-model", "lmstudio/review",
+                    "--no-symbol-indexing", "--auto-merge",
+                    "--authorization", "Les authorized merge:auto",
+                    "--notes-dir", tmp, *extra_args,
+                ])
+        return ret, calls, bodies, comments, board_moves, out.getvalue()
+
+    @staticmethod
+    def merged_body(bodies):
+        found = [body for body in bodies if "— merged —" in body]
+        return found
+
+    def test_eager_after_done_posts_one_entry_with_the_merge_commit(self):
+        state = self.make_state(pr_url=self.pr)
+        board = {"in_flight": [], "parked": [],
+                 "selection": [{"number": 1, "issue": self.issue}]}
+        ret, calls, bodies, comments, moves, out = self.run_main(
+            board, lambda ref, **k: dict(state),
+            lambda: ({"merged": [{"pr": "o/r#10", "merge_commit": "mergecommit-eager"}]}, 0),
+            extra_args=("--once",))
+
+        self.assertEqual(ret, 0)
+        merged = self.merged_body(bodies)
+        self.assertEqual(len(merged), 1)
+        self.assertIn("mergecommit-eager", merged[0])
+        self.assertIn(self.pr, merged[0])
+        self.assertIn(self.issue, merged[0])
+        self.assertNotIn("prhead-1", merged[0])
+        self.assertIn("Run start", bodies[0])
+        self.assertIn("Run end", bodies[-1])
+        self.assertNotEqual(bodies[-1], merged[0])
+        self.assertIn("Auto-merged", out)
+        self.assertEqual(len([c for c in calls if c[:2] == ("pr", "merge-train")]), 1)
+        self.assertTrue(any("Auto-merged" in comment for comment in comments))
+        self.assertNotIn("In review", moves)
+
+    def test_deferred_between_items_posts_an_entry_before_the_next_item(self):
+        waiting = self.make_state(pr_url=self.pr, pending=["reviewer"], head="h1")
+        done_one = self.make_state(pr_url=self.pr, head="h1")
+        done_two = self.make_state(issue="https://github.com/o/r/issues/2", number=2,
+                                   pr_url="https://github.com/o/r/pull/11",
+                                   labels=["triage:ready"], head="h2")
+        observed = {self.issue: [waiting, done_one],
+                    "https://github.com/o/r/issues/2": [done_two]}
+
+        def observe(ref, **k):
+            queue = observed[ref]
+            return dict(queue.pop(0) if len(queue) > 1 else queue[0])
+
+        board = {"in_flight": [], "parked": [],
+                 "selection": [{"number": 1, "issue": self.issue},
+                               {"number": 2, "issue": "https://github.com/o/r/issues/2"}]}
+        ret, calls, bodies, comments, moves, out = self.run_main(
+            board, observe,
+            lambda: ({"merged": [{"pr": "o/r#10", "merge_commit": "mergecommit-deferred"}]}, 0))
+
+        self.assertEqual(ret, 0)
+        merged = self.merged_body(bodies)
+        self.assertEqual(len(merged), 1)
+        self.assertIn("mergecommit-deferred", merged[0])
+        self.assertIn(self.issue, merged[0])
+        self.assertNotIn("prhead-1", merged[0])
+        self.assertIn("In review", moves)  # item 2 was selected after the drain
+        self.assertIn("Run end", bodies[-1])
+        self.assertNotEqual(bodies[-1], merged[0])
+
+    def test_final_drain_posts_an_entry_before_run_end(self):
+        waiting = self.make_state(pr_url=self.pr, pending=["reviewer"], head="h1")
+        done = self.make_state(pr_url=self.pr)
+        queue = [waiting, done]
+        board = {"in_flight": [], "parked": [],
+                 "selection": [{"number": 1, "issue": self.issue}]}
+        ret, calls, bodies, comments, moves, out = self.run_main(
+            board, lambda ref, **k: dict(queue.pop(0)),
+            lambda: ({"merged": [{"pr": "o/r#10", "merge_commit": "mergecommit-final"}]}, 0),
+            extra_args=("--once",))
+
+        self.assertEqual(ret, 0)
+        merged = self.merged_body(bodies)
+        self.assertEqual(len(merged), 1)
+        self.assertIn("mergecommit-final", merged[0])
+        self.assertIn(self.pr, merged[0])
+        self.assertIn("Run end", bodies[-1])
+        self.assertEqual(bodies[-1].startswith("## Run end"), True)
+        self.assertLess(bodies.index(merged[0]), len(bodies) - 1)
+
+    def test_closed_candidate_posts_no_merged_entry(self):
+        waiting = self.make_state(pr_url=self.pr, pending=["reviewer"])
+        closed = self.make_state(pr_url=self.pr, pr_state="CLOSED")
+        queue = [waiting, closed]
+        board = {"in_flight": [], "parked": [],
+                 "selection": [{"number": 1, "issue": self.issue}]}
+        ret, calls, bodies, comments, moves, out = self.run_main(
+            board, lambda ref, **k: dict(queue.pop(0)),
+            lambda: ({"merged": [{"pr": "o/r#10", "merge_commit": "must-not-post"}]}, 0),
+            extra_args=("--once",))
+
+        self.assertEqual(ret, 0)
+        self.assertEqual(self.merged_body(bodies), [])
+        self.assertEqual([c for c in calls if c[:2] == ("pr", "merge-train")], [])
+
+    def test_waiting_candidate_posts_no_merged_entry(self):
+        waiting = self.make_state(pr_url=self.pr, pending=["reviewer"])
+        still_waiting = self.make_state(pr_url=self.pr, pending=["reviewer"], ci="pending")
+        queue = [waiting, still_waiting]
+        board = {"in_flight": [], "parked": [],
+                 "selection": [{"number": 1, "issue": self.issue}]}
+        ret, calls, bodies, comments, moves, out = self.run_main(
+            board, lambda ref, **k: dict(queue.pop(0)),
+            lambda: ({"merged": [{"pr": "o/r#10", "merge_commit": "must-not-post"}]}, 0),
+            extra_args=("--once",))
+
+        self.assertEqual(ret, 0)
+        self.assertEqual(self.merged_body(bodies), [])
+        self.assertEqual([c for c in calls if c[:2] == ("pr", "merge-train")], [])
+
+    def test_refused_eager_merge_posts_no_merged_entry(self):
+        state = self.make_state(pr_url=self.pr)
+        board = {"in_flight": [], "parked": [],
+                 "selection": [{"number": 1, "issue": self.issue}]}
+        ret, calls, bodies, comments, moves, out = self.run_main(
+            board, lambda ref, **k: dict(state),
+            lambda: ({"merged": [], "items": [{"reason": "The PR conflicts with its base."}]}, 3),
+            extra_args=("--once",))
+
+        self.assertEqual(ret, 0)
+        self.assertEqual(self.merged_body(bodies), [])
+        self.assertIn("In review", moves)
+        self.assertIn("Auto-merge skipped", out)
+
+    def test_failed_merge_post_keeps_the_merge_and_continues(self):
+        state = self.make_state(pr_url=self.pr)
+        board = {"in_flight": [], "parked": [],
+                 "selection": [{"number": 1, "issue": self.issue}]}
+        ret, calls, bodies, comments, moves, out = self.run_main(
+            board, lambda ref, **k: dict(state),
+            lambda: ({"merged": [{"pr": "o/r#10", "merge_commit": "mergecommit-eager"}]}, 0),
+            extra_args=("--once",), discussion_code=1)
+
+        self.assertEqual(ret, 0)
+        self.assertIn("Auto-merged", out)
+        self.assertNotIn("In review", moves)
+        self.assertEqual(len([c for c in calls if c[:2] == ("pr", "merge-train")]), 1)
+        self.assertTrue(any("Auto-merged" in comment for comment in comments))
+        self.assertIn("Run end", bodies[-1])
+
+    def test_no_notebook_skips_the_merge_entry_and_keeps_delivery(self):
+        state = self.make_state(pr_url=self.pr)
+        board = {"in_flight": [], "parked": [],
+                 "selection": [{"number": 1, "issue": self.issue}]}
+        ret, calls, bodies, comments, moves, out = self.run_main(
+            board, lambda ref, **k: dict(state),
+            lambda: ({"merged": [{"pr": "o/r#10", "merge_commit": "mergecommit-eager"}]}, 0),
+            extra_args=("--once", "--no-notebook"))
+
+        self.assertEqual(ret, 0)
+        self.assertEqual(bodies, [])
+        self.assertEqual([c for c in calls if c[:2] == ("discussion", "post")], [])
+        self.assertIn("Auto-merged", out)
+        self.assertTrue(any("Auto-merged" in comment for comment in comments))
+
+    def test_unavailable_notebook_keeps_the_merge_and_completes(self):
+        state = self.make_state(pr_url=self.pr)
+        board = {"in_flight": [], "parked": [],
+                 "selection": [{"number": 1, "issue": self.issue}]}
+        ret, calls, bodies, comments, moves, out = self.run_main(
+            board, lambda ref, **k: dict(state),
+            lambda: ({"merged": [{"pr": "o/r#10", "merge_commit": "mergecommit-eager"}]}, 0),
+            extra_args=("--once",), discussion_unavailable=True)
+
+        self.assertEqual(ret, 0)
+        self.assertIn("Auto-merged", out)
+        self.assertNotIn("In review", moves)
+        self.assertEqual(len([c for c in calls if c[:2] == ("discussion", "post")]), 1)
+
+
 class WorkerReapingTests(unittest.TestCase):
     """A stopped runner must not orphan the worker it started.
 

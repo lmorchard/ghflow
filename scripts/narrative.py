@@ -282,6 +282,18 @@ class RunNotebook:
             lines.append(f"PR: {pr_url}" + (f" at `{head}`" if head else "") + "\n")
         return self._post("\n".join(lines) + "\n")
 
+    def merge(self, issue, pr_url, merge_commit):
+        """Append one deterministic entry for a successful merge.
+
+        ``merge_commit`` is the commit returned by the merge operation, not the
+        PR head. A failed post is swallowed by ``_post`` so it cannot undo the
+        recorded merge.
+        """
+        lines = [f"### {time.strftime('%H:%M')} — merged — {issue}", "",
+                 f"- PR: {pr_url}",
+                 f"- Merge commit: `{merge_commit}`", ""]
+        return self._post("\n".join(lines) + "\n")
+
     def finish(self, delivered, park_failures, stop_reason=None, toil_report=None):
         lines = [f"## Run end {time.strftime('%H:%M')}", "",
                  f"- Delivered or reached an endpoint: {len(delivered or [])}"]

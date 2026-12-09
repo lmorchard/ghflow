@@ -3588,6 +3588,7 @@ def main(argv=None):
             ):
                 if outcome.get("merged"):
                     print(f"[{time.strftime('%X')}] Drained merge:auto PR {outcome['pr']} at {outcome.get('merge_commit')}", flush=True)
+                    notebook.merge(outcome["issue"], outcome["pr"], outcome.get("merge_commit"))
                     for rec in delivery_records:
                         if rec.get("issue") == outcome["issue"] or rec.get("pr") == outcome["pr"]:
                             rec["endpoint"] = "merged"
@@ -3693,6 +3694,7 @@ def main(argv=None):
                                 if notebook.discussion and notebook.discussion.get("url"):
                                     checkpoint += f" Run narrative: {notebook.discussion['url']}"
                                 narrative.post_issue_checkpoint(run_cli, state["issue"], checkpoint, cwd=options.get("cwd"))
+                                notebook.merge(state.get("issue") or issue_ref, pr_url, mres.get("merge_commit"))
                             else:
                                 print(f"[{time.strftime('%X')}] Auto-merge skipped for {pr_url}: {mres.get('reason')}", flush=True)
                                 delivery_records[-1]["auto_merge_skipped"] = mres.get("reason")
@@ -4243,6 +4245,7 @@ def main(argv=None):
         ):
             if outcome.get("merged"):
                 print(f"[{time.strftime('%X')}] Drained merge:auto PR {outcome['pr']} at {outcome.get('merge_commit')}", flush=True)
+                notebook.merge(outcome["issue"], outcome["pr"], outcome.get("merge_commit"))
                 for rec in delivery_records:
                     if rec.get("issue") == outcome["issue"] or rec.get("pr") == outcome["pr"]:
                         rec["endpoint"] = "merged"
