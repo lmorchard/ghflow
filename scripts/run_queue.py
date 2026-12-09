@@ -2346,6 +2346,7 @@ def stale_facts_warning(facts):
 
 FACTS_REFRESH_BRANCH_PREFIX = "facts-refresh-"
 FACTS_REFRESH_TITLE = "chore(ghflow): refresh project facts"
+FACTS_REFRESH_COMMIT = "chore(ghflow): refresh project facts source hashes"
 # Only the required-PR / required-check refusal is a protected default branch.
 # A bare GH013, a network or auth failure, or a non-fast-forward rejection is
 # not: opening a PR cannot repair it, so it stays an error (ghflow#362).
@@ -2418,7 +2419,7 @@ def commit_facts_refresh(path, cli_fn=run_cli):
                           cwd=path)
     if code != 0:
         return None, f"The refresh could not stage .ghflow/project.md: {staged}"
-    committed, code = cli_fn("exec", "--", "git", "-C", path, "commit", "-m", FACTS_REFRESH_TITLE,
+    committed, code = cli_fn("exec", "--", "git", "-C", path, "commit", "-m", FACTS_REFRESH_COMMIT,
                              cwd=path)
     if code != 0:
         return None, f"The refresh could not commit .ghflow/project.md: {committed}"
@@ -2737,7 +2738,7 @@ def dispatch_facts_refresh(facts_out, options, notes_dir, cli_fn=run_cli, sessio
         record["reason"] = "The refreshed copy still reports stale or missing sources."
         return record, None
 
-    commit_msg = "chore(ghflow): refresh project facts source hashes"
+    commit_msg = FACTS_REFRESH_COMMIT
     staged, code = cli_fn("exec", "--", "git", "-C", worktree["path"], "add", "--", ".ghflow/project.md",
                           cwd=worktree["path"])
     if code != 0:
