@@ -4221,6 +4221,23 @@ def main(argv=None):
                 else:
                     existing = worktree_snapshot(state["issue"], step_options, cwd=options.get("cwd"))
                     path = existing.get("path")
+                    if not path:
+                        # A repair is often the first step of a run to touch this
+                        # PR: the merge train parks a conflict and hands it here
+                        # with no task worktree on disk. Parking with "no task
+                        # worktree to repair" parked every repairable conflict in
+                        # the 2026-12-09 burndown. Create the worktree on the PR's
+                        # own head branch instead, then re-probe and repair it.
+                        # ``worktree ensure`` checks out an existing branch via
+                        # the two-argument ``worktree add``, so this lands on the
+                        # PR head, not a fresh branch off the base.
+                        repair_branch = (pr_info.get("head_branch")
+                                         or issue_branch_name(state["issue"], state.get("title")))
+                        run_cli("worktree", "ensure", state["issue"],
+                                "--branch", repair_branch, "--base", base_name,
+                                cwd=options.get("cwd"))
+                        existing = worktree_snapshot(state["issue"], step_options, cwd=options.get("cwd"))
+                        path = existing.get("path")
                     branch = git_output(["rev-parse", "--abbrev-ref", "HEAD"], cwd=path) if path else None
                     if not path or not branch:
                         record_park(state["issue"], pr_url,

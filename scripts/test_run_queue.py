@@ -6330,6 +6330,49 @@ class PublishingStepHeadGuardTests(unittest.TestCase):
         self.assertTrue(texts, "a remote publish of the same head must park the issue")
         self.assertIn("repair-conflict produced no commit; PR head still oldsha1", texts[0])
 
+    def test_local_repair_ensures_the_pr_head_branch_and_does_not_park(self):
+        state = self._state()
+        state["pr"]["mergeable"] = "CONFLICTING"
+        sessions, parks, cli_calls = [], [], []
+        probes = []
+
+        def fake_snapshot(issue_ref, options, cwd=None):
+            probes.append(1)
+            return {"path": None, "dirty": None} if len(probes) == 1 else {"path": "/tmp/wt", "dirty": 0}
+
+        def fake_run_session(step, issue_url, notes_dir, options, cli_fn=None, log_hook=None):
+            sessions.append(step)
+            return True, "ses_id"
+
+        def fake_cli(*args, cwd=None):
+            cli_calls.append(args)
+            if args and args[0] == "park":
+                parks.append(args)
+            return {}, 0
+
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch("run_queue.acquire_run_lock"), \
+             patch("run_queue.check_active_runs"), \
+             patch("run_queue.observe_issue", return_value=state), \
+             patch("run_queue.next_step", side_effect=["repair-conflict", "DONE"]), \
+             patch("run_queue.worktree_snapshot", side_effect=fake_snapshot), \
+             patch("run_queue.git_output", return_value="issue-102-feat"), \
+             patch("run_queue.prepare_conflict_merge", return_value={"ok": True, "files": []}), \
+             patch("run_queue.run_session", side_effect=fake_run_session), \
+             patch("run_queue.run_cli", side_effect=fake_cli):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                run_queue.main(["--issue", state["issue"], "--owner", "o", "--project", "6",
+                                "--model", "lmstudio/test", "--review-model", "lmstudio/review",
+                                "--no-notebook", "--no-symbol-indexing", "--notes-dir", tmp])
+        ensure_calls = [c for c in cli_calls if c[:2] == ("worktree", "ensure")]
+        self.assertTrue(ensure_calls, "an absent worktree must trigger `worktree ensure`")
+        ensure = ensure_calls[0]
+        self.assertIn("--branch", ensure)
+        self.assertEqual(ensure[ensure.index("--branch") + 1], "issue-102-feat")
+        self.assertEqual(parks, [], "a repairable conflict must not park for want of a worktree")
+        self.assertEqual(sessions, ["repair-conflict"])
+
 
 class CheckoutRepoValidationTests(unittest.TestCase):
     def test_observe_issue_prefers_repo_from_issue_url_over_cwd_remote(self):
