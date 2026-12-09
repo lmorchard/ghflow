@@ -113,6 +113,15 @@ class InstallationTests(unittest.TestCase):
         result = subprocess.run(["python3", str(cli), "identity"], cwd=self.root,
                                 text=True, capture_output=True)
         self.assertIn('"login": "target-user"', result.stdout)
+        # The installed skill root stays the skill checkout even when the caller runs
+        # from elsewhere and the installed path is a source link.
+        result = subprocess.run(
+            ["python3", "-c",
+             "import sys; sys.path.insert(0, sys.argv[1]); import facts; print(facts.SKILL_ROOT)",
+             str(installed / "cli")],
+            cwd=self.root, text=True, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(Path(result.stdout.strip()), ROOT)
 
 class StructureTests(unittest.TestCase):
     def test_missing_entry_fails(self):
