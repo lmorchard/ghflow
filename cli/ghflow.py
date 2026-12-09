@@ -97,26 +97,14 @@ identity_mismatch = transport.identity_mismatch
 resolve_identity = transport.resolve_identity
 identity_env = transport.identity_env
 
-CHECK_RUN_STATES = {
-    "SUCCESS": "passed",
-    "NEUTRAL": "passed",
-    "SKIPPED": "skipped",
-    "CANCELLED": "canceled",
-    "FAILURE": "failed",
-    "TIMED_OUT": "failed",
-    "STARTUP_FAILURE": "failed",
-    "ACTION_REQUIRED": "failed",
-    "STALE": "failed",
-}
-STATUS_CONTEXT_STATES = {
-    "SUCCESS": "passed",
-    "PENDING": "pending",
-    "EXPECTED": "pending",
-    "FAILURE": "failed",
-    "ERROR": "failed",
-}
-
-
+try:
+    import observe
+except ImportError:
+    try:
+        from cli import observe
+    except ImportError:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import observe
 
 GIT_WRITE_SUBCOMMANDS = frozenset(
     {
@@ -248,521 +236,6 @@ def parse_issue(ref, repo, cwd=None, git=None):
         if repo:
             return repo, int(ref)
     raise SystemExit(ISSUE_URL_ERROR)
-
-
-def check_state(item):
-    if item.get("__typename") == "StatusContext":
-        return item.get("context"), STATUS_CONTEXT_STATES.get(item.get("state"), "unknown")
-    if item.get("status") != "COMPLETED":
-        return item.get("name"), "pending"
-    return item.get("name"), CHECK_RUN_STATES.get(item.get("conclusion"), "unknown")
-
-
-def summarize_ci(checks, required):
-    """Summarize observed check states and whether required-check discovery succeeded."""
-    if checks is None:
-        return None
-    states = {c["state"] for c in checks}
-    if "failed" in states or "canceled" in states or "unknown" in states:
-        return "failing"
-    if any(c["state"] == "missing" for c in checks):
-        return "missing"
-    if "pending" in states:
-        return "pending"
-    if required is None:
-        return "incomplete"
-    if not checks:
-        return "none"
-    return "green"
-
-
-def same_reviewer(requested, author):
-    """Match a requested reviewer to a review author.
-
-    GitHub records a Copilot request as "Copilot" but its reviews as
-    "copilot-pull-request-reviewer".
-    """
-    if requested is None or author is None:
-        return False
-    requested, author = requested.lower(), author.lower()
-    if requested == author:
-        return True
-    return requested == "copilot" and author.startswith("copilot")
-
-def review_summary(reviews, latest_requests, pending_requests):
-    """Condense a linked PR's review records into the delivery endpoint's review state.
-
-    A live request, or a latest request with no later review by that reviewer, is
-    pending. A review is completed only when it covers the current head. An unread
-    review part makes the state incomplete, not none.
-
-    An author's current-head reviews are read in submission order: a change
-    request stands until that author approves or the request is dismissed. A
-    comment or pending review does not clear it, and a later change request
-    outranks an approval.
-    """
-    if reviews is None or latest_requests is None:
-        return {"state": "incomplete", "requested": [], "pending": [], "changes_requested": [], "completed": []}
-    requested = sorted({name for name in pending_requests if name})
-    unanswered = sorted({entry["reviewer"] for entry in latest_requests if entry["answered"] is False})
-    pending = sorted(set(requested) | set(unanswered))
-    latest_by_author = {}
-    for entry in reviews:
-        author = entry["author"]
-        if author is None:
-            continue
-        earlier = latest_by_author.get(author)
-        if earlier is None or (entry["submitted_at"] or "") >= (earlier["submitted_at"] or ""):
-            latest_by_author[author] = entry
-    completed = [
-        {"author": entry["author"], "state": entry["state"], "commit": entry["commit"],
-         "submitted_at": entry["submitted_at"]}
-        for entry in latest_by_author.values() if entry["covers_head"]
-    ]
-    completed.sort(key=lambda entry: entry["author"] or "")
-    verdicts = {}
-    for entry in sorted(
-        (review for review in reviews if review["author"] is not None and review["covers_head"]),
-        key=lambda review: review["submitted_at"] or "",
-    ):
-        if entry["state"] in ("CHANGES_REQUESTED", "APPROVED", "DISMISSED"):
-            verdicts[entry["author"]] = entry["state"]
-    changes_requested = sorted(author for author, verdict in verdicts.items() if verdict == "CHANGES_REQUESTED")
-    if pending:
-        state = "pending"
-    elif changes_requested:
-        state = "changes_requested"
-    elif any(verdict == "APPROVED" for verdict in verdicts.values()):
-        state = "approved"
-    elif completed:
-        state = "commented"
-    elif reviews:
-        state = "stale"
-    else:
-        state = "none"
-    return {"state": state, "requested": requested, "pending": pending,
-            "changes_requested": changes_requested, "completed": completed}
-REVIEW_VERDICT_HEADING = re.compile(
-    r"^#{1,6}\s*Verdict\s*:\s*(clean|findings|blocked)\s*$",
-    re.IGNORECASE | re.MULTILINE,
-)
-REVIEW_MODEL_LINE = re.compile(r"^model=(\S+)\s*$", re.MULTILINE)
-
-
-def parse_review_verdicts(reviews, head=None):
-    """Derive review verdicts from the PR's native review objects.
-
-    A ghflow verdict is a native review whose body opens with a
-    ``## Verdict: clean|findings|blocked`` heading, which puts the verdict and
-    its model in the visible review body instead of a hidden HTML comment. The
-    reviewed commit comes from the review's own ``commit_id``, so a verdict
-    covers only the head it was submitted against.
-
-    The review event is deliberately not the verdict. Authors cannot approve
-    their own pull requests, and ghflow commonly submits PRs as the user, so an
-    approval review is often impossible to post at all. ``COMMENT`` reviews are
-    permitted on your own PR and carry ``commit_id``, which is the only
-    property the runner actually needs.
-    """
-    if not isinstance(reviews, list):
-        return None
-    verdicts = []
-    for review in reviews:
-        if not isinstance(review, dict):
-            continue
-        body = review.get("body") or ""
-        heading = REVIEW_VERDICT_HEADING.search(body)
-        if not heading:
-            continue
-        model = REVIEW_MODEL_LINE.search(body)
-        verdicts.append({
-            "head": review.get("commit") or review.get("commit_id"),
-            "verdict": heading.group(1).lower(),
-            "model": model.group(1) if model else None,
-            "author": review.get("author"),
-            "created_at": review.get("submitted_at"),
-            "review_id": review.get("id"),
-            "url": review.get("url"),
-            "body": body,
-        })
-    return verdicts
-
-
-
-
-def pr_state(repo, number, gh=run_gh, gh_paginated=run_gh_paginated, bare_login=None, identity=None):
-    errors = []
-
-    def part(name, read):
-        try:
-            return read()
-        except (GhError, json.JSONDecodeError, TypeError, KeyError, ValueError) as error:
-            errors.append({"part": name, "error": str(error)})
-            return None
-
-    fields = "number,url,state,isDraft,mergeable,headRefOid,headRefName,baseRefName,author,reviewRequests,statusCheckRollup"
-    required_pr_fields = ("number", "url", "state", "isDraft", "mergeable", "headRefOid", "headRefName", "baseRefName")
-    try:
-        pr = gh(["pr", "view", str(number), "--repo", repo, "--json", fields])
-        response_type(pr, dict, "The PR response")
-        missing = [field for field in required_pr_fields if field not in pr]
-        if missing:
-            raise ValueError(f"The PR response is missing {', '.join(missing)}.")
-        response_integer(pr["number"], "The PR number")
-        if pr["number"] == 0:
-            raise ValueError("The PR number is zero.")
-        response_type(pr["isDraft"], bool, "The PR draft flag")
-        for name in ("url", "state", "mergeable", "headRefOid", "headRefName", "baseRefName"):
-            response_string(pr[name], f"The PR {name}")
-        for name in ("reviewRequests", "statusCheckRollup"):
-            collection = pr[name]
-            # A nullable GraphQL connection can have no check or request nodes.
-            if collection is None:
-                continue
-            response_type(collection, list, f"The PR {name}")
-            for item in collection:
-                response_type(item, dict, f"A PR {name} entry")
-        for request in pr["reviewRequests"] or []:
-            for name in ("login", "slug", "name"):
-                if name in request:
-                    response_string(request[name], f"A requested reviewer's {name}", nullable=True)
-            response_string(request.get("login") or request.get("slug") or request.get("name"), "A requested reviewer")
-        for item in pr["statusCheckRollup"] or []:
-            kind = response_string(item.get("__typename"), "A check type")
-            if kind == "StatusContext":
-                response_string(item.get("context"), "A status context")
-                response_string(item.get("state"), "A status context state")
-            elif kind == "CheckRun":
-                response_string(item.get("name"), "A check name")
-                response_string(item.get("status"), "A check status")
-                # gh exports an unset conclusion as an empty Go string.
-                response_string(item.get("conclusion"), "A check conclusion", nullable=True, empty=item["status"] != "COMPLETED")
-            else:
-                raise ValueError(f"Unknown check type: {kind}.")
-    except (GhError, json.JSONDecodeError, TypeError, KeyError, ValueError) as error:
-        return {"repo": repo, "number": number, "errors": [{"part": "pr", "error": str(error)}]}, 1
-
-    head = pr["headRefOid"]
-    base = pr["baseRefName"]
-
-    def read_author():
-        value = pr.get("author")
-        if value is None:
-            raise ValueError("The PR author is missing or null.")
-        response_type(value, dict, "The PR author")
-        return response_string(value.get("login"), "The PR author login")
-
-    author = part("author", read_author)
-
-    def read_commit_authors():
-        commits = response_type(gh_paginated(f"repos/{repo}/pulls/{number}/commits"), list, "The PR commits")
-        logins = set()
-        unattributed = []
-        for commit in commits:
-            response_type(commit, dict, "A PR commit")
-            sha = response_string(commit.get("sha"), "A PR commit sha")
-            account = commit.get("author")
-            if account is None:
-                unattributed.append(sha)
-                continue
-            response_type(account, dict, "A PR commit author")
-            logins.add(response_string(account.get("login"), "A PR commit author login"))
-        if unattributed:
-            raise ValueError(
-                f"GitHub attributed no account to {len(unattributed)} PR commit(s): {', '.join(unattributed)}."
-                " The author set is incomplete."
-            )
-        return sorted(logins)
-
-    commit_authors = part("commit_authors", read_commit_authors)
-
-    def read_required():
-        rules = gh_paginated(f"repos/{repo}/rules/branches/{base}")
-        response_type(rules, list, "The branch rules")
-        contexts = []
-        for rule in rules:
-            response_type(rule, dict, "A branch rule")
-            kind = response_string(rule.get("type"), "A branch rule type")
-            if kind != "required_status_checks":
-                continue
-            parameters = response_type(rule["parameters"], dict, "The required check parameters")
-            entries = response_type(parameters["required_status_checks"], list, "The required checks")
-            for check in entries:
-                response_type(check, dict, "A required check")
-                contexts.append(response_string(check["context"], "A required check context"))
-        return sorted(contexts)
-
-    required = part("required_checks", read_required)
-
-    def read_behind():
-        comparison = response_type(gh(["api", f"repos/{repo}/compare/{base}...{head}"]), dict, "The branch comparison")
-        return response_integer(comparison["behind_by"], "The behind count")
-
-    behind = part("base_behind_by", read_behind)
-
-    checks = []
-    for item in pr.get("statusCheckRollup") or []:
-        name, state = check_state(item)
-        checks.append({"name": name, "state": state, "required": None if required is None else name in required})
-    for name in required or []:
-        if not any(c["name"] == name for c in checks):
-            checks.append({"name": name, "state": "missing", "required": True})
-
-    def read_reviews():
-        reviews = response_type(gh_paginated(f"repos/{repo}/pulls/{number}/reviews"), list, "The reviews")
-        comments = response_type(gh_paginated(f"repos/{repo}/pulls/{number}/comments"), list, "The review comments")
-        counts = {}
-        for comment in comments:
-            response_type(comment, dict, "A review comment")
-            review_id = comment.get("pull_request_review_id")
-            if review_id is not None:
-                response_integer(review_id, "A comment review id")
-            counts[review_id] = counts.get(review_id, 0) + 1
-        for review in reviews:
-            response_type(review, dict, "A review")
-            response_integer(review["id"], "A review id")
-            user = review["user"]
-            if user is not None:
-                response_type(user, dict, "A review user")
-                response_string(user["login"], "A review author")
-            response_string(review["state"], "A review state")
-            for name in ("submitted_at", "commit_id", "body"):
-                response_string(review.get(name), f"A review {name}", nullable=True, empty=name == "body")
-        return [
-            {
-                "id": review["id"],
-                "author": review["user"]["login"] if review["user"] is not None else None,
-                "state": review["state"],
-                "submitted_at": review.get("submitted_at"),
-                "commit": review.get("commit_id"),
-                "covers_head": review.get("commit_id") == head,
-                "inline_comments": counts.get(review["id"], 0),
-                "body": review.get("body") or "",
-            }
-            for review in reviews
-        ]
-
-    reviews = part("reviews", read_reviews)
-
-    def read_comments():
-        items = response_type(gh_paginated(f"repos/{repo}/issues/{number}/comments"), list, "The top-level comments")
-        comments = []
-        for item in items:
-            response_type(item, dict, "A top-level comment")
-            response_integer(item["id"], "A comment id")
-            user = item.get("user")
-            if user is not None:
-                response_type(user, dict, "A comment user")
-                response_string(user["login"], "A comment author")
-            for name in ("created_at", "html_url"):
-                response_string(item.get(name), f"A comment {name}", nullable=True)
-            response_string(item.get("body"), "A comment body", nullable=True, empty=True)
-            comments.append({
-                "id": item["id"],
-                "author": user["login"] if user is not None else None,
-                "created_at": item.get("created_at"),
-                "url": item.get("html_url"),
-                "body": item.get("body") or "",
-            })
-        return comments
-
-    comments = part("comments", read_comments)
-
-    def read_requests():
-        events = response_type(gh_paginated(f"repos/{repo}/issues/{number}/timeline"), list, "The timeline events")
-        requests = []
-        for event in events:
-            response_type(event, dict, "A timeline event")
-            kind = response_string(event.get("event"), "A timeline event type")
-            if kind not in ("review_requested", "review_request_removed"):
-                continue
-            for name, key in (("requested_reviewer", "login"), ("requested_team", "slug"), ("actor", "login")):
-                person = event.get(name)
-                if person is not None:
-                    response_type(person, dict, f"A timeline {name}")
-                    response_string(person.get(key), f"A timeline {name} {key}")
-            reviewer = (event.get("requested_reviewer") or {}).get("login") or (event.get("requested_team") or {}).get("slug")
-            response_string(reviewer, "A review request recipient")
-            response_string(event.get("created_at"), "A review request time")
-            requests.append({
-                "event": event["event"],
-                "reviewer": reviewer,
-                "requested_at": event.get("created_at"),
-                "actor": (event.get("actor") or {}).get("login"),
-            })
-        return requests
-
-    request_events = part("review_request_events", read_requests)
-
-    latest_requests = None
-    if request_events is not None:
-        latest = {}
-        for event in request_events:
-            if event["event"] == "review_requested":
-                latest[event["reviewer"]] = event
-            else:
-                latest.pop(event["reviewer"], None)
-        latest_requests = []
-        for reviewer, event in sorted(latest.items()):
-            answered = None
-            if reviews is not None:
-                answered = any(
-                    same_reviewer(reviewer, r["author"]) and (r["submitted_at"] or "") >= event["requested_at"]
-                    for r in reviews
-                )
-            latest_requests.append({"reviewer": reviewer, "requested_at": event["requested_at"], "answered": answered})
-    result = {
-        "repo": repo,
-        "number": pr["number"],
-        "url": pr["url"],
-        "state": pr["state"],
-        "is_draft": pr["isDraft"],
-        "mergeable": pr["mergeable"],
-        "author": author,
-        "commit_authors": commit_authors,
-        "head": head,
-        "head_branch": pr["headRefName"],
-        "base": base,
-        "base_behind_by": behind,
-        "ci": summarize_ci(checks, required),
-        "checks": checks,
-        "required_checks": required,
-        "pending_review_requests": [r.get("login") or r.get("slug") or r.get("name") for r in pr.get("reviewRequests") or []],
-        "latest_review_requests": latest_requests,
-        "review_request_events": request_events,
-        "reviews": reviews,
-        "comments": comments,
-        "review_summary": review_summary(reviews, latest_requests, [r.get("login") or r.get("slug") or r.get("name") for r in pr.get("reviewRequests") or []]),
-        "review_verdicts": parse_review_verdicts(reviews),
-        "errors": errors,
-    }
-    if bare_login is not None:
-        # A plain-gh login check is a side read: when it cannot run, the fields
-        # are null and the exit status and errors stay untouched.
-        try:
-            effective = bare_login()
-        except (GhError, OSError, ValueError):
-            effective = None
-        result["effective_gh_login"] = effective
-        selected = identity.get("login") if isinstance(identity, dict) else None
-        result["identity_mismatch"] = identity_mismatch(effective, selected)
-    return result, 2 if errors else 0
-
-
-def login_matches(actual, expected):
-    """Compare GitHub logins without case sensitivity; an absent login never matches."""
-    return actual is not None and actual.lower() == expected.strip().lower()
-
-
-def commit_person(account, record, label):
-    """Build the login and recorded identity for a commit author or committer."""
-    login = None
-    if account is not None:
-        response_type(account, dict, f"The commit {label} account")
-        login = response_string(account.get("login"), f"The commit {label} login")
-    name = email = date = None
-    if record is not None:
-        response_type(record, dict, f"The commit {label} record")
-        for key in ("name", "email"):
-            value = record.get(key)
-            if value is not None:
-                response_string(value, f"The commit {label} {key}", empty=True)
-        name, email = record.get("name"), record.get("email")
-        date = response_string(record.get("date"), f"The commit {label} date", nullable=True)
-    return {"login": login, "name": name, "email": email, "date": date}
-
-
-def verify_commit(repo, rev, subject=None, on=None, pr_head=None, author=None, committer=None, gh=run_gh):
-    """Resolve a published commit and compare it with what the caller expects it to be."""
-    errors = []
-    expectations = {}
-    try:
-        commit = gh(["api", f"repos/{repo}/commits/{rev}"])
-        if not isinstance(commit, dict):
-            raise ValueError("The commit response is not an object.")
-        if "sha" not in commit:
-            raise ValueError("The commit response is missing its sha.")
-        body = commit["commit"]
-        if not isinstance(body, dict):
-            raise ValueError("The commit body is not an object.")
-        if "message" not in body:
-            raise ValueError("The commit response is missing its message.")
-        if "author" not in body:
-            raise ValueError("The commit response is missing its author.")
-        author_record = body["author"]
-        author_date = None
-        if author_record is not None:
-            response_type(author_record, dict, "The commit author")
-            author_date = response_string(author_record.get("date"), "The commit author date", nullable=True)
-        author_person = commit_person(commit.get("author"), author_record, "author")
-        committer_person = commit_person(commit.get("committer"), body.get("committer"), "committer")
-        sha = response_string(commit["sha"], "The commit sha")
-        message = body["message"]
-        if not isinstance(message, str):
-            raise ValueError("The commit message is not a string.")
-        parents = commit.get("parents")
-        if parents is None:
-            parents = []
-        elif not isinstance(parents, list):
-            raise ValueError("The commit parents are not a list.")
-        for parent in parents:
-            if not isinstance(parent, dict) or "sha" not in parent:
-                raise ValueError("A commit parent is missing its sha.")
-            response_string(parent["sha"], "A commit parent sha")
-    except (GhError, json.JSONDecodeError, TypeError, KeyError, ValueError) as error:
-        result = {"repo": repo, "rev": rev, "errors": [{"part": "commit", "error": str(error)}]}
-        if "No commit found" in str(error):
-            result["note"] = "GitHub gives this error for an unpushed or missing commit and for an ambiguous or too-short prefix. Check that the commit is pushed, then retry with the full SHA."
-        return result, 1
-
-    result = {
-         "repo": repo,
-         "rev": rev,
-         "sha": sha,
-         "subject": message.splitlines()[0] if message else "",
-         "author_date": author_date,
-         "author": author_person,
-         "committer": committer_person,
-         "parents": [parent["sha"] for parent in parents],
-         "expectations": expectations,
-         "errors": errors,
-     }
-
-    if subject is not None:
-        expectations["subject_matches"] = result["subject"] == subject.strip()
-
-    if author is not None:
-        expectations["author_matches"] = login_matches(result["author"]["login"], author)
-
-    if committer is not None:
-        expectations["committer_matches"] = login_matches(result["committer"]["login"], committer)
-
-    if on is not None:
-        try:
-            # "behind" or "identical" means the commit is in the branch's history.
-            comparison = response_type(gh(["api", f"repos/{repo}/compare/{on}...{sha}", "--jq", "{status}"]), dict, "The branch comparison")
-            status = response_string(comparison["status"], "The branch comparison status")
-            if status not in ("behind", "identical", "ahead", "diverged"):
-                raise ValueError(f"Unknown branch comparison status: {status}.")
-            expectations["on_branch"] = status in ("behind", "identical")
-        except (GhError, json.JSONDecodeError, TypeError, KeyError, ValueError) as error:
-            errors.append({"part": "on_branch", "error": str(error)})
-            expectations["on_branch"] = None
-
-    if pr_head is not None:
-        pr_repo, number = pr_head
-        try:
-            pr = response_type(gh(["pr", "view", str(number), "--repo", pr_repo, "--json", "headRefOid"]), dict, "The PR head response")
-            head = response_string(pr["headRefOid"], "The PR head")
-            result["pr_head"] = head
-            expectations["is_pr_head"] = head == sha
-        except (GhError, json.JSONDecodeError, TypeError, KeyError, ValueError) as error:
-            errors.append({"part": "is_pr_head", "error": str(error)})
-            expectations["is_pr_head"] = None
-
-    if False in expectations.values():
-        return result, 3
-    return result, 2 if errors else 0
 
 
 ISSUE_ITEMS_QUERY = """
@@ -1166,7 +639,7 @@ def normalize_body(text):
 
 
 def pr_ready(repo, number, body_file=None, expect_head=None, board=None, gh=run_gh, gh_text=run_gh_text,
-             confirm=confirm_write_identity, board_write=board_set_status, state=pr_state):
+             confirm=confirm_write_identity, board_write=board_set_status, state=observe.pr_state):
     """Refresh a PR description, mark the draft ready, move its issue, and read each result back.
 
     ``board`` is ``(issue_repo, issue_number, owner, project, status)`` or ``None``.
@@ -1609,18 +1082,18 @@ def read_base_ci(remote, sha, required, gh):
     status = response_type(gh(["api", f"repos/{remote}/commits/{sha}/status"]), dict, "The commit status response")
     checks = []
     for run in response_type(runs["check_runs"], list, "The check runs"):
-        name, state = check_state({"name": run.get("name"), "status": str(run.get("status", "")).upper(),
+        name, state = observe.check_state({"name": run.get("name"), "status": str(run.get("status", "")).upper(),
                                    "conclusion": str(run.get("conclusion") or "").upper()})
         checks.append({"name": name, "state": state})
     for item in response_type(status.get("statuses") or [], list, "The commit statuses"):
-        name, state = check_state({"__typename": "StatusContext", "context": item.get("context"),
+        name, state = observe.check_state({"__typename": "StatusContext", "context": item.get("context"),
                                    "state": str(item.get("state", "")).upper()})
         checks.append({"name": name, "state": state})
     seen = {c["name"] for c in checks}
     for name in required or []:
         if name not in seen:
             checks.append({"name": name, "state": "missing"})
-    return {"commit": sha, "checks": checks, "summary": summarize_ci(checks, required)}
+    return {"commit": sha, "checks": checks, "summary": observe.summarize_ci(checks, required)}
 
 
 def project_facts(cwd=None, issue=None, gh=run_gh, git=run_git, gh_paginated=run_gh_paginated, identity=None,
@@ -2428,7 +1901,7 @@ def worktree_prepare(issue_url, branch=None, cwd=None, path=None, copy=(), setup
 
 
 def pr_body(repo, number, out, issue_number=None, summary=None, review=None, decisions=None,
-            gh=run_gh, state=pr_state):
+            gh=run_gh, state=observe.pr_state):
     """Write a PR description: the model's summary, review, and decisions files around
     deterministic sections for commits, checks on the current head, and the closing line."""
     def read(path, flag):
@@ -3437,7 +2910,7 @@ def merge_batch_board(repo, number, owner, project, gh=run_gh, board_write=board
 
 def pr_merge_batch(repo, items, method, authorization, owner=None, project=None,
                    gh=run_gh, gh_text=run_gh_text, confirm=confirm_write_identity,
-                   state=pr_state, merge_fn=pr_merge, board_write=board_set_status,
+                   state=observe.pr_state, merge_fn=pr_merge, board_write=board_set_status,
                    gh_paginated=run_gh_paginated, identity=None):
     """Merge a reviewed list of PRs under one user authorization, in order.
 
@@ -3606,7 +3079,7 @@ def merge_auto_reason(repo, number, gh=run_gh):
     return None
 
 
-def wait_for_train_checks(repo, number, *, state=pr_state, gh=run_gh, gh_paginated=run_gh_paginated,
+def wait_for_train_checks(repo, number, *, state=observe.pr_state, gh=run_gh, gh_paginated=run_gh_paginated,
                           identity=None, timeout=1800, poll_interval=15, sleep=time.sleep, now=time.time):
     """Poll an updated PR until its required checks are green or the deadline passes."""
     deadline = now() + timeout
@@ -3626,7 +3099,7 @@ def wait_for_train_checks(repo, number, *, state=pr_state, gh=run_gh, gh_paginat
 
 def pr_merge_train(repo, items, method, authorization, owner=None, project=None,
                    gh=run_gh, gh_text=run_gh_text, confirm=confirm_write_identity,
-                   state=pr_state, merge_fn=pr_merge, board_write=board_set_status,
+                   state=observe.pr_state, merge_fn=pr_merge, board_write=board_set_status,
                    gh_paginated=run_gh_paginated, identity=None,
                    timeout=1800, poll_interval=15, mergeability_timeout=120,
                    sleep=time.sleep, now=time.time, continue_on_conflict=False,
@@ -4185,7 +3658,7 @@ def review_inspect(repo, number, path=None, cwd=None, git=run_git, gh=run_gh, ga
     gate_result = None
     if not no_gate:
         gate_result, _ = gate_fn(command="make check", cwd=wt_path, timeout=300)
-    pr_info, _ = pr_state(repo, number, gh=gh, gh_paginated=gh_paginated)
+    pr_info, _ = observe.pr_state(repo, number, gh=gh, gh_paginated=gh_paginated)
 
     return {
         "ready": True,
@@ -4248,7 +3721,7 @@ def review_verdict(repo, number, verdict, body=None, body_file=None, identity=No
     object supplies the reviewed commit, which is what binds a verdict to a
     head.
     """
-    pr_info, code = pr_state(repo, number)
+    pr_info, code = observe.pr_state(repo, number)
     if code != 0 or not pr_info.get("head"):
         return {"error": f"Failed to retrieve PR head for {repo}#{number}"}, 1
 
@@ -4280,9 +3753,9 @@ def review_verdict(repo, number, verdict, body=None, body_file=None, identity=No
 
     # A caller may already have written the verdict and model into the body.
     # Strip those so the canonical heading below is the only one present.
-    initial_heading = REVIEW_VERDICT_HEADING.search(content)
-    selected_model = model or (REVIEW_MODEL_LINE.search(content).group(1)
-                               if REVIEW_MODEL_LINE.search(content) else None)
+    initial_heading = observe.REVIEW_VERDICT_HEADING.search(content)
+    selected_model = model or (observe.REVIEW_MODEL_LINE.search(content).group(1)
+                               if observe.REVIEW_MODEL_LINE.search(content) else None)
     if initial_heading:
         # The explicit --verdict is authoritative. A heading in the body that
         # disagrees is a contradiction, not an override: refuse rather than
@@ -4296,8 +3769,8 @@ def review_verdict(repo, number, verdict, body=None, body_file=None, identity=No
                           "make the body and the flag agree."),
                 "body_verdict": body_verdict,
             }, 1
-    content = REVIEW_VERDICT_HEADING.sub("", content)
-    content = REVIEW_MODEL_LINE.sub("", content).strip()
+    content = observe.REVIEW_VERDICT_HEADING.sub("", content)
+    content = observe.REVIEW_MODEL_LINE.sub("", content).strip()
 
     # A "findings" verdict whose blocking section is empty or absent is clean.
     # The runner applies the same rule, so resolve it here where the body is.
@@ -6136,21 +5609,21 @@ def queue_summary(issues, owner, project, gh=run_gh, gh_paginated=run_gh_paginat
                               "head": pr.get("headRefOid")},
                    other_prs=[p.get("url") for p in prs if p is not pr])
         if pr and isinstance(pr.get("number"), int):
-            delivery, _ = pr_state(f"{repo_owner}/{name}", pr["number"], gh=gh, gh_paginated=gh_paginated)
+            delivery, _ = observe.pr_state(f"{repo_owner}/{name}", pr["number"], gh=gh, gh_paginated=gh_paginated)
             for error in delivery.get("errors") or []:
                 errors.append({"part": f"{row['issue']} {error['part']}", "error": error["error"]})
             if delivery.get("head"):
                 row["pr"]["head"] = delivery["head"]
             row.update(ci=delivery.get("ci"), checks=delivery.get("checks"),
                        required_checks=delivery.get("required_checks"),
-                       review=review_summary(delivery.get("reviews"), delivery.get("latest_review_requests"),
+                       review=observe.review_summary(delivery.get("reviews"), delivery.get("latest_review_requests"),
                                              delivery.get("pending_review_requests") or []))
             verdicts = delivery.get("review_verdicts") or []
             row["verdict"] = next((entry for entry in reversed(verdicts)
                                    if entry.get("head") == delivery.get("head")), None)
         elif pr:
             errors.append({"part": row["issue"], "error": "The linked PR has no readable number."})
-            row["review"] = review_summary(None, None, [])
+            row["review"] = observe.review_summary(None, None, [])
         rows.append(row)
     lines = ["| Issue | Pull request | Head | PR state | CI | Review | Board |",
              "| --- | --- | --- | --- | --- | --- | --- |"]
@@ -6668,10 +6141,10 @@ def main(argv=None):
             return status
     elif args.command == "pr-state":
         repo, number = parse_pr(args.pr, args.repo)
-        result, status = pr_state(repo, number, bare_login=bare_gh_login, identity=resolve_identity_or_none())
+        result, status = observe.pr_state(repo, number, bare_login=bare_gh_login, identity=resolve_identity_or_none())
     elif args.command == "verify-commit":
         pr_head = parse_pr(args.pr_head, args.repo) if args.pr_head else None
-        result, status = verify_commit(args.repo, args.rev, args.subject, args.on, pr_head, args.author, args.committer)
+        result, status = observe.verify_commit(args.repo, args.rev, args.subject, args.on, pr_head, args.author, args.committer)
     elif args.command == "board":
         repo, number = parse_issue(args.issue, args.repo)
         if args.board_command == "set-field":
