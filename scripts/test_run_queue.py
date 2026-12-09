@@ -2869,6 +2869,85 @@ class ParentSubIssueTests(unittest.TestCase):
         self.assertEqual(implement[0]["facts_path"], refresh["path"])
         self.assertIn("Project facts refreshed", out.getvalue())
 
+    def test_main_continues_with_a_pending_facts_pr(self):
+        facts = {"project_facts": {"origin": {"stale_sources": [{"path": "Makefile"}]}}}
+        refresh = {"status": "pending", "reason": None, "stale_sources": ["Makefile"],
+                   "pr": "https://github.com/o/r/pull/9", "head": "a" * 40,
+                   "branch": "facts-refresh-old", "base": "main",
+                   "copy": "/tmp/refreshed/project.md", "duplicates": []}
+        issue = {"issue": "https://github.com/o/r/issues/7", "number": 7, "title": "Fix it",
+                 "labels": ["triage:ready"], "pr": None}
+        captured = []
+
+        def fake_cli(*args, cwd=None):
+            if args and args[0] == "facts":
+                return facts, 0
+            return {}, 0
+
+        def fake_session(step, issue_url, notes_dir, options, cli_fn=None, log_hook=None):
+            captured.append((step, options))
+            return True, "ses_1"
+
+        board = {"in_flight": [], "parked": [], "selection": [{"number": 7, "issue": issue["issue"]}]}
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch("run_queue.discover_project", return_value=("o", 12)), \
+             patch("run_queue.acquire_run_lock"), \
+             patch("run_queue.check_active_runs"), \
+             patch("run_queue.dispatch_facts_refresh", return_value=(refresh, refresh["copy"])), \
+             patch("run_queue.observe_board", return_value=board), \
+             patch("run_queue.observe_issue", return_value=issue), \
+             patch("run_queue.publish_committed", return_value=None), \
+             patch("run_queue.park_issue", return_value=({}, 0)), \
+             patch("run_queue.run_session", side_effect=fake_session), \
+             patch("run_queue.run_cli", side_effect=fake_cli):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                ret = run_queue.main(["--model", "lmstudio/test", "--review-model", "lmstudio/review",
+                                      "--once", "--no-notebook", "--no-symbol-indexing",
+                                      "--require-facts-refresh", "--notes-dir", tmp])
+
+        self.assertEqual(ret, 0)
+        implement = [options for step, options in captured if step == "implement-issue"]
+        self.assertTrue(implement)
+        self.assertEqual(implement[0]["facts_path"], refresh["copy"])
+        # The copy is current, but origin is not until the PR merges.
+        self.assertIn("stale on origin", implement[0]["extra_text"])
+        self.assertIn("https://github.com/o/r/pull/9", implement[0]["extra_text"])
+        self.assertIn("origin stays stale until", implement[0]["extra_text"])
+        self.assertIn("pending PR https://github.com/o/r/pull/9", out.getvalue())
+        self.assertIn("origin remains stale until it merges", out.getvalue())
+
+    def test_main_stops_before_selection_when_a_required_pending_pr_failed(self):
+        facts = {"project_facts": {"origin": {"stale_sources": [{"path": "Makefile"}]}}}
+        refresh = {"status": "failed", "stale_sources": ["Makefile"],
+                   "reason": "The refresh could not push to main: refused. "
+                             "The refresh PR fallback also failed: the open refresh PR list "
+                             "could not be read.",
+                   "pr": None, "branch": None, "copy": None}
+
+        def fake_cli(*args, cwd=None):
+            if args and args[0] == "facts":
+                return facts, 0
+            return {}, 0
+
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch("run_queue.discover_project", return_value=("o", 12)), \
+             patch("run_queue.acquire_run_lock"), \
+             patch("run_queue.check_active_runs"), \
+             patch("run_queue.dispatch_facts_refresh", return_value=(refresh, None)), \
+             patch("run_queue.observe_board") as board, \
+             patch("run_queue.run_cli", side_effect=fake_cli):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                ret = run_queue.main(["--model", "lmstudio/test", "--review-model", "lmstudio/review",
+                                      "--once", "--no-notebook", "--no-symbol-indexing",
+                                      "--require-facts-refresh", "--notes-dir", tmp])
+
+        self.assertEqual(ret, 1)
+        self.assertIn("fallback also failed", out.getvalue())
+        self.assertIn("Stopping: --require-facts-refresh", out.getvalue())
+        board.assert_not_called()
+
     def test_main_processes_multiple_parents_sequentially(self):
         parents = {
             "100": {"parent": {"number": 100, "title": "Epic 1", "state": "OPEN", "url": "https://github.com/o/r/issues/100"},
@@ -2950,6 +3029,336 @@ class ParentSubIssueTests(unittest.TestCase):
         self.assertIn("not overwritten", extra)
         self.assertIn("gate --summary", extra)
         self.assertIn("do not repeat a command", extra)
+
+
+class FactsRefreshProtectedBranchTests(unittest.TestCase):
+    """Behavior of the protected-branch refresh PR fallback (ghflow#362)."""
+
+    OLD = ("---\nwritten: 2026-11-01\nsources:\n  - path: Makefile\n    sha: old\n"
+           "---\n\n# Project facts\n\nBody prose.\n")
+    NEW = ("---\nwritten: 2026-12-08\nsources:\n  - path: Makefile\n    sha: new\n"
+           "---\n\n# Project facts\n\nBody prose.\n")
+    CANDIDATE = ("---\nwritten: 2026-11-20\nsources:\n  - path: Makefile\n    sha: middle\n"
+                 "---\n\n# Project facts\n\nBody prose.\n")
+    CONFLICTING_MAIN = ("---\nwritten: 2026-12-01\nsources:\n  - path: Makefile\n    sha: other\n"
+                        "---\n\n# Project facts\n\nBody prose.\n")
+    REFUSAL = ("remote: error: GH013: Repository rule violations found for refs/heads/main.\n"
+               "remote: - 2 of 2 required status checks are expected.\n"
+               "remote: - Changes must be made through a pull request.\n"
+               " ! [remote rejected] HEAD -> main (push declined due to repository rule violations)")
+
+    def _git(self, args, cwd):
+        proc = subprocess.run(["git", *args], cwd=cwd, check=True,
+                              capture_output=True, text=True)
+        return proc.stdout.strip()
+
+    def _repo(self, tmp, candidate=None, main_after=None, extra_file=False):
+        root = Path(tmp)
+        remote = root / "remote.git"
+        seed = root / "seed"
+        seed.mkdir()
+        self._git(["init", "-q", "-b", "main"], seed)
+        self._git(["config", "user.email", "t@example.com"], seed)
+        self._git(["config", "user.name", "Test"], seed)
+        (seed / ".ghflow").mkdir()
+        (seed / ".ghflow" / "project.md").write_text(self.OLD, encoding="utf-8")
+        self._git(["add", ".ghflow/project.md"], seed)
+        self._git(["commit", "-q", "-m", "base"], seed)
+        self._git(["init", "-q", "--bare", "-b", "main", str(remote)], root)
+        self._git(["remote", "add", "origin", str(remote)], seed)
+        self._git(["push", "-q", "-u", "origin", "main"], seed)
+        if candidate is not None:
+            self._git(["checkout", "-q", "-b", "facts-refresh-old"], seed)
+            (seed / ".ghflow" / "project.md").write_text(candidate, encoding="utf-8")
+            self._git(["add", ".ghflow/project.md"], seed)
+            if extra_file:
+                (seed / "app.py").write_text("x = 1\n", encoding="utf-8")
+                self._git(["add", "app.py"], seed)
+            self._git(["commit", "-q", "-m", "refresh"], seed)
+            self._git(["push", "-q", "-u", "origin", "facts-refresh-old"], seed)
+            self._git(["checkout", "-q", "main"], seed)
+        if main_after is not None:
+            (seed / ".ghflow" / "project.md").write_text(main_after, encoding="utf-8")
+            self._git(["commit", "-q", "-am", "move main"], seed)
+            self._git(["push", "-q", "origin", "main"], seed)
+        primary = root / "primary"
+        self._git(["clone", "-q", str(remote), str(primary)], root)
+        return primary, remote
+
+    def _facts(self, primary):
+        return {
+            "project_facts": {"origin": {"present": True,
+                                         "stale_sources": [{"path": "Makefile"}]}},
+            "repository": {"remote": "o/r", "default_branch": "main"},
+            "checkout": {"primary_root": str(primary)},
+        }
+
+    def _remote_head(self, remote, root, branch):
+        return self._git(["--git-dir", str(remote), "rev-parse", f"refs/heads/{branch}"], root)
+
+    def _cli(self, remote, root, state, refusal="default", list_error=False,
+             branch_push_error=False, create_error=False, calls=None):
+        refusal = self.REFUSAL if refusal == "default" else refusal
+        calls = calls if calls is not None else []
+
+        def cli(*args, cwd=None):
+            calls.append(args)
+            if args[:3] == ("exec", "--", "git"):
+                git_args = list(args[3:])
+                if "push" in git_args:
+                    if "HEAD:main" in git_args:
+                        if refusal is None:
+                            return {}, 0
+                        return {"stderr": refusal}, 1
+                    if branch_push_error:
+                        return {"stderr": "fatal: the remote end hung up unexpectedly"}, 1
+                proc = subprocess.run(["git", *git_args], cwd=cwd, capture_output=True, text=True)
+                return {"raw": proc.stdout}, proc.returncode
+            if args[:2] == ("facts", "refresh"):
+                path = Path(args[args.index("--path") + 1]) / ".ghflow" / "project.md"
+                path.write_text(self.NEW, encoding="utf-8")
+                return {"changed": True}, 0
+            if args[:1] == ("facts",):
+                return {"project_facts": {"present": True, "stale_sources": []}}, 0
+            if args[:3] == ("exec", "--", "gh") and args[3:5] == ("pr", "list"):
+                if list_error:
+                    return {"stderr": "gh: authentication failed"}, 1
+                return list(state["prs"]), 0
+            if args[:3] == ("exec", "--", "gh") and args[3:5] == ("pr", "view"):
+                url = args[5]
+                branch = state["urls"][url]
+                return {"url": url, "state": "OPEN",
+                        "headRefOid": self._remote_head(remote, root, branch),
+                        "baseRefName": "main"}, 0
+            if args[0] == "pr" and args[1] == "create":
+                if create_error:
+                    return {"error": "the pull request could not be created"}, 1
+                head = args[args.index("--head") + 1]
+                base = args[args.index("--base") + 1]
+                number = len(state["prs"]) + 1
+                url = f"https://github.com/o/r/pull/{number}"
+                branch_head = self._remote_head(remote, root, head)
+                state["prs"].append({"number": number, "url": url, "headRefName": head,
+                                     "baseRefName": base, "headRefOid": branch_head})
+                state["urls"][url] = head
+                return {"url": url, "head": branch_head, "base_branch": base}, 0
+            return {}, 0
+
+        return cli
+
+    def _state_with_candidate(self, remote, root, url="https://github.com/o/r/pull/5"):
+        return {"prs": [{"number": 5, "url": url, "headRefName": "facts-refresh-old",
+                         "baseRefName": "main",
+                         "headRefOid": self._remote_head(remote, root, "facts-refresh-old")}],
+                "urls": {url: "facts-refresh-old"}}
+
+    def test_only_the_required_pr_or_check_text_is_a_protected_refusal(self):
+        self.assertTrue(run_queue.is_protected_branch_refusal(
+            {"stderr": "Changes must be made through a pull request."}))
+        self.assertTrue(run_queue.is_protected_branch_refusal(
+            {"stderr": "2 of 2 required status checks are expected."}))
+        for text in ("GH013: Repository rule violations found",
+                     "! [rejected] main -> main (non-fast-forward)",
+                     "fatal: Authentication failed",
+                     "fatal: unable to access remote: Could not resolve host"):
+            self.assertFalse(run_queue.is_protected_branch_refusal({"stderr": text}), text)
+
+    def test_direct_push_still_lands_without_a_pr(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            primary, remote = self._repo(tmp)
+            calls = []
+            state = {"prs": [], "urls": {}}
+            record, path = run_queue.dispatch_facts_refresh(
+                self._facts(primary), {"cwd": str(primary)}, Path(tmp),
+                cli_fn=self._cli(remote, Path(tmp), state, refusal=None, calls=calls))
+            self.assertEqual(record["status"], "refreshed", record)
+            self.assertEqual(record["mode"], "direct")
+            self.assertEqual(record["copy"], path)
+            self.assertFalse(any(c[:2] == ("pr", "create") for c in calls))
+            self.assertFalse(any(c[:3] == ("exec", "--", "gh") and c[3:5] == ("pr", "list")
+                                 for c in calls))
+
+    def test_qualifying_refusal_opens_one_ready_pr(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            primary, remote = self._repo(tmp)
+            state = {"prs": [], "urls": {}}
+            calls = []
+            record, path = run_queue.dispatch_facts_refresh(
+                self._facts(primary), {"cwd": str(primary)}, Path(tmp),
+                cli_fn=self._cli(remote, Path(tmp), state, calls=calls))
+
+            self.assertEqual(record["status"], "pending", record)
+            self.assertEqual(record["mode"], "pr-created")
+            self.assertEqual(record["base"], "main")
+            self.assertEqual(record["head"], self._remote_head(remote, Path(tmp), record["branch"]))
+            self.assertEqual(record["copy"], path)
+            self.assertIn("Changes must be made through a pull request",
+                          record["protection_reason"])
+            self.assertTrue(record["branch"].startswith("facts-refresh-"))
+            creates = [c for c in calls if c[:2] == ("pr", "create")]
+            self.assertEqual(len(creates), 1, calls)
+            self.assertNotIn("--draft", creates[0], "a refresh PR is ready, not a draft")
+            self.assertIn("--expect-head", creates[0])
+            self.assertEqual(len(state["prs"]), 1)
+            self.assertEqual(state["prs"][0]["baseRefName"], "main")
+            self.assertEqual(state["prs"][0]["headRefOid"], record["head"])
+
+    def test_same_sources_reuse_the_open_refresh_pr_without_a_commit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            primary, remote = self._repo(tmp, candidate=self.NEW)
+            state = self._state_with_candidate(remote, root)
+            head = state["prs"][0]["headRefOid"]
+            calls = []
+            record, path = run_queue.dispatch_facts_refresh(
+                self._facts(primary), {"cwd": str(primary)}, Path(tmp),
+                cli_fn=self._cli(remote, root, state, calls=calls))
+
+            self.assertEqual(record["status"], "pending", record)
+            self.assertEqual(record["mode"], "pr-reused")
+            self.assertEqual(record["pr"], "https://github.com/o/r/pull/5")
+            self.assertEqual(record["branch"], "facts-refresh-old")
+            self.assertEqual(record["head"], head)
+            self.assertEqual(record["base"], "main")
+            self.assertEqual(record["copy"], path)
+            self.assertFalse(any(c[:2] == ("pr", "create") for c in calls))
+            self.assertEqual(self._remote_head(remote, root, "facts-refresh-old"), head,
+                             "reuse must not create another commit")
+
+    def test_newer_sources_update_the_same_pr_branch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            primary, remote = self._repo(tmp, candidate=self.CANDIDATE)
+            state = self._state_with_candidate(remote, root)
+            old_head = state["prs"][0]["headRefOid"]
+            calls = []
+            record, path = run_queue.dispatch_facts_refresh(
+                self._facts(primary), {"cwd": str(primary)}, Path(tmp),
+                cli_fn=self._cli(remote, root, state, calls=calls))
+
+            self.assertEqual(record["status"], "pending", record)
+            self.assertEqual(record["mode"], "pr-updated")
+            self.assertEqual(record["pr"], "https://github.com/o/r/pull/5")
+            self.assertEqual(record["branch"], "facts-refresh-old")
+            self.assertEqual(record["base"], "main")
+            new_head = self._remote_head(remote, root, "facts-refresh-old")
+            self.assertEqual(record["head"], new_head)
+            self.assertNotEqual(new_head, old_head)
+            self.assertEqual(
+                self._git(["--git-dir", str(remote), "show",
+                           "refs/heads/facts-refresh-old:.ghflow/project.md"], root),
+                self.NEW.strip())
+            self.assertFalse(any(c[:2] == ("pr", "create") for c in calls))
+            self.assertFalse(any("--force" in c for c in calls))
+
+    def test_conflict_reports_an_error_without_a_replacement_pr(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            primary, remote = self._repo(tmp, candidate=self.CANDIDATE,
+                                         main_after=self.CONFLICTING_MAIN)
+            state = self._state_with_candidate(remote, root)
+            calls = []
+            record, path = run_queue.dispatch_facts_refresh(
+                self._facts(primary), {"cwd": str(primary)}, Path(tmp),
+                cli_fn=self._cli(remote, root, state, calls=calls))
+
+            self.assertEqual(record["status"], "failed", record)
+            self.assertIsNone(path)
+            self.assertIn("conflicts with `main`", record["reason"])
+            self.assertIn("could not push to main", record["reason"])
+            self.assertFalse(any(c[:2] == ("pr", "create") for c in calls))
+            self.assertEqual(len(state["prs"]), 1, "a conflict must not add a replacement PR")
+
+    def test_unreadable_pr_list_does_not_create_a_pr(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            primary, remote = self._repo(tmp)
+            state = {"prs": [], "urls": {}}
+            calls = []
+            record, path = run_queue.dispatch_facts_refresh(
+                self._facts(primary), {"cwd": str(primary)}, Path(tmp),
+                cli_fn=self._cli(remote, root, state, list_error=True, calls=calls))
+
+            self.assertEqual(record["status"], "failed", record)
+            self.assertIn("could not be read", record["reason"])
+            self.assertFalse(any(c[:2] == ("pr", "create") for c in calls))
+
+    def test_failed_pr_creation_reports_both_failures(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            primary, remote = self._repo(tmp)
+            state = {"prs": [], "urls": {}}
+            calls = []
+            record, path = run_queue.dispatch_facts_refresh(
+                self._facts(primary), {"cwd": str(primary)}, Path(tmp),
+                cli_fn=self._cli(remote, root, state, create_error=True, calls=calls))
+
+            self.assertEqual(record["status"], "failed", record)
+            self.assertIsNone(path)
+            self.assertIn("could not push to main", record["reason"])
+            self.assertIn("fallback also failed", record["reason"])
+            self.assertIn("could not be created", record["reason"])
+
+    def test_failed_branch_push_does_not_report_publication(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            primary, remote = self._repo(tmp)
+            state = {"prs": [], "urls": {}}
+            record, path = run_queue.dispatch_facts_refresh(
+                self._facts(primary), {"cwd": str(primary)}, Path(tmp),
+                cli_fn=self._cli(remote, root, state, branch_push_error=True))
+
+            self.assertEqual(record["status"], "failed", record)
+            self.assertIn("fallback also failed", record["reason"])
+            self.assertIn("could not be pushed", record["reason"])
+
+    def test_unrelated_push_errors_do_not_invoke_the_fallback(self):
+        for refusal in ("! [rejected] main -> main (non-fast-forward)",
+                        "fatal: Authentication failed for 'https://github.com/o/r'",
+                        "error: GH013: Repository rule violations found for refs/heads/main.",
+                        "fatal: unable to access remote: Could not resolve host"):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                primary, remote = self._repo(tmp)
+                state = {"prs": [], "urls": {}}
+                calls = []
+                record, path = run_queue.dispatch_facts_refresh(
+                    self._facts(primary), {"cwd": str(primary)}, Path(tmp),
+                    cli_fn=self._cli(remote, root, state, refusal=refusal, calls=calls))
+                self.assertEqual(record["status"], "failed", record)
+                self.assertIsNone(path)
+                self.assertIn("could not push to main", record["reason"])
+                self.assertFalse(any(c[:3] == ("exec", "--", "gh") and c[3:5] == ("pr", "list")
+                                     for c in calls), refusal)
+
+    def test_unsafe_refresh_pr_is_reported_not_replaced(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            primary, remote = self._repo(tmp, candidate=self.NEW, extra_file=True)
+            state = self._state_with_candidate(remote, root)
+            calls = []
+            record, path = run_queue.dispatch_facts_refresh(
+                self._facts(primary), {"cwd": str(primary)}, Path(tmp),
+                cli_fn=self._cli(remote, root, state, calls=calls))
+
+            self.assertEqual(record["status"], "failed", record)
+            self.assertIn("none changes only .ghflow/project.md", record["reason"])
+            self.assertFalse(any(c[:2] == ("pr", "create") for c in calls))
+            self.assertEqual(len(state["prs"]), 1)
+
+    def test_summary_names_the_pending_pr_and_merge_action(self):
+        refresh = {"status": "pending", "pr": "https://github.com/o/r/pull/5",
+                   "head": "a" * 40, "branch": "facts-refresh-old", "base": "main",
+                   "copy": "/tmp/facts/project.md",
+                   "duplicates": ["https://github.com/o/r/pull/4"]}
+        summary = run_queue.format_run_summary([], [], Path("."), 0, facts_refresh=refresh)
+        self.assertIn("Pending PR: https://github.com/o/r/pull/5", summary)
+        self.assertIn("facts-refresh-old", summary)
+        self.assertIn("Origin remains stale until this PR merges", summary)
+        self.assertIn("merge it after the repository's checks pass", summary)
+        self.assertIn("/tmp/facts/project.md", summary)
+        self.assertIn("https://github.com/o/r/pull/4", summary)
+        self.assertNotIn("Refreshed: pushed", summary)
 
 
 class NotebookPublishingTests(unittest.TestCase):
