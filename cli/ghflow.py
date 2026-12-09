@@ -151,6 +151,24 @@ except ImportError:
         sys.path.insert(0, str(Path(__file__).resolve().parent))
         import triage
 
+try:
+    import scheduler
+except ImportError:
+    try:
+        from cli import scheduler
+    except ImportError:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import scheduler
+
+try:
+    import next_action
+except ImportError:
+    try:
+        from cli import next_action
+    except ImportError:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import next_action
+
 GIT_WRITE_SUBCOMMANDS = frozenset(
     {
         "add",
@@ -3348,6 +3366,27 @@ def main(argv=None):
     facts_refresh_cmd = facts_refresh.add_parser(
         "refresh", help="Rewrite the recorded source hashes in .ghflow/project.md; deterministic, no model.")
     facts_refresh_cmd.add_argument("--path", help="checkout to refresh (default: current directory)")
+    next_cmd = commands.add_parser(
+        "next", help="Recommend one permitted (issue, step) from live project state or a saved snapshot; reads only.")
+    next_cmd.add_argument("--owner", help="project board owner login (live mode)")
+    next_cmd.add_argument("--project", type=int, help="project board number (live mode)")
+    scope = next_cmd.add_mutually_exclusive_group()
+    scope.add_argument("--issue", help="issue URL or OWNER/REPO#N to observe alone")
+    scope.add_argument("--parent", action="append", default=[],
+                       help="parent issue URL or OWNER/REPO#N; observe its native children; repeatable")
+    next_cmd.add_argument("--exclude", metavar="N[,N...]", help="comma-separated issue numbers to skip")
+    next_cmd.add_argument("--require-label", action="append", default=[],
+                          help="only consider issues carrying this label; repeatable")
+    next_cmd.add_argument("--exclude-label", action="append", default=[],
+                          help="skip issues carrying this label; repeatable")
+    next_cmd.add_argument("--auto-merge", action="store_true",
+                          help="permit merge advice for DONE merge:auto issues; advice never executes")
+    next_cmd.add_argument("--correction-limit", type=int, default=scheduler.CORRECTION_LIMIT,
+                          help=f"existing correction limit for blocking review findings (default {scheduler.CORRECTION_LIMIT})")
+    next_cmd.add_argument("--top", type=int, help="limit displayed ranked alternatives in text output")
+    next_cmd.add_argument("--json", action="store_true", help="print the snapshot and full decision as JSON")
+    next_cmd.add_argument("--state", metavar="FILE",
+                          help="replay a saved snapshot with no network or credential access")
     preamble_cmd = commands.add_parser("preamble", help="Print a compact session-start block from live facts and the task context; a view, never a stored file.")
     preamble_cmd.add_argument("issue", nargs="?", help="issue URL, or issue number from the subject checkout or with --repo, for the task block")
     preamble_cmd.add_argument("--repo", help="OWNER/NAME when giving an issue number")
@@ -3697,6 +3736,31 @@ def main(argv=None):
         else:
             issue = parse_issue(args.issue, args.repo) if args.issue else None
             result, status = facts.project_facts(issue=issue, bare_login=bare_gh_login)
+    elif args.command == "next":
+        if args.top is not None and args.top < 0:
+            parser.error("--top must be 0 or greater")
+        if args.correction_limit < 0:
+            parser.error("--correction-limit must be 0 or greater")
+        if not args.state and (args.owner is None or args.project is None):
+            parser.error("live mode needs --owner and --project; use --state to replay a snapshot")
+        exclude = set()
+        if args.exclude:
+            try:
+                exclude = {int(token.strip().lstrip("#")) for token in args.exclude.split(",") if token.strip()}
+            except ValueError:
+                parser.error("--exclude takes comma-separated issue numbers")
+        try:
+            result, status = next_action.run_next(
+                owner=args.owner, project=args.project, issue=args.issue,
+                parents=args.parent, exclude=exclude,
+                require_labels=args.require_label, exclude_labels=args.exclude_label,
+                auto_merge=args.auto_merge, correction_limit=args.correction_limit,
+                state_path=args.state, board_reader=board_items, field_name=field_name)
+        except (next_action.SnapshotFileError, ValueError) as error:
+            sys.stderr.write(f"{error}\n")
+            return 4
+        if not args.json:
+            text_output = scheduler.format_decision(result, top=args.top)
     elif args.command == "preamble":
         issue = parse_issue(args.issue, args.repo) if args.issue else None
         info, _ = facts.project_facts(issue=issue, bare_login=bare_gh_login)
