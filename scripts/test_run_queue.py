@@ -5348,6 +5348,50 @@ class PublishingStepHeadGuardTests(unittest.TestCase):
         self.assertEqual(sessions, ["address-pr-review"])
         self.assertFalse(texts, "a moved PR head must not park")
 
+    def test_pushed_failed_attempt_then_noop_retry_does_not_park(self):
+        state = self._state()
+        sessions, parks, publishes = [], [], []
+        published = [{"url": "https://github.com/o/r/pull/52", "number": 52,
+                      "head": "pushed5678"}, None]
+
+        def fake_run_session(step, issue_url, notes_dir, options, cli_fn=None, log_hook=None):
+            sessions.append(step)
+            return (False, "ses_fail") if len(sessions) == 1 else (True, "ses_ok")
+
+        def fake_publish(*args, **kwargs):
+            publishes.append(args)
+            return published.pop(0)
+
+        def fake_cli(*args, cwd=None):
+            if args[:3] == ("exec", "--", "gh") and "pr" in args and "list" in args:
+                return [{"url": "https://github.com/o/r/pull/52", "number": 52,
+                         "headRefOid": "pushed5678", "isDraft": False, "baseRefName": "main"}], 0
+            if args and args[0] == "park":
+                parks.append(args)
+            return {}, 0
+
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch("run_queue.acquire_run_lock"), \
+             patch("run_queue.check_active_runs"), \
+             patch("run_queue.observe_issue", return_value=state), \
+             patch("run_queue.next_step", side_effect=["address-pr-review", "DONE"]), \
+             patch("run_queue.run_session", side_effect=fake_run_session), \
+             patch("run_queue.publish_committed", side_effect=fake_publish), \
+             patch("run_queue.run_cli", side_effect=fake_cli):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                ret = run_queue.main(["--issue", state["issue"], "--owner", "o", "--project", "6",
+                                      "--model", "lmstudio/test", "--review-model", "lmstudio/review",
+                                      "--no-notebook", "--no-symbol-indexing", "--notes-dir", tmp])
+            texts = []
+            for args in parks:
+                texts.append(Path(args[args.index("--text") + 1]).read_text(encoding="utf-8"))
+        self.assertEqual(ret, 0)
+        self.assertEqual(sessions, ["address-pr-review", "address-pr-review"])
+        self.assertEqual(len(publishes), 2)
+        self.assertFalse(texts, "a no-op retry after a pushing first attempt must not park")
+        self.assertNotIn("produced no commit", out.getvalue())
+
     def test_remote_publish_that_reports_the_same_head_parks_with_the_cause(self):
         state = self._state("oldsha1")
         state["pr"]["mergeable"] = "CONFLICTING"

@@ -3972,6 +3972,9 @@ def main(argv=None):
             attempts.append({"step": step, "reason": info})
             print(f"[{time.strftime('%X')}] Session finished (success={success}, id={info})")
             note_session(step, state["issue"], success, info, captured.get("log"), state)
+            # Read the head once for the whole step. A failed first attempt can
+            # push, so re-reading before the retry would compare a no-op retry
+            # against its own push and park with a false "no commit" reason.
             before_head = ((published_pr or {}).get("head")
                            or (state.get("pr") or {}).get("head"))
             published_attempt = publish_step_work()
@@ -3995,8 +3998,6 @@ def main(argv=None):
                                             log_hook=lambda path: captured.update(log=path))
                 attempts.append({"step": step, "reason": info})
                 note_session(step, state["issue"], success, info, captured.get("log"), state)
-                before_head = ((published_pr or {}).get("head")
-                               or (state.get("pr") or {}).get("head"))
                 published_attempt = publish_step_work()
                 published_pr = published_attempt or published_pr
                 pending["entry"] = {"step": step, "success": success, "info": info,
