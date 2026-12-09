@@ -15,11 +15,18 @@ from unittest.mock import MagicMock, patch
 
 import ghflow
 import facts
-from ghflow import discussion_post, discussion_read, format_discussion_read, issue_comment, GhError, guard_primary_checkout, git_subcommand, is_git_write_command, worktree_prune_merged, board_set_status_guarded, budget, estimate_tokens, preamble_text, queue_items, queue_select, queue_summary, queue_preflight, queue_status, park_delivery, review_cleanup, review_prepare, review_inspect, review_verdict, build_finish, build_publish, build_complete, run_gate, pr_body, pr_review_post, pr_comment, pr_create, worktree_create, worktree_prepare, write_handoff, board_set_field, board_set_status, identity_env, IdentityError, main, parse_issue, pr_ready, PREAMBLE_TOKEN_BUDGET, resolve_identity, run_gh, triage_list, triage_status, triage_bucket, triage_open_children, triage_citations, triage_verify_citations, triage_edit_edge
+from ghflow import discussion_post, discussion_read, format_discussion_read, issue_comment, GhError, guard_primary_checkout, git_subcommand, is_git_write_command, worktree_prune_merged, board_set_status_guarded, budget, estimate_tokens, preamble_text, queue_items, queue_select, queue_summary, queue_preflight, queue_status, park_delivery, review_cleanup, review_prepare, review_inspect, review_verdict, build_finish, build_publish, build_complete, run_gate, pr_body, pr_review_post, pr_comment, pr_create, worktree_create, worktree_prepare, write_handoff, board_set_field, board_set_status, identity_env, IdentityError, main, parse_issue, pr_ready, PREAMBLE_TOKEN_BUDGET, resolve_identity, run_gh
 from facts import (audit_issue, cited_paths, parse_facts_sources, parse_facts_worktree, parse_remote,
                    project_facts, read_runtime, read_skill_source, strip_jsonc)
 from observe import parse_review_verdicts, pr_state, review_summary, verify_commit
 from merge import pr_merge, pr_merge_batch, pr_merge_train, merge_block_reason, review_covers_head, merge_hold_reason
+import triage
+from triage import (triage_bucket, triage_citations, triage_edit_edge, triage_list, triage_open_children,
+                    triage_status, triage_verify_citations)
+
+# The triage module takes the entrypoint's shared board read and field reader as
+# explicit dependencies, so tests supply the same callables the CLI does.
+TRIAGE_DEPS = {"board_items": ghflow.board_items, "field_name": ghflow.field_name}
 
 # The merge module takes the entrypoint's PR write guard and reference parsers
 # as explicit dependencies, so tests supply the same callables the CLI does.
@@ -5228,7 +5235,7 @@ class FakeIssueRepo:
 class TriageTests(unittest.TestCase):
     def test_untriaged_keeps_unset_priority_and_plain_labels(self):
         board = FakeQueueBoard([{"nodes": [triage_item(1, priority="P0"), triage_item(2)]}])
-        result, status = triage_list("untriaged", owner="o", project=6, gh=board)
+        result, status = triage_list("untriaged", owner="o", project=6, gh=board, **TRIAGE_DEPS)
         self.assertEqual(status, 0)
         self.assertEqual([e["number"] for e in result["selection"]], [1, 2])
 
@@ -5241,12 +5248,12 @@ class TriageTests(unittest.TestCase):
             triage_item(5, priority="P0", state="CLOSED"),
             triage_item(6, priority="P0", kind="PullRequest"),
         ]}])
-        result, status = triage_list("untriaged", owner="o", project=6, gh=board)
+        result, status = triage_list("untriaged", owner="o", project=6, gh=board, **TRIAGE_DEPS)
         self.assertEqual((status, [e["number"] for e in result["selection"]]), (0, [1]))
 
     def test_untriaged_named_pnull_excluded_but_unset_priority_kept(self):
         board = FakeQueueBoard([{"nodes": [triage_item(1), triage_item(2, priority="P-null")]}])
-        result, status = triage_list("untriaged", owner="o", project=6, gh=board)
+        result, status = triage_list("untriaged", owner="o", project=6, gh=board, **TRIAGE_DEPS)
         self.assertEqual((status, [e["number"] for e in result["selection"]]), (0, [1]))
 
     def test_untriaged_surfaces_a_parent_whose_children_all_closed(self):
@@ -5259,7 +5266,7 @@ class TriageTests(unittest.TestCase):
             triage_item(1, priority="P0"),
             triage_item(2, priority="P0", sub_issues=3, child_states=["CLOSED", "CLOSED", "CLOSED"]),
         ]}])
-        result, status = triage_list("untriaged", owner="o", project=6, gh=board)
+        result, status = triage_list("untriaged", owner="o", project=6, gh=board, **TRIAGE_DEPS)
         self.assertEqual((status, [e["number"] for e in result["selection"]]), (0, [1, 2]))
 
     def test_untriaged_excludes_a_parent_with_one_open_child(self):
@@ -5267,13 +5274,13 @@ class TriageTests(unittest.TestCase):
             triage_item(1, priority="P0"),
             triage_item(2, priority="P0", sub_issues=3, child_states=["CLOSED", "OPEN", "CLOSED"]),
         ]}])
-        result, status = triage_list("untriaged", owner="o", project=6, gh=board)
+        result, status = triage_list("untriaged", owner="o", project=6, gh=board, **TRIAGE_DEPS)
         self.assertEqual((status, [e["number"] for e in result["selection"]]), (0, [1]))
 
     def test_untriaged_excludes_a_parent_whose_child_states_did_not_come_back(self):
         """A positive count with no nodes is unknown, not zero. Unknown stays excluded."""
         board = FakeQueueBoard([{"nodes": [triage_item(2, priority="P0", sub_issues=3)]}])
-        result, status = triage_list("untriaged", owner="o", project=6, gh=board)
+        result, status = triage_list("untriaged", owner="o", project=6, gh=board, **TRIAGE_DEPS)
         self.assertEqual((status, [e["number"] for e in result["selection"]]), (0, []))
 
     def test_triage_open_children_counts_only_open(self):
@@ -5289,7 +5296,7 @@ class TriageTests(unittest.TestCase):
             triage_item(1, priority="P0", labels=("triage:parked",),
                         sub_issues=2, child_states=["CLOSED", "CLOSED"]),
         ]}])
-        result, status = triage_list("untriaged", owner="o", project=6, gh=board)
+        result, status = triage_list("untriaged", owner="o", project=6, gh=board, **TRIAGE_DEPS)
         self.assertEqual((status, [e["number"] for e in result["selection"]]), (0, []))
 
     def test_ready_selects_unprioritized_ready_issues(self):
@@ -5299,7 +5306,7 @@ class TriageTests(unittest.TestCase):
             triage_item(3, labels=("enhancement",)),
             triage_item(4, priority="P-null", labels=("triage:ready",)),
         ]}])
-        result, status = triage_list("ready", owner="o", project=6, gh=board)
+        result, status = triage_list("ready", owner="o", project=6, gh=board, **TRIAGE_DEPS)
         self.assertEqual((status, [e["number"] for e in result["selection"]]), (0, [1]))
 
     def test_untriaged_and_blocked_partition_by_the_edge(self):
@@ -5309,8 +5316,8 @@ class TriageTests(unittest.TestCase):
             triage_item(2, priority="P0", blocked_by=[(90, "OPEN")]),
             triage_item(3, priority="P0", blocked_by=[(91, "CLOSED")]),
         ]}]
-        untriaged, _ = triage_list("untriaged", owner="o", project=6, gh=FakeQueueBoard(items))
-        blocked, _ = triage_list("blocked", owner="o", project=6, gh=FakeQueueBoard(items))
+        untriaged, _ = triage_list("untriaged", owner="o", project=6, gh=FakeQueueBoard(items), **TRIAGE_DEPS)
+        blocked, _ = triage_list("blocked", owner="o", project=6, gh=FakeQueueBoard(items), **TRIAGE_DEPS)
         self.assertEqual([e["number"] for e in untriaged["selection"]], [1, 3])
         self.assertEqual([e["number"] for e in blocked["selection"]], [2])
 
@@ -5323,32 +5330,32 @@ class TriageTests(unittest.TestCase):
         items = [{"nodes": [
             triage_item(1, priority="P0", labels=("triage:ready",), blocked_by=[(90, "OPEN")]),
         ]}]
-        blocked, _ = triage_list("blocked", owner="o", project=6, gh=FakeQueueBoard(items))
+        blocked, _ = triage_list("blocked", owner="o", project=6, gh=FakeQueueBoard(items), **TRIAGE_DEPS)
         self.assertEqual([e["number"] for e in blocked["selection"]], [1])
         entry = blocked["selection"][0]
         self.assertIn("triage:ready", entry["labels"])
 
     def test_board_category_requires_owner_and_project(self):
-        result, status = triage_list("untriaged", gh=FakeQueueBoard([{"nodes": []}]))
+        result, status = triage_list("untriaged", gh=FakeQueueBoard([{"nodes": []}]), **TRIAGE_DEPS)
         self.assertEqual(status, 2)
         self.assertFalse(result["complete"])
 
     def test_repo_category_reads_label_across_pages(self):
         repo = FakeIssueRepo([{"nodes": [issue_node(1), issue_node(2)]}, {"nodes": [issue_node(3)]}])
-        result, status = triage_list("needs-attention", repo="o/r", gh=repo)
+        result, status = triage_list("needs-attention", repo="o/r", gh=repo, **TRIAGE_DEPS)
         self.assertEqual(status, 0)
         self.assertEqual([e["number"] for e in result["selection"]], [1, 2, 3])
         self.assertEqual(result["pages"], 2)
 
     def test_repo_category_requires_repo(self):
-        result, status = triage_list("needs-attention", gh=FakeIssueRepo([{"nodes": []}]))
+        result, status = triage_list("needs-attention", gh=FakeIssueRepo([{"nodes": []}]), **TRIAGE_DEPS)
         self.assertEqual(status, 2)
         self.assertFalse(result["complete"])
 
     def test_parked_category_reads_the_parked_label(self):
         """A parked sweep starts by listing the label; a missing category blocks it."""
         repo = FakeIssueRepo([{"nodes": [issue_node(1), issue_node(2)]}])
-        result, status = triage_list("parked", repo="o/r", gh=repo)
+        result, status = triage_list("parked", repo="o/r", gh=repo, **TRIAGE_DEPS)
         self.assertEqual(status, 0)
         self.assertEqual([e["number"] for e in result["selection"]], [1, 2])
         query = str(repo.calls[0])
@@ -5357,19 +5364,19 @@ class TriageTests(unittest.TestCase):
 
     def test_agent_closed_reports_closed_state(self):
         repo = FakeIssueRepo([{"nodes": [issue_node(1, state="CLOSED")]}])
-        result, status = triage_list("agent-closed", repo="o/r", gh=repo)
+        result, status = triage_list("agent-closed", repo="o/r", gh=repo, **TRIAGE_DEPS)
         self.assertEqual(status, 0)
         self.assertEqual(result["selection"][0]["state"], "CLOSED")
 
     def test_malformed_issues_page_is_incomplete(self):
         repo = FakeIssueRepo([{"errors": [{"message": "boom"}]}])
-        result, status = triage_list("needs-attention", repo="o/r", gh=repo)
+        result, status = triage_list("needs-attention", repo="o/r", gh=repo, **TRIAGE_DEPS)
         self.assertEqual(status, 2)
         self.assertFalse(result["complete"])
 
     def test_blocked_is_a_board_category_not_a_label_category(self):
         """blocked is derived from edges, so it needs a board, not a repo label."""
-        result, status = triage_list("blocked", gh=FakeQueueBoard([{"nodes": []}]))
+        result, status = triage_list("blocked", gh=FakeQueueBoard([{"nodes": []}]), **TRIAGE_DEPS)
         self.assertEqual(status, 2)
         self.assertFalse(result["complete"])
 
@@ -5454,7 +5461,7 @@ def stub_status(blocked_by_numbers):
 class TriageEdgeWriteTests(unittest.TestCase):
     def test_block_writes_the_mutation_and_reads_the_edge_back(self):
         gh = FakeEdgeGh({7: True, 11: True})
-        with patch.dict(ghflow.__dict__, {"triage_status": stub_status([11])}):
+        with patch.dict(triage.__dict__, {"triage_status": stub_status([11])}):
             result, status = triage_edit_edge("add", "o/r", 7, "o/r", 11, gh=gh, confirm=lambda: None)
         self.assertEqual(status, 0)
         self.assertEqual(result["writes"], ["add"])
@@ -5466,7 +5473,7 @@ class TriageEdgeWriteTests(unittest.TestCase):
     def test_a_duplicate_add_is_a_no_op_not_a_failure(self):
         gh = FakeEdgeGh({7: True, 11: True},
                         mutation_error="Validation failed: Target issue has already been taken")
-        with patch.dict(ghflow.__dict__, {"triage_status": stub_status([11])}):
+        with patch.dict(triage.__dict__, {"triage_status": stub_status([11])}):
             result, status = triage_edit_edge("add", "o/r", 7, "o/r", 11, gh=gh, confirm=lambda: None)
         self.assertEqual(status, 0)
         self.assertEqual(result["unchanged"], "already_present")
@@ -5474,7 +5481,7 @@ class TriageEdgeWriteTests(unittest.TestCase):
 
     def test_unblock_reports_the_edge_gone(self):
         gh = FakeEdgeGh({7: True, 11: True})
-        with patch.dict(ghflow.__dict__, {"triage_status": stub_status([])}):
+        with patch.dict(triage.__dict__, {"triage_status": stub_status([])}):
             result, status = triage_edit_edge("remove", "o/r", 7, "o/r", 11, gh=gh, confirm=lambda: None)
         self.assertEqual(status, 0)
         self.assertTrue(result["readback"]["edge_absent"])
@@ -5488,7 +5495,7 @@ class TriageEdgeWriteTests(unittest.TestCase):
     def test_a_readback_that_did_not_land_fails(self):
         """A write that silently did not apply must not report success."""
         gh = FakeEdgeGh({7: True, 11: True})
-        with patch.dict(ghflow.__dict__, {"triage_status": stub_status([])}):
+        with patch.dict(triage.__dict__, {"triage_status": stub_status([])}):
             result, status = triage_edit_edge("add", "o/r", 7, "o/r", 11, gh=gh, confirm=lambda: None)
         self.assertEqual(status, 2)
         self.assertIn("did not reach the requested state", result["errors"][0]["error"])
