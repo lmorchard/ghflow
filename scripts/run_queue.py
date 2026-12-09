@@ -2772,7 +2772,8 @@ def dispatch_facts_refresh(facts_out, options, notes_dir, cli_fn=run_cli, sessio
                   duplicates=published.get("duplicates") or [])
     print(f"[{time.strftime('%X')}] Project facts refresh is pending PR {record['pr']} at "
           f"{(record['head'] or 'unknown')[:8]} on {record['branch']}; origin remains stale "
-          f"until it merges. Handoffs use {record['copy']}.", flush=True)
+          f"until it merges. Merge it after the repository's checks pass. Handoffs use "
+          f"{record['copy']}.", flush=True)
     return record, str(refreshed)
 
 
@@ -3747,8 +3748,8 @@ def main(argv=None):
             options["facts_path"] = refreshed_facts_path
             print(f"[{time.strftime('%X')}] Project facts refresh is pending PR "
                   f"{facts_refresh.get('pr')} at {(facts_refresh.get('head') or 'unknown')[:8]}; "
-                  f"origin remains stale until it merges. Handoffs point at "
-                  f"{refreshed_facts_path}.", flush=True)
+                  f"origin remains stale until it merges. Merge it after the repository's checks "
+                  f"pass. Handoffs point at {refreshed_facts_path}.", flush=True)
         else:
             print(f"[{time.strftime('%X')}] Project facts refresh failed: {facts_refresh.get('reason')} "
                   "Continuing with the stale-source note.", flush=True)
