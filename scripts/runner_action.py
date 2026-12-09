@@ -168,7 +168,7 @@ def run_action(state, step, *, issue_ref, options, deps, monitor, notebook, owne
                last_model=None, parent_children=None, max_turns=None,
                selected_models=None, local_providers=None, stale_note=None,
                facts_refresh=None, generated_paths=None, remaining_minutes=None,
-               correction_limit=2, deadline_time=None, floor_minutes=0):
+               correction_limit, deadline_time=None, floor_minutes=0):
     """Run one complete selected controller action and return its result.
 
     The caller owns selection, reconciliation, endpoint decisions, and run-level

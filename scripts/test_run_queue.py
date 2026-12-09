@@ -5717,7 +5717,8 @@ class RunnerActionTests(unittest.TestCase):
                       max_turns=150, selected_models={"implementation": "lmstudio/test",
                                                       "review": "lmstudio/review"},
                       local_providers=["lmstudio"], remaining_minutes=480,
-                      deadline_time=time.time() + 3600, floor_minutes=30)
+                      correction_limit=2, deadline_time=time.time() + 3600,
+                      floor_minutes=30)
         fields.update(kwargs)
         state = fields.pop("state", None) or self.state()
         return runner_action.run_action(state, step, **fields)
