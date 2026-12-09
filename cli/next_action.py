@@ -21,7 +21,7 @@ except ImportError:
 
 
 SNAPSHOT_VERSION = scheduler.SCHEMA_VERSION
-QUEUE_STATUSES = ("ready", "in progress", "in review")
+QUEUE_STATUSES = scheduler.QUEUE_STATUSES
 READ_ERRORS = (transport.GhError, OSError, ValueError, TypeError, KeyError,
                json.JSONDecodeError)
 
@@ -284,24 +284,32 @@ def _fetch_issue(gh, gh_paginated, pr_state_fn, repo, number, board_index, cache
         "errors": errors,
     }
     board = board_index.get((repo, number)) or {}
-    record.update({key: board.get(key) for key in ("status", "priority", "size")})
+    # The board index supplies fallback identity for an issue whose view read fails.
+    record.update({key: board.get(key) for key in
+                   ("url", "title", "state", "status", "priority", "size")})
     data = _issue_view(gh, repo, number, "url,title,state,labels,closedByPullRequestsReferences",
                        errors, f"{repo}#{number} issue")
     if data is None:
         return record
     url = data.get("url")
     state = data.get("state")
+    title = data.get("title")
     labels = data.get("labels")
-    if not isinstance(url, str) or not url:
+    if isinstance(url, str) and url:
+        record["url"] = url
+    else:
         _error(errors, f"{repo}#{number} issue", "the issue has no url")
-    if not isinstance(state, str) or not state:
+    if isinstance(state, str) and state:
+        record["state"] = state
+    else:
         _error(errors, f"{repo}#{number} issue", "the issue has no state")
+    if isinstance(title, str) and title:
+        record["title"] = title
     if not isinstance(labels, list):
         _error(errors, f"{repo}#{number} issue", "the issue labels are not a list")
         labels = []
-    record.update({"url": url, "title": data.get("title"), "state": state,
-                   "labels": [entry.get("name") for entry in labels
-                              if isinstance(entry, dict) and isinstance(entry.get("name"), str)]})
+    record["labels"] = [entry.get("name") for entry in labels
+                        if isinstance(entry, dict) and isinstance(entry.get("name"), str)]
     relationships = _relationships(gh, repo, number, errors, f"{repo}#{number} relationships")
     if relationships is None:
         return record

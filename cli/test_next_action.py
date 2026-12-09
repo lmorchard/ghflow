@@ -245,6 +245,19 @@ class ScopeAndRefusalTests(unittest.TestCase):
         self.assertEqual(result["chosen"]["number"], 2)
         self.assertTrue(any("CLOSED" in reason for reason in reasons(result)))
 
+    def test_queue_scope_refuses_unauthorized_statuses(self):
+        backlog = make_issue(1, status="Backlog")
+        done = make_issue(2, status="Done")
+        ready = make_issue(3, status="Ready")
+        reviewing = make_issue(4, status="In review")
+        result = decide([backlog, done, ready, reviewing])
+        self.assertEqual(result["chosen"]["number"], 4)
+        refused = {entry["number"]: entry["reason"] for entry in result["refusals"]}
+        self.assertEqual(refused[1], "project status Backlog is outside the queue scope")
+        self.assertEqual(refused[2], "project status Done is outside the queue scope")
+        self.assertNotIn(3, refused)
+        self.assertNotIn(4, refused)
+
     def test_single_blocker_with_open_pr_is_supported_stacking(self):
         blocker = {"repo": "o/r", "number": 2, "state": "OPEN",
                    "pr": {"number": 20, "state": "OPEN", "head_branch": "feat/2"}}
@@ -542,7 +555,27 @@ class AcquisitionTests(unittest.TestCase):
         self.assertFalse(snapshot["complete"])
         self.assertTrue(any("issue 2 missing" in str(error) for error in snapshot["errors"]))
         self.assertEqual([issue["number"] for issue in snapshot["issues"]], [1, 2])
-        self.assertFalse(snapshot["issues"][1]["evidence_complete"])
+        failed = snapshot["issues"][1]
+        self.assertFalse(failed["evidence_complete"])
+        self.assertEqual(failed["url"], "https://github.com/o/r/issues/2")
+        self.assertEqual(failed["title"], "issue 2")
+        self.assertEqual(failed["state"], "OPEN")
+        decision = scheduler.decide(snapshot)
+        self.assertFalse(decision["complete"])
+        self.assertFalse(decision["executable"])
+        self.assertIsNone(decision["chosen"])
+        self.assertTrue(any("issue 2 missing" in str(error)
+                            for error in decision["errors"]))
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "snapshot.json"
+            path.write_text(json.dumps(snapshot), encoding="utf-8")
+            result, status = next_action.run_next(state_path=str(path))
+        self.assertEqual(status, 2)
+        self.assertFalse(result["decision"]["complete"])
+        self.assertFalse(result["decision"]["executable"])
+        self.assertIsNone(result["decision"]["chosen"])
+        self.assertTrue(any("issue 2 missing" in str(error)
+                            for error in result["decision"]["errors"]))
 
     def test_relationship_failure_is_not_no_blockers(self):
         fake = FakeGh()

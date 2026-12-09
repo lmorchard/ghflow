@@ -34,6 +34,7 @@ EXECUTABLE_STEPS = ("implement-issue", "repair-conflict", "address-pr-review",
                     "review-changes", "submit-pr", "park-blocker", "merge")
 WAITING_STEPS = ("wait-ci", "WAITING")
 IN_FLIGHT_STATUSES = ("in progress", "in review")
+QUEUE_STATUSES = ("ready", "in progress", "in review")
 
 
 class SnapshotError(ValueError):
@@ -207,18 +208,22 @@ def _validate_issue(raw, index):
     if not isinstance(repo, str) or "/" not in repo:
         raise SnapshotError(f"{where}.repo must be OWNER/NAME.")
     number = _int_field(raw.get("number"), f"{where}.number", 1)
-    url = raw.get("url")
-    if not isinstance(url, str) or not url:
-        raise SnapshotError(f"{where}.url must be a non-empty string.")
-    state = raw.get("state")
-    if not isinstance(state, str) or not state:
-        raise SnapshotError(f"{where}.state must be a non-empty string.")
-    labels = _label_list(raw.get("labels"), f"{where}.labels")
-    for key in ("status", "priority", "size"):
-        _string_or_none(raw.get(key), f"{where}.{key}")
     evidence_complete = raw.get("evidence_complete", True)
     if not isinstance(evidence_complete, bool):
         raise SnapshotError(f"{where}.evidence_complete must be a boolean.")
+    url = raw.get("url")
+    state = raw.get("state")
+    if evidence_complete:
+        if not isinstance(url, str) or not url:
+            raise SnapshotError(f"{where}.url must be a non-empty string.")
+        if not isinstance(state, str) or not state:
+            raise SnapshotError(f"{where}.state must be a non-empty string.")
+    else:
+        _string_or_none(url, f"{where}.url")
+        _string_or_none(state, f"{where}.state")
+    labels = _label_list(raw.get("labels"), f"{where}.labels")
+    for key in ("status", "priority", "size"):
+        _string_or_none(raw.get(key), f"{where}.{key}")
     errors = raw.get("errors") or []
     if not isinstance(errors, list):
         raise SnapshotError(f"{where}.errors must be a list.")
@@ -478,6 +483,7 @@ def decide(snapshot):
         }
 
     scope = state["scope"]
+    queue_scope = str(scope.get("kind") or "").lower() == "queue"
     excluded = {int(value) for value in scope.get("exclude") or []}
     require_labels = [label for label in scope.get("require_labels") or [] if label]
     exclude_labels = [label for label in scope.get("exclude_labels") or [] if label]
@@ -491,6 +497,12 @@ def decide(snapshot):
             continue
         if str(issue.get("state") or "").upper() == "CLOSED":
             refusals.append(_refusal(issue, None, "the issue is CLOSED"))
+            continue
+        status = str(issue.get("status") or "").strip().lower()
+        if queue_scope and status not in QUEUE_STATUSES:
+            refusals.append(_refusal(
+                issue, None,
+                f"project status {issue.get('status') or 'unset'} is outside the queue scope"))
             continue
         missing = [label for label in require_labels if label not in issue["labels"]]
         if missing:
