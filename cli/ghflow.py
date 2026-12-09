@@ -124,19 +124,6 @@ except ImportError:
         sys.path.insert(0, str(Path(__file__).resolve().parent))
         import facts
 
-# The entrypoint consumes these extracted facts functions under their own names, so
-# dispatch, defaults, and injected readers keep resolving. Facts-domain internals the
-# entrypoint does not call stay in ``facts``.
-audit_issue = facts.audit_issue
-default_branch = facts.default_branch
-parse_facts_worktree = facts.parse_facts_worktree
-parse_remote = facts.parse_remote
-project_facts = facts.project_facts
-refresh_facts_sources = facts.refresh_facts_sources
-run_git = facts.run_git
-PROJECT_FACTS_PATH = facts.PROJECT_FACTS_PATH
-SKILL_ROOT = facts.SKILL_ROOT
-
 GIT_WRITE_SUBCOMMANDS = frozenset(
     {
         "add",
@@ -204,13 +191,13 @@ def guard_primary_checkout(command, *, allow_primary=False, cwd=None, git=None):
     """
     if allow_primary or not is_git_write_command(command):
         return None
-    git = git or run_git
+    git = git or facts.run_git
     start = Path.cwd() if cwd is None else Path(cwd)
     try:
         top = Path(git(["rev-parse", "--show-toplevel"], start).strip()).resolve()
         primary = primary_checkout(start, git).resolve()
         branch = git(["rev-parse", "--abbrev-ref", "HEAD"], start).strip()
-        base = default_branch(primary, git)
+        base = facts.default_branch(primary, git)
     except (GhError, OSError, ValueError):
         return None
     if top == primary and branch == base:
@@ -230,13 +217,13 @@ ISSUE_URL_ERROR = "Give an issue URL, or an issue number with --repo OWNER/NAME.
 
 def checkout_repo(cwd=None, git=None):
     """Return OWNER/NAME from the checkout that contains cwd, or None outside a checkout."""
-    git = git or run_git
+    git = git or facts.run_git
     try:
         root = git(["rev-parse", "--show-toplevel"], Path.cwd() if cwd is None else cwd).strip()
         url = git(["remote", "get-url", "origin"], root).strip()
     except (GhError, OSError):
         return None
-    return parse_remote(url)
+    return facts.parse_remote(url)
 
 
 def parse_pr(ref, repo):
@@ -824,7 +811,7 @@ def pr_ready(repo, number, body_file=None, expect_head=None, board=None, gh=run_
 DELIVERY_STAMP_FORMAT = "%Y-%m-%d-%H%M"
 
 
-def primary_checkout(start, git=run_git):
+def primary_checkout(start, git=facts.run_git):
     """Return the primary (non-bare, first) worktree of the repository containing start."""
     listing = git(["worktree", "list", "--porcelain"], start)
     for block in listing.strip().split("\n\n"):
@@ -835,7 +822,7 @@ def primary_checkout(start, git=run_git):
 
 
 
-def worktree_prune_merged(cwd=None, *, apply=False, git=run_git, gh=run_gh):
+def worktree_prune_merged(cwd=None, *, apply=False, git=facts.run_git, gh=run_gh):
     """List or remove clean worktrees under .claude/worktrees whose branch has a merged PR.
 
     Dry-run by default. A dirty worktree, an unreadable PR state, or a branch
@@ -919,7 +906,7 @@ def worktree_prune_merged(cwd=None, *, apply=False, git=run_git, gh=run_gh):
 
 
 def worktree_create(issue_url, branch, cwd=None, path=None, copy=(), setup=(), notes=False, board=None,
-                    base=None, git=run_git, shell=None, board_write=None, now=None):
+                    base=None, git=facts.run_git, shell=None, board_write=None, now=None):
     """Create an issue worktree from origin's default branch or ``base`` and prepare it.
 
     ``board`` is ``(owner, project)`` or ``None``. Refuses, writing nothing, when the
@@ -934,7 +921,7 @@ def worktree_create(issue_url, branch, cwd=None, path=None, copy=(), setup=(), n
     result = {"issue": issue_url, "branch": branch, "errors": []}
     try:
         root = primary_checkout(start, git)
-        base_name = base or default_branch(root, git)
+        base_name = base or facts.default_branch(root, git)
     except (GhError, OSError, ValueError) as error:
         result["errors"].append({"part": "checkout", "error": str(error)})
         return result, 1
@@ -977,16 +964,16 @@ def worktree_create(issue_url, branch, cwd=None, path=None, copy=(), setup=(), n
     setup_source = "arguments" if (copy or setup) else "none"
     generated = []
     if not copy and not setup:
-        facts_path = root / PROJECT_FACTS_PATH
+        facts_path = root / facts.PROJECT_FACTS_PATH
         if facts_path.is_file():
             try:
                 text = facts_path.read_text(encoding="utf-8")
             except OSError as error:
                 result["errors"].append({"part": "facts", "error": str(error)})
                 return result, 2
-            declaration, declaration_errors = parse_facts_worktree(text)
+            declaration, declaration_errors = facts.parse_facts_worktree(text)
             if declaration_errors:
-                result["errors"] += [{"part": "facts", "error": f"{PROJECT_FACTS_PATH}: {item}"}
+                result["errors"] += [{"part": "facts", "error": f"{facts.PROJECT_FACTS_PATH}: {item}"}
                                      for item in declaration_errors]
                 return result, 2
             if declaration is not None:
@@ -1052,7 +1039,7 @@ def worktree_create(issue_url, branch, cwd=None, path=None, copy=(), setup=(), n
 
 
 def worktree_prepare(issue_url, branch=None, cwd=None, path=None, copy=(), setup=(), notes=False, board=None,
-                     base=None, git=run_git, gh=run_gh, shell=None, board_write=None, now=None):
+                     base=None, git=facts.run_git, gh=run_gh, shell=None, board_write=None, now=None):
     """Ensure the task worktree exists and is prepared, or confirm if already inside.
 
     Idempotent: exits 0 if already inside the worktree, if reusing an existing worktree,
@@ -1063,7 +1050,7 @@ def worktree_prepare(issue_url, branch=None, cwd=None, path=None, copy=(), setup
     start = Path.cwd() if cwd is None else Path(cwd)
     try:
         root = primary_checkout(start, git)
-        base_name = base or default_branch(root, git)
+        base_name = base or facts.default_branch(root, git)
     except (GhError, OSError, ValueError) as error:
         return {"issue": issue_url, "ready": False, "errors": [{"part": "checkout", "error": str(error)}]}, 1
 
@@ -1073,13 +1060,13 @@ def worktree_prepare(issue_url, branch=None, cwd=None, path=None, copy=(), setup
         return {"issue": issue_url, "ready": False, "errors": [{"part": "issue", "error": str(error)}]}, 1
 
     # Project metadata from facts
-    facts_path = root / PROJECT_FACTS_PATH
+    facts_path = root / facts.PROJECT_FACTS_PATH
     gates = []
     declaration = None
     if facts_path.is_file():
         try:
             facts_text = facts_path.read_text(encoding="utf-8")
-            declaration, _ = parse_facts_worktree(facts_text)
+            declaration, _ = facts.parse_facts_worktree(facts_text)
             for line in facts_text.splitlines():
                 if line.startswith("- `make "):
                     gates.append(line.strip("- `").split("`")[0])
@@ -2281,7 +2268,7 @@ def preamble_text(info, operation=None, limits=None, review_plan=None, notes=Non
 
 
 def write_handoff(operation, issue_url, out, decisions=None, review_plan=None, limits=None, notes=None,
-                  branch=None, extra=None, facts_path=None, facts=project_facts, deadline=None, verdict=False,
+                  branch=None, extra=None, facts_path=None, facts_reader=facts.project_facts, deadline=None, verdict=False,
                   runner=False):
     """Write a handoff file for one dispatch from live facts plus the coordinator's
     decisions, and return the one-line dispatch prompt that points to it."""
@@ -2316,9 +2303,9 @@ def write_handoff(operation, issue_url, out, decisions=None, review_plan=None, l
             reused.append("decisions")
     if issue_url:
         repo, number = parse_issue(issue_url, None)
-        info, status = facts(issue=(repo, number))
+        info, status = facts_reader(issue=(repo, number))
     else:
-        info, status = facts()
+        info, status = facts_reader()
     if status == 1:
         return {"errors": info.get("errors", [])}, 1
     identity = info.get("identity") or {}
@@ -2345,7 +2332,7 @@ def write_handoff(operation, issue_url, out, decisions=None, review_plan=None, l
     project = info.get("project_facts") or {}
     issue = info.get("issue") or {}
     subject = issue.get("url", issue_url) if issue_url else (repository.get('remote') or 'the subject repository')
-    skill_dir = Path(skill.get("path") or SKILL_ROOT)
+    skill_dir = Path(skill.get("path") or facts.SKILL_ROOT)
     def read(path, flag):
         return assert_agent_input_path(path, flag).read_text(encoding="utf-8").strip() if path else ""
     facts_line = facts_path or (project.get("path") if project.get("present") else None)
@@ -2428,7 +2415,7 @@ def write_handoff(operation, issue_url, out, decisions=None, review_plan=None, l
 
 
 def review_prepare(repo, number, cwd=None, path=None, copy=(), setup=(), no_setup=False,
-                   git=run_git, gh=run_gh, shell=None):
+                   git=facts.run_git, gh=run_gh, shell=None):
     """Create a detached review worktree at a PR's current head and report what changed.
 
     Refuses, writing nothing, when the path already exists. Without explicit copy or setup
@@ -2456,16 +2443,16 @@ def review_prepare(repo, number, cwd=None, path=None, copy=(), setup=(), no_setu
         return result, 3
     setup_source = "arguments" if (copy or setup) else "none"
     if not copy and not setup and not no_setup:
-        facts_path = root / PROJECT_FACTS_PATH
+        facts_path = root / facts.PROJECT_FACTS_PATH
         if facts_path.is_file():
             try:
                 text = facts_path.read_text(encoding="utf-8")
             except OSError as error:
                 result["errors"].append({"part": "facts", "error": str(error)})
                 return result, 2
-            declaration, declaration_errors = parse_facts_worktree(text)
+            declaration, declaration_errors = facts.parse_facts_worktree(text)
             if declaration_errors:
-                result["errors"] += [{"part": "facts", "error": f"{PROJECT_FACTS_PATH}: {item}"}
+                result["errors"] += [{"part": "facts", "error": f"{facts.PROJECT_FACTS_PATH}: {item}"}
                                      for item in declaration_errors]
                 return result, 2
             if declaration is not None:
@@ -2512,7 +2499,7 @@ def review_prepare(repo, number, cwd=None, path=None, copy=(), setup=(), no_setu
     return result, 2 if result["errors"] else 0
 
 
-def review_cleanup(number, cwd=None, path=None, git=run_git):
+def review_cleanup(number, cwd=None, path=None, git=facts.run_git):
     """Remove a review worktree created by review prepare, refusing one with local changes."""
     start = Path.cwd() if cwd is None else Path(cwd)
     root = primary_checkout(start, git)
@@ -2529,7 +2516,7 @@ def review_cleanup(number, cwd=None, path=None, git=run_git):
     return result, 0
 
 
-def review_inspect(repo, number, path=None, cwd=None, git=run_git, gh=run_gh, gate_fn=None,
+def review_inspect(repo, number, path=None, cwd=None, git=facts.run_git, gh=run_gh, gate_fn=None,
                    gh_paginated=run_gh_paginated, no_gate=False):
     """Prepare a review worktree, extract the commit diff, and pre-compute gates in one call."""
     gate_fn = gate_fn or run_gate
@@ -2729,7 +2716,7 @@ def review_verdict(repo, number, verdict, body=None, body_file=None, identity=No
 
 
 def build_finish(message=None, cwd=None, no_gate=False, gate_command="make check", timeout=300,
-                 clean_drift=True, git=run_git, gate_fn=None):
+                 clean_drift=True, git=facts.run_git, gate_fn=None):
     """Run verification gates and commit all changes in the task worktree under machine identity."""
     gate_fn = gate_fn or run_gate
     target = Path.cwd() if cwd is None else Path(cwd)
@@ -2838,7 +2825,7 @@ def build_finish(message=None, cwd=None, no_gate=False, gate_command="make check
 
 
 def build_publish(issue=None, cwd=None, repo=None, draft=False, title=None, body=None,
-                  body_file=None, owner=None, project=None, git=run_git, gh=run_gh, gh_text=run_gh_text):
+                  body_file=None, owner=None, project=None, git=facts.run_git, gh=run_gh, gh_text=run_gh_text):
     """Push task branch, open or reuse pull request, and transition board status to In review."""
     target = Path.cwd() if cwd is None else Path(cwd)
     try:
@@ -2989,7 +2976,7 @@ def _step_error(result):
 
 def build_complete(message=None, cwd=None, no_gate=False, gate_command="make check", timeout=300,
                    title=None, body=None, body_file=None,
-                   git=run_git, gh=run_gh, gh_text=run_gh_text, gate_fn=None):
+                   git=facts.run_git, gh=run_gh, gh_text=run_gh_text, gate_fn=None):
     """Run gate, commit, push, and publish in a fixed order and return one envelope.
 
     ``build_finish`` supplies the gate and commit steps. ``build_publish`` pushes
@@ -4270,7 +4257,7 @@ def triage_verify_citations(citations, repo, gh=run_gh, git=None):
     so an unverified claim passes review silently. This resolves each citation
     against the repository and reports per-item detail.
     """
-    git = git or run_git
+    git = git or facts.run_git
     results = []
     for item in citations:
         kind, value = item["kind"], item["citation"]
@@ -4913,10 +4900,10 @@ def main(argv=None):
     budget_cmd.add_argument("--end", metavar="KIND:ID", help="mark the end of a started task")
     budget_cmd.add_argument("--need", metavar="KIND,KIND", help="kinds to fit before the deadline, such as review,ready")
 
-    facts = commands.add_parser("facts", help="Report live checkout, repository, tooling, identity, and issue facts for a handoff; reads only.")
-    facts.add_argument("--issue", help="issue URL, or issue number from the subject checkout or with --repo, to include its branches, worktrees, PRs, and board items")
-    facts.add_argument("--repo", help="OWNER/NAME when giving an issue number")
-    facts_refresh = facts.add_subparsers(dest="facts_command")
+    facts_cmd = commands.add_parser("facts", help="Report live checkout, repository, tooling, identity, and issue facts for a handoff; reads only.")
+    facts_cmd.add_argument("--issue", help="issue URL, or issue number from the subject checkout or with --repo, to include its branches, worktrees, PRs, and board items")
+    facts_cmd.add_argument("--repo", help="OWNER/NAME when giving an issue number")
+    facts_refresh = facts_cmd.add_subparsers(dest="facts_command")
     facts_refresh_cmd = facts_refresh.add_parser(
         "refresh", help="Rewrite the recorded source hashes in .ghflow/project.md; deterministic, no model.")
     facts_refresh_cmd.add_argument("--path", help="checkout to refresh (default: current directory)")
@@ -5234,7 +5221,7 @@ def main(argv=None):
 
     elif args.command == "audit-issue":
         try:
-            result = audit_issue(args.issue, repo=args.repo, parse_issue=parse_issue)
+            result = facts.audit_issue(args.issue, repo=args.repo, parse_issue=parse_issue)
             status = 0
         except (GhError, OSError, ValueError) as error:
             result, status = {"errors": [{"part": "audit", "error": str(error)}]}, 1
@@ -5247,14 +5234,14 @@ def main(argv=None):
     elif args.command == "facts":
         if getattr(args, "facts_command", None) == "refresh":
             target = Path(args.path).resolve() if getattr(args, "path", None) else Path.cwd()
-            result = refresh_facts_sources(target)
+            result = facts.refresh_facts_sources(target)
             status = 0 if not result.get("error") else 1
         else:
             issue = parse_issue(args.issue, args.repo) if args.issue else None
-            result, status = project_facts(issue=issue, bare_login=bare_gh_login)
+            result, status = facts.project_facts(issue=issue, bare_login=bare_gh_login)
     elif args.command == "preamble":
         issue = parse_issue(args.issue, args.repo) if args.issue else None
-        info, _ = project_facts(issue=issue, bare_login=bare_gh_login)
+        info, _ = facts.project_facts(issue=issue, bare_login=bare_gh_login)
         try:
             text = preamble_text(info, operation=args.operation, limits=args.limits,
                                  review_plan=args.review_plan, notes=args.notes, first=args.first)

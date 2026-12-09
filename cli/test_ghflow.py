@@ -14,6 +14,7 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import ghflow
+import facts
 from ghflow import discussion_post, discussion_read, format_discussion_read, issue_comment, GhError, guard_primary_checkout, git_subcommand, is_git_write_command, worktree_prune_merged, board_set_status_guarded, budget, estimate_tokens, preamble_text, queue_items, queue_select, queue_summary, queue_preflight, queue_status, park_delivery, review_cleanup, review_prepare, review_inspect, review_verdict, build_finish, build_publish, build_complete, run_gate, pr_body, pr_review_post, pr_comment, pr_create, worktree_create, worktree_prepare, write_handoff, board_set_field, board_set_status, identity_env, IdentityError, main, parse_issue, pr_ready, PREAMBLE_TOKEN_BUDGET, resolve_identity, run_gh, triage_list, triage_status, triage_bucket, triage_open_children, triage_citations, triage_verify_citations, triage_edit_edge
 from facts import (audit_issue, cited_paths, parse_facts_sources, parse_facts_worktree, parse_remote,
                    project_facts, read_runtime, read_skill_source, strip_jsonc)
@@ -3057,7 +3058,7 @@ class SkillSourceTests(unittest.TestCase):
             git(args, self.skill)
 
     def test_up_to_date_with_remote(self):
-        info = read_skill_source(Path(self.skill), ghflow.run_git)
+        info = read_skill_source(Path(self.skill), facts.run_git)
         self.assertEqual((info["upstream"], info["up_to_date"], info["dirty"]), ("origin/main", True, False))
 
     def test_behind_remote_is_reported(self):
@@ -3066,13 +3067,13 @@ class SkillSourceTests(unittest.TestCase):
         for args in (["config", "user.email", "t@example.com"], ["config", "user.name", "t"],
                      ["commit", "-q", "--allow-empty", "-m", "two"], ["push", "-q", "origin", "main"]):
             git(args, other)
-        info = read_skill_source(Path(self.skill), ghflow.run_git)
+        info = read_skill_source(Path(self.skill), facts.run_git)
         self.assertFalse(info["up_to_date"])
         self.assertNotEqual(info["remote_head"], info["head"])
 
     def test_no_upstream(self):
         git(["checkout", "-q", "-b", "local-only"], self.skill)
-        info = read_skill_source(Path(self.skill), ghflow.run_git)
+        info = read_skill_source(Path(self.skill), facts.run_git)
         self.assertEqual((info["branch"], info["upstream"], info["up_to_date"]), ("local-only", None, None))
 
 
@@ -3519,7 +3520,7 @@ class ProjectFactsTests(unittest.TestCase):
             captured["issue"] = issue
             return {"ok": True}, 0
 
-        with patch("ghflow.project_facts", fake_facts), patch("sys.stdout", new=io.StringIO()) as out:
+        with patch("facts.project_facts", fake_facts), patch("sys.stdout", new=io.StringIO()) as out:
             status = main(["facts", "--issue", "https://github.com/o/r/issues/5"])
         self.assertEqual(status, 0)
         self.assertEqual(captured["issue"], ("o/r", 5))
@@ -3548,7 +3549,7 @@ class IssueInputTests(unittest.TestCase):
             return {"ok": True}, 0
 
         self.enter(self.checkout)
-        with patch("ghflow.project_facts", fake_facts), patch("sys.stdout", new=io.StringIO()):
+        with patch("facts.project_facts", fake_facts), patch("sys.stdout", new=io.StringIO()):
             status = main(["facts", "--issue", "1155"])
         self.assertEqual(status, 0)
         self.assertEqual(captured["issue"], ("lmorchard/decafclaw", 1155))
@@ -3886,7 +3887,7 @@ class HandoffTests(unittest.TestCase):
         (tmp / "decisions.md").write_text("- Keep the message wording.\n")
         result, status = write_handoff("implement-issue", "https://github.com/o/r/issues/5", tmp / "h" / "handoff.md",
                                        decisions=tmp / "decisions.md", review_plan="same-model under the approved exception",
-                                       limits="unattended, no merge", notes="/notes/n.md", branch="issue-5-fix", facts=self.facts)
+                                       limits="unattended, no merge", notes="/notes/n.md", branch="issue-5-fix", facts_reader=self.facts)
         self.assertEqual(status, 0)
         text = (tmp / "h" / "handoff.md").read_text()
         self.assertIn("Read /skills/ghflow/SKILL.md and /skills/ghflow/references/tasks/implement-issue.md", text)
@@ -3908,7 +3909,7 @@ class HandoffTests(unittest.TestCase):
     def test_write_handoff_names_the_identity_and_the_exec_path(self):
         tmp = Path(tempfile.mkdtemp())
         result, status = write_handoff("implement-issue", "https://github.com/o/r/issues/5",
-                                       tmp / "handoff.md", facts=self.facts)
+                                       tmp / "handoff.md", facts_reader=self.facts)
         self.assertEqual(status, 0)
         text = (tmp / "handoff.md").read_text()
         self.assertIn("Identity: MokaGnome is ready.", text)
@@ -3922,7 +3923,7 @@ class HandoffTests(unittest.TestCase):
             return info, 0
         tmp = Path(tempfile.mkdtemp())
         result, status = write_handoff("review-changes", "https://github.com/o/r/issues/5",
-                                       tmp / "review.md", facts=no_identity)
+                                       tmp / "review.md", facts_reader=no_identity)
         self.assertEqual(status, 0)
         self.assertNotIn("Identity:", (tmp / "review.md").read_text())
 
@@ -3933,7 +3934,7 @@ class HandoffTests(unittest.TestCase):
             return info, 0
         tmp = Path(tempfile.mkdtemp())
         result, status = write_handoff("implement-issue", "https://github.com/o/r/issues/5",
-                                       tmp / "handoff.md", facts=no_identity)
+                                       tmp / "handoff.md", facts_reader=no_identity)
         self.assertEqual(status, 1)
         self.assertEqual(result["errors"][0]["part"], "identity")
         self.assertIn("is not ready", result["errors"][0]["error"])
@@ -3947,7 +3948,7 @@ class HandoffTests(unittest.TestCase):
             return info, 0
         tmp = Path(tempfile.mkdtemp())
         result, status = write_handoff("implement-issue", "https://github.com/o/r/issues/5",
-                                       tmp / "handoff.md", facts=no_identity)
+                                       tmp / "handoff.md", facts_reader=no_identity)
         self.assertEqual(status, 1)
         self.assertIn("could not be read", result["errors"][0]["error"])
         self.assertIn("identity file is unreadable", result["errors"][0]["error"])
@@ -3960,19 +3961,19 @@ class HandoffTests(unittest.TestCase):
             return info, 0
         tmp = Path(tempfile.mkdtemp())
         result, status = write_handoff("implement-issue", "https://github.com/o/r/issues/5",
-                                       tmp / "handoff.md", facts=no_login)
+                                       tmp / "handoff.md", facts_reader=no_login)
         self.assertEqual(status, 1)
         self.assertIn("has no login", result["errors"][0]["error"])
         self.assertFalse((tmp / "handoff.md").exists())
 
     def test_unknown_operation_is_refused(self):
-        result, status = write_handoff("merge-pr", "https://github.com/o/r/issues/5", "/tmp/x.md", facts=self.facts)
+        result, status = write_handoff("merge-pr", "https://github.com/o/r/issues/5", "/tmp/x.md", facts_reader=self.facts)
         self.assertEqual(status, 1)
 
     def test_write_handoff_review_changes_with_verdict(self):
         tmp = Path(tempfile.mkdtemp())
         result, status = write_handoff("review-changes", "https://github.com/o/r/issues/5",
-                                       tmp / "review_verdict.md", facts=self.facts, verdict=True)
+                                       tmp / "review_verdict.md", facts_reader=self.facts, verdict=True)
         self.assertEqual(status, 0, result.get("errors"))
         content = (tmp / "review_verdict.md").read_text()
         # The handoff must point at the native-review verdict path and must not
@@ -3994,7 +3995,7 @@ class HandoffTests(unittest.TestCase):
     def test_write_handoff_with_runner_tailors_scope_and_return(self):
         tmp = Path(tempfile.mkdtemp())
         result, status = write_handoff("implement-issue", "https://github.com/o/r/issues/5",
-                                       tmp / "runner_handoff.md", facts=self.facts, runner=True)
+                                       tmp / "runner_handoff.md", facts_reader=self.facts, runner=True)
         self.assertEqual(status, 0, result.get("errors"))
         content = (tmp / "runner_handoff.md").read_text()
         self.assertIn("Produce tested, committed changes in the task worktree", content)
@@ -4011,7 +4012,7 @@ class HandoffTests(unittest.TestCase):
             info["project_facts"]["origin"] = {"ref": "origin/main", "stale_sources": [{"path": "Makefile"}]}
             return info, 0
         tmp = Path(tempfile.mkdtemp())
-        result, status = write_handoff("prepare-project-facts", None, tmp / "facts.md", facts=facts)
+        result, status = write_handoff("prepare-project-facts", None, tmp / "facts.md", facts_reader=facts)
         self.assertEqual(status, 0)
         text = (tmp / "facts.md").read_text()
         self.assertIn("ready PR for the user's review", text)
@@ -4021,7 +4022,7 @@ class HandoffTests(unittest.TestCase):
         self.assertIn("for o/r.", result["dispatch_prompt"])
 
     def test_other_operations_still_need_an_issue(self):
-        result, status = write_handoff("implement-issue", None, "/tmp/x.md", facts=self.facts)
+        result, status = write_handoff("implement-issue", None, "/tmp/x.md", facts_reader=self.facts)
         self.assertEqual(status, 1)
 
     def test_later_handoffs_reuse_the_facts_path_and_the_issue_decisions(self):
@@ -4029,14 +4030,14 @@ class HandoffTests(unittest.TestCase):
         (tmp / "decisions.md").write_text("- Raw user message only.\n")
         issue = "https://github.com/o/r/issues/5"
         write_handoff("implement-issue", issue, tmp / "impl.md", decisions=tmp / "decisions.md",
-                      facts_path="/refresh/.ghflow/project.md", facts=self.facts)
-        result, status = write_handoff("review-changes", issue, tmp / "review.md", facts=self.facts)
+                      facts_path="/refresh/.ghflow/project.md", facts_reader=self.facts)
+        result, status = write_handoff("review-changes", issue, tmp / "review.md", facts_reader=self.facts)
         self.assertEqual(status, 0)
         self.assertEqual(sorted(result["reused"]), ["decisions", "facts_path"])
         text = (tmp / "review.md").read_text()
         self.assertIn("Project facts: /refresh/.ghflow/project.md", text)
         self.assertIn("- Raw user message only.", text)
-        other, _ = write_handoff("implement-issue", "https://github.com/o/r/issues/6", tmp / "impl6.md", facts=self.facts)
+        other, _ = write_handoff("implement-issue", "https://github.com/o/r/issues/6", tmp / "impl6.md", facts_reader=self.facts)
         self.assertEqual(other["reused"], ["facts_path"])
         self.assertNotIn("Raw user message", (tmp / "impl6.md").read_text())
 
@@ -4047,12 +4048,12 @@ class HandoffDeadlineTests(unittest.TestCase):
     def test_deadline_goes_to_implementation_handoffs_and_is_reused(self):
         tmp = Path(tempfile.mkdtemp())
         issue = "https://github.com/o/r/issues/5"
-        write_handoff("implement-issue", issue, tmp / "impl.md", deadline="2026-10-18 22:31 PDT", facts=self.facts)
+        write_handoff("implement-issue", issue, tmp / "impl.md", deadline="2026-10-18 22:31 PDT", facts_reader=self.facts)
         self.assertIn("Deadline: 2026-10-18 22:31 PDT. At the deadline, start nothing new", (tmp / "impl.md").read_text())
-        result, _ = write_handoff("address-pr-review", issue, tmp / "fix.md", facts=self.facts)
+        result, _ = write_handoff("address-pr-review", issue, tmp / "fix.md", facts_reader=self.facts)
         self.assertIn("deadline", result["reused"])
         self.assertIn("publish it to the draft PR", (tmp / "fix.md").read_text())
-        write_handoff("review-changes", issue, tmp / "review.md", facts=self.facts)
+        write_handoff("review-changes", issue, tmp / "review.md", facts_reader=self.facts)
         self.assertNotIn("Deadline:", (tmp / "review.md").read_text())
 
 
@@ -4144,7 +4145,7 @@ class PreambleTests(unittest.TestCase):
             preamble_text({"checkout": None})
 
     def test_main_prints_the_preamble_and_warns_over_the_budget(self):
-        with patch("ghflow.project_facts", return_value=(self.facts(), 0)), \
+        with patch("facts.project_facts", return_value=(self.facts(), 0)), \
              patch("sys.stdout", new=io.StringIO()) as out, \
              patch("sys.stderr", new=io.StringIO()) as err:
             status = main(["preamble", "https://github.com/o/r/issues/5"])
@@ -4152,7 +4153,7 @@ class PreambleTests(unittest.TestCase):
         self.assertIn("ghflow preamble", out.getvalue())
         self.assertIn("task #5 Fix it", out.getvalue())
         self.assertEqual(err.getvalue(), "")
-        with patch("ghflow.project_facts", return_value=(self.facts(), 0)), \
+        with patch("facts.project_facts", return_value=(self.facts(), 0)), \
              patch("sys.stdout", new=io.StringIO()), \
              patch("sys.stderr", new=io.StringIO()) as err:
             status = main(["preamble", "https://github.com/o/r/issues/5", "--limits", "x" * 3000])
@@ -4162,7 +4163,7 @@ class PreambleTests(unittest.TestCase):
     def test_main_exits_1_without_a_checkout(self):
         info = self.facts()
         info["checkout"] = None
-        with patch("ghflow.project_facts", return_value=(info, 1)), \
+        with patch("facts.project_facts", return_value=(info, 1)), \
              patch("sys.stdout", new=io.StringIO()), \
              patch("sys.stderr", new=io.StringIO()) as err:
             status = main(["preamble"])
@@ -7452,7 +7453,7 @@ class AuditIssueTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             out = Path(temp) / "audit.json"
             with patch(
-                "ghflow.audit_issue",
+                "facts.audit_issue",
                 return_value={"issue": {"url": "https://github.com/o/r/issues/1"}, "cited_paths": []},
             ), patch("sys.stdout", new_callable=io.StringIO):
                 status = main(["audit-issue", "https://github.com/o/r/issues/1", "--out", str(out)])
