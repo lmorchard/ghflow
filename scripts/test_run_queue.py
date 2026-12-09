@@ -13,6 +13,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import monitor
 import run_queue
 
 os.environ.setdefault("GHFLOW_NO_MODEL_UNLOAD", "1")
@@ -1314,6 +1315,40 @@ class RealStreamReaderTests(unittest.TestCase):
             log_text = next(notes.glob("session-*.log")).read_text(encoding="utf-8")
             self.assertIn('"type": "runner_abort"', log_text)
             self.assertIn("make run (shell)", log_text)
+
+    def test_step_finish_tokens_accumulate_per_issue_and_run(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            notes, skill = self._setup(tmp)
+            worker = self._write_worker(notes, """
+                print(json.dumps({"type": "step_start", "sessionID": "ses_tok"}),
+                      flush=True)
+                print(json.dumps({"type": "step_finish",
+                                  "part": {"tokens": {"input": 1000, "output": 10,
+                                                      "reasoning": 2,
+                                                      "cache": {"read": 4000,
+                                                                "write": 300}}}}),
+                      flush=True)
+                print(json.dumps({"type": "step_start", "sessionID": "ses_tok"}),
+                      flush=True)
+                print(json.dumps({"type": "step_finish",
+                                  "part": {"tokens": {"input": 500, "output": 5}}}),
+                      flush=True)
+                """)
+            running = monitor.Monitor(notes, write=False)
+
+            (ok, reason), _ = self._run(notes, skill, worker, monitor=running)
+
+            self.assertTrue(ok, reason)
+            totals = running.snapshot()["tokens"]
+            issue = "https://github.com/o/r/issues/1"
+            self.assertEqual(totals["issues"][issue]["input"], 1500)
+            self.assertEqual(totals["issues"][issue]["cache_read"], 4000)
+            self.assertEqual(totals["issues"][issue]["cache_write"], 300)
+            self.assertEqual(totals["issues"][issue]["output"], 15)
+            self.assertEqual(totals["issues"][issue]["reasoning"], 2)
+            self.assertEqual(totals["issues"][issue]["sessions"], 1)
+            self.assertEqual(totals["run"]["input"], 1500)
+            self.assertEqual(totals["run"]["cache_read"], 4000)
 
     def test_missing_or_null_output_tokens_do_not_abort(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -3998,6 +4033,30 @@ class LocalModelTests(unittest.TestCase):
             model_note="implementation `lmstudio/impl`, review `lmstudio/review`")
         self.assertIn("lmstudio/impl / lmstudio/review", summary)
         self.assertIn("Model: implementation", summary)
+
+
+class TokenSummaryTests(unittest.TestCase):
+    def test_run_summary_renders_per_issue_and_run_token_spend(self):
+        running = monitor.Monitor(".", write=False)
+        running.record_tokens("https://github.com/o/r/issues/7",
+                              {"input": 1200, "cache_read": 34000, "cache_write": 40,
+                               "output": 90, "reasoning": 7})
+        summary = run_queue.format_run_summary([], [], Path("."), 0,
+                                               session_monitor=running)
+        self.assertIn("## Token spend", summary)
+        self.assertIn("issues/7", summary)
+        self.assertIn("34,000", summary)
+        self.assertIn("**Total**", summary)
+
+    def test_session_token_totals_sums_multi_turn_step_finish(self):
+        parsed = {"turns": [
+            {"tokens": {"input": 100, "cache_read": 900, "cache_write": 20,
+                        "output": 10, "reasoning": 3}},
+            {"tokens": {"input": 50, "output": 5}},
+        ]}
+        self.assertEqual(run_queue.session_token_totals(parsed),
+                         {"input": 150, "cache_read": 900, "cache_write": 20,
+                          "output": 15, "reasoning": 3})
 
 
 class DeploymentSettingsTests(unittest.TestCase):
