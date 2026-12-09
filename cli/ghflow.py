@@ -134,6 +134,15 @@ except ImportError:
         import build
 
 try:
+    import worktree
+except ImportError:
+    try:
+        from cli import worktree
+    except ImportError:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import worktree
+
+try:
     import triage
 except ImportError:
     try:
@@ -213,7 +222,7 @@ def guard_primary_checkout(command, *, allow_primary=False, cwd=None, git=None):
     start = Path.cwd() if cwd is None else Path(cwd)
     try:
         top = Path(git(["rev-parse", "--show-toplevel"], start).strip()).resolve()
-        primary = primary_checkout(start, git).resolve()
+        primary = worktree.primary_checkout(start, git).resolve()
         branch = git(["rev-parse", "--abbrev-ref", "HEAD"], start).strip()
         base = facts.default_branch(primary, git)
     except (GhError, OSError, ValueError):
@@ -825,431 +834,6 @@ def pr_ready(repo, number, body_file=None, expect_head=None, board=None, gh=run_
     elif final_status == 2:
         result["errors"].append({"part": "pr_state", "error": "Some parts of the final PR state could not be read."})
     return result, 2 if result["errors"] else 0
-
-DELIVERY_STAMP_FORMAT = "%Y-%m-%d-%H%M"
-
-
-def primary_checkout(start, git=facts.run_git):
-    """Return the primary (non-bare, first) worktree of the repository containing start."""
-    listing = git(["worktree", "list", "--porcelain"], start)
-    for block in listing.strip().split("\n\n"):
-        fields = dict(line.partition(" ")[::2] for line in block.splitlines())
-        if "bare" not in fields and fields.get("worktree"):
-            return Path(fields["worktree"])
-    return Path(git(["rev-parse", "--show-toplevel"], start).strip())
-
-
-
-def worktree_prune_merged(cwd=None, *, apply=False, git=facts.run_git, gh=run_gh):
-    """List or remove clean worktrees under .claude/worktrees whose branch has a merged PR.
-
-    Dry-run by default. A dirty worktree, an unreadable PR state, or a branch
-    with no merged PR is skipped and reported.
-    """
-    start = Path.cwd() if cwd is None else Path(cwd)
-    try:
-        primary = primary_checkout(start, git)
-        repo = checkout_repo(primary, git)
-        listing = git(["worktree", "list", "--porcelain"], primary)
-    except (GhError, OSError, ValueError) as error:
-        return {"primary": None, "worktrees": [], "removed": [], "skipped": [],
-                "errors": [{"part": "checkout", "error": str(error)}]}, 1
-    base = (primary / ".claude" / "worktrees").resolve()
-    records = []
-    removed = []
-    skipped = []
-    for block in listing.strip().split("\n\n"):
-        fields = dict(line.partition(" ")[::2] for line in block.splitlines())
-        path = fields.get("worktree")
-        branch_ref = fields.get("branch", "")
-        if not path or not branch_ref:
-            continue
-        worktree = Path(path)
-        try:
-            inside = worktree.resolve().is_relative_to(base)
-        except OSError:
-            inside = False
-        if not inside:
-            continue
-        branch = branch_ref.removeprefix("refs/heads/")
-        record = {"path": str(worktree), "branch": branch}
-        try:
-            dirty = git(["status", "--porcelain"], worktree).strip()
-        except (GhError, OSError) as error:
-            record.update(result="skipped", reason=f"status failed: {error}")
-            skipped.append(record)
-            records.append(record)
-            continue
-        if dirty:
-            record.update(result="skipped", reason="dirty worktree")
-            skipped.append(record)
-            records.append(record)
-            continue
-        if not repo:
-            record.update(result="skipped", reason="no GitHub origin in the checkout")
-            skipped.append(record)
-            records.append(record)
-            continue
-        try:
-            prs = gh(["pr", "list", "--repo", repo, "--head", branch, "--state", "merged",
-                      "--json", "number,url"])
-        except (GhError, OSError, json.JSONDecodeError) as error:
-            record.update(result="skipped", reason=f"PR read failed: {error}")
-            skipped.append(record)
-            records.append(record)
-            continue
-        if not isinstance(prs, list) or not prs:
-            record.update(result="skipped", reason="no merged PR for the branch")
-            skipped.append(record)
-            records.append(record)
-            continue
-        record["pr"] = prs[0].get("url") if isinstance(prs[0], dict) else None
-        if not apply:
-            record.update(result="would-remove")
-            records.append(record)
-            continue
-        try:
-            git(["worktree", "remove", str(worktree)], primary)
-            git(["branch", "-D", branch], primary)
-        except (GhError, OSError) as error:
-            record.update(result="failed", reason=str(error))
-            skipped.append(record)
-            records.append(record)
-            continue
-        record.update(result="removed")
-        removed.append(record)
-        records.append(record)
-    return {"primary": str(primary), "worktrees": records, "removed": removed,
-            "skipped": skipped, "errors": []}, 0
-
-
-def worktree_create(issue_url, branch, cwd=None, path=None, copy=(), setup=(), notes=False, board=None,
-                    base=None, git=facts.run_git, shell=None, board_write=None, now=None):
-    """Create an issue worktree from origin's default branch or ``base`` and prepare it.
-
-    ``board`` is ``(owner, project)`` or ``None``. Refuses, writing nothing, when the
-    branch or path already exists, so a resumed task reuses existing work. Without
-    explicit ``copy`` or ``setup`` arguments, it applies the ``worktree:`` declaration
-    in the primary checkout's project facts file, so every worktree of a run is
-    prepared the same way.
-    """
-    shell = shell or (lambda command, where: subprocess.run(command, shell=True, cwd=where, capture_output=True, text=True))
-    board_write = board_write or board_set_status
-    start = Path.cwd() if cwd is None else Path(cwd)
-    result = {"issue": issue_url, "branch": branch, "errors": []}
-    try:
-        root = primary_checkout(start, git)
-        base_name = base or facts.default_branch(root, git)
-    except (GhError, OSError, ValueError) as error:
-        result["errors"].append({"part": "checkout", "error": str(error)})
-        return result, 1
-    target = Path(path) if path else root / ".claude" / "worktrees" / branch
-    result.update(path=str(target), base=f"origin/{base_name}")
-    existing = git(["branch", "--list", "--all", branch, f"origin/{branch}"], root).strip()
-    recreated = False
-    if target.exists() or existing:
-        result.update(action="exists", reason="The branch or path already exists; resume from it instead of creating another.")
-        # "Reuse" is only valid when the worktree directory is still on disk.
-        # A branch can outlive its worktree -- pruned, removed by hand, or left
-        # behind by a container that no longer exists -- and reporting the
-        # last-known path for a directory that is gone hands a dead cwd to the
-        # caller's subprocess. Observed 2026-12-08: the runner logged "Worktree
-        # reused at ..." and then died in Popen with FileNotFoundError, losing
-        # ~5h40m of remaining burndown budget. Recreate it when the path is gone.
-        if target.exists():
-            return result, 3
-        result.update(action="recreate", reason="The branch exists but its worktree directory does not; recreating it.")
-        try:
-            git(["worktree", "prune"], root)
-        except GhError:
-            pass
-        try:
-            # Check out the existing branch into the worktree. The two-argument
-            # form (`worktree add <path> <branch>`) does that; `-b` would try to
-            # create a branch that already exists and fail. Prune clears an
-            # entry whose directory is gone, but a registration git has not
-            # noticed yet still reads as "already checked out", so force the
-            # add rather than letting a stale admin entry wedge the run.
-            git(["worktree", "add", "--quiet", "--force", str(target), branch], root)
-            result["base_commit"] = git(["rev-parse", "HEAD"], target).strip()
-        except GhError as error:
-            result["errors"].append({"part": "worktree", "error": str(error)})
-            return result, 1
-        # The recreate above already put the worktree on disk. Fall through past
-        # the creation block below, which would otherwise run `worktree add -b`
-        # and fail with "a branch named X already exists".
-        recreated = True
-    setup_source = "arguments" if (copy or setup) else "none"
-    generated = []
-    if not copy and not setup:
-        facts_path = root / facts.PROJECT_FACTS_PATH
-        if facts_path.is_file():
-            try:
-                text = facts_path.read_text(encoding="utf-8")
-            except OSError as error:
-                result["errors"].append({"part": "facts", "error": str(error)})
-                return result, 2
-            declaration, declaration_errors = facts.parse_facts_worktree(text)
-            if declaration_errors:
-                result["errors"] += [{"part": "facts", "error": f"{facts.PROJECT_FACTS_PATH}: {item}"}
-                                     for item in declaration_errors]
-                return result, 2
-            if declaration is not None:
-                copy, setup = declaration["copy"], declaration["setup"]
-                generated = declaration["generated"]
-                setup_source = "project_facts"
-    result["worktree_setup"] = {"source": setup_source, "copy": list(copy), "setup": list(setup),
-                                "generated": list(generated)}
-    if not recreated:
-        try:
-            git(["fetch", "--quiet", "origin", base_name], root)
-            git(["worktree", "add", "--quiet", "-b", branch, str(target), f"origin/{base_name}"], root)
-            result["base_commit"] = git(["rev-parse", "HEAD"], target).strip()
-        except GhError as error:
-            result["errors"].append({"part": "worktree", "error": str(error)})
-            return result, 1
-        result["action"] = "created"
-    result["copied"] = []
-    for name in copy:
-        source = root / name
-        if source.is_file():
-            destination = target / name
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(source, destination)
-            result["copied"].append(name)
-        else:
-            # A declared copy target that is absent is a warning, not a failure.
-            # These are almost always gitignored secrets files (.env), which by
-            # definition never exist in a fresh clone -- so treating them as fatal
-            # failed every worktree created on a clean checkout, and a failed
-            # worktree left the runner nothing to publish from (#1989).
-            result.setdefault("warnings", []).append(
-                {"part": "copy", "warning": f"{name} is not in the primary checkout; skipped."})
-    result["setup"] = []
-    for command in setup:
-        run = shell(command, target)
-        tail = "\n".join(((run.stdout or "") + (run.stderr or "")).strip().splitlines()[-15:])
-        result["setup"].append({"command": command, "exit": run.returncode, "output_tail": tail})
-        if run.returncode != 0:
-            result["errors"].append({"part": "setup", "error": f"{command!r} exited {run.returncode}."})
-            return result, 2
-    if notes:
-        stamp = (now or datetime.now)().strftime(DELIVERY_STAMP_FORMAT)
-        notes_path = target / "docs" / "dev-sessions" / f"{stamp}-{branch}" / "notes.md"
-        notes_path.parent.mkdir(parents=True, exist_ok=True)
-        notes_path.write_text(
-            f"# {branch}\n\n## Resume here\n\n- Issue: {issue_url}\n- Worktree: {target}\n- Branch: {branch}\n"
-            f"- Base: {result['base']} at {result['base_commit']}\n- Next action: read the issue and start.\n\n## Log\n",
-            encoding="utf-8")
-        result["notes"] = str(notes_path)
-    if board:
-        repo, number = parse_issue(issue_url, None)
-        board_result, board_status = board_write(repo, number, board[0], board[1], "In progress")
-        result["board"] = {key: board_result.get(key) for key in ("before", "after", "readback_matches", "action")}
-        if board_status != 0:
-            # The worktree is created and prepared by now. A board move that fails,
-            # such as a token without the ``project`` scope, is bookkeeping: report
-            # it as an error but keep the exit code off 2 so the caller does not
-            # discard the usable worktree (#272).
-            result["errors"].append({"part": "board", "error": f"board set-status exited {board_status}."})
-            return result, 0
-    return result, 2 if result["errors"] else 0
-
-
-def worktree_prepare(issue_url, branch=None, cwd=None, path=None, copy=(), setup=(), notes=False, board=None,
-                     base=None, git=facts.run_git, gh=run_gh, shell=None, board_write=None, now=None):
-    """Ensure the task worktree exists and is prepared, or confirm if already inside.
-
-    Idempotent: exits 0 if already inside the worktree, if reusing an existing worktree,
-    or after creating and preparing a fresh worktree. ``base`` starts a fresh worktree
-    from a named branch instead of the default branch. Feeds the agent all needful details:
-    path, branch, base, cd_command, gates, instructions, and target symbol locations.
-    """
-    start = Path.cwd() if cwd is None else Path(cwd)
-    try:
-        root = primary_checkout(start, git)
-        base_name = base or facts.default_branch(root, git)
-    except (GhError, OSError, ValueError) as error:
-        return {"issue": issue_url, "ready": False, "errors": [{"part": "checkout", "error": str(error)}]}, 1
-
-    try:
-        issue_repo, issue_number = parse_issue(issue_url, None)
-    except ValueError as error:
-        return {"issue": issue_url, "ready": False, "errors": [{"part": "issue", "error": str(error)}]}, 1
-
-    # Project metadata from facts
-    facts_path = root / facts.PROJECT_FACTS_PATH
-    gates = []
-    declaration = None
-    if facts_path.is_file():
-        try:
-            facts_text = facts_path.read_text(encoding="utf-8")
-            declaration, _ = facts.parse_facts_worktree(facts_text)
-            for line in facts_text.splitlines():
-                if line.startswith("- `make "):
-                    gates.append(line.strip("- `").split("`")[0])
-        except Exception:
-            pass
-
-    # Fetch issue details for title and body
-    title = ""
-    body = ""
-    try:
-        data = gh(["issue", "view", str(issue_number), "--repo", issue_repo, "--json", "url,title,body"])
-        if isinstance(data, dict):
-            title = data.get("title") or ""
-            body = data.get("body") or ""
-            issue_url = data.get("url") or issue_url
-    except Exception:
-        pass
-
-    # Extract target symbols via tags if available
-    target_symbols = []
-    try:
-        from cli import tags as tags_mod
-        cands = re.findall(r"`([^`\n]+)`", f"{title}\n{body}")
-        clean_cands = [re.sub(r"\(\s*\)$", "", c).strip().lstrip("#") for c in cands]
-        valid_cands = [c for c in clean_cands if len(c) >= 3 and not c.startswith("make")]
-        for cand in valid_cands[:3]:
-            res, c = tags_mod.find_tags(cand, repo_root=str(root), exact=True)
-            if c == 0 and res.get("matches"):
-                target_symbols.extend(res["matches"][:2])
-    except Exception:
-        pass
-
-    # 1. Check if already inside an active worktree for this issue
-    is_linked = (start / ".git").is_file()
-    in_claude_wt = ".claude/worktrees" in str(start) or ".claude/worktrees" in str(start.resolve())
-    if is_linked or in_claude_wt:
-        try:
-            curr_branch = git(["rev-parse", "--abbrev-ref", "HEAD"], start).strip()
-            pattern = str(issue_number)
-            if re.search(rf"(^|[^0-9]){re.escape(pattern)}([^0-9]|$)", curr_branch):
-                return {
-                    "issue": issue_url,
-                    "number": issue_number,
-                    "title": title,
-                    "branch": curr_branch,
-                    "path": str(start),
-                    "base": f"origin/{base_name}",
-                    "ready": True,
-                    "action": "already_inside",
-                    "gates": gates or ["make check"],
-                    "symbols": target_symbols,
-                    "errors": [],
-                }, 0
-        except Exception:
-            pass
-
-    # 2. Derive branch name if omitted
-    if not branch:
-        slug = re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")[:40].strip("-") if title else ""
-        branch = f"issue-{issue_number}-{slug}" if slug else f"issue-{issue_number}"
-
-    target = Path(path) if path else root / ".claude" / "worktrees" / branch
-
-    # 3. Check if target worktree already exists
-    if target.is_dir():
-        if declaration and declaration.get("copy"):
-            for rel in declaration["copy"]:
-                src = root / rel
-                dest = target / rel
-                if src.is_file() and not dest.exists():
-                    dest.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(src, dest)
-        return {
-            "issue": issue_url,
-            "number": issue_number,
-            "title": title,
-            "branch": branch,
-            "path": str(target),
-            "base": f"origin/{base_name}",
-            "ready": True,
-            "action": "reused",
-            "cd_command": f"cd {target}",
-            "gates": gates or ["make check"],
-            "symbols": target_symbols,
-            "errors": [],
-        }, 0
-
-    # 4. If the branch already exists on origin (e.g. a remote PR branch to repair),
-    # check it out into the worktree instead of creating a fresh branch from base.
-    remote_ref = git(["branch", "--list", "--remotes", f"origin/{branch}"], root).strip()
-    if remote_ref:
-        try:
-            git(["fetch", "--quiet", "origin", branch], root)
-            git(["worktree", "add", "--quiet", "-B", branch, str(target), f"origin/{branch}"], root)
-        except GhError as error:
-            return {
-                "issue": issue_url, "number": issue_number, "title": title,
-                "branch": branch, "path": str(target), "ready": False,
-                "errors": [{"part": "worktree", "error": str(error)}],
-            }, 1
-        copied, copy_warnings = [], []
-        setup_copy = list(copy or (declaration.get("copy") if declaration else []) or [])
-        setup_cmds = list(setup or (declaration.get("setup") if declaration else []) or [])
-        for rel in setup_copy:
-            src = root / rel
-            dst = target / rel
-            if src.is_file():
-                dst.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(src, dst)
-                copied.append(rel)
-            else:
-                copy_warnings.append({"part": "copy", "warning": f"{rel} is not in the primary checkout; skipped."})
-        setup_runs, setup_errors = [], []
-        for command in setup_cmds:
-            run = shell(command, target)
-            tail = "\n".join(((run.stdout or "") + (run.stderr or "")).strip().splitlines()[-15:])
-            setup_runs.append({"command": command, "exit": run.returncode, "output_tail": tail})
-            if run.returncode != 0:
-                setup_errors.append({"part": "setup", "error": f"{command!r} exited {run.returncode}."})
-                return {
-                    "issue": issue_url, "number": issue_number, "title": title,
-                    "branch": branch, "path": str(target), "ready": False,
-                    "errors": setup_errors,
-                }, 2
-        return {
-            "issue": issue_url, "number": issue_number, "title": title,
-            "branch": branch, "path": str(target), "base": f"origin/{base_name}",
-            "ready": True, "action": "checked_out_remote",
-            "cd_command": f"cd {target}",
-            "copied": copied, "setup": setup_runs,
-            "gates": gates or ["make check"], "symbols": target_symbols,
-            "errors": [], "warnings": copy_warnings,
-        }, 0
-
-    # 5. Create and prepare fresh worktree
-    res, code = worktree_create(
-        issue_url, branch, cwd=str(root), path=str(target), copy=copy, setup=setup,
-        notes=notes, board=board, base=base, git=git, shell=shell, board_write=board_write, now=now
-    )
-    if code in (0, 3):
-        return {
-            "issue": issue_url,
-            "number": issue_number,
-            "title": title,
-            "branch": branch,
-            "path": str(target),
-            "base": f"origin/{base_name}",
-            "ready": True,
-            "action": "created" if code == 0 else "reused",
-            "cd_command": f"cd {target}",
-            "worktree_setup": res.get("worktree_setup"),
-            "gates": gates or ["make check"],
-            "symbols": target_symbols,
-            "errors": res.get("errors", []),
-            "warnings": res.get("warnings", []),
-        }, 0
-    return {
-        "issue": issue_url,
-        "number": issue_number,
-        "title": title,
-        "branch": branch,
-        "path": str(target),
-        "ready": False,
-        "errors": res.get("errors", []),
-    }, code
 
 
 def pr_body(repo, number, out, issue_number=None, summary=None, review=None, decisions=None,
@@ -2432,113 +2016,11 @@ def write_handoff(operation, issue_url, out, decisions=None, review_plan=None, l
             "reused": reused, "errors": errors}, 0
 
 
-def review_prepare(repo, number, cwd=None, path=None, copy=(), setup=(), no_setup=False,
-                   git=facts.run_git, gh=run_gh, shell=None):
-    """Create a detached review worktree at a PR's current head and report what changed.
-
-    Refuses, writing nothing, when the path already exists. Without explicit copy or setup
-    arguments, it applies the worktree: declaration in the primary checkout's project facts
-    file, so the review worktree is prepared with necessary environment files and dependencies.
-    """
-    shell = shell or (lambda command, where: subprocess.run(command, shell=True, cwd=where, capture_output=True, text=True))
-    start = Path.cwd() if cwd is None else Path(cwd)
-    result = {"pr": f"{repo}#{number}", "errors": []}
-    read_errors = (GhError, OSError, json.JSONDecodeError, TypeError, KeyError, ValueError)
-    try:
-        pr = response_type(gh(["pr", "view", str(number), "--repo", repo, "--json", "headRefOid,headRefName,baseRefName,state,isDraft,url"]),
-                           dict, "The PR response")
-        head = response_string(pr["headRefOid"], "The PR head")
-        base = response_string(pr["baseRefName"], "The PR base")
-        root = primary_checkout(start, git)
-    except read_errors as error:
-        result["errors"].append({"part": "pr", "error": str(error)})
-        return result, 1
-    target = Path(path) if path else root / ".claude" / "worktrees" / f"review-{number}"
-    result.update(url=pr.get("url"), state=pr.get("state"), is_draft=pr.get("isDraft"), head=head,
-                  head_branch=pr.get("headRefName"), base=f"origin/{base}", path=str(target))
-    if target.exists():
-        result.update(action="exists", reason="The review path already exists; remove it with review cleanup or pass --path.")
-        return result, 3
-    setup_source = "arguments" if (copy or setup) else "none"
-    if not copy and not setup and not no_setup:
-        facts_path = root / facts.PROJECT_FACTS_PATH
-        if facts_path.is_file():
-            try:
-                text = facts_path.read_text(encoding="utf-8")
-            except OSError as error:
-                result["errors"].append({"part": "facts", "error": str(error)})
-                return result, 2
-            declaration, declaration_errors = facts.parse_facts_worktree(text)
-            if declaration_errors:
-                result["errors"] += [{"part": "facts", "error": f"{facts.PROJECT_FACTS_PATH}: {item}"}
-                                     for item in declaration_errors]
-                return result, 2
-            if declaration is not None:
-                copy, setup = declaration["copy"], declaration["setup"]
-                setup_source = "project_facts"
-    result["worktree_setup"] = {"source": setup_source, "copy": list(copy), "setup": list(setup)}
-    try:
-        git(["fetch", "--quiet", "origin", base, pr["headRefName"]], root)
-        if git(["rev-parse", "--verify", f"{head}^{{commit}}"], root).strip() != head:
-            raise ValueError("The fetched head does not match the PR head.")
-        git(["worktree", "add", "--quiet", "--detach", str(target), head], root)
-        merge_base = git(["merge-base", f"origin/{base}", head], root).strip()
-        files = [line.split("\t") for line in git(["diff", "--numstat", f"{merge_base}..{head}"], root).strip().splitlines() if line]
-    except read_errors as error:
-        result["errors"].append({"part": "worktree", "error": str(error)})
-        return result, 1
-    result.update(action="created", merge_base=merge_base,
-                  files=[{"path": f[2], "added": f[0], "deleted": f[1]} for f in files if len(f) == 3],
-                  diff_command=f"git -C {target} diff {merge_base}..{head}")
-    result["copied"] = []
-    for name in copy:
-        source = root / name
-        if source.is_file():
-            destination = target / name
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(source, destination)
-            result["copied"].append(name)
-        else:
-            # A declared copy target that is absent is a warning, not a failure.
-            # These are almost always gitignored secrets files (.env), which by
-            # definition never exist in a fresh clone -- so treating them as fatal
-            # failed every worktree created on a clean checkout, and a failed
-            # worktree left the runner nothing to publish from (#1989).
-            result.setdefault("warnings", []).append(
-                {"part": "copy", "warning": f"{name} is not in the primary checkout; skipped."})
-    result["setup"] = []
-    for command in setup:
-        run = shell(command, target)
-        tail = "\n".join(((run.stdout or "") + (run.stderr or "")).strip().splitlines()[-15:])
-        result["setup"].append({"command": command, "exit": run.returncode, "output_tail": tail})
-        if run.returncode != 0:
-            result["errors"].append({"part": "setup", "error": f"{command!r} exited {run.returncode}."})
-            return result, 2
-    return result, 2 if result["errors"] else 0
-
-
-def review_cleanup(number, cwd=None, path=None, git=facts.run_git):
-    """Remove a review worktree created by review prepare, refusing one with local changes."""
-    start = Path.cwd() if cwd is None else Path(cwd)
-    root = primary_checkout(start, git)
-    target = Path(path) if path else root / ".claude" / "worktrees" / f"review-{number}"
-    result = {"path": str(target), "errors": []}
-    if not target.exists():
-        result["action"] = "absent"
-        return result, 0
-    if git(["status", "--porcelain"], target).strip():
-        result.update(action="refused", reason="The review worktree has local changes; inspect it before removing.")
-        return result, 3
-    git(["worktree", "remove", str(target)], root)
-    result["action"] = "removed"
-    return result, 0
-
-
 def review_inspect(repo, number, path=None, cwd=None, git=facts.run_git, gh=run_gh, gate_fn=None,
                    gh_paginated=run_gh_paginated, no_gate=False):
     """Prepare a review worktree, extract the commit diff, and pre-compute gates in one call."""
     gate_fn = gate_fn or run_gate
-    prep_res, prep_code = review_prepare(repo, number, cwd=cwd, path=path, git=git, gh=gh)
+    prep_res, prep_code = worktree.review_prepare(repo, number, cwd=cwd, path=path, git=git, gh=gh)
     if prep_code != 0:
         return prep_res, prep_code
 
@@ -4002,27 +3484,30 @@ def main(argv=None):
         if (owner or project is not None) and board is None:
             parser.error("--owner and --project are required together for a board move.")
         if args.worktree_command == "prune-merged":
-            result, status = worktree_prune_merged(apply=args.apply)
+            result, status = worktree.worktree_prune_merged(apply=args.apply, checkout_repo=checkout_repo)
         elif args.worktree_command in ("prepare", "ensure"):
-            result, status = worktree_prepare(args.issue, branch=args.branch, path=args.path,
-                                              board=board, base=args.base)
+            result, status = worktree.worktree_prepare(args.issue, branch=args.branch, path=args.path,
+                                                       board=board, base=args.base,
+                                                       board_write=board_set_status, parse_issue=parse_issue)
         else:
-            result, status = worktree_create(args.issue, args.branch, path=args.path, copy=args.copy, setup=args.setup,
-                                             notes=args.notes, board=board, base=args.base)
+            result, status = worktree.worktree_create(args.issue, args.branch, path=args.path, copy=args.copy,
+                                                      setup=args.setup, notes=args.notes, board=board,
+                                                      base=args.base, board_write=board_set_status,
+                                                      parse_issue=parse_issue)
     elif args.command == "review":
         repo, number = parse_pr(args.pr, args.repo)
         if args.review_command == "prepare":
-            result, status = review_prepare(repo, number, path=args.path, copy=args.copy, setup=args.setup,
-                                            no_setup=args.no_setup)
+            result, status = worktree.review_prepare(repo, number, path=args.path, copy=args.copy, setup=args.setup,
+                                                     no_setup=args.no_setup)
         elif args.review_command == "inspect":
             result, status = review_inspect(repo, number, path=args.path, no_gate=args.no_gate)
         elif args.review_command == "verdict":
             result, status = review_verdict(repo, number, args.verdict, body=args.body, body_file=args.body_file, identity=resolve_identity_or_none(), model=args.model)
         else:
-            result, status = review_cleanup(number, path=args.path)
+            result, status = worktree.review_cleanup(number, path=args.path)
     elif args.command == "build":
         build_deps = dict(
-            primary_checkout=primary_checkout,
+            primary_checkout=worktree.primary_checkout,
             checkout_repo=checkout_repo,
             parse_issue=parse_issue,
             assert_agent_input_path=assert_agent_input_path,
@@ -4034,7 +3519,7 @@ def main(argv=None):
         if args.build_command == "finish":
             result, status = build.build_finish(message=args.message, cwd=args.path, no_gate=args.no_gate,
                                                 clean_drift=args.clean_drift, gate_fn=run_gate,
-                                                primary_checkout=primary_checkout)
+                                                primary_checkout=worktree.primary_checkout)
         elif args.build_command == "publish":
             result, status = build.build_publish(issue=args.issue, cwd=args.path, repo=args.repo, draft=args.draft,
                                                  title=args.title, body=args.body, body_file=args.body_file,

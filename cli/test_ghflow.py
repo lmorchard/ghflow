@@ -15,12 +15,14 @@ from unittest.mock import MagicMock, patch
 
 import ghflow
 import facts
-from ghflow import discussion_post, discussion_read, format_discussion_read, issue_comment, GhError, guard_primary_checkout, git_subcommand, is_git_write_command, worktree_prune_merged, board_set_status_guarded, budget, estimate_tokens, preamble_text, queue_items, queue_select, queue_summary, queue_preflight, queue_status, park_delivery, review_cleanup, review_prepare, review_inspect, review_verdict, run_gate, pr_body, pr_review_post, pr_comment, pr_create, worktree_create, worktree_prepare, write_handoff, board_set_field, board_set_status, identity_env, IdentityError, main, parse_issue, pr_ready, PREAMBLE_TOKEN_BUDGET, resolve_identity, run_gh
+from ghflow import discussion_post, discussion_read, format_discussion_read, issue_comment, GhError, guard_primary_checkout, git_subcommand, is_git_write_command, board_set_status_guarded, budget, estimate_tokens, preamble_text, queue_items, queue_select, queue_summary, queue_preflight, queue_status, park_delivery, review_inspect, review_verdict, run_gate, pr_body, pr_review_post, pr_comment, pr_create, write_handoff, board_set_field, board_set_status, identity_env, IdentityError, main, parse_issue, pr_ready, PREAMBLE_TOKEN_BUDGET, resolve_identity, run_gh
 from facts import (audit_issue, cited_paths, parse_facts_sources, parse_facts_worktree, parse_remote,
                    project_facts, read_runtime, read_skill_source, strip_jsonc)
 from observe import parse_review_verdicts, pr_state, review_summary, verify_commit
 from merge import pr_merge, pr_merge_batch, pr_merge_train, merge_block_reason, review_covers_head, merge_hold_reason
 from build import build_finish, build_publish, build_complete
+import worktree
+from worktree import worktree_create, worktree_prepare, worktree_prune_merged, review_prepare, review_cleanup
 import triage
 from triage import (triage_bucket, triage_citations, triage_edit_edge, triage_list, triage_open_children,
                     triage_status, triage_verify_citations)
@@ -39,7 +41,7 @@ MERGE_DEPS = {"open_pr_guard": ghflow._open_pr_guard,
 # The build module takes the entrypoint's worktree, reference, input-path, PR
 # creation, and board operations as explicit dependencies, so tests supply the
 # same callables the CLI dispatch does.
-BUILD_DEPS = {"primary_checkout": ghflow.primary_checkout,
+BUILD_DEPS = {"primary_checkout": worktree.primary_checkout,
               "checkout_repo": ghflow.checkout_repo,
               "parse_issue": ghflow.parse_issue,
               "assert_agent_input_path": ghflow.assert_agent_input_path,
@@ -3621,7 +3623,8 @@ class WorktreeCreateTests(unittest.TestCase):
 
     def create(self, **kwargs):
         return worktree_create("https://github.com/o/r/issues/5", "issue-5-fix", cwd=self.clone,
-                               board_write=self.board, now=lambda: datetime(2026, 10, 16, 9, 30), **kwargs)
+                               board_write=self.board, now=lambda: datetime(2026, 10, 16, 9, 30),
+                               parse_issue=ghflow.parse_issue, **kwargs)
 
     def test_creates_copies_runs_setup_notes_and_moves_board(self):
         result, status = self.create(copy=[".env"], setup=["touch made.txt"], notes=True, board=("o", 6))
@@ -3711,7 +3714,7 @@ class WorktreeCreateTests(unittest.TestCase):
         result, status = worktree_create(
             "https://github.com/o/r/issues/5", "issue-5-fix", cwd=self.clone,
             board_write=failing_board, now=lambda: datetime(2026, 10, 16, 9, 30),
-            setup=["touch made.txt"], board=("o", 6))
+            setup=["touch made.txt"], board=("o", 6), parse_issue=ghflow.parse_issue)
         self.assertEqual(status, 0, result["errors"])
         self.assertTrue((Path(result["path"]) / "made.txt").exists())
         self.assertIn({"part": "board", "error": "board set-status exited 1."}, result["errors"])
@@ -3765,7 +3768,7 @@ class WorktreeCreateTests(unittest.TestCase):
     def test_prepare_creates_fresh_worktree_idempotently(self):
         result, status = worktree_prepare("https://github.com/o/r/issues/5", branch="issue-5-prep", cwd=self.clone,
                                           copy=[".env"], setup=["touch prep.txt"], board=("o", 6),
-                                          board_write=self.board)
+                                          board_write=self.board, parse_issue=ghflow.parse_issue)
         self.assertEqual(status, 0, result.get("errors"))
         self.assertTrue(result["ready"])
         self.assertEqual(result["action"], "created")
@@ -3773,7 +3776,8 @@ class WorktreeCreateTests(unittest.TestCase):
         self.assertIn("cd ", result["cd_command"])
 
         # Second call to prepare reuses the worktree idempotently with exit code 0
-        res2, code2 = worktree_prepare("https://github.com/o/r/issues/5", branch="issue-5-prep", cwd=self.clone)
+        res2, code2 = worktree_prepare("https://github.com/o/r/issues/5", branch="issue-5-prep", cwd=self.clone,
+                                       parse_issue=ghflow.parse_issue)
         self.assertEqual(code2, 0)
         self.assertTrue(res2["ready"])
         self.assertEqual(res2["action"], "reused")
@@ -3786,7 +3790,7 @@ class WorktreeCreateTests(unittest.TestCase):
                                    capture_output=True, text=True, check=True).stdout.strip()
         git(["checkout", "-q", "main"], self.clone)
         result, status = worktree_prepare("https://github.com/o/r/issues/5", branch="issue-5-stacked",
-                                          cwd=self.clone, base="base-feature")
+                                          cwd=self.clone, base="base-feature", parse_issue=ghflow.parse_issue)
         self.assertEqual(status, 0, result.get("errors"))
         self.assertEqual(result["base"], "origin/base-feature")
         head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=result["path"],
@@ -3796,7 +3800,8 @@ class WorktreeCreateTests(unittest.TestCase):
     def test_prepare_confirms_when_already_inside(self):
         self.create()
         wt_path = Path(self.clone).resolve() / ".claude" / "worktrees" / "issue-5-fix"
-        res, code = worktree_prepare("https://github.com/o/r/issues/5", cwd=str(wt_path))
+        res, code = worktree_prepare("https://github.com/o/r/issues/5", cwd=str(wt_path),
+                                     parse_issue=ghflow.parse_issue)
         self.assertEqual(code, 0)
         self.assertTrue(res["ready"])
         self.assertEqual(res["action"], "already_inside")
@@ -3819,7 +3824,7 @@ class WorktreeCreateTests(unittest.TestCase):
 
     def test_prepare_surfaces_copy_warnings_without_failing(self):
         result, status = worktree_prepare("https://github.com/o/r/issues/5", cwd=self.clone,
-                                          copy=[".env.absent"])
+                                          copy=[".env.absent"], parse_issue=ghflow.parse_issue)
         self.assertEqual(status, 0)
         self.assertTrue(result["ready"])
         self.assertEqual(result["errors"], [])
@@ -5191,7 +5196,7 @@ class ReviewInspectTests(unittest.TestCase):
                         "review_summary": {}, "review_verdicts": [], "pending_review_requests": [],
                         "state": "OPEN", "is_draft": False, "base_behind_by": 0, "errors": []}, 0
 
-            with patch("ghflow.review_prepare", return_value=(prep, 0)), \
+            with patch("ghflow.worktree.review_prepare", return_value=(prep, 0)), \
                  patch("ghflow.observe.pr_state", side_effect=fake_state), \
                  patch("ghflow.run_gate") as gate:
                 result, status = review_inspect("o/r", 7, no_gate=True, git=lambda args, cwd=None: "")
@@ -6459,7 +6464,7 @@ class BuildFinishTests(unittest.TestCase):
         subprocess.run(["git", "worktree", "add", "-b", "issue-42-test", str(self.wt)], cwd=self.repo, check=True)
 
     def test_refuses_primary_checkout(self):
-        res, code = build_finish(cwd=self.repo, primary_checkout=ghflow.primary_checkout)
+        res, code = build_finish(cwd=self.repo, primary_checkout=worktree.primary_checkout)
         self.assertEqual(code, 1)
         self.assertFalse(res["success"])
         self.assertIn("Refusing to build finish in primary", res["error"])
@@ -6467,7 +6472,7 @@ class BuildFinishTests(unittest.TestCase):
     def test_fails_when_gate_fails(self):
         (self.wt / "foo.txt").write_text("edit")
         fake_gate = lambda command, cwd, timeout: ({"success": False, "summary": "make check failed (exit 2)"}, 2)
-        res, code = build_finish(cwd=self.wt, gate_fn=fake_gate, primary_checkout=ghflow.primary_checkout)
+        res, code = build_finish(cwd=self.wt, gate_fn=fake_gate, primary_checkout=worktree.primary_checkout)
         self.assertEqual(code, 2)
         self.assertFalse(res["success"])
         self.assertIn("Local gate check failed", res["error"])
@@ -6477,7 +6482,7 @@ class BuildFinishTests(unittest.TestCase):
         fake_gate = lambda command, cwd, timeout: ({"success": True, "summary": "make check passed (exit 0)"}, 0)
         with patch("build.resolve_identity", return_value={"name": "MokaGnome", "email": "moka@example.com"}), \
              patch("build.identity_env", return_value={}):
-            res, code = build_finish(message="feat: add foo", cwd=self.wt, gate_fn=fake_gate, primary_checkout=ghflow.primary_checkout)
+            res, code = build_finish(message="feat: add foo", cwd=self.wt, gate_fn=fake_gate, primary_checkout=worktree.primary_checkout)
         self.assertEqual(code, 0)
         self.assertTrue(res["success"])
         self.assertEqual(res["action"], "committed")
@@ -6498,7 +6503,7 @@ class BuildFinishTests(unittest.TestCase):
 
         with patch("build.resolve_identity", return_value={"name": "MokaGnome", "email": "moka@example.com"}), \
              patch("build.identity_env", return_value={}):
-            res, code = build_finish(message="test: add foo", cwd=self.wt, gate_fn=dirtying_gate, primary_checkout=ghflow.primary_checkout)
+            res, code = build_finish(message="test: add foo", cwd=self.wt, gate_fn=dirtying_gate, primary_checkout=worktree.primary_checkout)
 
         self.assertEqual(code, 0)
         self.assertTrue(res["success"])
@@ -7407,7 +7412,7 @@ class PrimaryCheckoutGuardTests(unittest.TestCase):
         run.assert_not_called()
 
     def test_worktree_ensure_alias(self):
-        with patch("ghflow.worktree_prepare", return_value=({"ready": True}, 0)) as prepare, \
+        with patch("ghflow.worktree.worktree_prepare", return_value=({"ready": True}, 0)) as prepare, \
                 patch("sys.stdout", new_callable=io.StringIO):
             status = main(["worktree", "ensure", "https://github.com/o/r/issues/5"])
         self.assertEqual(status, 0)
@@ -7811,7 +7816,7 @@ class WorktreePruneTests(unittest.TestCase):
     def test_dry_run_lists_a_merged_worktree(self):
         with tempfile.TemporaryDirectory() as temp:
             repo, worktree = self._repo(temp)
-            result, status = worktree_prune_merged(cwd=repo, gh=self._gh)
+            result, status = worktree_prune_merged(cwd=repo, gh=self._gh, checkout_repo=ghflow.checkout_repo)
             self.assertEqual(status, 0)
             self.assertEqual(result["worktrees"][0]["result"], "would-remove")
             self.assertTrue(worktree.exists())
@@ -7819,7 +7824,7 @@ class WorktreePruneTests(unittest.TestCase):
     def test_apply_removes_the_worktree_and_branch(self):
         with tempfile.TemporaryDirectory() as temp:
             repo, worktree = self._repo(temp)
-            result, status = worktree_prune_merged(cwd=repo, apply=True, gh=self._gh)
+            result, status = worktree_prune_merged(cwd=repo, apply=True, gh=self._gh, checkout_repo=ghflow.checkout_repo)
             self.assertEqual(status, 0)
             self.assertEqual(len(result["removed"]), 1)
             self.assertFalse(worktree.exists())
@@ -7832,7 +7837,7 @@ class WorktreePruneTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             repo, worktree = self._repo(temp)
             (worktree / "untracked.txt").write_text("dirty\n")
-            result, status = worktree_prune_merged(cwd=repo, apply=True, gh=self._gh)
+            result, status = worktree_prune_merged(cwd=repo, apply=True, gh=self._gh, checkout_repo=ghflow.checkout_repo)
             self.assertEqual(status, 0)
             self.assertEqual(result["worktrees"][0]["result"], "skipped")
             self.assertIn("dirty", result["worktrees"][0]["reason"])
@@ -7876,10 +7881,9 @@ class WorktreeEnsureRemoteBranchTests(unittest.TestCase):
             subprocess.run(["git", "-C", repo, "checkout", "-q", "main"], check=True)
             subprocess.run(["git", "-C", repo, "branch", "-D", "pr-branch"], check=True)
 
-            from ghflow import worktree_prepare
             res, code = worktree_prepare(
                 "https://github.com/o/r/issues/5", branch="pr-branch", cwd=str(repo),
-                base="main", gh=lambda *a, **k: {"title": "t"},
+                base="main", gh=lambda *a, **k: {"title": "t"}, parse_issue=ghflow.parse_issue,
             )
             self.assertEqual(code, 0)
             self.assertTrue(res["ready"])
