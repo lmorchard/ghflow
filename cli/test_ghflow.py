@@ -1375,9 +1375,9 @@ class IdentityTests(unittest.TestCase):
         try:
             ident = {"login": "BotUser", "name": "BotUser", "email": None, "token_file": token_path}
             completed = subprocess.CompletedProcess([], 0, stdout='{"ok": true}', stderr="")
-            with patch("ghflow.resolve_identity", return_value=ident), \
+            with patch("ghflow.transport.resolve_identity", return_value=ident), \
                     patch.dict(os.environ, {}, clear=True), \
-                    patch("ghflow.subprocess.run", return_value=completed) as run:
+                    patch("ghflow.transport.subprocess.run", return_value=completed) as run:
                 self.assertEqual(run_gh(["api", "user"]), {"ok": True})
             self.assertEqual(run.call_args.kwargs["env"]["GH_TOKEN"], "bot-token")
         finally:
@@ -6533,9 +6533,9 @@ class BuildPublishTests(unittest.TestCase):
         def fake_gh_text(args, cwd=None):
             return "https://github.com/o/r/pull/1\n"
 
-        with patch("ghflow.resolve_identity", return_value={"name": "MokaGnome", "email": "moka@example.com", "login": "MokaGnome", "ready": True}), \
-             patch("ghflow.confirm_write_identity", return_value=None), \
-             patch("ghflow.confirm_authenticated_login", return_value=None):
+        with patch("ghflow.transport.resolve_identity", return_value={"name": "MokaGnome", "email": "moka@example.com", "login": "MokaGnome", "ready": True}), \
+             patch("ghflow.transport.confirm_write_identity", return_value=None), \
+             patch("ghflow.transport.confirm_authenticated_login", return_value=None):
             res, code = build_publish(issue="42", cwd=self.wt, repo="o/r", owner="o", project=6,
                                       gh=fake_gh, gh_text=fake_gh_text)
         self.assertEqual(code, 0)
@@ -6640,10 +6640,10 @@ class BuildCompleteTests(unittest.TestCase):
         return gh, gh_text, state
 
     def _run(self, gh, gh_text, gate=None, **kwargs):
-        with patch("ghflow.resolve_identity", return_value={"name": "MokaGnome", "email": "moka@example.com"}), \
-             patch("ghflow.identity_env", return_value={}), \
-             patch("ghflow.confirm_write_identity", return_value=None), \
-             patch("ghflow.confirm_authenticated_login", return_value=None):
+        with patch("ghflow.transport.resolve_identity", return_value={"name": "MokaGnome", "email": "moka@example.com"}), \
+             patch("ghflow.transport.identity_env", return_value={}), \
+             patch("ghflow.transport.confirm_write_identity", return_value=None), \
+             patch("ghflow.transport.confirm_authenticated_login", return_value=None):
             return build_complete(cwd=self.wt, gate_fn=gate or self._gate_ok,
                                   gh=gh, gh_text=gh_text, **kwargs)
 
