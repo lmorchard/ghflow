@@ -26,6 +26,7 @@ Each operation links to its task procedure.
 - [address-pr-review](../references/tasks/address-pr-review.md) waits for requested review, addresses findings, and repairs failing CI on an existing PR.
 - [merge-pr](../references/tasks/merge-pr.md) confirms CI and review findings, merges authorized changes, and confirms the result.
 - [diagnose-session](../references/tasks/diagnose-session.md) answers a question about an exported session tree from cited events, read-only.
+- [analyze-burndown](../references/tasks/analyze-burndown.md) classifies the outcomes of a finished, aborted, or crashed queue run into `ghflow` fixes and subject-repository triage actions.
 
 ## Project facts
 

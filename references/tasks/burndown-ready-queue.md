@@ -69,3 +69,4 @@ When all selected issues have reached the agreed endpoint:
 3. Report the result, sources, check evidence, and remaining decisions to the user.
 4. Audit worker session logs for recurring operational toil with `python3 "$GHFLOW_CLI" audit toil`. Report any patterns that hit the Three Strikes threshold as candidates for deterministic automation.
 5. File out-of-scope findings as follow-ups, following [Follow-ups](../shared/followups.md). Write them to `followups.md` in the run notes directory so the run summary includes them.
+6. When the run left non-`DONE` issues, alerts, or repeated friction, continue with [analyze-burndown](analyze-burndown.md) to classify each outcome into a fix or a triage action.

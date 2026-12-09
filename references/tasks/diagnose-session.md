@@ -2,6 +2,8 @@
 
 Answer one question about an exported session tree from observed events. This task is read-only. Do not change the export, code, or GitHub records.
 
+For a whole run that needs its outcomes classified across sessions, use [analyze-burndown](analyze-burndown.md).
+
 ## Inputs
 
 Require the export directory or session identifier, the reported symptom, and the question to answer. Accept a clear question without another interview. Ask only when missing scope prevents a useful investigation.

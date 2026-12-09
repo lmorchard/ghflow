@@ -37,6 +37,7 @@ Match the user's explicit request to the coordination operation below:
 |---|---|
 | Deliver an agreed parent issue (epic) | [deliver-parent-issue](../../references/tasks/deliver-parent-issue.md) |
 | Deliver an explicitly requested Ready queue | [burndown-ready-queue](../../references/tasks/burndown-ready-queue.md) |
+| Analyze a finished or aborted queue run | [analyze-burndown](../../references/tasks/analyze-burndown.md) |
 | Stage issues into the Ready queue | [curate-ready-queue](../../references/tasks/curate-ready-queue.md) |
 | Split a broad parent into children | [decompose-parent-issue](../../references/tasks/decompose-parent-issue.md) |
 | Group related issues under themes | [bundle-issues](../../references/tasks/bundle-issues.md) |

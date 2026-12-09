@@ -57,6 +57,7 @@ Match the user's explicit request to the operation below:
 | Request | Task reference |
 |---|---|
 | Diagnose an exported OpenCode session | [diagnose-session](references/tasks/diagnose-session.md) |
+| Classify a finished, aborted, or crashed queue run | [analyze-burndown](references/tasks/analyze-burndown.md) |
 
 ### Portfolio and queue orchestration
 
