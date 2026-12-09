@@ -1,0 +1,740 @@
+"""Deterministic triage selection, state, and blocked-by edges for the ghflow CLI.
+
+This module owns the triage subsystem: the board and label selections, the
+derived per-issue state, the parked-reason and citation readers, and the native
+blocked-by edge writes. Shared GitHub transport and identity come from
+``transport``; checkout git reads come from ``facts``. Callers pass the shared
+board read and field reader as explicit dependencies, so this module never
+imports the script entrypoint.
+"""
+
+import json
+import re
+from pathlib import Path
+
+try:
+    import facts
+except ImportError:
+    from cli import facts
+
+try:
+    import transport
+except ImportError:
+    from cli import transport
+
+GhError = transport.GhError
+IdentityError = transport.IdentityError
+response_type = transport.response_type
+response_string = transport.response_string
+response_integer = transport.response_integer
+run_gh = transport.run_gh
+confirm_write_identity = transport.confirm_write_identity
+
+
+TRIAGE_LABEL_PREFIX = "triage:"
+NULL_PRIORITY = "P-null"
+TRIAGE_BOARD_CATEGORIES = ("untriaged", "blocked", "ready")
+TRIAGE_LABELS = {
+    "ready": "triage:ready",
+    "needs-attention": "triage:needs-attention",
+    "parked": "triage:parked",
+    "agent-closed": "triage:agent-closed",
+}
+# Categories selected by label. ``blocked`` is not one: it is derived from
+# native blocked-by edges and shares the board query with ``untriaged``.
+TRIAGE_REPO_CATEGORIES = ("needs-attention", "parked", "agent-closed")
+
+def triage_labels(content):
+    """Return the label names on a board item's Issue content."""
+    nodes = ((content or {}).get("labels") or {}).get("nodes") or []
+    return [label.get("name") for label in nodes if isinstance(label, dict) and label.get("name")]
+
+
+def triage_open_children(content):
+    """Return the number of OPEN sub-issues, or None when the count is unknown.
+
+    ``totalCount`` includes closed children, so a parent whose children all
+    closed still reports a positive total. That made every completed epic
+    invisible to the ``untriaged`` queue forever: the filter below excluded it on
+    a number that never drops. Counting open children is what lets a finished
+    parent surface for the "is the goal met?" question.
+
+    Returns None when the issue has no sub-issue data at all, so callers can
+    distinguish "no children" from "could not tell".
+    """
+    sub_issues = content.get("subIssues")
+    if not isinstance(sub_issues, dict):
+        return None
+    total = sub_issues.get("totalCount")
+    if not isinstance(total, int):
+        return None
+    if total == 0:
+        return 0
+    nodes = sub_issues.get("nodes")
+    if not isinstance(nodes, list):
+        # The count is positive but the states did not come back; callers must
+        # treat an unknown child state as "still has children" rather than
+        # letting a parent slip into the untriaged queue.
+        return None
+    return sum(1 for node in nodes if isinstance(node, dict) and node.get("state") == "OPEN")
+
+
+def triage_board_blocked(content):
+    """Whether a board item has an open blocked-by edge."""
+    nodes = (content.get("blockedBy") or {}).get("nodes") or []
+    return any((node.get("state") or "").upper() == "OPEN" for node in nodes if isinstance(node, dict))
+
+
+def triage_select_board(items, category, field_name):
+    """Filter whole-board items to one board-based triage category.
+
+    Three categories share this one board read, because they are three answers
+    to the same question about the same issues:
+
+    ``untriaged`` selects open issues with no triage label, a real Priority (not
+    the ``P-null`` marker), no open sub-issues, and **no open blocked-by edge**.
+
+    ``blocked`` selects open issues with an open blocked-by edge, whatever label
+    they carry. It is deliberately not restricted to unlabelled issues: a
+    ``triage:ready`` issue with an open edge is a contradiction worth seeing, and
+    the alternative — a label-scoped query — would hide exactly the case that
+    proves the label approach was unsafe.
+
+    ``ready`` selects open issues carrying ``triage:ready`` that still lack a
+    Priority.
+
+    Blocking was a ``triage:blocked`` label, and deriving it here instead removes
+    the class of bug where the label and the edge disagree. Nothing records
+    blocking now, so nothing can record it wrongly.
+    """
+    selection = []
+    for item in items:
+        content = item.get("content") if isinstance(item.get("content"), dict) else {}
+        if content.get("__typename") != "Issue" or content.get("state") != "OPEN":
+            continue
+        repo = (content.get("repository") or {}).get("nameWithOwner")
+        number = content.get("number")
+        if not repo or not isinstance(number, int) or not content.get("url"):
+            continue
+        labels = triage_labels(content)
+        priority = field_name(item, "priority")
+        open_children = triage_open_children(content)
+        blocked = triage_board_blocked(content)
+        if category == "blocked":
+            if not blocked:
+                continue
+        elif category == "untriaged":
+            if any(label.startswith(TRIAGE_LABEL_PREFIX) for label in labels):
+                continue
+            # A literal ``P-null`` Priority marks an epic or tracking issue; an
+            # unset Priority (None) is a normal issue that simply has not been
+            # prioritized yet, so it stays in the selection.
+            if priority == NULL_PRIORITY:
+                continue
+            # A parent is exempt only while it still has open children. Once they
+            # all close, the parent's own goal needs the "are we done?" question,
+            # which only this queue asks. Unknown counts stay exempt.
+            if open_children is None or open_children > 0:
+                continue
+            if blocked:
+                continue
+        else:  # ready
+            if TRIAGE_LABELS["ready"] not in labels:
+                continue
+            if priority is not None:
+                continue
+        selection.append({"issue": f"{repo}#{number}", "url": content["url"], "repo": repo, "number": number,
+                          "title": content.get("title"), "status": field_name(item, "status"), "priority": priority,
+                          "size": field_name(item, "size"), "labels": labels})
+    return selection
+
+
+def triage_issues_by_label(repo, label, state, gh):
+    """Read every issue of one repository carrying one label, page by page.
+
+    The label and state come from the triage category map, never user input, so they
+    are inlined into the query. Raises ValueError on any malformed page, so a partial
+    read is never returned.
+    """
+    query = ('query($owner: String!, $name: String!, $cursor: String) {'
+             ' repository(owner: $owner, name: $name) {'
+             f' issues(first: 100, after: $cursor, labels: ["{label}"], states: [{state}]) {{'
+             ' nodes { number title url state }'
+             ' pageInfo { hasNextPage endCursor }'
+             ' } } }')
+    owner, name = repo.split("/", 1)
+    issues, cursor, pages = [], None, 0
+    while True:
+        args = ["api", "graphql", "-f", f"query={query}", "-f", f"owner={owner}", "-f", f"name={name}"]
+        if cursor:
+            args += ["-f", f"cursor={cursor}"]
+        data = response_type(gh(args), dict, "The issues page")
+        if data.get("errors"):
+            raise ValueError(f"The issues page has GraphQL errors: {data['errors']}")
+        repository = response_type(response_type(data.get("data"), dict, "The issues data").get("repository"),
+                                   dict, "The repository")
+        node = response_type(repository.get("issues"), dict, "The repository issues")
+        for issue in response_type(node.get("nodes"), list, "An issue node"):
+            response_type(issue, dict, "An issue")
+            number = response_integer(issue.get("number"), "An issue number")
+            url = response_string(issue.get("url"), "An issue url")
+            issues.append({"issue": f"{repo}#{number}", "url": url, "repo": repo, "number": number,
+                           "title": issue.get("title"), "state": issue.get("state")})
+        pages += 1
+        info = response_type(node.get("pageInfo"), dict, "The issues pageInfo")
+        has_next = info.get("hasNextPage")
+        if not isinstance(has_next, bool):
+            raise ValueError("An issues page has no boolean hasNextPage.")
+        if not has_next:
+            return issues, pages
+        cursor = info.get("endCursor")
+        if not isinstance(cursor, str) or not cursor:
+            raise ValueError("An issues page claims a next page without a cursor.")
+
+
+TRIAGE_STATUS_QUERY = """query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    issue(number: $number) {
+      number url title state updatedAt
+      labels(first: 50) { nodes { name } }
+      comments(last: 50) { nodes { url body createdAt author { login } } }
+      blockedBy(first: 20) { nodes { number state url } }
+      blocking(first: 20) { nodes { number state url } }
+      subIssues(first: 100) { totalCount nodes { number state url } }
+    }
+  }
+}"""
+
+# The blocked-by edge is a native GitHub relationship, so it is the fact. These
+# two mutations are the only supported write path: `gh issue edit` has no
+# blocked-by flag, and inventing one in a label was the shadow this replaced.
+TRIAGE_EDGE_QUERY = """query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    issue(number: $number) { id number }
+  }
+}"""
+
+TRIAGE_ADD_BLOCKED_BY = """mutation($issueId: ID!, $blockingIssueId: ID!) {
+  addBlockedBy(input: {issueId: $issueId, blockingIssueId: $blockingIssueId}) {
+    issue { number }
+  }
+}"""
+
+TRIAGE_REMOVE_BLOCKED_BY = """mutation($issueId: ID!, $blockingIssueId: ID!) {
+  removeBlockedBy(input: {issueId: $issueId, blockingIssueId: $blockingIssueId}) {
+    issue { number }
+  }
+}"""
+
+
+def triage_issue_node(repo, number, gh=run_gh):
+    """Return an issue's node id and number, raising when it cannot be read."""
+    owner, name = repo.split("/", 1)
+    data = response_type(gh(["api", "graphql", "-f", f"query={TRIAGE_EDGE_QUERY}",
+                             "-f", f"owner={owner}", "-f", f"name={name}",
+                             "-F", f"number={number}"]), dict, "The issue lookup response")
+    if data.get("errors"):
+        raise ValueError(f"The issue lookup has GraphQL errors: {data['errors']}")
+    repository = response_type(response_type(data.get("data"), dict, "The issue lookup data").get("repository"),
+                               dict, "The repository")
+    issue = response_type(repository.get("issue"), dict, "The issue")
+    node_id = response_string(issue.get("id"), "The issue node id")
+    return {"id": node_id, "number": response_type(issue.get("number"), int, "The issue number")}
+
+
+def triage_edit_edge(action, issue_repo, number, blocker_repo, blocker_number,
+                     gh=run_gh, confirm=confirm_write_identity):
+    """Add or remove one native blocked-by edge between two issues.
+
+    ``action`` is ``add`` or ``remove``. The edge is written through GitHub's
+    ``addBlockedBy``/``removeBlockedBy`` mutations, then the issue is re-read and
+    the post-write edges are reported, so a caller sees the result rather than a
+    success message. Blocking is a fact about relationships, not a triage label:
+    nothing here applies or clears ``triage:*``.
+
+    Both actions are idempotent. GitHub rejects a duplicate add and a remove of a
+    missing edge with a validation error; that is reported as ``already_present``
+    or ``already_absent`` with exit 0, because the caller asked for a state and
+    got it. A sweep re-running over the same issues must not fail on its own
+    earlier work.
+    """
+    result = {"action": action, "issue": f"{issue_repo}#{number}",
+              "blocker": f"{blocker_repo}#{blocker_number}", "writes": [], "errors": []}
+    if action not in ("add", "remove"):
+        result["errors"].append({"part": "action", "error": f"Unknown action {action!r}."})
+        return result, 1
+    try:
+        issue_node = triage_issue_node(issue_repo, number, gh=gh)
+        blocker_node = triage_issue_node(blocker_repo, blocker_number, gh=gh)
+        if issue_node["id"] == blocker_node["id"]:
+            result["errors"].append({"part": "edge", "error": "An issue cannot block itself."})
+            return result, 1
+        confirm()
+        mutation = TRIAGE_ADD_BLOCKED_BY if action == "add" else TRIAGE_REMOVE_BLOCKED_BY
+        written = response_type(gh(["api", "graphql", "-f", f"query={mutation}",
+                                    "-f", f"issueId={issue_node['id']}",
+                                    "-f", f"blockingIssueId={blocker_node['id']}"]),
+                                dict, "The blocked-by mutation response")
+        if written.get("errors"):
+            raise ValueError(f"The blocked-by mutation has GraphQL errors: {written['errors']}")
+        result["writes"].append(action)
+    except GhError as error:
+        message = str(error).lower()
+        duplicate = action == "add" and "already been taken" in message
+        missing = action == "remove" and ("does not have" in message or "not found" in message)
+        if not (duplicate or missing):
+            result["errors"].append({"part": "write", "error": str(error)})
+            return result, 1
+        result["unchanged"] = "already_present" if duplicate else "already_absent"
+    except (IdentityError, OSError, KeyError, TypeError, ValueError) as error:
+        result["errors"].append({"part": "write", "error": str(error)})
+        return result, 1
+    try:
+        after, _ = triage_status(issue_repo, number, gh=gh)
+        edges = [edge["issue"] for edge in (after.get("blockers") or {}).get("blockers") or []]
+        result["after"] = {"blocked_by": edges,
+                           "open": [edge["issue"] for edge in (after.get("blockers") or {}).get("open") or []]}
+        present = blocker_node["number"] in edges
+        result["readback"] = {"edge_present": present} if action == "add" else {"edge_absent": not present}
+        if not (present if action == "add" else not present):
+            result["errors"].append({"part": "readback",
+                                     "error": f"the edge did not reach the requested state after {action}"})
+            return result, 2
+    except (GhError, OSError, KeyError, TypeError, ValueError) as error:
+        result["errors"].append({"part": "readback", "error": str(error)})
+        return result, 2
+    return result, 0
+
+# Comment headings that carry triage state. They are ordinary markdown, so a
+# reader sees them in the issue timeline. Nothing is hidden in an HTML comment:
+# that is the pattern this project moved away from for review verdicts, and the
+# same legibility argument applies here.
+TRIAGE_ASSESSMENT_HEADING = re.compile(r"^#{1,6}\s*Triage assessment\s*$", re.IGNORECASE | re.MULTILINE)
+TRIAGE_DEFINITION_HEADING = re.compile(r"^#{1,6}\s*Triage definition\s*$", re.IGNORECASE | re.MULTILINE)
+TRIAGE_MODEL_LINE = re.compile(r"^model=(\S+)\s*$", re.MULTILINE)
+TRIAGE_PROMPT_LINE = re.compile(r"^prompt=(.+?)\s*$", re.MULTILINE)
+TRIAGE_ATTEMPT_LABEL = re.compile(r"^triage:attempt-(\d+)$")
+
+# Ordered refinement states. `none` means no triage label at all.
+#
+# ``blocked`` is deliberately absent. Blocking is a native blocked-by
+# relationship, and a label recording it was a cache of that fact that needed
+# continuous auditing (`triage_label_stale`) to stay honest. The state is now
+# derived: an open edge makes an issue blocked whatever its label says.
+TRIAGE_REFINEMENT_STATES = ("needs-attention", "ready", "parked", "agent-closed")
+
+
+def triage_bucket(labels):
+    """Return the single triage refinement bucket from an issue's labels, or None.
+
+    Exactly one refinement label is expected. When several are present the first
+    in ``TRIAGE_REFINEMENT_STATES`` wins, so an issue mid-transition still reports
+    one definite state rather than an ambiguous set.
+    """
+    present = set()
+    for label in labels or []:
+        if not isinstance(label, str) or not label.startswith(TRIAGE_LABEL_PREFIX):
+            continue
+        name = label[len(TRIAGE_LABEL_PREFIX):]
+        if name in TRIAGE_REFINEMENT_STATES:
+            present.add(name)
+    for state in TRIAGE_REFINEMENT_STATES:
+        if state in present:
+            return state
+    return None
+
+
+def triage_attempts(labels):
+    """Return the highest attempt number recorded on the issue, or 0."""
+    highest = 0
+    for label in labels or []:
+        match = TRIAGE_ATTEMPT_LABEL.match(label) if isinstance(label, str) else None
+        if match:
+            highest = max(highest, int(match.group(1)))
+    return highest
+
+
+def triage_latest_comment(comments, heading):
+    """Return the newest comment whose body contains the given heading, or None."""
+    found = None
+    for comment in comments or []:
+        if not isinstance(comment, dict):
+            continue
+        body = comment.get("body") or ""
+        if heading.search(body):
+            found = comment
+    return found
+
+
+def triage_comment_fields(body):
+    """Extract the visible metadata lines from a triage comment body."""
+    model = TRIAGE_MODEL_LINE.search(body or "")
+    prompt = TRIAGE_PROMPT_LINE.search(body or "")
+    return {
+        "model": model.group(1) if model else None,
+        "prompt_version": prompt.group(1) if prompt else None,
+    }
+
+
+def triage_park(comments):
+    """Report what a parked issue records about why it was parked.
+
+    Parking requires the reason in a comment (see
+    ``references/shared/triage-labels.md``). This function reads a fact, not the
+    reason: an issue with no comments at all has nowhere a reason could have been
+    written, so ``reason_recorded`` is false and the sweep can only report it for
+    the user to annotate or relabel. When comments exist, the latest one is the
+    reason candidate. Reading it and classifying the park as routing or decision
+    is the sweep's job, because the kind and the revisit trigger are prose.
+    """
+    nodes = [comment for comment in comments or [] if isinstance(comment, dict)]
+    if not nodes:
+        return {"comments": 0, "reason_recorded": False, "reason": None}
+    latest = nodes[-1]
+    return {
+        "comments": len(nodes),
+        "reason_recorded": True,
+        "reason": {
+            "url": latest.get("url"),
+            "created_at": latest.get("createdAt"),
+            "author": (latest.get("author") or {}).get("login"),
+        },
+    }
+
+
+def triage_stage(bucket, assessment, definition, blocked=False):
+    """Derive the refinement stage from observable issue state.
+
+    The stage is never stored. It follows from the bucket, whether an assessment
+    and definition comment are present, and whether an open blocked-by edge
+    exists. Staleness is reported separately by ``triage_assessment_stale``
+    rather than folded in here, because a stale assessment still tells you which
+    stage the issue reached.
+
+    ``blocked`` outranks the label because the relationship is the fact and the
+    label is a claim. An issue with an open edge is blocked regardless of what
+    triage label it carries, which is the whole reason no label records it.
+    """
+    if blocked:
+        return "blocked"
+    if bucket is None:
+        return "untriaged"
+    if bucket == "ready":
+        return "ready"
+    if bucket == "parked":
+        return "parked"
+    if bucket == "agent-closed":
+        return "closed"
+    if bucket == "needs-attention":
+        return "defined" if definition else "assessed"
+    return "assessed"
+
+
+def triage_assessment_stale(assessment, updated_at, comments):
+    """Whether the issue changed after its last assessment.
+
+    ``updatedAt`` moves for label changes as well as comments, so a stale flag is
+    a prompt to look rather than proof of new content. The comparison is against
+    the assessment comment's own timestamp, which GitHub supplies.
+    """
+    if not assessment:
+        return False
+    assessed_at = assessment.get("createdAt") or ""
+    if not assessed_at:
+        return False
+    if updated_at and updated_at > assessed_at:
+        return True
+    for comment in comments or []:
+        if not isinstance(comment, dict):
+            continue
+        if (comment.get("createdAt") or "") > assessed_at and comment.get("url") != assessment.get("url"):
+            return True
+    return False
+
+
+def triage_blockers(blocked_by):
+    """Summarise the blocked-by edges, separating cleared blockers from open ones."""
+    edges = []
+    for node in blocked_by or []:
+        if not isinstance(node, dict):
+            continue
+        edges.append({"issue": node.get("number"), "url": node.get("url"), "state": node.get("state")})
+    open_edges = [edge for edge in edges if (edge.get("state") or "").upper() == "OPEN"]
+    return {"blockers": edges, "open": open_edges, "cleared": len(open_edges) == 0}
+
+
+def triage_children(sub_issues):
+    """Summarise an issue's sub-issues into the counts a parent judgement needs.
+
+    A parent is a container, not a shelf. Its state derives from this rollup
+    rather than from a triage label, so the counts are what a parent judgement
+    reads: a parent whose children have all closed needs the "is the goal met?"
+    question, and the board selection surfaces it for exactly that.
+    """
+    nodes = (sub_issues or {}).get("nodes") or []
+    children = [{"issue": node.get("number"), "url": node.get("url"), "state": node.get("state")}
+                for node in nodes if isinstance(node, dict) and node.get("number") is not None]
+    open_children = [child for child in children if (child.get("state") or "").upper() == "OPEN"]
+    total = (sub_issues or {}).get("totalCount")
+    if not isinstance(total, int):
+        total = len(children)
+    return {"total": total, "open": open_children, "closed_count": total - len(open_children),
+            "all_closed": total > 0 and len(open_children) == 0}
+
+
+def triage_label_stale(bucket, blockers, children=None):
+    """Whether a triage label no longer matches what the relationships say.
+
+    With ``triage:blocked`` gone, the label/relationship disagreement that this
+    function existed to report has no way to arise for blocking: an open edge is
+    read directly, and no label claims otherwise. What remains is the park on a
+    parent — the one label that still contradicts a relationship.
+
+    - ``triage:parked`` on a parent. A parent is a container, not a shelf: its
+      state derives from the children rollup, and parking one was a way to keep
+      it out of triage loops. The label does not belong there, whatever the
+      children are doing.
+
+    A non-parent park cannot be stale. ``triage:parked`` now means "needs more
+    discussion or consideration, set aside for the user's review", which is a
+    decision that does not expire on its own.
+    """
+    if bucket == "parked" and children and children.get("total", 0) > 0:
+        return "triage:parked on a parent; a parent's state derives from its children"
+    return None
+
+
+def triage_eligibility(stage, bucket, blockers, evidence, children=None, park=None):
+    """Return whether an autonomous pass can act, with a stated reason when it cannot.
+
+    An open blocked-by edge dominates every other consideration, whatever the
+    label says. The label is a claim; the relationship is the fact. Checking the
+    edge only inside the ``blocked`` bucket would report an issue at
+    ``triage:ready`` or ``triage:needs-attention`` as eligible while it still
+    waits on open work, and a pass that acts on it produces a definition written
+    against code that is about to change.
+
+    A parked issue is left alone. ``triage:parked`` means "needs more discussion
+    or consideration, set aside for the user's review", which is a judgement an
+    autonomous pass must not make or unmake. A parked parent is the one case a
+    pass should refuse loudly rather than defer: its state derives from the
+    children rollup, so the label is a loop-escape that must come off first. A
+    park with no comment at all has no recorded reason, so the pass reports it
+    instead of guessing at one.
+
+    ``evidence`` is None when verification was not requested; an unverified
+    citation only blocks eligibility when verification actually ran and failed.
+    """
+    open_edges = blockers.get("open") or []
+    if open_edges:
+        open_numbers = ", ".join(f"#{edge['issue']}" for edge in open_edges)
+        return {"eligible": False, "reason": f"blocked by open issue(s): {open_numbers}"}
+    children = children or {}
+    if bucket == "parked":
+        if children.get("total", 0) > 0:
+            return {"eligible": True,
+                    "reason": "parked parent; a parent's state derives from its children, so remove the label"}
+        if park is not None and not park.get("reason_recorded"):
+            return {"eligible": False,
+                    "reason": "parked with no recorded reason; report it for the user to annotate or relabel"}
+        return {"eligible": False, "reason": "parked; revisit only on request"}
+    if stage == "ready":
+        return {"eligible": False, "reason": "already at triage:ready; nothing to refine"}
+    if bucket == "needs-attention":
+        return {"eligible": False, "reason": "waiting on a decision from the user"}
+    if bucket == "agent-closed":
+        return {"eligible": False, "reason": "closed by an agent; audit only"}
+    if evidence is not None and not evidence.get("verified", True):
+        failed = [item for item in evidence.get("citations") or [] if not item.get("ok")]
+        detail = "; ".join(f"{item['citation']} ({item['detail']})" for item in failed[:3])
+        return {"eligible": False, "reason": f"cited evidence does not verify: {detail}"}
+    if stage == "untriaged":
+        return {"eligible": True, "reason": "no triage label; needs an assessment"}
+    if stage == "assessed":
+        return {"eligible": True, "reason": f"assessed but not at {bucket or 'a bucket'}; refine further"}
+    if stage == "defined":
+        return {"eligible": True, "reason": "definition present; verify evidence and advance"}
+    return {"eligible": False, "reason": f"stage {stage} has no autonomous next step"}
+
+
+CITATION_SHA = re.compile(r"\b([0-9a-f]{7,40})\b")
+CITATION_PATH = re.compile(r"\b((?:src|tests|docs|scripts|contrib|references|skills|evals)/[\w./-]+\.\w+)\b")
+CITATION_ISSUE = re.compile(r"(?:^|\s)#(\d+)\b")
+# An absent path is marked explicitly, so a claim that a file is missing stays
+# an exact token rather than an inference from prose.
+CITATION_ABSENT = re.compile(r"`? \(absent\)")
+
+
+def triage_citations(body):
+    """Extract the verifiable citations from an assessment body.
+
+    Only four citation kinds are checked, because only those four can be
+    resolved mechanically: a commit SHA, a repository path, an absent path, and
+    an issue number. Prose claims are left to the reviewer.
+    """
+    body = body or ""
+    found = []
+    for match in CITATION_SHA.finditer(body):
+        found.append({"citation": match.group(1), "kind": "commit"})
+    for match in CITATION_PATH.finditer(body):
+        kind = "path-absent" if CITATION_ABSENT.match(body, match.end()) else "path"
+        found.append({"citation": match.group(1), "kind": kind})
+    for match in CITATION_ISSUE.finditer(body):
+        found.append({"citation": f"#{match.group(1)}", "kind": "issue"})
+    seen, unique = set(), []
+    for item in found:
+        key = (item["kind"], item["citation"])
+        if key not in seen:
+            seen.add(key)
+            unique.append(item)
+    return unique
+
+
+def triage_verify_citations(citations, repo, gh=run_gh, git=None):
+    """Check each citation resolves, without a model and without guessing.
+
+    A hallucinated citation is worse than no citation: an assessment that names a
+    commit which does not exist looks exactly like one that names a real commit,
+    so an unverified claim passes review silently. This resolves each citation
+    against the repository and reports per-item detail.
+    """
+    git = git or facts.run_git
+    results = []
+    for item in citations:
+        kind, value = item["kind"], item["citation"]
+        ok, detail = False, ""
+        try:
+            if kind == "commit":
+                out = git(["cat-file", "-t", value], None)
+                ok = (out or "").strip() == "commit"
+                detail = "commit exists" if ok else "no such commit in this checkout"
+            elif kind == "path":
+                ok = Path(value).exists()
+                detail = "path exists" if ok else "no such path in this checkout"
+            elif kind == "path-absent":
+                present = Path(value).exists()
+                ok = not present
+                detail = "present, but cited as absent" if present else "path is absent as cited"
+            elif kind == "issue":
+                number = value.lstrip("#")
+                data = gh(["issue", "view", number, "--repo", repo, "--json", "number,state"])
+                ok = isinstance(data, dict) and data.get("number") is not None
+                detail = f"issue is {data.get('state')}" if ok else "no such issue"
+        except (GhError, OSError, ValueError, json.JSONDecodeError, TypeError) as error:
+            ok, detail = False, str(error)
+        results.append({"citation": value, "kind": kind, "ok": ok, "detail": detail})
+    return {"verified": all(item["ok"] for item in results) and bool(results), "citations": results}
+
+
+def triage_status(repo, number, verify_evidence=False, gh=run_gh, git=None):
+    """Derive one issue's triage state from labels, comments, and relationships.
+
+    Nothing here is stored: the bucket comes from labels, the stage from the
+    bucket, the visible comment headings, and the open blocked-by edges, and
+    evidence verification is recomputed every call. That is what lets a
+    reconciliation loop re-read state instead of bookkeeping it locally.
+    """
+    result = {"issue": f"{repo}#{number}", "repo": repo, "number": number, "complete": False, "errors": []}
+    try:
+        owner, name = repo.split("/", 1)
+        data = response_type(gh(["api", "graphql", "-f", f"query={TRIAGE_STATUS_QUERY}",
+                                 "-f", f"owner={owner}", "-f", f"name={name}",
+                                 "-F", f"number={number}"]), dict, "The triage status response")
+        if data.get("errors"):
+            raise ValueError(f"The triage query has GraphQL errors: {data['errors']}")
+        repository = response_type(response_type(data.get("data"), dict, "The triage data").get("repository"),
+                                   dict, "The repository")
+        issue = response_type(repository.get("issue"), dict, "The issue")
+        labels = [label.get("name") for label in (issue.get("labels") or {}).get("nodes") or []
+                  if isinstance(label, dict) and label.get("name")]
+        comments = [comment for comment in (issue.get("comments") or {}).get("nodes") or []
+                    if isinstance(comment, dict)]
+        updated_at = issue.get("updatedAt")
+
+        assessment = triage_latest_comment(comments, TRIAGE_ASSESSMENT_HEADING)
+        definition = triage_latest_comment(comments, TRIAGE_DEFINITION_HEADING)
+        bucket = triage_bucket(labels)
+        blockers = triage_blockers((issue.get("blockedBy") or {}).get("nodes"))
+        children = triage_children(issue.get("subIssues"))
+        # An open blocked-by edge is the fact; no label records it.
+        is_blocked = bool(blockers.get("open"))
+
+        evidence = None
+        if verify_evidence and assessment:
+            citations = triage_citations(assessment.get("body"))
+            evidence = triage_verify_citations(citations, repo, gh=gh, git=git) if citations else {
+                "verified": False, "citations": [],
+                "detail": "the assessment cites no commit, path, or issue to verify"}
+
+        stage = triage_stage(bucket, assessment, definition, blocked=is_blocked)
+        park = triage_park(comments) if bucket == "parked" else None
+        result.update(
+            url=issue.get("url"),
+            title=issue.get("title"),
+            state=issue.get("state"),
+            updated_at=updated_at,
+            labels=labels,
+            bucket=bucket,
+            stage=stage,
+            attempts=triage_attempts(labels),
+            assessment=({
+                "url": assessment.get("url"),
+                "created_at": assessment.get("createdAt"),
+                "author": (assessment.get("author") or {}).get("login"),
+                "stale": triage_assessment_stale(assessment, updated_at, comments),
+                **triage_comment_fields(assessment.get("body")),
+            } if assessment else None),
+            definition=({"url": definition.get("url"),
+                         "created_at": definition.get("createdAt")} if definition else None),
+            blockers=blockers,
+            children=children,
+        )
+        if evidence is not None:
+            result["evidence"] = evidence
+        if park is not None:
+            result["park"] = park
+        stale_label = triage_label_stale(bucket, blockers, children)
+        if stale_label:
+            result["label_stale"] = stale_label
+        result["next_step"] = triage_eligibility(stage, bucket, blockers, evidence, children, park)
+    except (GhError, json.JSONDecodeError, KeyError, TypeError, ValueError) as error:
+        result["errors"].append({"part": "triage_status", "error": str(error)})
+        return result, 2
+    result["complete"] = True
+    return result, 0
+
+
+def triage_list(category, repo=None, owner=None, project=None, *, gh=run_gh, board_items, field_name):
+    """Return the deterministic issue selection for one triage sweep category.
+
+    Board categories (``untriaged``, ``blocked``, ``ready``) read the whole board
+    and need ``owner`` and ``project``. ``blocked`` is not a label: it is the
+    subset of unlabelled issues carrying an open blocked-by edge, so it comes out
+    of the same board read as ``untriaged``.
+
+    Repo categories (``needs-attention``, ``parked``, ``agent-closed``) read one
+    label from one repository and need ``repo``. Exits 2 on an incomplete read
+    and returns no selection then. ``board_items`` and ``field_name`` are the
+    entrypoint's shared board read and field reader.
+    """
+    result = {"category": category, "complete": False, "errors": []}
+    try:
+        if category in TRIAGE_BOARD_CATEGORIES:
+            if not owner or project is None:
+                raise ValueError("--owner and --project are required together for a board sweep.")
+            _, items, pages = board_items(owner, project, gh)
+            result.update(project=f"{owner}/{project}", pages=pages,
+                          selection=triage_select_board(items, category, field_name))
+        else:
+            if not repo:
+                raise ValueError("--repo is required for a label sweep.")
+            if "/" not in repo:
+                raise ValueError("--repo must be OWNER/NAME.")
+            state = "CLOSED" if category == "agent-closed" else "OPEN"
+            issues, pages = triage_issues_by_label(repo, TRIAGE_LABELS[category], state, gh)
+            result.update(repo=repo, pages=pages, selection=issues)
+    except (GhError, json.JSONDecodeError, TypeError, KeyError, ValueError) as error:
+        result["errors"].append({"part": "triage", "error": str(error)})
+        return result, 2
+    result["complete"] = True
+    return result, 0
