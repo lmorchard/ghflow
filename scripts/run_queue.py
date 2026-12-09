@@ -2959,7 +2959,151 @@ def format_run_summary(records, park_failures, notes_dir, start_time, cwd=None, 
     return "\n".join(lines)
 
 
+DETACH_ENV = "GHFLOW_QUEUE_RUN_DIR"
+
+
+def pid_is_alive(pid, proc_root=None, run=subprocess.run):
+    """Report whether a process is alive, without `kill -0`."""
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if pid <= 0:
+        return False
+    root = Path(proc_root if proc_root is not None else "/proc")
+    if root.is_dir():
+        return (root / str(pid)).exists()
+    try:
+        completed = run(["ps", "-p", str(pid)], stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL, check=False)
+    except (OSError, ValueError):
+        return False
+    return completed.returncode == 0
+
+
+def active_pid_files(out_dir, run=subprocess.run):
+    """Return the live pid records in a state directory."""
+    live = []
+    for path in sorted(Path(out_dir).glob("*.pid")):
+        try:
+            pid = int(path.read_text(encoding="utf-8").strip())
+        except (OSError, UnicodeError, ValueError):
+            continue
+        if pid_is_alive(pid, run=run):
+            live.append({"pid": pid, "file": str(path)})
+    return live
+
+
+def detach_log_path(out, log_path=None):
+    return Path(log_path) if log_path else Path(out) / f"run-{time.strftime('%Y-%m-%d')}.log"
+
+
+def strip_detach_args(argv):
+    """Return argv without the launch-only --detach, --out, and --log options."""
+    cleaned, skip = [], False
+    for token in argv:
+        if skip:
+            skip = False
+            continue
+        if token == "--detach":
+            continue
+        if token in ("--out", "--log"):
+            skip = True
+            continue
+        if token.startswith("--out=") or token.startswith("--log="):
+            continue
+        cleaned.append(token)
+    return cleaned
+
+
+def launch_detached(argv, out, log_path=None, *, model, review_model, hours, floor_minutes,
+                    allow_remote_models, auto_merge, controller_checkout,
+                    ready_depth_at_launch, popen=subprocess.Popen, run=subprocess.run):
+    """Spawn the runner in a new session, record run.pid and latest.json, and return.
+
+    Refuses with exit 3 when a live pid file already exists in the state directory.
+    """
+    out_dir = Path(out)
+    try:
+        out_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as error:
+        return {"started": False, "errors": [{"part": "out", "error": str(error)}]}, 1
+    live = active_pid_files(out_dir, run=run)
+    if live:
+        return {"started": False,
+                "errors": [{"part": "active_pid",
+                            "error": "an active runner already uses this state directory",
+                            "live": live}]}, 3
+    log = detach_log_path(out_dir, log_path)
+    try:
+        log.parent.mkdir(parents=True, exist_ok=True)
+        handle = log.open("ab")
+    except OSError as error:
+        return {"started": False, "errors": [{"part": "log", "error": str(error)}]}, 1
+    env = dict(os.environ)
+    env[DETACH_ENV] = str(out_dir.resolve())
+    command = [sys.executable, str(Path(__file__).resolve()), *strip_detach_args(list(argv))]
+    try:
+        with handle:
+            process = popen(command, stdin=subprocess.DEVNULL, stdout=handle,
+                            stderr=subprocess.STDOUT, start_new_session=True, env=env)
+    except OSError as error:
+        return {"started": False, "errors": [{"part": "spawn", "error": str(error)}]}, 1
+    pid = process.pid
+    head = git_output(["rev-parse", "HEAD"], cwd=controller_checkout)
+    record = {
+        "pid": pid,
+        "log_path": str(log),
+        "start_time": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+        "stop_time": None,
+        "hours": hours,
+        "floor_minutes": floor_minutes,
+        "model": model,
+        "review_model": review_model,
+        "allow_remote_models": bool(allow_remote_models),
+        "auto_merge": bool(auto_merge),
+        "controller_checkout": str(controller_checkout),
+        "checkout_head": head.strip() if isinstance(head, str) else None,
+        "ready_depth_at_launch": ready_depth_at_launch,
+    }
+    latest = out_dir / "latest.json"
+    try:
+        (out_dir / "run.pid").write_text(f"{pid}\n", encoding="utf-8")
+        latest.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
+    except OSError as error:
+        return {"started": False, "pid": pid,
+                "errors": [{"part": "state", "error": str(error)}]}, 1
+    return {"started": True, "pid": pid, "out": str(out_dir), "log_path": str(log),
+            "latest": str(latest), "start_time": record["start_time"]}, 0
+
+
+def record_detached_exit(code):
+    """Stamp stop_time and exit_code into a detached run's latest.json."""
+    out = os.environ.get(DETACH_ENV)
+    if not out:
+        return
+    latest = Path(out) / "latest.json"
+    try:
+        data = json.loads(latest.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, ValueError):
+        return
+    if not isinstance(data, dict):
+        return
+    data["stop_time"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+    data["exit_code"] = code
+    tmp = latest.with_name(latest.name + ".tmp")
+    try:
+        tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp, latest)
+    except OSError:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+
+
 def main(argv=None):
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
     parser = argparse.ArgumentParser(description="Deterministic runner for unattended delivery from the project board.")
     parser.add_argument("--owner", help="project board owner login")
     parser.add_argument("--project", help="project board number or OWNER/NUMBER")
@@ -3039,8 +3183,16 @@ def main(argv=None):
     parser.add_argument("--authorization",
                         help="user authorization required for --merge-train and recorded on --auto-merge")
     parser.add_argument("--repo", help="OWNER/NAME repository for --merge-train")
-    args = parser.parse_args(argv)
+    parser.add_argument("--detach", action="store_true",
+                        help="launch the runner in a new session and return immediately")
+    parser.add_argument("--out", help="state directory for --detach pid, log, and latest.json files")
+    parser.add_argument("--log", help="log path for --detach (default <out>/run-YYYY-MM-DD.log)")
+    args = parser.parse_args(raw_argv)
     args.worker_skill_dir = args.worker_skill_dir or setting("worker_skill_dir")
+    if args.detach and not args.out:
+        parser.error("--detach requires --out")
+    if not args.detach and (args.out or args.log):
+        parser.error("--out and --log require --detach")
     if args.authorization is not None and not args.authorization.strip():
         parser.error("--authorization must not be empty")
     if args.context_warn_tokens < 0 or args.max_context_tokens < 0:
@@ -3091,7 +3243,6 @@ def main(argv=None):
     deadline_time = start_time + args.hours * 3600
     deadline_str = time.strftime("%Y-%m-%d %H:%M %Z", time.localtime(deadline_time))
     notes_dir = Path(args.notes_dir) if args.notes_dir else Path.home() / ".local/state/ghflow/notes" / f"runner-{time.strftime('%Y%m%d-%H%M%S')}"
-    notes_dir.mkdir(parents=True, exist_ok=True)
 
     local_providers = local_model_providers(args.local_provider)
     if not local_providers and not args.allow_remote_models:
@@ -3117,6 +3268,26 @@ def main(argv=None):
     if independence:
         print(f"[{time.strftime('%X')}] {independence}", flush=True)
 
+    if args.detach:
+        ready_depth = None
+        if owner and project:
+            try:
+                selection, select_status = run_cli("queue", "select", "--owner", str(owner),
+                                                   "--project", str(project))
+                if select_status == 0:
+                    ready_depth = len(selection.get("selection") or [])
+            except Exception:
+                ready_depth = None
+        launched, launch_status = launch_detached(
+            raw_argv, args.out, log_path=args.log, model=model, review_model=review_model,
+            hours=args.hours, floor_minutes=args.floor,
+            allow_remote_models=args.allow_remote_models, auto_merge=args.auto_merge,
+            controller_checkout=os.getcwd(), ready_depth_at_launch=ready_depth,
+        )
+        print(json.dumps(launched, indent=2), flush=True)
+        return launch_status
+
+    notes_dir.mkdir(parents=True, exist_ok=True)
     resolved_cmd = resolve_worker_cmd({"worker_cmd": args.worker_cmd})
     if args.merge_train:
         scripts_dir = str(Path(__file__).resolve().parent)
@@ -4094,4 +4265,6 @@ if __name__ == "__main__":
     # register signals in any process that calls main() -- every test that
     # drives main() would then re-raise a SIGTERM against the test runner.
     install_termination_handlers()
-    sys.exit(main())
+    code = main()
+    record_detached_exit(code)
+    sys.exit(code)

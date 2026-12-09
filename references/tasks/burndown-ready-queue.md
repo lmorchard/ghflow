@@ -48,6 +48,18 @@ The same output answers three other preparation questions without separate comma
 
 Process one issue at a time. For unattended delivery, do not run the coordinator procedure as an unattended model loop; run the deterministic runner with `python3 scripts/run_queue.py` from the target project checkout.
 
+Check the launch preconditions, start the detached run, and inspect it without hand-written shell glue:
+
+```bash
+python3 "$GHFLOW_CLI" queue preflight --owner OWNER --project NUMBER \
+  --checkout /PATH/TO/PROJECT --out /PATH/TO/RUN-STATE --worker-cmd opencode
+python3 /PATH/TO/ghflow/scripts/run_queue.py --project OWNER/NUMBER --detach \
+  --out /PATH/TO/RUN-STATE --model MODEL --review-model REVIEW_MODEL
+python3 "$GHFLOW_CLI" queue status --out /PATH/TO/RUN-STATE --tail 50
+```
+
+`queue preflight` checks for a live pid file, a ready identity, the worker executable bit, a clean checkout on the default branch, and a non-empty `Ready` selection. It stops at the first failed check and exits 3. Add `--write-aborted` to record the failure as `aborted-YYYY-MM-DD.json` in `--out`. `--detach` spawns the runner in a new session and writes `run.pid`, a dated log, and `latest.json` in `--out`; it refuses to launch while a pid file in that directory is alive. `queue status` reads `latest.json`, reports whether the process is running or exited, returns the last `--tail` log lines, and adds `status_counts`, `ready`, and `parked` when you pass `--owner` and `--project`.
+
 For an interactive delivery:
 
 1. Select the top unblocked issue from the recorded selection that has not reached the agreed endpoint. Use current issue state to decide whether it remains actionable.

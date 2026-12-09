@@ -202,6 +202,19 @@ python3 /PATH/TO/ghflow/scripts/run_queue.py --project OWNER/NUMBER --hours 8 \
 ```
 
 `--project OWNER/NUMBER` selects the project board. If omitted, the runner automatically discovers the single open project linked to the repository. `--hours` sets the time budget (default 8). `--once` drives the single next item to its desired state and exits.
+
+To start a long run without shell glue, check the preconditions, launch it detached, and inspect it with one command each:
+
+```sh
+python3 /PATH/TO/ghflow/cli/ghflow.py queue preflight --owner OWNER --project NUMBER \
+  --checkout /PATH/TO/PROJECT --out /PATH/TO/RUN-STATE --worker-cmd opencode
+python3 /PATH/TO/ghflow/scripts/run_queue.py --project OWNER/NUMBER --detach \
+  --out /PATH/TO/RUN-STATE --model lmstudio/qwen3.8-27b-mlx@4bit \
+  --review-model lmstudio/recursivesi/flint
+python3 /PATH/TO/ghflow/cli/ghflow.py queue status --out /PATH/TO/RUN-STATE --tail 50
+```
+
+`queue preflight` checks for a live pid file, a ready identity, the worker executable bit, a clean checkout on the default branch, and a non-empty `Ready` selection. It exits 3 at the first failed check and, with `--write-aborted`, writes `aborted-YYYY-MM-DD.json` in `--out`. `--fast-forward` also pulls both checkouts with `--ff-only`. `--detach` spawns the runner in a new session and writes `run.pid`, `run-YYYY-MM-DD.log`, and `latest.json` in `--out`, then returns; it refuses to launch while a pid file in that directory is alive. `queue status` reports running or exited, the log tail, the exit outcome, and, with `--owner` and `--project`, the current queue counts.
 When the remaining time is below `--floor` minutes, the runner stops before a long step. If that phase boundary leaves an open draft with committed work, the runner parks the issue with kind `time` and names the PR and remaining steps, so the next run resumes from the record.
 `--model` names the local implementation model. `--review-model` names the local review model. Both flags are required. The implement and correction steps use `--model`. The review step uses `--review-model`. The local provider set is deployment state and has no built-in default. Declare it, in precedence order, with any of: repeat `--local-provider NAME`; set `GHFLOW_LOCAL_MODEL_PROVIDERS` (comma-separated provider prefixes, e.g. `lmstudio,ollama,portia-llamacpp`); or write the `local_model_providers` key in the per-machine settings file `~/.config/ghflow/ghflow.json`:
 

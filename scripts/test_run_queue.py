@@ -3004,6 +3004,119 @@ class NotebookPublishingTests(unittest.TestCase):
         self.assertEqual(len(comments), 1)
 
 
+class DetachLaunchTests(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmpdir.cleanup)
+        self.out = Path(self.tmpdir.name) / "state"
+        self.command = None
+        self.kwargs = None
+
+    def fake_popen(self, command, **kwargs):
+        self.command = command
+        self.kwargs = kwargs
+        return SimpleNamespace(pid=4242)
+
+    def launch(self, argv=None, log_path=None, popen=None, run=subprocess.run):
+        argv = argv or ["--project", "o/12", "--detach", "--out", str(self.out)]
+        return run_queue.launch_detached(
+            argv, self.out, log_path=log_path, model="lmstudio/qwen",
+            review_model="lmstudio/flint", hours=8.0, floor_minutes=30,
+            allow_remote_models=False, auto_merge=True,
+            controller_checkout=self.tmpdir.name, ready_depth_at_launch=3,
+            popen=popen or self.fake_popen, run=run)
+
+    def test_writes_pid_log_and_latest_json(self):
+        log = Path(self.tmpdir.name) / "logs" / "run.log"
+        result, status = self.launch(log_path=str(log))
+        self.assertEqual(status, 0)
+        self.assertTrue(result["started"])
+        self.assertEqual(result["pid"], 4242)
+        self.assertEqual((self.out / "run.pid").read_text(encoding="utf-8"), "4242\n")
+        latest = json.loads((self.out / "latest.json").read_text(encoding="utf-8"))
+        self.assertEqual(latest["pid"], 4242)
+        self.assertEqual(latest["log_path"], str(log))
+        self.assertEqual((latest["hours"], latest["floor_minutes"]), (8.0, 30))
+        self.assertEqual(latest["model"], "lmstudio/qwen")
+        self.assertEqual(latest["review_model"], "lmstudio/flint")
+        self.assertFalse(latest["allow_remote_models"])
+        self.assertTrue(latest["auto_merge"])
+        self.assertEqual(latest["ready_depth_at_launch"], 3)
+        self.assertIsNone(latest["stop_time"])
+        self.assertTrue(latest["start_time"])
+        self.assertTrue(log.is_file())
+        self.assertTrue(self.kwargs["start_new_session"])
+        self.assertEqual(self.kwargs["env"][run_queue.DETACH_ENV], str(self.out.resolve()))
+        self.assertEqual(self.command[0], run_queue.sys.executable)
+        self.assertTrue(self.command[1].endswith("run_queue.py"))
+        self.assertNotIn("--detach", self.command)
+        self.assertNotIn("--out", self.command)
+        self.assertIn("--project", self.command)
+
+    def test_default_log_is_dated_in_the_state_directory(self):
+        _, status = self.launch()
+        self.assertEqual(status, 0)
+        latest = json.loads((self.out / "latest.json").read_text(encoding="utf-8"))
+        name = Path(latest["log_path"]).name
+        self.assertRegex(name, r"^run-\d{4}-\d{2}-\d{2}\.log$")
+        self.assertEqual(Path(latest["log_path"]).parent, self.out)
+
+    def test_refuses_when_an_active_pid_exists(self):
+        self.out.mkdir(parents=True)
+        (self.out / "run.pid").write_text(f"{os.getpid()}\n", encoding="utf-8")
+
+        def must_not_spawn(*args, **kwargs):
+            self.fail("an active pid must stop the launch")
+
+        result, status = self.launch(popen=must_not_spawn)
+        self.assertEqual(status, 3)
+        self.assertFalse(result["started"])
+        self.assertEqual(result["errors"][0]["part"], "active_pid")
+        self.assertFalse((self.out / "latest.json").exists())
+
+    def test_a_refused_detach_leaves_no_runner_notes_directory(self):
+        home = Path(self.tmpdir.name) / "home"
+        home.mkdir()
+        refused = ({"started": False,
+                    "errors": [{"part": "active_pid", "error": "a runner is active"}]}, 3)
+        with patch.dict(os.environ, {"HOME": str(home)}, clear=False), \
+                patch("run_queue.run_cli", return_value=({}, 1)), \
+                patch("run_queue.launch_detached", return_value=refused), \
+                contextlib.redirect_stdout(io.StringIO()):
+            status = run_queue.main(["--project", "o/12", "--detach",
+                                     "--out", str(self.out),
+                                     "--model", "lmstudio/test",
+                                     "--review-model", "lmstudio/review"])
+        self.assertEqual(status, 3)
+        notes_root = home / ".local/state/ghflow/notes"
+        self.assertEqual(list(notes_root.glob("runner-*")) if notes_root.exists() else [], [])
+
+    def test_stale_pid_does_not_block_and_is_replaced(self):
+        self.out.mkdir(parents=True)
+        (self.out / "run.pid").write_text("4000000\n", encoding="utf-8")
+        result, status = self.launch()
+        self.assertEqual(status, 0)
+        self.assertTrue(result["started"])
+        self.assertEqual((self.out / "run.pid").read_text(encoding="utf-8"), "4242\n")
+
+    def test_detached_exit_updates_latest_json(self):
+        self.out.mkdir(parents=True)
+        (self.out / "latest.json").write_text(json.dumps({"pid": 4242, "stop_time": None}),
+                                              encoding="utf-8")
+        saved = os.environ.get(run_queue.DETACH_ENV)
+        os.environ[run_queue.DETACH_ENV] = str(self.out)
+        try:
+            run_queue.record_detached_exit(0)
+        finally:
+            if saved is None:
+                os.environ.pop(run_queue.DETACH_ENV, None)
+            else:
+                os.environ[run_queue.DETACH_ENV] = saved
+        latest = json.loads((self.out / "latest.json").read_text(encoding="utf-8"))
+        self.assertEqual(latest["exit_code"], 0)
+        self.assertTrue(latest["stop_time"])
+
+
 class WorkerReapingTests(unittest.TestCase):
     """A stopped runner must not orphan the worker it started.
 
