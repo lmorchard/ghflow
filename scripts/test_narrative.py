@@ -289,6 +289,45 @@ class RunNotebookTests(unittest.TestCase):
         notebook.start(target="project o/12")
         self.assertTrue(notebook.available)
 
+    def test_merge_entry_uses_the_returned_merge_commit(self):
+        fake = FakeCli()
+        notebook = narrative.RunNotebook(fake, print_fn=lambda *a: None)
+        notebook.merge("https://github.com/o/r/issues/1",
+                       "https://github.com/o/r/pull/2", "mergecommit-9")
+        self.assertEqual(len(fake.calls), 1)
+        body = fake.texts[0]
+        self.assertIn("— merged —", body)
+        self.assertIn("https://github.com/o/r/issues/1", body)
+        self.assertIn("https://github.com/o/r/pull/2", body)
+        self.assertIn("mergecommit-9", body)
+        self.assertNotIn("prhead-9", body)
+
+    def test_merge_entry_sits_between_start_and_finish(self):
+        fake = FakeCli()
+        notebook = narrative.RunNotebook(fake, print_fn=lambda *a: None)
+        notebook.start(target="project o/12")
+        notebook.merge("https://github.com/o/r/issues/1",
+                       "https://github.com/o/r/pull/2", "mergecommit-9")
+        notebook.finish(["https://github.com/o/r/issues/1"], [])
+        self.assertEqual(len(fake.calls), 3)
+        self.assertIn("Run start", fake.texts[0])
+        self.assertIn("— merged —", fake.texts[1])
+        self.assertIn("Run end", fake.texts[2])
+
+    def test_disabled_notebook_posts_no_merge_entry(self):
+        fake = FakeCli()
+        notebook = narrative.RunNotebook(fake, enabled=False, print_fn=lambda *a: None)
+        self.assertIsNone(notebook.merge("https://github.com/o/r/issues/1",
+                                         "https://github.com/o/r/pull/2", "mergecommit-9"))
+        self.assertEqual(fake.calls, [])
+
+    def test_failed_merge_post_does_not_raise(self):
+        fake = FakeCli(code=1, out={"errors": [{"part": "write", "error": "boom"}]})
+        notebook = narrative.RunNotebook(fake, print_fn=lambda *a: None)
+        self.assertIsNone(notebook.merge("https://github.com/o/r/issues/1",
+                                         "https://github.com/o/r/pull/2", "mergecommit-9"))
+        self.assertTrue(notebook.available)
+
 
 class IssueCheckpointTests(unittest.TestCase):
     def test_checkpoint_is_posted(self):
