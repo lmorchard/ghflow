@@ -693,10 +693,19 @@ def is_verdict_blocking(verdict_entry):
     return True
 
 
-def next_step(state, correction_limit=CORRECTION_LIMIT, machine_login="MokaGnome"):
-    """Pure function returning the next operation for an observed issue state."""
+def next_step(state, correction_limit=CORRECTION_LIMIT, machine_login="MokaGnome",
+              waive_needs_attention=False):
+    """Pure function returning the next operation for an observed issue state.
+
+    ``triage:needs-attention`` normally parks an issue: a human flagged it, so the
+    runner must not touch it. A conflict repair is the one caller that waives that
+    veto, because the label it is looking at was applied by the merge train's own
+    ``park`` for the very conflict this run set out to repair. Without the waiver
+    the repair re-reads the train's park label and parks the issue again, so the
+    train can never repair what it parks. See merge_train.run_repair.
+    """
     labels = state.get("labels") or []
-    if "triage:needs-attention" in labels:
+    if "triage:needs-attention" in labels and not waive_needs_attention:
         return "PARKED"
     pr = state.get("pr")
     if not pr or not pr.get("url"):
@@ -3518,6 +3527,10 @@ def main(argv=None):
     parser.add_argument("--hours", type=float, default=8.0, help="maximum run duration in hours (default 8)")
     parser.add_argument("--floor", type=int, default=DEFAULT_FLOOR_MINUTES, help="minimum minutes required to start a new issue")
     parser.add_argument("--once", action="store_true", help="drive exactly one item to desired state and exit")
+    parser.add_argument("--conflict-repair", action="store_true", dest="conflict_repair",
+                        help="this run is a merge-train conflict repair: waive the "
+                             "triage:needs-attention veto, since that label was applied by the "
+                             "train's own park for the conflict being repaired")
     parser.add_argument("--allow-concurrent", action="store_true", help="bypass active session check")
     parser.add_argument("--skill-dir", default=str(Path(__file__).resolve().parent.parent), help="path to ghflow skill root")
     parser.add_argument("--worker-skill-dir", default=None,
@@ -4012,7 +4025,7 @@ def main(argv=None):
                 seeded = published_pr_state(published_pr)
                 if seeded:
                     state["pr"] = seeded
-            step = next_step(state)
+            step = next_step(state, waive_needs_attention=args.conflict_repair)
             remaining_minutes = (deadline_time - time.time()) / 60
             flush_monitor(state, step, phase_end=step in ("DONE", "PARKED", "WAITING"))
             if session_monitor.stopped:

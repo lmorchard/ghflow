@@ -55,6 +55,9 @@ class MergeTrainCoordinatorTests(unittest.TestCase):
         self.assertIn("--no-notebook", cmd)
         self.assertIn("--owner", cmd)
         self.assertIn("--project", cmd)
+        # The repair must waive the needs-attention veto: the issue it is repairing
+        # carries the label the train's own park applied for this very conflict.
+        self.assertIn("--conflict-repair", cmd)
 
     def test_coordinate_merge_train_repairs_and_merges_conflicts_sequentially(self):
         events = []
