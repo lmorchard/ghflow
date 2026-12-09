@@ -828,9 +828,13 @@ class ProgressRuleAndLoopTests(unittest.TestCase):
                 ok, ses_id = run_queue.run_session("implement-issue", "https://github.com/o/r/issues/1",
                                                    notes_dir, options, cli_fn=lambda *a, **k: ({}, 0))
             self.assertTrue(ok)
-            # Popen invocation uses worker_cmd
+            # Popen invocation uses worker_cmd. On darwin run_session prepends
+            # "caffeinate -i" to keep the host awake, so skip that documented
+            # prefix before asserting the worker is the spawned program.
             popen_cmd = popen.call_args[0][0]
-            self.assertEqual(popen_cmd[0], "my_custom_worker")
+            spawned = popen_cmd[2:] if popen_cmd[:2] == ["caffeinate", "-i"] else popen_cmd
+            self.assertEqual(spawned[0], "my_custom_worker")
+            self.assertNotIn("ignored", spawned)
             # Cleanup uses worker_cmd
             delete_calls = [c for c in subproc_calls if "delete" in c]
             self.assertEqual(delete_calls[0][0], "my_custom_worker")
