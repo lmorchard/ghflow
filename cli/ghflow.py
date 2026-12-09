@@ -106,21 +106,6 @@ except ImportError:
         sys.path.insert(0, str(Path(__file__).resolve().parent))
         import observe
 
-CHECK_RUN_STATES = observe.CHECK_RUN_STATES
-STATUS_CONTEXT_STATES = observe.STATUS_CONTEXT_STATES
-check_state = observe.check_state
-summarize_ci = observe.summarize_ci
-same_reviewer = observe.same_reviewer
-review_summary = observe.review_summary
-REVIEW_VERDICT_HEADING = observe.REVIEW_VERDICT_HEADING
-REVIEW_MODEL_LINE = observe.REVIEW_MODEL_LINE
-parse_review_verdicts = observe.parse_review_verdicts
-pr_state = observe.pr_state
-login_matches = observe.login_matches
-commit_person = observe.commit_person
-verify_commit = observe.verify_commit
-
-
 GIT_WRITE_SUBCOMMANDS = frozenset(
     {
         "add",
@@ -654,7 +639,7 @@ def normalize_body(text):
 
 
 def pr_ready(repo, number, body_file=None, expect_head=None, board=None, gh=run_gh, gh_text=run_gh_text,
-             confirm=confirm_write_identity, board_write=board_set_status, state=pr_state):
+             confirm=confirm_write_identity, board_write=board_set_status, state=observe.pr_state):
     """Refresh a PR description, mark the draft ready, move its issue, and read each result back.
 
     ``board`` is ``(issue_repo, issue_number, owner, project, status)`` or ``None``.
@@ -1097,18 +1082,18 @@ def read_base_ci(remote, sha, required, gh):
     status = response_type(gh(["api", f"repos/{remote}/commits/{sha}/status"]), dict, "The commit status response")
     checks = []
     for run in response_type(runs["check_runs"], list, "The check runs"):
-        name, state = check_state({"name": run.get("name"), "status": str(run.get("status", "")).upper(),
+        name, state = observe.check_state({"name": run.get("name"), "status": str(run.get("status", "")).upper(),
                                    "conclusion": str(run.get("conclusion") or "").upper()})
         checks.append({"name": name, "state": state})
     for item in response_type(status.get("statuses") or [], list, "The commit statuses"):
-        name, state = check_state({"__typename": "StatusContext", "context": item.get("context"),
+        name, state = observe.check_state({"__typename": "StatusContext", "context": item.get("context"),
                                    "state": str(item.get("state", "")).upper()})
         checks.append({"name": name, "state": state})
     seen = {c["name"] for c in checks}
     for name in required or []:
         if name not in seen:
             checks.append({"name": name, "state": "missing"})
-    return {"commit": sha, "checks": checks, "summary": summarize_ci(checks, required)}
+    return {"commit": sha, "checks": checks, "summary": observe.summarize_ci(checks, required)}
 
 
 def project_facts(cwd=None, issue=None, gh=run_gh, git=run_git, gh_paginated=run_gh_paginated, identity=None,
@@ -1916,7 +1901,7 @@ def worktree_prepare(issue_url, branch=None, cwd=None, path=None, copy=(), setup
 
 
 def pr_body(repo, number, out, issue_number=None, summary=None, review=None, decisions=None,
-            gh=run_gh, state=pr_state):
+            gh=run_gh, state=observe.pr_state):
     """Write a PR description: the model's summary, review, and decisions files around
     deterministic sections for commits, checks on the current head, and the closing line."""
     def read(path, flag):
@@ -2925,7 +2910,7 @@ def merge_batch_board(repo, number, owner, project, gh=run_gh, board_write=board
 
 def pr_merge_batch(repo, items, method, authorization, owner=None, project=None,
                    gh=run_gh, gh_text=run_gh_text, confirm=confirm_write_identity,
-                   state=pr_state, merge_fn=pr_merge, board_write=board_set_status,
+                   state=observe.pr_state, merge_fn=pr_merge, board_write=board_set_status,
                    gh_paginated=run_gh_paginated, identity=None):
     """Merge a reviewed list of PRs under one user authorization, in order.
 
@@ -3094,7 +3079,7 @@ def merge_auto_reason(repo, number, gh=run_gh):
     return None
 
 
-def wait_for_train_checks(repo, number, *, state=pr_state, gh=run_gh, gh_paginated=run_gh_paginated,
+def wait_for_train_checks(repo, number, *, state=observe.pr_state, gh=run_gh, gh_paginated=run_gh_paginated,
                           identity=None, timeout=1800, poll_interval=15, sleep=time.sleep, now=time.time):
     """Poll an updated PR until its required checks are green or the deadline passes."""
     deadline = now() + timeout
@@ -3114,7 +3099,7 @@ def wait_for_train_checks(repo, number, *, state=pr_state, gh=run_gh, gh_paginat
 
 def pr_merge_train(repo, items, method, authorization, owner=None, project=None,
                    gh=run_gh, gh_text=run_gh_text, confirm=confirm_write_identity,
-                   state=pr_state, merge_fn=pr_merge, board_write=board_set_status,
+                   state=observe.pr_state, merge_fn=pr_merge, board_write=board_set_status,
                    gh_paginated=run_gh_paginated, identity=None,
                    timeout=1800, poll_interval=15, mergeability_timeout=120,
                    sleep=time.sleep, now=time.time, continue_on_conflict=False,
@@ -3673,7 +3658,7 @@ def review_inspect(repo, number, path=None, cwd=None, git=run_git, gh=run_gh, ga
     gate_result = None
     if not no_gate:
         gate_result, _ = gate_fn(command="make check", cwd=wt_path, timeout=300)
-    pr_info, _ = pr_state(repo, number, gh=gh, gh_paginated=gh_paginated)
+    pr_info, _ = observe.pr_state(repo, number, gh=gh, gh_paginated=gh_paginated)
 
     return {
         "ready": True,
@@ -3736,7 +3721,7 @@ def review_verdict(repo, number, verdict, body=None, body_file=None, identity=No
     object supplies the reviewed commit, which is what binds a verdict to a
     head.
     """
-    pr_info, code = pr_state(repo, number)
+    pr_info, code = observe.pr_state(repo, number)
     if code != 0 or not pr_info.get("head"):
         return {"error": f"Failed to retrieve PR head for {repo}#{number}"}, 1
 
@@ -3768,9 +3753,9 @@ def review_verdict(repo, number, verdict, body=None, body_file=None, identity=No
 
     # A caller may already have written the verdict and model into the body.
     # Strip those so the canonical heading below is the only one present.
-    initial_heading = REVIEW_VERDICT_HEADING.search(content)
-    selected_model = model or (REVIEW_MODEL_LINE.search(content).group(1)
-                               if REVIEW_MODEL_LINE.search(content) else None)
+    initial_heading = observe.REVIEW_VERDICT_HEADING.search(content)
+    selected_model = model or (observe.REVIEW_MODEL_LINE.search(content).group(1)
+                               if observe.REVIEW_MODEL_LINE.search(content) else None)
     if initial_heading:
         # The explicit --verdict is authoritative. A heading in the body that
         # disagrees is a contradiction, not an override: refuse rather than
@@ -3784,8 +3769,8 @@ def review_verdict(repo, number, verdict, body=None, body_file=None, identity=No
                           "make the body and the flag agree."),
                 "body_verdict": body_verdict,
             }, 1
-    content = REVIEW_VERDICT_HEADING.sub("", content)
-    content = REVIEW_MODEL_LINE.sub("", content).strip()
+    content = observe.REVIEW_VERDICT_HEADING.sub("", content)
+    content = observe.REVIEW_MODEL_LINE.sub("", content).strip()
 
     # A "findings" verdict whose blocking section is empty or absent is clean.
     # The runner applies the same rule, so resolve it here where the body is.
@@ -5624,21 +5609,21 @@ def queue_summary(issues, owner, project, gh=run_gh, gh_paginated=run_gh_paginat
                               "head": pr.get("headRefOid")},
                    other_prs=[p.get("url") for p in prs if p is not pr])
         if pr and isinstance(pr.get("number"), int):
-            delivery, _ = pr_state(f"{repo_owner}/{name}", pr["number"], gh=gh, gh_paginated=gh_paginated)
+            delivery, _ = observe.pr_state(f"{repo_owner}/{name}", pr["number"], gh=gh, gh_paginated=gh_paginated)
             for error in delivery.get("errors") or []:
                 errors.append({"part": f"{row['issue']} {error['part']}", "error": error["error"]})
             if delivery.get("head"):
                 row["pr"]["head"] = delivery["head"]
             row.update(ci=delivery.get("ci"), checks=delivery.get("checks"),
                        required_checks=delivery.get("required_checks"),
-                       review=review_summary(delivery.get("reviews"), delivery.get("latest_review_requests"),
+                       review=observe.review_summary(delivery.get("reviews"), delivery.get("latest_review_requests"),
                                              delivery.get("pending_review_requests") or []))
             verdicts = delivery.get("review_verdicts") or []
             row["verdict"] = next((entry for entry in reversed(verdicts)
                                    if entry.get("head") == delivery.get("head")), None)
         elif pr:
             errors.append({"part": row["issue"], "error": "The linked PR has no readable number."})
-            row["review"] = review_summary(None, None, [])
+            row["review"] = observe.review_summary(None, None, [])
         rows.append(row)
     lines = ["| Issue | Pull request | Head | PR state | CI | Review | Board |",
              "| --- | --- | --- | --- | --- | --- | --- |"]
@@ -6156,10 +6141,10 @@ def main(argv=None):
             return status
     elif args.command == "pr-state":
         repo, number = parse_pr(args.pr, args.repo)
-        result, status = pr_state(repo, number, bare_login=bare_gh_login, identity=resolve_identity_or_none())
+        result, status = observe.pr_state(repo, number, bare_login=bare_gh_login, identity=resolve_identity_or_none())
     elif args.command == "verify-commit":
         pr_head = parse_pr(args.pr_head, args.repo) if args.pr_head else None
-        result, status = verify_commit(args.repo, args.rev, args.subject, args.on, pr_head, args.author, args.committer)
+        result, status = observe.verify_commit(args.repo, args.rev, args.subject, args.on, pr_head, args.author, args.committer)
     elif args.command == "board":
         repo, number = parse_issue(args.issue, args.repo)
         if args.board_command == "set-field":
