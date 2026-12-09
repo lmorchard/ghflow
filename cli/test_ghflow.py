@@ -15,11 +15,12 @@ from unittest.mock import MagicMock, patch
 
 import ghflow
 import facts
-from ghflow import discussion_post, discussion_read, format_discussion_read, issue_comment, GhError, guard_primary_checkout, git_subcommand, is_git_write_command, worktree_prune_merged, board_set_status_guarded, budget, estimate_tokens, preamble_text, queue_items, queue_select, queue_summary, queue_preflight, queue_status, park_delivery, review_cleanup, review_prepare, review_inspect, review_verdict, build_finish, build_publish, build_complete, run_gate, pr_body, pr_review_post, pr_comment, pr_create, worktree_create, worktree_prepare, write_handoff, board_set_field, board_set_status, identity_env, IdentityError, main, parse_issue, pr_ready, PREAMBLE_TOKEN_BUDGET, resolve_identity, run_gh
+from ghflow import discussion_post, discussion_read, format_discussion_read, issue_comment, GhError, guard_primary_checkout, git_subcommand, is_git_write_command, worktree_prune_merged, board_set_status_guarded, budget, estimate_tokens, preamble_text, queue_items, queue_select, queue_summary, queue_preflight, queue_status, park_delivery, review_cleanup, review_prepare, review_inspect, review_verdict, run_gate, pr_body, pr_review_post, pr_comment, pr_create, worktree_create, worktree_prepare, write_handoff, board_set_field, board_set_status, identity_env, IdentityError, main, parse_issue, pr_ready, PREAMBLE_TOKEN_BUDGET, resolve_identity, run_gh
 from facts import (audit_issue, cited_paths, parse_facts_sources, parse_facts_worktree, parse_remote,
                    project_facts, read_runtime, read_skill_source, strip_jsonc)
 from observe import parse_review_verdicts, pr_state, review_summary, verify_commit
 from merge import pr_merge, pr_merge_batch, pr_merge_train, merge_block_reason, review_covers_head, merge_hold_reason
+from build import build_finish, build_publish, build_complete
 import triage
 from triage import (triage_bucket, triage_citations, triage_edit_edge, triage_list, triage_open_children,
                     triage_status, triage_verify_citations)
@@ -34,6 +35,18 @@ MERGE_DEPS = {"open_pr_guard": ghflow._open_pr_guard,
               "parse_pr": ghflow.parse_pr,
               "parse_issue": ghflow.parse_issue,
               "board_write": ghflow.board_set_status}
+
+# The build module takes the entrypoint's worktree, reference, input-path, PR
+# creation, and board operations as explicit dependencies, so tests supply the
+# same callables the CLI dispatch does.
+BUILD_DEPS = {"primary_checkout": ghflow.primary_checkout,
+              "checkout_repo": ghflow.checkout_repo,
+              "parse_issue": ghflow.parse_issue,
+              "assert_agent_input_path": ghflow.assert_agent_input_path,
+              "input_path_error": ghflow.InputPathError,
+              "notes_root": ghflow.notes_root,
+              "pr_create": ghflow.pr_create,
+              "board_set_status": ghflow.board_set_status}
 
 HEAD = "a" * 40
 OLD = "b" * 40
@@ -6446,7 +6459,7 @@ class BuildFinishTests(unittest.TestCase):
         subprocess.run(["git", "worktree", "add", "-b", "issue-42-test", str(self.wt)], cwd=self.repo, check=True)
 
     def test_refuses_primary_checkout(self):
-        res, code = build_finish(cwd=self.repo)
+        res, code = build_finish(cwd=self.repo, primary_checkout=ghflow.primary_checkout)
         self.assertEqual(code, 1)
         self.assertFalse(res["success"])
         self.assertIn("Refusing to build finish in primary", res["error"])
@@ -6454,7 +6467,7 @@ class BuildFinishTests(unittest.TestCase):
     def test_fails_when_gate_fails(self):
         (self.wt / "foo.txt").write_text("edit")
         fake_gate = lambda command, cwd, timeout: ({"success": False, "summary": "make check failed (exit 2)"}, 2)
-        res, code = build_finish(cwd=self.wt, gate_fn=fake_gate)
+        res, code = build_finish(cwd=self.wt, gate_fn=fake_gate, primary_checkout=ghflow.primary_checkout)
         self.assertEqual(code, 2)
         self.assertFalse(res["success"])
         self.assertIn("Local gate check failed", res["error"])
@@ -6462,9 +6475,9 @@ class BuildFinishTests(unittest.TestCase):
     def test_commits_when_gate_passes(self):
         (self.wt / "foo.txt").write_text("edit")
         fake_gate = lambda command, cwd, timeout: ({"success": True, "summary": "make check passed (exit 0)"}, 0)
-        with patch("ghflow.resolve_identity", return_value={"name": "MokaGnome", "email": "moka@example.com"}), \
-             patch("ghflow.identity_env", return_value={}):
-            res, code = build_finish(message="feat: add foo", cwd=self.wt, gate_fn=fake_gate)
+        with patch("build.resolve_identity", return_value={"name": "MokaGnome", "email": "moka@example.com"}), \
+             patch("build.identity_env", return_value={}):
+            res, code = build_finish(message="feat: add foo", cwd=self.wt, gate_fn=fake_gate, primary_checkout=ghflow.primary_checkout)
         self.assertEqual(code, 0)
         self.assertTrue(res["success"])
         self.assertEqual(res["action"], "committed")
@@ -6483,9 +6496,9 @@ class BuildFinishTests(unittest.TestCase):
             (Path(cwd) / "openapi.json").write_text('{"version": 2}')
             return ({"success": True, "summary": "make check passed (exit 0)"}, 0)
 
-        with patch("ghflow.resolve_identity", return_value={"name": "MokaGnome", "email": "moka@example.com"}), \
-             patch("ghflow.identity_env", return_value={}):
-            res, code = build_finish(message="test: add foo", cwd=self.wt, gate_fn=dirtying_gate)
+        with patch("build.resolve_identity", return_value={"name": "MokaGnome", "email": "moka@example.com"}), \
+             patch("build.identity_env", return_value={}):
+            res, code = build_finish(message="test: add foo", cwd=self.wt, gate_fn=dirtying_gate, primary_checkout=ghflow.primary_checkout)
 
         self.assertEqual(code, 0)
         self.assertTrue(res["success"])
@@ -6523,7 +6536,7 @@ class BuildPublishTests(unittest.TestCase):
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     def test_refuses_primary_checkout(self):
-        res, code = build_publish(cwd=self.repo)
+        res, code = build_publish(cwd=self.repo, **BUILD_DEPS)
         self.assertEqual(code, 1)
         self.assertFalse(res["success"])
         self.assertIn("Refusing to build publish in primary", res["error"])
@@ -6558,7 +6571,7 @@ class BuildPublishTests(unittest.TestCase):
              patch("ghflow.transport.confirm_write_identity", return_value=None), \
              patch("ghflow.transport.confirm_authenticated_login", return_value=None):
             res, code = build_publish(issue="42", cwd=self.wt, repo="o/r", owner="o", project=6,
-                                      gh=fake_gh, gh_text=fake_gh_text)
+                                      gh=fake_gh, gh_text=fake_gh_text, **BUILD_DEPS)
         self.assertEqual(code, 0)
         self.assertTrue(res["success"])
         self.assertEqual(res["action"], "created")
@@ -6661,12 +6674,12 @@ class BuildCompleteTests(unittest.TestCase):
         return gh, gh_text, state
 
     def _run(self, gh, gh_text, gate=None, **kwargs):
-        with patch("ghflow.transport.resolve_identity", return_value={"name": "MokaGnome", "email": "moka@example.com"}), \
-             patch("ghflow.transport.identity_env", return_value={}), \
+        with patch("build.resolve_identity", return_value={"name": "MokaGnome", "email": "moka@example.com"}), \
+             patch("build.identity_env", return_value={}), \
              patch("ghflow.transport.confirm_write_identity", return_value=None), \
              patch("ghflow.transport.confirm_authenticated_login", return_value=None):
             return build_complete(cwd=self.wt, gate_fn=gate or self._gate_ok,
-                                  gh=gh, gh_text=gh_text, **kwargs)
+                                  gh=gh, gh_text=gh_text, **BUILD_DEPS, **kwargs)
 
     def test_runs_gate_commit_push_and_publish_in_order(self):
         (self.wt / "code.txt").write_text("hello")
