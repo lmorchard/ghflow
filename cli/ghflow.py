@@ -72,6 +72,31 @@ except ImportError:
     except ImportError:
         sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
         from audit_toil import audit_toil, format_markdown_report
+
+try:
+    import transport
+except ImportError:
+    try:
+        from cli import transport
+    except ImportError:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import transport
+
+GhError = transport.GhError
+IdentityError = transport.IdentityError
+response_type = transport.response_type
+response_string = transport.response_string
+response_integer = transport.response_integer
+run_gh = transport.run_gh
+run_gh_text = transport.run_gh_text
+run_gh_paginated = transport.run_gh_paginated
+confirm_write_identity = transport.confirm_write_identity
+resolve_identity_or_none = transport.resolve_identity_or_none
+bare_gh_login = transport.bare_gh_login
+identity_mismatch = transport.identity_mismatch
+resolve_identity = transport.resolve_identity
+identity_env = transport.identity_env
+
 CHECK_RUN_STATES = {
     "SUCCESS": "passed",
     "NEUTRAL": "passed",
@@ -91,123 +116,6 @@ STATUS_CONTEXT_STATES = {
     "ERROR": "failed",
 }
 
-
-class GhError(Exception):
-    pass
-
-
-class IdentityError(GhError):
-    pass
-
-
-def response_type(value, expected, label):
-    """Check a consumed response value before attribute access or comparison."""
-    valid = type(value) is expected if expected in (int, bool) else isinstance(value, expected)
-    if not valid:
-        description = {dict: "an object", list: "a list", str: "a string", int: "an integer", bool: "a boolean"}[expected]
-        raise ValueError(f"{label} is not {description}.")
-    return value
-
-
-def response_string(value, label, nullable=False, empty=False):
-    if nullable and value is None:
-        return None
-    response_type(value, str, label)
-    if not empty and not value:
-        raise ValueError(f"{label} is empty.")
-    return value
-
-
-def response_integer(value, label):
-    response_type(value, int, label)
-    if value < 0:
-        raise ValueError(f"{label} is negative.")
-    return value
-
-
-def run_gh(args):
-    """Run gh under the configured agent identity and return parsed JSON output."""
-    identity = resolve_identity()
-    env = identity_env(identity)
-    if args[:2] in (["project", "item-add"], ["project", "item-edit"]):
-        confirm_authenticated_login(identity, env)
-    result = subprocess.run(["gh", *args], capture_output=True, text=True, env=env)
-    if result.returncode != 0:
-        raise GhError((result.stderr or result.stdout).strip() or f"gh exited {result.returncode}")
-    return json.loads(result.stdout) if result.stdout.strip() else None
-
-
-def run_gh_text(args):
-    """Run a gh write under the configured agent identity and return its text output.
-
-    Commands such as ``gh pr edit`` and ``gh pr ready`` print text, not JSON.
-    The caller confirms the write identity first and reads the result back.
-    """
-    identity = resolve_identity()
-    env = identity_env(identity)
-    result = subprocess.run(["gh", *args], capture_output=True, text=True, env=env)
-    if result.returncode != 0:
-        raise GhError((result.stderr or result.stdout).strip() or f"gh exited {result.returncode}")
-    return result.stdout
-
-
-def confirm_write_identity():
-    """Confirm that the active token belongs to the selected login before a GitHub write."""
-    identity = resolve_identity()
-    confirm_authenticated_login(identity, identity_env(identity))
-
-
-def resolve_identity_or_none():
-    """Resolve the selected identity, or None when its configuration is unusable."""
-    try:
-        return resolve_identity()
-    except GhError:
-        return None
-
-
-def bare_gh_login(env=None):
-    """Report the login that a plain gh call in this environment uses.
-
-    Runs without the identity environment on purpose: this is the account that a
-    bare `gh` write outside `ghflow exec` would reach. Returns None when the
-    check cannot run, which the callers report as an unknown, not an error.
-    """
-    result = subprocess.run(["gh", "api", "user"], capture_output=True, text=True,
-                            env=dict(os.environ if env is None else env))
-    if result.returncode != 0:
-        return None
-    try:
-        profile = json.loads(result.stdout)
-    except json.JSONDecodeError:
-        return None
-    login = profile.get("login") if isinstance(profile, dict) else None
-    return login if isinstance(login, str) and login else None
-
-
-def identity_mismatch(effective_login, selected_login):
-    """Compare a plain-gh login with the selected login; None when either is unknown."""
-    if not effective_login or not isinstance(selected_login, str) or not selected_login:
-        return None
-    return effective_login.casefold() != selected_login.casefold()
-
-
-def confirm_authenticated_login(identity, env):
-    """Make sure a board mutation uses a token for the selected login."""
-    login = identity.get("login")
-    if not login:
-        raise IdentityError("A selected GitHub login is required before a board write.")
-    if not identity.get("ready"):
-        raise IdentityError("A selected login and usable token are required before a board write.")
-    result = subprocess.run(["gh", "api", "user"], capture_output=True, text=True, env=env)
-    if result.returncode != 0:
-        raise IdentityError("Could not confirm the authenticated GitHub login before a board write.")
-    try:
-        profile = json.loads(result.stdout)
-        actual = profile.get("login") if isinstance(profile, dict) else None
-    except (json.JSONDecodeError, AttributeError):
-        actual = None
-    if not isinstance(actual, str) or actual.casefold() != login.casefold():
-        raise IdentityError("The authenticated login does not match the selected GitHub login.")
 
 
 GIT_WRITE_SUBCOMMANDS = frozenset(
@@ -293,49 +201,6 @@ def guard_primary_checkout(command, *, allow_primary=False, cwd=None, git=None):
             "or pass --allow-primary for a deliberate primary-checkout change."
         )
     return None
-
-
-def git_config_parameter_tokens(parameters):
-    """Split GIT_CONFIG_PARAMETERS while preserving each parameter's original encoding."""
-    tokens = []
-    index = 0
-    while index < len(parameters):
-        while index < len(parameters) and parameters[index].isspace():
-            index += 1
-        if index == len(parameters):
-            break
-        start = index
-        quote = None
-        while index < len(parameters):
-            char = parameters[index]
-            if quote:
-                if char == quote:
-                    quote = None
-                elif char == "\\" and quote == '"' and index + 1 < len(parameters):
-                    index += 1
-            elif char in ("'", '"'):
-                quote = char
-            elif char == "\\" and index + 1 < len(parameters):
-                index += 1
-            elif char.isspace():
-                break
-            index += 1
-        if quote:
-            raise ValueError("An inherited Git configuration parameter has an unclosed quote.")
-        token = parameters[start:index]
-        if len(shlex.split(token)) != 1:
-            raise ValueError("An inherited Git configuration parameter has invalid quoting.")
-        tokens.append(token)
-    return tokens
-
-
-def run_gh_paginated(path):
-    """Read every page of a REST list endpoint."""
-    pages = run_gh(["api", path, "--paginate", "--slurp"])
-    response_type(pages, list, "The paginated response")
-    for page in pages:
-        response_type(page, list, "A response page")
-    return [item for page in pages for item in page]
 
 
 PR_URL_PATTERN = r"https://github\.com/([^/]+/[^/]+)/pull/(\d+)"
@@ -6385,148 +6250,6 @@ def budget(log, deadline=None, start=None, end=None, need=(), now=None):
         result["need"] = {"kinds": list(need), "estimate_minutes": round(estimate, 1), "unmeasured": unmeasured,
                           "fits": (None if unmeasured or not deadlines else estimate <= result["remaining_minutes"])}
     return result, 0
-
-
-def identity_config_paths(cwd=None):
-    """Return identity config paths in project, primary-checkout, then home order."""
-    current = Path.cwd() if cwd is None else Path(cwd)
-    current = current.resolve()
-    result = subprocess.run(
-        ["git", "rev-parse", "--show-toplevel"], cwd=current,
-        capture_output=True, check=False,
-    )
-    if result.returncode != 0:
-        return [current / ".ghflow" / "identity.json", Path.home() / ".config" / "ghflow" / "identity.json"]
-
-    worktree_root_text = os.fsdecode(result.stdout.removesuffix(b"\n"))
-    worktree_root = Path(worktree_root_text).resolve()
-    primary_root = worktree_root
-    worktrees = subprocess.run(
-        ["git", "worktree", "list", "--porcelain", "-z"], cwd=worktree_root,
-        capture_output=True, check=False,
-    )
-    if worktrees.returncode == 0:
-        for block in worktrees.stdout.split(b"\0\0"):
-            fields = block.split(b"\0")
-            worktree_field = next((field for field in fields if field.startswith(b"worktree ")), None)
-            if worktree_field and b"bare" not in fields:
-                primary_path = os.fsdecode(worktree_field.removeprefix(b"worktree "))
-                primary_root = Path(primary_path).resolve()
-                break
-
-    paths = [worktree_root / ".ghflow" / "identity.json"]
-    primary_config = primary_root / ".ghflow" / "identity.json"
-    if primary_config != paths[0]:
-        paths.append(primary_config)
-    paths.append(Path.home() / ".config" / "ghflow" / "identity.json")
-    return paths
-
-
-def resolve_identity(env=None, config_paths=None):
-    """Resolve agent identity from explicit environment values and the selected config."""
-    if env is None:
-        env = os.environ
-    if config_paths is None:
-        config_paths = identity_config_paths()
-
-    config_data = {}
-    config_source = None
-    for p in config_paths:
-        expanded = Path(p).expanduser()
-        config_source = str(expanded.resolve())
-        try:
-            with open(expanded, "r", encoding="utf-8") as f:
-                config_data = json.load(f)
-        except FileNotFoundError:
-            config_source = None
-            continue
-        except (OSError, UnicodeError) as error:
-            raise IdentityError(f"Cannot read identity configuration at {config_source}: {error}") from None
-        except json.JSONDecodeError as error:
-            raise IdentityError(f"Invalid identity configuration at {config_source}: {error}") from None
-        if not isinstance(config_data, dict):
-            raise IdentityError(f"Invalid identity configuration at {config_source}: expected a JSON object.")
-        break
-
-    login = env.get("GHFLOW_IDENTITY_LOGIN") or env.get("GHFLOW_LOGIN") or config_data.get("login")
-    name = env.get("GHFLOW_IDENTITY_NAME") or env.get("GHFLOW_NAME") or config_data.get("name") or login
-    email = env.get("GHFLOW_IDENTITY_EMAIL") or env.get("GHFLOW_EMAIL") or config_data.get("email")
-    token_file = env.get("GHFLOW_TOKEN_FILE") or env.get("GHFLOW_IDENTITY_TOKEN_FILE") or config_data.get("token_file")
-
-    token_path = None
-    token_present = False
-    if token_file:
-        token_path = Path(token_file).expanduser()
-        try:
-            token_present = bool(token_path.read_text(encoding="utf-8").strip())
-        except (OSError, UnicodeError):
-            token_present = False
-    elif "GH_TOKEN" in env:
-        token_present = bool(env["GH_TOKEN"].strip())
-
-    environment_source = any(env.get(key) for key in (
-        "GHFLOW_IDENTITY_LOGIN", "GHFLOW_LOGIN", "GHFLOW_IDENTITY_NAME", "GHFLOW_NAME",
-        "GHFLOW_IDENTITY_EMAIL", "GHFLOW_EMAIL", "GHFLOW_TOKEN_FILE",
-        "GHFLOW_IDENTITY_TOKEN_FILE",
-    ))
-    configured = bool(login or token_path or "GH_TOKEN" in env)
-    return {
-        "login": login,
-        "name": name,
-        "email": email,
-        "token_file": str(token_path) if token_path else None,
-        "token_present": token_present,
-        "configured": configured,
-        "ready": bool(login and token_present),
-        "source": "environment" if environment_source else config_source,
-    }
-
-
-def identity_env(identity, base_env=None):
-    """Build environment dict with GH_TOKEN, Git author/committer, and credential config."""
-    env = dict(os.environ if base_env is None else base_env)
-    env.pop("GITHUB_TOKEN", None)
-    token_file = identity.get("token_file")
-    if token_file:
-        p = Path(token_file).expanduser()
-        try:
-            token = p.read_text(encoding="utf-8").strip()
-        except (OSError, UnicodeError):
-            raise GhError("The selected token file is unavailable.") from None
-        if not token:
-            raise GhError("The selected token file is empty.")
-        env["GH_TOKEN"] = token
-
-    name = identity.get("name")
-    if name:
-        env["GIT_AUTHOR_NAME"] = name
-        env["GIT_COMMITTER_NAME"] = name
-
-    email = identity.get("email")
-    if email:
-        env["GIT_AUTHOR_EMAIL"] = email
-        env["GIT_COMMITTER_EMAIL"] = email
-
-    if token_file or "GH_TOKEN" in env:
-        inherited_config = env.get("GIT_CONFIG_PARAMETERS", "").strip()
-        try:
-            parameters = git_config_parameter_tokens(inherited_config) if inherited_config else []
-        except ValueError:
-            raise GhError("Inherited Git configuration parameters could not be read.") from None
-        helper_key = "credential.https://github.com.helper"
-        kept_parameters = []
-        try:
-            for parameter in parameters:
-                decoded = shlex.split(parameter)
-                key = decoded[0].partition("=")[0]
-                if key.casefold() != helper_key.casefold():
-                    kept_parameters.append(parameter)
-        except (IndexError, ValueError):
-            raise GhError("Inherited Git configuration parameters could not be read.") from None
-        kept_parameters.extend((f"'{helper_key}='", f"'{helper_key}=!gh auth git-credential'"))
-        env["GIT_CONFIG_PARAMETERS"] = " ".join(kept_parameters)
-
-    return env
 
 
 def main(argv=None):
