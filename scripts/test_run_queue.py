@@ -3979,7 +3979,7 @@ class PublishCommittedTests(unittest.TestCase):
         with patch("run_queue.committed_count", return_value=0):
             result = run_queue.publish_committed("https://github.com/o/r/issues/9", "Fix it", self.worktree(),
                                                  "o/r", Path("/tmp"), {}, cli_fn=lambda *a, **k: calls.append(a) or ({}, 0))
-        self.assertIsNone(result)
+        self.assertEqual(result, {"outcome": "nothing"})
         self.assertEqual(calls, [])
 
     def test_pushes_and_opens_a_draft_pr(self):
@@ -4045,8 +4045,9 @@ class PublishCommittedTests(unittest.TestCase):
             return {"error": "rejected"}, 1
 
         with patch("run_queue.committed_count", return_value=1):
-            self.assertIsNone(run_queue.publish_committed("https://github.com/o/r/issues/9", "Fix it", self.worktree(),
-                                                          "o/r", Path("/tmp"), {}, cli_fn=fake_cli))
+            result = run_queue.publish_committed("https://github.com/o/r/issues/9", "Fix it", self.worktree(),
+                                                 "o/r", Path("/tmp"), {}, cli_fn=fake_cli)
+        self.assertEqual(result, {"outcome": "failed", "reason": "push failed"})
         self.assertEqual(len(calls), 1)
 
     def test_uses_the_stacked_base_and_keeps_an_existing_pr(self):
@@ -4059,8 +4060,10 @@ class PublishCommittedTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, \
              patch("run_queue.committed_count", return_value=1) as counted, \
              patch("run_queue.git_output", return_value=self.HEAD):
-            self.assertIsNone(run_queue.publish_committed("https://github.com/o/r/issues/9", "Fix it", self.worktree(),
-                                                          "o/r", Path(tmp), {}, base_branch="issue-8", cli_fn=fake_cli))
+            self.assertEqual(
+                run_queue.publish_committed("https://github.com/o/r/issues/9", "Fix it", self.worktree(),
+                                            "o/r", Path(tmp), {}, base_branch="issue-8", cli_fn=fake_cli),
+                {"outcome": "nothing"})
         counted.assert_called_once_with("/repo/.claude/worktrees/issue-9-fix", "issue-8")
         self.assertEqual(calls[-1][calls[-1].index("--base") + 1], "issue-8")
 
@@ -6153,7 +6156,7 @@ class PublishingStepHeadGuardTests(unittest.TestCase):
                        "head_branch": "issue-102-feat", "state": "OPEN", "is_draft": False},
                 "ci": "green", "pending_review_requests": [], "review_verdicts": []}
 
-    def _run_local(self, head_after):
+    def _run_local(self, head_after, published=None):
         state = self._state()
         sessions, parks = [], []
 
@@ -6175,7 +6178,7 @@ class PublishingStepHeadGuardTests(unittest.TestCase):
              patch("run_queue.observe_issue", return_value=state), \
              patch("run_queue.next_step", side_effect=["address-pr-review", "DONE"]), \
              patch("run_queue.run_session", side_effect=fake_run_session), \
-             patch("run_queue.publish_committed", return_value=None), \
+             patch("run_queue.publish_committed", return_value=published), \
              patch("run_queue.run_cli", side_effect=fake_cli):
             out = io.StringIO()
             with contextlib.redirect_stdout(out):
@@ -6194,6 +6197,23 @@ class PublishingStepHeadGuardTests(unittest.TestCase):
         self.assertTrue(texts, "an unchanged PR head must park the issue")
         self.assertIn("address-pr-review produced no commit; PR head still abc1234", texts[0])
         self.assertNotIn("No progress made in session", texts[0])
+
+    def test_local_publish_failure_parks_with_the_publish_reason(self):
+        ret, sessions, texts = self._run_local(
+            "abc1234def5678", {"outcome": "failed", "reason": "push failed"})
+        self.assertEqual(ret, 0)
+        self.assertEqual(sessions, ["address-pr-review"])
+        self.assertTrue(texts, "a failed publish must park the issue")
+        self.assertIn("address-pr-review failed to publish (push failed); PR head still abc1234",
+                      texts[0])
+        self.assertNotIn("produced no commit", texts[0])
+
+    def test_local_noop_publish_keeps_the_no_commit_reason(self):
+        ret, sessions, texts = self._run_local("abc1234def5678", {"outcome": "nothing"})
+        self.assertEqual(ret, 0)
+        self.assertEqual(sessions, ["address-pr-review"])
+        self.assertTrue(texts)
+        self.assertIn("address-pr-review produced no commit; PR head still abc1234", texts[0])
 
     def test_local_publish_that_moves_the_head_continues(self):
         ret, sessions, texts = self._run_local("newhead99")

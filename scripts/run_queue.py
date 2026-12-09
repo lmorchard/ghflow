@@ -2268,12 +2268,17 @@ def publish_committed(issue_url, title, worktree, repo, notes_dir, options, base
     invisible. ``pr create`` refuses an existing open PR, so a session that
     published its own PR keeps that PR instead of a duplicate. A commit this
     function makes carries the session trailer when ``session_ref`` is given.
+
+    Return the opened PR dict on success, or an outcome dict so a caller can
+    tell a genuine no-op (``{"outcome": "nothing"}``) from a publish failure
+    (``{"outcome": "failed", "reason": ...}``) instead of guessing from ``None``
+    (#383).
     """
     if not worktree or not worktree.get("path"):
-        return None
+        return {"outcome": "failed", "reason": "no worktree to publish"}
     if not repo:
         print(f"[{time.strftime('%X')}] Cannot publish: the issue's repository is unknown", flush=True)
-        return None
+        return {"outcome": "failed", "reason": "repository unknown"}
     path, branch = worktree["path"], worktree["branch"]
     generated = (worktree.get("setup") or {}).get("generated") or []
     base_ref = worktree.get("base") or "origin/main"
@@ -2301,7 +2306,7 @@ def publish_committed(issue_url, title, worktree, repo, notes_dir, options, base
             cli_fn("exec", "--", *commit_args, cwd=options.get("cwd"))
             count = committed_count(path, count_ref)
     if not count:
-        return None
+        return {"outcome": "nothing"}
     if generated:
         for pattern in generated:
             output, code = cli_fn("exec", "--", "git", "-C", path, "restore",
@@ -2315,11 +2320,11 @@ def publish_committed(issue_url, title, worktree, repo, notes_dir, options, base
                           cwd=options.get("cwd"))
     if code != 0:
         print(f"[{time.strftime('%X')}] Push failed (exit {code}): {pushed}", flush=True)
-        return None
+        return {"outcome": "failed", "reason": "push failed"}
     head = git_output(["rev-parse", "HEAD"], cwd=path)
     if not head:
         print(f"[{time.strftime('%X')}] Could not read the worktree head after the push", flush=True)
-        return None
+        return {"outcome": "failed", "reason": "could not read the head after the push"}
     number = str(issue_url).rstrip("/").split("/")[-1]
     subjects = git_output(["log", "--format=- `%h` %s", f"{count_ref}..HEAD"], cwd=path) or ""
     body_file = notes_dir / f"draft-pr-{number}-{time.strftime('%Y%m%d-%H%M%S')}.md"
@@ -2356,9 +2361,9 @@ def publish_committed(issue_url, title, worktree, repo, notes_dir, options, base
         return out
     if code == 3:
         print(f"[{time.strftime('%X')}] An open PR already exists for {branch}; no duplicate created", flush=True)
-        return None
+        return {"outcome": "nothing"}
     print(f"[{time.strftime('%X')}] Draft PR creation failed (exit {code}): {out}", flush=True)
-    return None
+    return {"outcome": "failed", "reason": f"draft PR creation failed (exit {code})"}
 
 
 def published_pr_state(published):
@@ -4527,15 +4532,22 @@ def main(argv=None):
                 ``published_pr`` is sticky, and a remote publish only looks the PR up
                 by branch, so a session that reported a commit but pushed nothing
                 looks the same as a successful one (#348). Read the head instead of
-                trusting the session's report, and name the step that produced
-                nothing.
+                trusting the session's report, and name what happened: a publish
+                failure reports its reason, while a genuine no-op keeps the
+                no-commit reason (#383).
                 """
                 if not (success and step in PUBLISHING_STEPS and before_head):
                     return False
                 after_head = pr_head_after_publish(published_attempt)
                 if not after_head or after_head != before_head:
                     return False
-                reason = f"{step} produced no commit; PR head still {before_head[:7]}"
+                outcome = published_attempt.get("outcome") if isinstance(published_attempt, dict) else None
+                if outcome == "failed":
+                    reason = (f"{step} failed to publish "
+                              f"({published_attempt.get('reason') or 'unknown error'}); "
+                              f"PR head still {before_head[:7]}")
+                else:
+                    reason = f"{step} produced no commit; PR head still {before_head[:7]}"
                 print(f"[{time.strftime('%X')}] {reason}", flush=True)
                 pr_url = parked_pr_url(state, published_pr, cli_fn=run_cli, cwd=options.get("cwd"))
                 record_park(state["issue"], pr_url, reason)
@@ -4569,7 +4581,8 @@ def main(argv=None):
             before_head = ((published_pr or {}).get("head")
                            or (state.get("pr") or {}).get("head"))
             published_attempt = publish_step_work()
-            published_pr = published_attempt or published_pr
+            if isinstance(published_attempt, dict) and published_attempt.get("url"):
+                published_pr = published_attempt
             pending["entry"] = {"step": step, "success": success, "info": info,
                                 "published": published_pr,
                                 "worktree": worktree_snapshot(state["issue"], step_options,
@@ -4603,7 +4616,8 @@ def main(argv=None):
                 attempts.append({"step": step, "reason": info})
                 note_session(step, state["issue"], success, info, captured.get("log"), state)
                 published_attempt = publish_step_work()
-                published_pr = published_attempt or published_pr
+                if isinstance(published_attempt, dict) and published_attempt.get("url"):
+                    published_pr = published_attempt
                 pending["entry"] = {"step": step, "success": success, "info": info,
                                     "published": published_pr,
                                     "worktree": worktree_snapshot(state["issue"], step_options,
