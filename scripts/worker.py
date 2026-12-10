@@ -199,6 +199,23 @@ class WorkerDescriptor:
             command.append(str(session_id))
         return command
 
+    def as_config(self):
+        """Return the resolved policy as a descriptor mapping for a nested run.
+
+        Forwarding this (plus the resolved executable) keeps a conflict repair
+        on the same dialect, isolation, cleanup, environment, and declared
+        checks even when the nested runner would otherwise re-read a changed
+        settings file.
+        """
+        config = {"dialect": self.dialect, "isolation_args": list(self.isolation_args),
+                  "version_probe": self.version_probe, "env": dict(self.env)}
+        if self.cleanup:
+            config["cleanup"] = {"command": list(self.cleanup["command"]),
+                                 "timeout": self.cleanup["timeout"]}
+        if self.commands:
+            config["commands"] = {name: list(argv) for name, argv in self.commands.items()}
+        return config
+
     def diagnostic(self):
         """Name the worker and dialect without inventing an OpenCode version."""
         if self.dialect == DIALECT_OPENCODE:

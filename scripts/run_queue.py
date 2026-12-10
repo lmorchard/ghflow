@@ -3317,7 +3317,7 @@ def main(argv=None):
         return merge_train_mod.run_from_queue_args(
             args, model=model, review_model=review_model,
             owner=owner, project=project, worker_cmd=resolved_cmd,
-            worker_descriptor=args.worker_descriptor,
+            worker_descriptor=json.dumps(descriptor.as_config()),
         )
     options = {
         "model": model, "review_model": review_model,

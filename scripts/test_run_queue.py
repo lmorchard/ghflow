@@ -5033,6 +5033,22 @@ class WorkerDescriptorTests(unittest.TestCase):
                                    "isolation_args": ["--isolated", "--flag=a b", "/tmp/x"]})
         self.assertEqual(descriptor.isolation_args, ("--isolated", "--flag=a b", "/tmp/x"))
 
+    def test_resolved_descriptor_round_trips_for_a_nested_run(self):
+        descriptor = self.resolve({"dialect": "generic",
+                                   "isolation_args": ["--isolated"],
+                                   "cleanup": {"command": ["myagent", "rm", "{session_id}"],
+                                               "timeout": 5},
+                                   "env": {"MYAGENT_NO_TELEMETRY": "1"},
+                                   "commands": {"models": ["myagent", "models"]}})
+        forwarded = descriptor.as_config()
+        rebuilt = worker.build_descriptor("myagent", forwarded)
+        self.assertEqual(rebuilt.dialect, "generic")
+        self.assertEqual(rebuilt.isolation_args, ("--isolated",))
+        self.assertEqual(rebuilt.cleanup_command("ses_2"), ["myagent", "rm", "ses_2"])
+        self.assertEqual(rebuilt.env, {"MYAGENT_NO_TELEMETRY": "1"})
+        self.assertEqual(rebuilt.command("models"), ["myagent", "models"])
+        self.assertIsNone(rebuilt.command("session_list"))
+
     def test_unobserved_opencode_version_is_not_reported_as_a_major(self):
         with patch("run_queue.worker_major", return_value=1), \
              patch("run_queue.worker_version_text", return_value=""):
