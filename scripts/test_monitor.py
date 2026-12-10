@@ -163,6 +163,76 @@ class SessionTests(unittest.TestCase):
             self.assertEqual(names["handoff_model"]["state"], monitor.FAIL)
 
 
+class SessionTailTests(unittest.TestCase):
+    """The tail record comes from event tallies; the alert is a fixed threshold."""
+
+    def observation(self, **overrides):
+        values = dict(step="implement-issue", issue="https://github.com/o/r/issues/1",
+                      session="ses_1", total_turns=40, mutating_calls=10,
+                      non_mutating_calls=30, last_mutation_turn=30, last_tool="read",
+                      cap_hit=False, max_turns=150, context_tokens=5000,
+                      tokens={"input": 100, "cache": {"read": 900}, "output": 20})
+        values.update(overrides)
+        return monitor.session_observation(**values)
+
+    def test_counts_ratio_and_turns_since_last_mutation(self):
+        record = self.observation()
+        self.assertEqual(record["tool_calls"], 40)
+        self.assertEqual(record["write_ratio"], 0.25)
+        self.assertEqual(record["turns_since_last_mutation"], 10)
+        self.assertFalse(record["cap_hit"])
+        self.assertEqual(record["tokens"]["cache_read"], 900)
+
+    def test_no_mutation_uses_total_turns_and_zero_ratio(self):
+        record = self.observation(mutating_calls=0, non_mutating_calls=12,
+                                  last_mutation_turn=None, last_tool="grep",
+                                  total_turns=12)
+        self.assertEqual(record["turns_since_last_mutation"], 12)
+        self.assertEqual(record["write_ratio"], 0.0)
+
+    def test_stall_alert_fires_at_the_named_threshold(self):
+        running = monitor.Monitor(".", write=False)
+        record = self.observation(total_turns=50, last_mutation_turn=30)  # exactly 20
+        running.session_end("implement-issue", False, "cap", "ses_1", None,
+                            observation=record)
+        names = {entry["name"]: entry for entry in running.checks}
+        self.assertEqual(names["session_tail_stall"]["state"], monitor.FAIL)
+        evidence = names["session_tail_stall"]["evidence"]
+        self.assertEqual(evidence["turns_since_last_mutation"], 20)
+        self.assertEqual(evidence["threshold"], monitor.TAIL_STALL_TURNS)
+        self.assertEqual(evidence["cap_hit"], False)
+        self.assertIn("implement-issue", names["session_tail_stall"]["message"])
+        self.assertIn("read", names["session_tail_stall"]["message"])
+        self.assertIn("session_tail_stall", {a["name"] for a in running.alerts()})
+
+    def test_active_tail_emits_no_stall_alert(self):
+        running = monitor.Monitor(".", write=False)
+        record = self.observation(total_turns=35, last_mutation_turn=30)  # 5 turns
+        running.session_end("implement-issue", True, "", "ses_1", None,
+                            observation=record)
+        names = {entry["name"]: entry for entry in running.checks}
+        self.assertNotIn("session_tail_stall", names)
+        self.assertEqual(names["session_tail"]["state"], monitor.PASS)
+        self.assertNotIn("session_tail_stall", {a["name"] for a in running.alerts()})
+
+    def test_snapshot_and_markdown_render_the_session_tail(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            running = monitor.Monitor(tmp, write=True)
+            running.session_end("implement-issue", True, "", "ses_1", None,
+                                observation=self.observation())
+            running.write(force=True)
+
+            written = json.loads((Path(tmp) / "monitor.json").read_text(encoding="utf-8"))
+            self.assertEqual(written["sessions"][0]["write_ratio"], 0.25)
+            self.assertEqual(written["sessions"][0]["turns_since_last_mutation"], 10)
+
+            text = running.render_markdown()
+            self.assertIn("## Session tails", text)
+            self.assertIn("implement-issue", text)
+            self.assertIn("0.25", text)
+            self.assertIn("| no |", text)
+
+
 class TokenTests(unittest.TestCase):
     def test_tokens_accumulate_per_issue_and_run(self):
         running = monitor.Monitor(".", write=False)
