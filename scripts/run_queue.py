@@ -23,7 +23,7 @@ import monitor as monitor_mod
 import narrative
 import runner_action
 import runner_records
-from cli import scheduler
+from cli import scheduler, state_cache
 from cli.scheduler import auto_merge_eligible, is_verdict_blocking, next_step
 
 DEFAULT_FLOOR_MINUTES = 30
@@ -1121,7 +1121,9 @@ def acquire_runner_snapshot(*, kind, owner=None, project=None, issue=None, paren
                             auto_merge=False, correction_limit=CORRECTION_LIMIT,
                             cwd=None, cli_fn=None, observe_issue_fn=None,
                             observe_board_fn=None, observe_parent_fn=None,
-                            board_index_fn=None, prefetched=None):
+                            board_index_fn=None, prefetched=None,
+                            cache_path=None, cache_max_age=state_cache.DEFAULT_MAX_AGE,
+                            now=None):
     """Acquire one fresh, normalized snapshot for the authorized scope.
 
     This is the runner's read-only acquisition edge over the same observation
@@ -1129,7 +1131,21 @@ def acquire_runner_snapshot(*, kind, owner=None, project=None, issue=None, paren
     snapshot instead of an empty one when a required read fails. ``prefetched``
     carries the just-completed action's own post-action observation so a
     boundary reuses that fresh read instead of repeating it.
+
+    ``cache_path`` is an optimization only. A fresh, complete cache for exactly
+    this scope is the fast path. Any doubt -- missing, stale, malformed, or a
+    different scope -- falls through to the full observation, and the completed
+    snapshot is written back atomically. A cache write failure is ignored: the
+    cache must never fail a run.
     """
+    if cache_path and not prefetched:
+        warm = state_cache.load(cache_path, now=now, max_age=cache_max_age)
+        if warm is not None and state_cache.matches_scope(
+                warm, kind=kind, owner=owner, project=project, issue=issue,
+                parents=parents, exclude=exclude, require_labels=require_labels,
+                exclude_labels=exclude_labels, auto_merge=auto_merge,
+                correction_limit=correction_limit):
+            return warm
     cli_fn = cli_fn or run_cli
     observe_issue_fn = observe_issue_fn or observe_issue
     observe_board_fn = observe_board_fn or observe_board
@@ -1228,7 +1244,7 @@ def acquire_runner_snapshot(*, kind, owner=None, project=None, issue=None, paren
             errors.extend(record["errors"] or [{
                 "part": f"{record.get('repo')}#{record.get('number')}",
                 "error": "the issue evidence is incomplete"}])
-    return {
+    snapshot = {
         "schema_version": scheduler.SCHEMA_VERSION,
         "captured_at": None,
         "scope": scope,
@@ -1241,6 +1257,12 @@ def acquire_runner_snapshot(*, kind, owner=None, project=None, issue=None, paren
         "issues": issues,
         "children": children,
     }
+    if cache_path and complete:
+        try:
+            state_cache.save(cache_path, snapshot, now=now)
+        except (OSError, ValueError):
+            pass
+    return snapshot
 
 
 def find_base_pr(child_ref, children, cli_fn=run_cli, cwd=None, child_state=None):
@@ -3859,6 +3881,8 @@ def main(argv=None):
     parser.add_argument("--issue",
                         help="drive one issue URL directly, bypassing parent and board selection")
     parser.add_argument("--exclude", help="comma-separated issue numbers to skip when selecting from --parent (e.g. 1294,1295)")
+    parser.add_argument("--state-cache", metavar="FILE",
+                        help="read and refresh a warmed ProjectState cache; a miss does a full observation")
     parser.add_argument("--require-label", action="append", default=[],
                         help="only select children carrying this label; repeat for several labels")
     parser.add_argument("--exclude-label", action="append", default=[],
@@ -4342,7 +4366,8 @@ def main(argv=None):
             exclude=set(exclude) | stopped_issues,
             require_labels=require_labels, exclude_labels=exclude_labels,
             auto_merge=args.auto_merge, correction_limit=CORRECTION_LIMIT,
-            cwd=options.get("cwd"), prefetched=prefetched, **scope_args)
+            cwd=options.get("cwd"), prefetched=prefetched,
+            cache_path=args.state_cache, **scope_args)
         prefetched = {}
         final_snapshot = snapshot
         remember_scope(snapshot.get("issues") or [])

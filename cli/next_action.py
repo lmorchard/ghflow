@@ -14,10 +14,11 @@ from pathlib import Path
 try:
     import observe
     import scheduler
+    import state_cache
     import transport
     import triage
 except ImportError:
-    from cli import observe, scheduler, transport, triage
+    from cli import observe, scheduler, state_cache, transport, triage
 
 
 SNAPSHOT_VERSION = scheduler.SCHEMA_VERSION
@@ -468,10 +469,15 @@ def load_snapshot(path):
 def run_next(*, owner=None, project=None, issue=None, parents=(), exclude=(),
              require_labels=(), exclude_labels=(), auto_merge=False,
              correction_limit=scheduler.CORRECTION_LIMIT, state_path=None,
+             cache_path=None, cache_max_age=state_cache.DEFAULT_MAX_AGE,
              board_reader=None, field_name=None, gh=transport.run_gh,
              gh_paginated=transport.run_gh_paginated, pr_state_fn=observe.pr_state,
              now=None):
     """Acquire or replay a snapshot and return ``(result, exit_status)``.
+
+    ``cache_path`` reads a warmed raw snapshot and never writes it. A cache that
+    is missing, stale, incomplete, or for another scope falls through to a full
+    read-only fetch, which needs ``owner`` and ``project``.
 
     Exit status: 0 when a complete observation has an action, 3 when a complete
     observation has no executable action, and 2 when acquisition is incomplete.
@@ -479,17 +485,35 @@ def run_next(*, owner=None, project=None, issue=None, parents=(), exclude=(),
     if state_path:
         snapshot = load_snapshot(state_path)
     else:
-        if owner is None or project is None:
-            raise ValueError("Live mode needs --owner and --project.")
-        if board_reader is None or field_name is None:
-            raise ValueError("Live mode needs the board reader dependencies.")
-        snapshot = acquire_state(owner=owner, project=project, issue=issue, parents=parents,
-                                 exclude=exclude, require_labels=require_labels,
-                                 exclude_labels=exclude_labels, auto_merge=auto_merge,
-                                 correction_limit=correction_limit,
-                                 board_reader=board_reader, field_name=field_name,
-                                 gh=gh, gh_paginated=gh_paginated,
-                                 pr_state_fn=pr_state_fn, now=now)
+        snapshot = None
+        if cache_path:
+            kind = "issue" if issue is not None else ("parent" if parents else "queue")
+            cached = state_cache.load(cache_path, now=now, max_age=cache_max_age)
+            if cached is not None:
+                requested = any((owner is not None, project is not None, issue is not None,
+                                 bool(parents), bool(exclude), bool(require_labels),
+                                 bool(exclude_labels), bool(auto_merge)))
+                if not requested or state_cache.matches_scope(
+                        cached, kind=kind, owner=owner, project=project, issue=issue,
+                        parents=parents, exclude=exclude, require_labels=require_labels,
+                        exclude_labels=exclude_labels, auto_merge=auto_merge,
+                        correction_limit=correction_limit):
+                    snapshot = cached
+        if snapshot is None:
+            if owner is None or project is None:
+                if cache_path:
+                    raise ValueError("The state cache is missing, stale, incomplete, or for "
+                                     "another scope; live mode needs --owner and --project.")
+                raise ValueError("Live mode needs --owner and --project.")
+            if board_reader is None or field_name is None:
+                raise ValueError("Live mode needs the board reader dependencies.")
+            snapshot = acquire_state(owner=owner, project=project, issue=issue, parents=parents,
+                                     exclude=exclude, require_labels=require_labels,
+                                     exclude_labels=exclude_labels, auto_merge=auto_merge,
+                                     correction_limit=correction_limit,
+                                     board_reader=board_reader, field_name=field_name,
+                                     gh=gh, gh_paginated=gh_paginated,
+                                     pr_state_fn=pr_state_fn, now=now)
     snapshot = scheduler.validate_snapshot(snapshot)
     decision = scheduler.decide(snapshot)
     if not decision["complete"]:
