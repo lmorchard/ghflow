@@ -8,7 +8,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).parent))
 
 import runner_action
-import run_queue
+import runner_prompts
 
 
 class PublishingStepsTests(unittest.TestCase):
@@ -38,7 +38,7 @@ class PublishingStepsTests(unittest.TestCase):
         found = set()
         for step in ("implement-issue", "repair-conflict", "address-pr-review",
                      "review-changes", "prepare-project-facts"):
-            directive = run_queue.compose_prompt(skill_dir, "HANDOFF", step=step, remote=True)
+            directive = runner_prompts.compose_prompt(skill_dir, "HANDOFF", step=step, remote=True)
             if "ghflow-build-slim" in directive:
                 found.add(step)
         self.assertEqual(found, set(runner_action.PUBLISHING_STEPS))
@@ -48,7 +48,7 @@ class PublishingStepsTests(unittest.TestCase):
         from pathlib import Path as _Path
         skill_dir = str(_Path(__file__).parent.parent)
         for step in runner_action.PUBLISHING_STEPS:
-            directive = run_queue.compose_prompt(skill_dir, "HANDOFF", step=step, remote=True)
+            directive = runner_prompts.compose_prompt(skill_dir, "HANDOFF", step=step, remote=True)
             self.assertIn(step, directive, f"{step} has no role in the directive map")
 
 

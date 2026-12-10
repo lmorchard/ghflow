@@ -21,6 +21,7 @@ if str(CLI_DIR) not in sys.path:
     sys.path.insert(0, str(CLI_DIR))
 
 import run_queue  # noqa: E402
+import runner_prompts  # noqa: E402
 import runner_session  # noqa: E402
 from fake_model import FakeModel, FakeModelServer  # noqa: E402
 from session import parse_session_log  # noqa: E402
@@ -32,7 +33,7 @@ def session_deps():
     """Bind the runner's real helpers for one direct session call."""
     return runner_session.SessionDeps(
         cli_fn=run_queue.run_cli,
-        compose_prompt=run_queue.compose_prompt,
+        compose_prompt=runner_prompts.compose_prompt,
         resolve_worker_cmd=run_queue.resolve_worker_cmd,
         worker_run_flags=run_queue.worker_run_flags,
         worker_major=run_queue.worker_major,
