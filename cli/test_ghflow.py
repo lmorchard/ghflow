@@ -6652,7 +6652,7 @@ class BuildFinishTests(unittest.TestCase):
         head = self._head()
         res, code = build_finish(message="feat: config", cwd=self.wt, gate_fn=self._passing_gate,
                                  primary_checkout=worktree.primary_checkout,
-                                 read_copy_paths=lambda root: ["config"])
+                                 read_copy_paths=lambda root: ["./config"])
         self.assertEqual(code, 1)
         self.assertIn("config", res["error"])
         self.assertEqual(self._head(), head)

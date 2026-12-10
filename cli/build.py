@@ -61,6 +61,8 @@ def _copied_paths_in_status(status_output, copies):
     offenders = set()
     for copy in copies:
         entry = copy.strip().strip("/")
+        if entry.startswith("./"):
+            entry = entry[2:].strip("/")
         if not entry:
             continue
         for path in paths:
