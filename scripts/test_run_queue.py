@@ -5182,7 +5182,7 @@ class DescriptorChecksTests(unittest.TestCase):
             run_queue.check_active_runs(descriptor=descriptor)
         run.assert_not_called()
 
-    def test_undelcared_model_check_is_unknown_not_success(self):
+    def test_undeclared_model_check_is_unknown_not_success(self):
         self.assertIsNone(monitor.probe_model("lor/one", None))
         with patch.object(monitor.subprocess, "run") as run:
             self.assertIsNone(monitor.probe_model("lor/one", None))

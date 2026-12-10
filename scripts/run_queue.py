@@ -3313,7 +3313,7 @@ def main(argv=None):
     except (worker.WorkerConfigError, SettingsError) as error:
         parser.error(str(error))
     resolved_cmd = descriptor.cmd
-    print(f"[{time.strftime('%X')}] Worker {descriptor.diagnostic()}", flush=True)
+    print(f"[{time.strftime('%X')}] {descriptor.diagnostic()}", flush=True)
     if args.merge_train:
         scripts_dir = str(Path(__file__).resolve().parent)
         if scripts_dir not in sys.path:
