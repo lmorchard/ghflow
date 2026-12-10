@@ -8192,6 +8192,14 @@ class RiskObservationTests(unittest.TestCase):
         alerts = run_monitor.alerts()
         self.assertEqual([alert["name"] for alert in alerts], ["risk_observation"])
 
+        malformed = monitor.Monitor(Path("."), write=False)
+        malformed_observer = run_queue.RiskObserver(
+            policy=self.policy(), monitor=malformed,
+            cli_fn=lambda *args, **kwargs: ({"complete": True, "counts": "bad"}, 0))
+        self.assertIsNone(malformed_observer.maybe_observe(self.state()))
+        self.assertEqual([alert["name"] for alert in malformed.alerts()],
+                         ["risk_observation"])
+
     def test_disabled_observation_adds_no_reads_or_records(self):
         calls = []
         observer = run_queue.RiskObserver(

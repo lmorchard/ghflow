@@ -2749,7 +2749,19 @@ class RiskObserver:
             files_result["complete"] = False
             files_result.setdefault("errors", []).append(
                 {"part": "files", "error": f"pr files exited {code}"})
-        record = build_risk_observation(state, files_result, self.policy)
+        record = None
+        try:
+            record = build_risk_observation(state, files_result, self.policy)
+        except Exception as error:  # a malformed read must not stop delivery
+            self.seen[key] = None
+            if self.monitor is not None:
+                self.monitor.add(
+                    "risk_observation", "boundary", monitor_mod.ALERT, monitor_mod.FAIL,
+                    f"Risk observation for {pr_url} failed: {error}",
+                    {"issue": state.get("issue") or state.get("url"),
+                     "pr": pr_url, "head": head,
+                     "errors": [{"part": "observation", "error": str(error)}]})
+            return None
         self.seen[key] = record
         self.records.append(record)
         if self.monitor is not None:
