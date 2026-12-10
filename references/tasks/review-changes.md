@@ -75,9 +75,9 @@ Do not post a GitHub review without authorization to publish it. When the user a
 
 ## Post a review verdict
 
-Write the body to `$GHFLOW_SESSION_DIR/verdict.md` before you draft it, and pass that exact path. The run gives each session its own directory, and the command refuses any body file outside the session notes tree, so `--body-file /tmp/verdict.md` or any fixed path outside `$GHFLOW_SESSION_DIR` is rejected. A rejected path costs one turn; a body that slips through is posted under this PR's head as a verdict about a different change.
+Write the body to `$GHFLOW_NOTES_DIR/verdict.md`, or to `$GHFLOW_SESSION_DIR/verdict.md` when the runner sets a per-session directory, and pass that exact path. Both live under the notes tree the command accepts, and it refuses any body file outside that tree, so `--body-file /tmp/verdict.md` or any fixed path outside it is rejected. A rejected path costs one turn; a body that slips through is posted under this PR's head as a verdict about a different change.
 
-When the handoff requests a verdict, publish it with `python3 "$GHFLOW_CLI" review verdict PR_URL --verdict clean|findings|blocked --body-file "$GHFLOW_SESSION_DIR/verdict.md" --model MODEL_ID`. The command posts a native PR review whose body opens with a visible `## Verdict: ...` heading and records the reviewed head on the review object, then reads back and verifies the author and body before exiting 0; do not spend extra turns running `pr-state` or custom polling scripts to re-verify it.
+When the handoff requests a verdict, publish it with `python3 "$GHFLOW_CLI" review verdict PR_URL --verdict clean|findings|blocked --body-file "$GHFLOW_NOTES_DIR/verdict.md" --model MODEL_ID`. The command posts a native PR review whose body opens with a visible `## Verdict: ...` heading and records the reviewed head on the review object, then reads back and verifies the author and body before exiting 0; do not spend extra turns running `pr-state` or custom polling scripts to re-verify it.
 
 The verdict and the model are ordinary markdown in the review body, so a reader sees them in the web UI without inspecting raw markup. The reviewed head comes from the review's own commit, not from a hidden marker.
 

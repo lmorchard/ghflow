@@ -51,6 +51,7 @@ Do not dismiss unresolved defects or human objections because formal approval is
 
 When the user authorizes several green, clean pull requests at once, use `python3 "$GHFLOW_CLI" pr merge-batch` instead of a separate merge and state check for each. The command takes the authorization text and one `--item PR=HEAD` for each PR, in the order to merge.
 It parses every item before the first write, then checks the exact head, green required checks, `base_behind_by` 0, and an APPROVED review or a current-head `ghflow-review` comment with `verdict=clean`.
+Batch and train merges require an APPROVED review or a current-head `ghflow-review` clean verdict; a COMMENTED human approval is affirmative for a single merge only.
 A `findings` verdict with an empty `## Blocking findings` section is non-blocking.
 It stops at the first failure and reports each merge commit, the stop, and the remaining PRs. With `--owner` and `--project` it moves each closed issue to Done and reports each board result; a board failure does not fail the batch.
 

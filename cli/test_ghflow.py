@@ -4167,14 +4167,16 @@ class HandoffTests(unittest.TestCase):
         # resurrect the hidden marker it replaced.
         self.assertIn("review verdict PR_URL --verdict", content)
         self.assertNotIn("ghflow-review head=SHA", content)
-        # It must steer the body to the injected session directory so a shared
-        # filesystem cannot feed a stale body into the verdict (#320).
+        # It must steer the body to the notes tree the guard accepts while
+        # keeping the per-session subdirectory available to the runner (#320, #436).
+        self.assertIn("$GHFLOW_NOTES_DIR/verdict.md", content)
         self.assertIn("$GHFLOW_SESSION_DIR/verdict.md", content)
+        self.assertIn("notes tree the command accepts", content)
         # The exact target path is the first thing the verdict instruction says,
         # so the drafting prior is overridden before the model writes (#327).
         verdict_line = next(line for line in content.splitlines() if line.startswith("Verdict:"))
         self.assertTrue(
-            verdict_line.startswith('Verdict: Write the body to "$GHFLOW_SESSION_DIR/verdict.md"'),
+            verdict_line.startswith('Verdict: Write the body to "$GHFLOW_NOTES_DIR/verdict.md"'),
             verdict_line,
         )
 
@@ -5110,10 +5112,12 @@ class QueuePreflightTests(unittest.TestCase):
         self.identity = {"ready": True, "login": "FakeBot", "configured": True,
                          "token_present": True, "source": "test"}
 
-    def fake_run(self, dirty=""):
+    def fake_run(self, dirty="", account='{"login": "FakeBot"}'):
         def run(args, **kwargs):
             if args[:2] == ["ps", "-p"]:
                 return subprocess.CompletedProcess(args, 1, "", "")
+            if args[:2] == ["gh", "api"]:
+                return subprocess.CompletedProcess(args, 0, account, "")
             if args[:3] == ["git", "-C", str(self.checkout)]:
                 rest = args[3:]
                 if rest[:3] == ["rev-parse", "--abbrev-ref", "HEAD"]:
@@ -5151,6 +5155,48 @@ class QueuePreflightTests(unittest.TestCase):
         self.assertEqual(status, 3)
         self.assertEqual(result["failed"], "identity")
         self.assertEqual([check["name"] for check in result["checks"]], ["active_pid", "identity"])
+
+    def test_accepts_a_matching_account_case_insensitively(self):
+        result, status = queue_preflight("o", 6, self.checkout, self.out,
+                                         identity_fn=lambda: self.identity,
+                                         account_fn=lambda identity: "fakebot",
+                                         select_fn=self.select(), run=self.fake_run())
+        self.assertEqual(status, 0)
+        self.assertTrue(result["ok"])
+        check = next(check for check in result["checks"]
+                     if check["name"] == "identity_account")
+        self.assertTrue(check["ok"])
+        self.assertEqual(check["detail"]["login"], "fakebot")
+        self.assertEqual(check["detail"]["selected"], "FakeBot")
+
+    def test_rejects_a_mismatched_account_without_writing(self):
+        result, status = queue_preflight("o", 6, self.checkout, self.out,
+                                         identity_fn=lambda: self.identity,
+                                         account_fn=lambda identity: "OtherBot",
+                                         select_fn=self.select(), run=self.fake_run())
+        self.assertEqual(status, 3)
+        self.assertEqual(result["failed"], "identity_account")
+        self.assertIn("OtherBot", result["checks"][-1]["detail"]["error"])
+        self.assertEqual(list(self.out.glob("aborted-*.json")), [])
+
+    def test_rejects_an_unreadable_account(self):
+        cases = [
+            ("", 1, "fake gh failure"),
+            ("not json", 0, "unreadable"),
+            ('{"login": ""}', 0, "no login"),
+        ]
+        for stdout, exit_code, expected in cases:
+            def run(args, _stdout=stdout, _exit=exit_code, **kwargs):
+                if args[:2] == ["gh", "api"]:
+                    stderr = "fake gh failure" if _exit else ""
+                    return subprocess.CompletedProcess(args, _exit, _stdout, stderr)
+                return self.fake_run()(args, **kwargs)
+            result, status = queue_preflight("o", 6, self.checkout, self.out,
+                                             identity_fn=lambda: self.identity,
+                                             select_fn=self.select(), run=run)
+            self.assertEqual(status, 3)
+            self.assertEqual(result["failed"], "identity_account")
+            self.assertIn(expected, result["checks"][-1]["detail"]["error"])
 
     def test_rejects_a_worker_command_without_the_executable_bit(self):
         worker = Path(self.tmp) / "worker"
@@ -5244,7 +5290,8 @@ class QueuePreflightTests(unittest.TestCase):
         self.assertEqual(status, 0)
         self.assertTrue(result["ok"])
         self.assertEqual([check["name"] for check in result["checks"]],
-                         ["active_pid", "identity", "worker_cmd", "checkout", "queue_select"])
+                         ["active_pid", "identity", "identity_account", "worker_cmd", "checkout",
+                          "queue_select"])
         self.assertEqual(result["checks"][-1]["detail"]["ready"], 1)
 
 
