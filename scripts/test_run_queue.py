@@ -8616,5 +8616,184 @@ class RiskObservationTests(unittest.TestCase):
             self.assertIn("no merge permission", record["statement"])
 
 
+class BoardReconcileTests(unittest.TestCase):
+    """Reconcile only selected open PRs against live GitHub state at run stop."""
+
+    def _record(self, pr_url="https://github.com/o/r/pull/8"):
+        return {"issue": "https://github.com/o/r/issues/7", "pr": pr_url, "endpoint": "DONE"}
+
+    def _run(self, cli_fn, records=None, owner="o", project=12):
+        return run_queue.reconcile_selected_prs(
+            records if records is not None else [self._record()], [],
+            owner=owner, project=project, cli_fn=cli_fn)
+
+    def test_open_ready_green_pr_moves_to_in_review(self):
+        board_calls = []
+
+        def fake_cli(*args, cwd=None):
+            if args[:1] == ("pr-state",):
+                return {"state": "OPEN", "is_draft": False, "mergeable": "MERGEABLE",
+                        "ci": "green", "head": "abc"}, 0
+            if args[:2] == ("board", "set-status"):
+                board_calls.append(args)
+                return {"action": "moved", "before": "In progress", "after": "In review"}, 0
+            return {}, 0
+
+        result = self._run(fake_cli)
+        self.assertEqual(len(result["items"]), 1)
+        entry = result["items"][0]
+        self.assertEqual(entry["action"], "moved")
+        self.assertEqual(entry["before"], "In progress")
+        self.assertEqual(entry["after"], "In review")
+        self.assertEqual(entry["github"]["ci"], "green")
+        self.assertEqual(board_calls[0][-1], "In review")
+
+    def test_merged_pr_moves_to_done(self):
+        def fake_cli(*args, cwd=None):
+            if args[:1] == ("pr-state",):
+                return {"state": "MERGED", "is_draft": False, "mergeable": "UNKNOWN",
+                        "ci": None, "head": "abc"}, 0
+            if args[:2] == ("board", "set-status"):
+                return {"action": "moved", "before": "In review", "after": "Done"}, 0
+            return {}, 0
+
+        entry = self._run(fake_cli)["items"][0]
+        self.assertEqual(entry["action"], "moved")
+        self.assertEqual(entry["after"], "Done")
+
+    def test_draft_and_pending_ci_leave_the_board_unchanged(self):
+        for state in ({"state": "OPEN", "is_draft": True, "mergeable": "MERGEABLE", "ci": "green"},
+                      {"state": "OPEN", "is_draft": False, "mergeable": "MERGEABLE", "ci": "pending"},
+                      {"state": "OPEN", "is_draft": False, "mergeable": "CONFLICTING", "ci": "green"}):
+            wrote = []
+
+            def fake_cli(*args, cwd=None, state=state):
+                if args[:1] == ("pr-state",):
+                    return state, 0
+                if args[:2] == ("board", "set-status"):
+                    wrote.append(args)
+                return {}, 0
+
+            entry = self._run(fake_cli)["items"][0]
+            self.assertEqual(entry["action"], "skipped", state)
+            self.assertTrue(entry["reason"])
+            self.assertEqual(wrote, [], state)
+            self.assertEqual(entry["github"]["ci"], state["ci"])
+            self.assertEqual(entry["github"]["mergeable"], state["mergeable"])
+            self.assertEqual(entry["github"]["draft"], state["is_draft"])
+
+    def test_unreadable_pr_state_is_recorded_and_nonfatal(self):
+        def fake_cli(*args, cwd=None):
+            if args[:1] == ("pr-state",):
+                return {"errors": [{"part": "pr", "error": "boom"}]}, 1
+            if args[:2] == ("board", "set-status"):
+                raise AssertionError("a board write must not follow an unreadable PR")
+            return {}, 0
+
+        entry = self._run(fake_cli)["items"][0]
+        self.assertEqual(entry["action"], "error")
+        self.assertIn("no readable state", entry["reason"])
+
+    def test_board_write_failure_is_recorded_and_nonfatal(self):
+        def fake_cli(*args, cwd=None):
+            if args[:1] == ("pr-state",):
+                return {"state": "MERGED", "is_draft": False, "mergeable": "UNKNOWN",
+                        "ci": None, "head": "abc"}, 0
+            if args[:2] == ("board", "set-status"):
+                return {"action": "refused", "reason": "stale status",
+                        "before": "In review", "after": "In review"}, 3
+            return {}, 0
+
+        entry = self._run(fake_cli)["items"][0]
+        self.assertEqual(entry["action"], "error")
+        self.assertEqual(entry["reason"], "stale status")
+
+    def test_no_board_configured_skips_reconciliation(self):
+        def fake_cli(*args, cwd=None):
+            raise AssertionError("no reads or writes without --owner/--project")
+
+        result = self._run(fake_cli, owner=None, project=None)
+        self.assertTrue(result["skipped"])
+        self.assertEqual(result["items"], [])
+
+    def test_only_selected_issues_with_a_pr_are_visited(self):
+        calls = []
+        records = [
+            self._record(),
+            {"issue": "https://github.com/o/r/issues/9", "pr": None},
+        ]
+
+        def fake_cli(*args, cwd=None):
+            calls.append(args)
+            if args[:1] == ("pr-state",):
+                return {"state": "OPEN", "is_draft": False, "mergeable": "MERGEABLE",
+                        "ci": "green"}, 0
+            if args[:2] == ("board", "set-status"):
+                return {"action": "unchanged", "before": "In review", "after": "In review"}, 0
+            return {}, 0
+
+        result = self._run(fake_cli, records=records)
+        self.assertEqual([entry["issue"] for entry in result["items"]],
+                         ["https://github.com/o/r/issues/7"])
+        self.assertEqual(len([c for c in calls if c[:2] == ("board", "set-status")]), 1)
+
+
+class SummaryCoverageTests(unittest.TestCase):
+    """The final summary names every selected issue, started or not."""
+
+    def test_not_started_issue_gets_a_row_and_coverage_passes(self):
+        records = [
+            {"issue": "https://github.com/o/r/issues/7", "pr": "https://github.com/o/r/pull/8",
+             "endpoint": "DONE"},
+            {"issue": "https://github.com/o/r/issues/9", "pr": None,
+             "endpoint": "not-started", "note": "run completed"},
+        ]
+
+        def fake_cli(*args, cwd=None):
+            # Deliberately omit #9: the runner must still emit its row.
+            self.assertEqual(args[:2], ("queue", "summary"))
+            return {"rows": [{"issue": "o/r#7"}], "table": "| summary |\n"}, 0
+
+        summary = run_queue.build_summary_rows(records, "o", 12, cli_fn=fake_cli)
+        numbers = sorted(run_queue.monitor_mod._issue_number(row["issue"])
+                         for row in summary["rows"])
+        self.assertEqual(numbers, [7, 9])
+        row_9 = next(row for row in summary["rows"]
+                     if run_queue.monitor_mod._issue_number(row["issue"]) == 9)
+        self.assertEqual(row_9["endpoint"], "not-started")
+        self.assertEqual(row_9["note"], "run completed")
+
+        running = monitor.Monitor(".", write=False)
+        running.finish(records=records, selection=[{"number": 7}, {"number": 9}])
+        running.summary_coverage(summary["rows"])
+        coverage = next(check for check in running.checks
+                        if check["name"] == "summary_coverage")
+        self.assertEqual(coverage["state"], monitor.PASS)
+        self.assertEqual(coverage["evidence"]["rows"], [7, 9])
+
+    def test_missing_board_rows_fall_back_to_run_records(self):
+        records = [{"issue": "https://github.com/o/r/issues/7", "endpoint": "not-started",
+                    "note": "budget floor"}]
+
+        def fake_cli(*args, cwd=None):
+            return {"errors": [{"part": "queue", "error": "unreadable"}], "rows": None}, 2
+
+        summary = run_queue.build_summary_rows(records, "o", 12, cli_fn=fake_cli)
+        self.assertIn("exited 2", summary["message"])
+        self.assertEqual(len(summary["rows"]), 1)
+        self.assertEqual(summary["rows"][0]["endpoint"], "not-started")
+        self.assertEqual(summary["rows"][0]["note"], "budget floor")
+
+    def test_no_board_names_rows_from_run_records(self):
+        records = [{"issue": "https://github.com/o/r/issues/7", "endpoint": "DONE"}]
+
+        def fake_cli(*args, cwd=None):
+            raise AssertionError("no queue read without a board")
+
+        summary = run_queue.build_summary_rows(records, cli_fn=fake_cli)
+        self.assertEqual(len(summary["rows"]), 1)
+        self.assertIn("No board configured", summary["message"])
+
+
 if __name__ == "__main__":
     unittest.main()

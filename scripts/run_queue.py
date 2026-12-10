@@ -1363,6 +1363,145 @@ def set_board_status(issue_ref, status, owner=None, project=None, cli_fn=run_cli
         pass
 
 
+def reconcile_selected_prs(records, states=None, owner=None, project=None, cli_fn=run_cli, cwd=None):
+    """Reconcile selected issues' board columns with live GitHub PR state at run stop.
+
+    Only the selected issues in ``records`` are visited; no board or Backlog scan
+    runs here. A merged PR moves the issue to ``Done``. An open, non-draft,
+    mergeable PR with green CI moves it to ``In review``. Every other state
+    leaves the board unchanged. Board failures are recorded and never fail the
+    run. Returns one entry per reconciled issue.
+    """
+    if not owner or not project:
+        return {"skipped": "no --owner/--project configured", "items": []}
+    state_by_number = {}
+    for state in states or []:
+        number = monitor_mod._issue_number(state.get("issue") or state.get("number"))
+        if number is not None:
+            state_by_number[number] = state
+    items = []
+    for record in records or []:
+        issue = record.get("issue")
+        if not issue:
+            continue
+        number = monitor_mod._issue_number(issue)
+        observed = state_by_number.get(number) or {}
+        observed_pr = observed.get("pr") if isinstance(observed.get("pr"), dict) else {}
+        record_pr = record.get("pr")
+        pr_url = record_pr if isinstance(record_pr, str) else (record_pr or {}).get("url")
+        pr_url = pr_url or observed_pr.get("url")
+        if not pr_url:
+            continue
+        repo = repo_from_github_url(pr_url) or observed.get("repo")
+        pr_number = observed_pr.get("number")
+        if pr_number is None:
+            match = re.search(r"/pull/(\d+)", str(pr_url))
+            pr_number = int(match.group(1)) if match else None
+        entry = {"issue": issue, "before": record.get("status") or observed.get("status"),
+                 "after": None, "pr": pr_url, "github": None,
+                 "action": "skipped", "reason": ""}
+        if pr_number is None:
+            entry.update(action="error", reason="The linked PR has no readable number.")
+            items.append(entry)
+            continue
+        try:
+            pr_state, code = cli_fn(
+                "pr-state", str(pr_number),
+                *([f"--repo={repo}"] if repo else []), cwd=cwd)
+        except Exception as error:
+            pr_state, code = None, 1
+            entry["reason"] = f"pr-state read failed: {error}"
+        if code != 0 or not isinstance(pr_state, dict):
+            entry.update(action="error",
+                         reason=entry["reason"] or "pr-state returned no readable state.")
+            items.append(entry)
+            continue
+        ci = pr_state.get("ci")
+        github = {"state": pr_state.get("state"), "draft": pr_state.get("is_draft"),
+                  "mergeable": pr_state.get("mergeable"), "ci": ci,
+                  "head": pr_state.get("head")}
+        entry["github"] = github
+        target = None
+        if str(github["state"] or "").upper() == "MERGED":
+            target = "Done"
+        elif str(github["state"] or "").upper() == "OPEN":
+            if github["draft"]:
+                entry["reason"] = "The PR is still a draft."
+            elif github["mergeable"] != "MERGEABLE":
+                entry["reason"] = f"The PR is not mergeable ({github['mergeable'] or 'unread'})."
+            elif ci != "green":
+                entry["reason"] = f"CI is {ci or 'unread'}, not green."
+            else:
+                target = "In review"
+        else:
+            entry["reason"] = f"The PR is {github['state'] or 'unread'}, not open or merged."
+        if target is None:
+            items.append(entry)
+            continue
+        try:
+            board_out, board_code = cli_fn(
+                "board", "set-status", str(issue), "--owner", str(owner),
+                "--project", str(project), "--status", target, cwd=cwd)
+        except Exception as error:
+            entry.update(action="error", reason=f"board write failed: {error}")
+            items.append(entry)
+            continue
+        board_out = board_out if isinstance(board_out, dict) else {}
+        entry["before"] = board_out.get("before", entry["before"])
+        entry["after"] = board_out.get("after", entry["after"])
+        if board_code != 0:
+            entry.update(action="error",
+                         reason=board_out.get("reason") or "board set-status failed.")
+        else:
+            entry["action"] = board_out.get("action") or (
+                "unchanged" if entry["before"] == entry["after"] else "moved")
+            if entry["action"] == "unchanged":
+                entry["reason"] = f"Already {entry['after']}."
+        items.append(entry)
+    return {"skipped": None, "items": items}
+
+
+def build_summary_rows(records, owner=None, project=None, cli_fn=run_cli, cwd=None):
+    """Return one summary row per selected issue, started or not.
+
+    With a board configured, the queue reader supplies GitHub truth; this run's
+    records annotate each row with its endpoint and add any selected issue the
+    reader could not return, so coverage never drops an unstarted issue.
+    """
+    selected = [record for record in records or [] if record.get("issue")]
+    endpoint_by_number = {
+        monitor_mod._issue_number(record.get("issue")): record for record in selected}
+    rows = None
+    table = None
+    message = None
+    if selected and owner and project:
+        out, code = cli_fn(
+            "queue", "summary", *[str(record.get("issue")) for record in selected],
+            "--owner", str(owner), "--project", str(project), cwd=cwd)
+        out = out if isinstance(out, dict) else {}
+        table = out.get("table")
+        if isinstance(out.get("rows"), list) and out["rows"]:
+            rows = [dict(row) for row in out["rows"] if isinstance(row, dict)]
+        if code != 0:
+            message = f"Queue summary exited {code}: {out.get('errors')}"
+    elif selected:
+        message = ("No board configured; the run summary rows come from this run's "
+                   "own records.")
+    if rows is None and selected:
+        rows = []
+    if rows is not None:
+        for number, record in endpoint_by_number.items():
+            row = next((candidate for candidate in rows
+                        if monitor_mod._issue_number(candidate.get("issue")) == number), None)
+            if row is None:
+                row = {"issue": record.get("issue")}
+                rows.append(row)
+            row.setdefault("endpoint", record.get("endpoint"))
+            if record.get("note"):
+                row.setdefault("note", record.get("note"))
+    return {"rows": rows, "table": table, "message": message}
+
+
 def primary_checkout_change(before, after):
     """Return the status change when a session changed the primary checkout.
 
@@ -2838,7 +2977,8 @@ class RiskObserver:
 
 
 def format_run_summary(records, park_failures, notes_dir, start_time, cwd=None, facts_refresh=None,
-                       session_monitor=None, model_note=None, remote_workspace=False):
+                       session_monitor=None, model_note=None, remote_workspace=False,
+                       board_reconcile=None):
     """Render the run's deliveries, parked items, worktree state, and token totals."""
     lines = ["", "## Run summary", ""]
     if model_note:
@@ -2920,10 +3060,31 @@ def format_run_summary(records, park_failures, notes_dir, start_time, cwd=None, 
         for record in records:
             status = {"dirty": None} if remote_workspace else worktree_status(record.get("issue"), cwd)
             dirty = "n/a" if status.get("dirty") is None else str(status["dirty"])
+            endpoint = record.get("endpoint") or "none"
+            if record.get("note"):
+                endpoint = f"{endpoint} ({record['note']})"
             lines.append(f"| {record.get('issue')} | {record.get('pr') or 'none'} | "
-                         f"{record.get('endpoint')} | {format_models(record.get('models'))} | {dirty} |")
+                         f"{endpoint} | {format_models(record.get('models'))} | {dirty} |")
     else:
         lines.append("No items reached an endpoint.")
+    if board_reconcile and board_reconcile.get("skipped"):
+        lines += ["", f"Board reconciliation skipped: {board_reconcile['skipped']}."]
+    elif board_reconcile and board_reconcile.get("items"):
+        lines += ["", "## Board reconciliation", "",
+                  "| Issue | Board | GitHub | Action | Reason |",
+                  "| --- | --- | --- | --- | --- |"]
+        for entry in board_reconcile["items"]:
+            github = entry.get("github") or {}
+            observed = ", ".join(
+                f"{name}={github.get(name)}" for name in ("state", "draft", "mergeable", "ci")
+                if github.get(name) is not None) or "unread"
+            before = entry.get("before") or "unknown"
+            after = entry.get("after") or "unknown"
+            board = before if before == after else f"{before} -> {after}"
+            lines.append("| " + " | ".join([
+                str(entry.get("issue") or ""), board, observed,
+                str(entry.get("action") or ""), str(entry.get("reason") or ""),
+            ]) + " |")
     if park_failures:
         lines += ["", "Park failures:"]
         for entry in park_failures:
@@ -3604,10 +3765,13 @@ def main(argv=None):
     # source; this run-local projection keeps the controller from dispatching
     # them again while other authorized work continues.
     stopped_issues = set()
+    run_stop_reason = None
     while True:
         if session_monitor.stopped:
+            run_stop_reason = "monitor stop"
             break
         if time.time() >= deadline_time:
+            run_stop_reason = "deadline"
             break
         if direct_issue:
             kind, scope_args = "issue", {"issue": direct_issue}
@@ -3620,6 +3784,7 @@ def main(argv=None):
         elif parents:
             if parent_index >= len(parents):
                 print(f"[{time.strftime('%X')}] No more parent issues.")
+                run_stop_reason = run_stop_reason or "scope exhausted"
                 break
             parent_ref = parents[parent_index]
             kind, scope_args = "parent", {"parents": [parent_ref]}
@@ -3696,6 +3861,7 @@ def main(argv=None):
             session_monitor.add("scheduler_acquisition", "boundary", monitor_mod.ALERT,
                                 monitor_mod.FAIL, message, {"errors": decision.get("errors")})
             session_monitor.write(force=True)
+            run_stop_reason = run_stop_reason or "scope exhausted"
             break
         if chosen is None:
             if parents and parent_index + 1 < len(parents):
@@ -3705,6 +3871,7 @@ def main(argv=None):
                 continue
             print(f"[{time.strftime('%X')}] No executable action for this complete observation.",
                   flush=True)
+            run_stop_reason = run_stop_reason or "scope exhausted"
             break
 
         issue_ref = chosen.get("url") or f"{chosen['repo']}#{chosen['number']}"
@@ -3746,6 +3913,7 @@ def main(argv=None):
             session_monitor.add("action_history", "selection", monitor_mod.ALERT,
                                 monitor_mod.FAIL, recovery_error, {"issue": issue_ref})
             session_monitor.write(force=True)
+            run_stop_reason = run_stop_reason or "action history unreadable"
             break
         published_pr = (recovery or {}).get("published")
         interrupted = (recovery or {}).get("interrupted")
@@ -3870,6 +4038,7 @@ def main(argv=None):
                               endpoint="time-park" if code == 0 else "park-failed")
                 delivered.append(issue_ref)
             remember_state(state)
+            run_stop_reason = run_stop_reason or "budget floor"
             break
 
         if step == "merge":
@@ -4005,6 +4174,7 @@ def main(argv=None):
                                 format_worker_unreachable_halt(
                                     unreachable_streak, 1, action.failure, unreachable_issues))
             session_monitor.write(force=True)
+            run_stop_reason = run_stop_reason or "worker unreachable"
             break
         # The action parked the issue with a named cause.
         code = record_park(state["issue"], action.pr_url, action.failure)
@@ -4048,6 +4218,14 @@ def main(argv=None):
         else:
             record_result(key, pr=pr_url, endpoint="not-started")
 
+    # A selected issue that was never started still gets a row with the reason
+    # the run ended before it.
+    not_started_reason = run_stop_reason or (
+        "run completed" if (args.once or direct_issue) else "scope exhausted")
+    for record in issue_results.values():
+        if record.get("endpoint") == "not-started" and not record.get("note"):
+            record["note"] = not_started_reason
+
     delivery_records = list(issue_results.values())
     final_states = list(scope_states.values())
     delivered = [record.get("issue") for record in delivery_records
@@ -4070,6 +4248,37 @@ def main(argv=None):
 
     if observer is not None:
         observer.finish()
+    reconcile = reconcile_selected_prs(
+        delivery_records, final_states, owner=owner, project=project,
+        cli_fn=run_cli, cwd=options.get("cwd"))
+    for entry in reconcile.get("items") or []:
+        action = entry.get("action")
+        github = entry.get("github") or {}
+        if action == "error":
+            session_monitor.add(
+                "board_reconcile", "final", monitor_mod.ALERT, monitor_mod.FAIL,
+                f"{entry['issue']}: board reconciliation failed: {entry.get('reason')}",
+                entry)
+        elif action == "skipped":
+            session_monitor.add(
+                "board_reconcile", "final", monitor_mod.INFO, monitor_mod.SKIP,
+                f"{entry['issue']}: board left at {entry.get('before') or 'unknown'}; "
+                f"{entry.get('reason')}",
+                entry)
+        else:
+            observed = ", ".join(
+                f"{name}={github.get(name)}" for name in ("state", "draft", "mergeable", "ci"))
+            session_monitor.add(
+                "board_reconcile", "final", monitor_mod.INFO, monitor_mod.PASS,
+                f"{entry['issue']}: {action} {entry.get('before') or 'unknown'} -> "
+                f"{entry.get('after') or 'unknown'} ({observed})",
+                entry)
+    if reconcile.get("skipped"):
+        print(f"[{time.strftime('%X')}] Board reconciliation skipped: {reconcile['skipped']}.",
+              flush=True)
+    elif reconcile.get("items"):
+        print(f"[{time.strftime('%X')}] Board reconciliation checked "
+              f"{len(reconcile['items'])} selected PR(s).", flush=True)
     budget = {"hours": args.hours, "floor_minutes": args.floor,
               "elapsed_hours": round((time.time() - start_time) / 3600, 2),
               "remaining_minutes": round((deadline_time - time.time()) / 60, 1)}
@@ -4083,21 +4292,18 @@ def main(argv=None):
     print(format_run_summary(delivery_records, park_failures, notes_dir, start_time,
                              options.get("cwd"), facts_refresh=facts_refresh,
                              session_monitor=session_monitor, model_note=model_note,
-                             remote_workspace=worker_owns_workspace(options)), flush=True)
+                             remote_workspace=worker_owns_workspace(options),
+                             board_reconcile=reconcile), flush=True)
     notebook.finish(delivered, park_failures, toil_report=toil_report)
-    summary_rows = None
-    if delivered and owner and project:
-        summary_out, summary_code = run_cli("queue", "summary", *[str(d) for d in delivered],
-                                            "--owner", owner, "--project", str(project))
-        if summary_out.get("table"):
-            print(summary_out["table"], flush=True)
-        if summary_code != 0:
-            print(f"[{time.strftime('%X')}] Queue summary exited {summary_code}: {summary_out.get('errors')}", flush=True)
-        else:
-            summary_rows = summary_out.get("rows")
-    elif delivered:
-        print(f"[{time.strftime('%X')}] Burndown complete. Delivered items: {', '.join(str(d) for d in delivered)}")
-    session_monitor.summary_coverage(summary_rows)
+    # One summary row per selected issue, including the ones the run never
+    # started.
+    summary = build_summary_rows(delivery_records, owner, project, cli_fn=run_cli,
+                                 cwd=options.get("cwd"))
+    if summary.get("table"):
+        print(summary["table"], flush=True)
+    if summary.get("message"):
+        print(f"[{time.strftime('%X')}] {summary['message']}", flush=True)
+    session_monitor.summary_coverage(summary.get("rows"))
     session_monitor.write(force=True)
     print(session_monitor.status_line(), flush=True)
     if session_monitor.stopped:
