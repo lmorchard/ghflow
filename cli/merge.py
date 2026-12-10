@@ -37,13 +37,17 @@ READ_ERRORS = (GhError, OSError, json.JSONDecodeError, TypeError, KeyError,
 
 
 def pr_merge(repo, number, method, expect_head, *, open_pr_guard,
-             gh=run_gh, gh_text=run_gh_text, confirm=confirm_write_identity):
+             gh=run_gh, gh_text=run_gh_text, confirm=confirm_write_identity,
+             state_fn=None):
     """Merge a PR with a verified head and read the merged state back.
 
     ``method`` is "merge", "squash", or "rebase". ``expect_head`` must be the
-    reviewed head; the command refuses a moved head, a draft, a closed PR, and a
-    non-mergeable PR without writing anything.
+    reviewed head; the command refuses a moved head, a draft, a closed PR, a
+    non-mergeable PR, red or unread required checks, and a base that does not
+    contain the head, without writing anything.
     """
+    if state_fn is None:
+        state_fn = observe.pr_state
     result = {"pr": f"{repo}#{number}", "method": method, "writes": [], "errors": []}
     if method not in ("merge", "squash", "rebase"):
         result["errors"].append({"part": "method", "error": f"Unknown merge method {method!r}."})
@@ -60,6 +64,31 @@ def pr_merge(repo, number, method, expect_head, *, open_pr_guard,
     head = pr.get("headRefOid")
     if not isinstance(head, str) or not head or head != expect_head:
         result["errors"].append({"part": "head", "error": f"The current head {head} is not the expected {expect_head}; nothing was written."})
+        return result, 3
+    try:
+        observed, state_status = state_fn(repo, number)
+    except READ_ERRORS as error:
+        result["errors"].append({"part": "pr-state", "error": f"The PR state could not be read: {error}; nothing was written."})
+        return result, 2
+    if not isinstance(observed, dict):
+        result["errors"].append({"part": "pr-state", "error": "The PR state could not be read; nothing was written."})
+        return result, 2
+    if state_status != 0 or observed.get("errors"):
+        detail = "; ".join(str(entry.get("error")) for entry in observed.get("errors") or []
+                           if isinstance(entry, dict))
+        result["errors"].append({"part": "pr-state",
+                                 "error": f"The PR state could not be read{': ' + detail if detail else ''}; nothing was written."})
+        return result, 2
+    if observed.get("head") != head:
+        result["errors"].append({"part": "head", "error": f"The observed head {observed.get('head')} is not the expected {head}; nothing was written."})
+        return result, 3
+    ci = observed.get("ci")
+    if ci != "green":
+        result["errors"].append({"part": "ci", "error": f"The required checks are {ci or 'unread'}, not green; nothing was written."})
+        return result, 3
+    behind = observed.get("base_behind_by")
+    if behind != 0:
+        result["errors"].append({"part": "base", "error": f"The head is behind the base by {behind!r}, not 0; nothing was written."})
         return result, 3
     try:
         confirm()

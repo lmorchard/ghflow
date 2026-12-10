@@ -1963,9 +1963,17 @@ class PrWriteCommandTests(unittest.TestCase):
         return pr_comment("o/r", 7, self.body, gh=fake.gh, gh_text=fake.gh_text,
                           confirm=lambda: None, identity=self.identity)
 
-    def merge(self, fake, method="squash", expect_head="a" * 40):
+    def merge(self, fake, method="squash", expect_head="a" * 40, observed=None, state_fn=None):
+        if state_fn is None:
+            data = {"head": "a" * 40, "ci": "green", "base_behind_by": 0, "errors": []}
+            if observed is not None:
+                data.update(observed)
+
+            def state_fn(repo, number):
+                return data, 0
         return pr_merge("o/r", 7, method, expect_head, gh=fake.gh, gh_text=fake.gh_text,
-                        confirm=lambda: None, open_pr_guard=ghflow._open_pr_guard)
+                        confirm=lambda: None, open_pr_guard=ghflow._open_pr_guard,
+                        state_fn=state_fn)
 
     def test_review_post_submits_from_file_and_reads_back(self):
         fake = FakeReviewGitHub()
@@ -2050,6 +2058,41 @@ class PrWriteCommandTests(unittest.TestCase):
         result, status = self.merge(fake)
         self.assertEqual(status, 2)
         self.assertFalse(result["readback"]["merged"])
+
+    def test_merge_refuses_non_green_checks_without_writes(self):
+        for ci in ("pending", "failing", "missing", "incomplete", "none", None):
+            with self.subTest(ci=ci):
+                fake = FakeReviewGitHub()
+                result, status = self.merge(fake, observed={"ci": ci})
+                self.assertEqual((status, fake.writes, result["errors"][0]["part"]), (3, [], "ci"))
+                self.assertIn("nothing was written", result["errors"][0]["error"])
+
+    def test_merge_refuses_a_behind_base_without_writes(self):
+        fake = FakeReviewGitHub()
+        result, status = self.merge(fake, observed={"base_behind_by": 1})
+        self.assertEqual((status, fake.writes, result["errors"][0]["part"]), (3, [], "base"))
+        self.assertIn("nothing was written", result["errors"][0]["error"])
+
+    def test_merge_refuses_an_unreadable_state_without_writes(self):
+        def raises(repo, number):
+            raise GhError("boom")
+
+        cases = (
+            raises,
+            lambda repo, number: (None, 2),
+            lambda repo, number: ({"errors": [{"part": "reviews", "error": "boom"}]}, 2),
+        )
+        for state_fn in cases:
+            with self.subTest(state_fn=state_fn):
+                fake = FakeReviewGitHub()
+                result, status = self.merge(fake, state_fn=state_fn)
+                self.assertEqual((status, fake.writes, result["errors"][0]["part"]), (2, [], "pr-state"))
+                self.assertIn("nothing was written", result["errors"][0]["error"])
+
+    def test_merge_refuses_state_for_another_head_without_writes(self):
+        fake = FakeReviewGitHub()
+        result, status = self.merge(fake, observed={"head": "b" * 40})
+        self.assertEqual((status, fake.writes, result["errors"][0]["part"]), (3, [], "head"))
 
 
 class PrMergeBatchTests(unittest.TestCase):
