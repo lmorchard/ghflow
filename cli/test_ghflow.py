@@ -6582,6 +6582,47 @@ class BuildPublishTests(unittest.TestCase):
         self.assertEqual(res["action"], "created")
         self.assertEqual(res["pr"], "https://github.com/o/r/pull/1")
 
+    def _reuse_publish(self, **kwargs):
+        board_calls = []
+
+        def fake_gh(args, cwd=None):
+            if args[0:2] == ["pr", "list"]:
+                return [{"number": 7, "url": "https://github.com/o/r/pull/7", "state": "OPEN"}]
+            return {}
+
+        def fake_board(repo, number, owner, project, status, gh=None):
+            board_calls.append((repo, number, owner, project, status))
+            return {"action": "set"}, 0
+
+        deps = dict(BUILD_DEPS)
+        deps["board_set_status"] = fake_board
+        res, code = build_publish(cwd=self.wt, repo="o/r", gh=fake_gh, **deps, **kwargs)
+        return res, code, board_calls
+
+    def test_reuses_existing_pr_and_moves_issue_with_board_args(self):
+        res, code, board_calls = self._reuse_publish(issue="42", owner="o", project=6)
+        self.assertEqual(code, 0)
+        self.assertTrue(res["success"])
+        self.assertEqual(res["action"], "reused")
+        self.assertEqual(res["pr"], "https://github.com/o/r/pull/7")
+        self.assertEqual(res["board"], "In review")
+        self.assertEqual(board_calls, [("o/r", 42, "o", 6, "In review")])
+
+    def test_reuses_existing_pr_and_derives_issue_number_from_branch(self):
+        res, code, board_calls = self._reuse_publish(owner="o", project=6)
+        self.assertEqual(code, 0)
+        self.assertTrue(res["success"])
+        self.assertEqual(res["action"], "reused")
+        self.assertEqual(board_calls, [("o/r", 42, "o", 6, "In review")])
+
+    def test_reuses_existing_pr_without_board_args(self):
+        res, code, board_calls = self._reuse_publish()
+        self.assertEqual(code, 0)
+        self.assertTrue(res["success"])
+        self.assertEqual(res["action"], "reused")
+        self.assertIsNone(res["board"])
+        self.assertEqual(board_calls, [])
+
 
 class BuildCompleteTests(unittest.TestCase):
     PR_URL = "https://github.com/o/r/pull/1"

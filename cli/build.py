@@ -170,6 +170,18 @@ def build_publish(issue=None, cwd=None, repo=None, draft=False, title=None, body
     if push_proc.returncode != 0:
         return {"success": False, "error": f"git push failed: {push_proc.stderr.strip()}"}, 1
 
+    issue_num = None
+    if issue:
+        try:
+            _, issue_num = parse_issue(issue, repo)
+        except Exception:
+            pass
+
+    if not issue_num and branch.startswith("issue-"):
+        parts = branch.split("-")
+        if len(parts) > 1 and parts[1].isdigit():
+            issue_num = int(parts[1])
+
     existing = gh(["pr", "list", "--repo", repo, "--head", branch, "--json", "number,url,state", "--limit", "1"])
     pr_url = None
     pr_number = None
@@ -188,18 +200,6 @@ def build_publish(issue=None, cwd=None, repo=None, draft=False, title=None, body
         pr_number = pr_items[0].get("number")
     else:
         action = "created"
-        issue_num = None
-        if issue:
-            try:
-                _, issue_num = parse_issue(issue, repo)
-            except Exception:
-                pass
-
-        if not issue_num and branch.startswith("issue-"):
-            parts = branch.split("-")
-            if len(parts) > 1 and parts[1].isdigit():
-                issue_num = int(parts[1])
-
         if not title:
             try:
                 head_subject = git(["log", "-1", "--format=%s", "HEAD"], target).strip()
@@ -259,15 +259,8 @@ def build_publish(issue=None, cwd=None, repo=None, draft=False, title=None, body
         pr_number = create_res.get("number")
 
     board_res = None
-    if owner and project is not None and (issue or issue_num):
-        num = issue_num
-        if not num and issue:
-            try:
-                _, num = parse_issue(issue, repo)
-            except Exception:
-                pass
-        if num and repo:
-            board_res, _ = board_set_status(repo, num, owner, project, "In review", gh=gh)
+    if owner and project is not None and issue_num and repo:
+        board_res, _ = board_set_status(repo, issue_num, owner, project, "In review", gh=gh)
     return {
         "success": True,
         "action": action,
