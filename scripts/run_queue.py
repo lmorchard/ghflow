@@ -23,6 +23,7 @@ import monitor as monitor_mod
 import narrative
 import runner_action
 import runner_records
+from cli import scheduler
 from cli.scheduler import auto_merge_eligible, is_verdict_blocking, next_step
 
 DEFAULT_FLOOR_MINUTES = 30
@@ -721,7 +722,7 @@ def check_active_runs(worker_cmd=None, process_checker=None):
               "but no active runner or worker process is alive. Proceeding.", flush=True)
 
 
-CHEAP_BELOW_FLOOR_STEPS = ("DONE", "PARKED", "park-blocker")
+CHEAP_BELOW_FLOOR_STEPS = ("DONE", "PARKED", "park-blocker", "merge")
 
 
 def repo_from_github_url(url):
@@ -775,51 +776,88 @@ def auto_merge_pr(pr_url, head, repo, owner=None, project=None, authorization=No
     return {"merged": False, "reason": reason or f"merge-train exited {code}", "result": out}
 
 
-def drain_auto_merge_candidates(pending_prs, owner=None, project=None, authorization=None,
-                                observe_fn=None, merge_fn=None,
-                                cli_fn=run_cli, cwd=None, observer=None):
-    """Attempt eager merges for previously deferred merge:auto PRs that are now DONE.
+def record_merge_refusal(state, reason, cli_fn=run_cli, cwd=None):
+    """Record one live merge refusal as a durable completion; return its write error.
 
-    ``observer`` records the legacy merge decision beside read-only scheduler
-    advice. It never decides, merges, or changes the outcome.
+    The record is what lets a repeated unchanged refusal become an explicit
+    release stop instead of a merge attempt on every boundary. It does not stop
+    this issue: other eligible work can continue, and a changed head can select
+    the merge again.
     """
-    observe_fn = observe_fn or observe_issue
-    merge_fn = merge_fn or auto_merge_pr
-    remaining = []
-    outcomes = []
-    for entry in list(pending_prs):
-        issue_ref = entry["issue"]
-        state = observe_fn(issue_ref, cli_fn=cli_fn, cwd=cwd)
-        pr = state.get("pr") or {}
-        if not pr or pr.get("state", "OPEN") != "OPEN":
-            continue
-        step = next_step(state)
-        pr_url = pr.get("url") or entry.get("pr")
-        head = pr.get("head")
-        repo = repo_from_github_url(pr_url) or repo_from_github_url(state.get("issue") or issue_ref)
-        will_merge = bool(step == "DONE" and auto_merge_eligible(state)
-                          and pr_url and head and repo)
-        if observer is not None:
-            observer.observe(
-                boundary="deferred-drain",
-                legacy={"outcome": "merge-attempt" if will_merge else "merge-skipped",
-                        "issue": state.get("issue") or issue_ref, "step": "merge",
-                        "reason": None if will_merge else
-                        "the deferred candidate is not DONE or not merge:auto eligible "
-                        "with an identified PR head"},
-                scope={"issue": state.get("issue") or issue_ref},
-                context={"deferred": True, "active_issue": state.get("issue") or issue_ref,
-                         "head": head},
-            )
-        if will_merge:
-            res = merge_fn(pr_url, head, repo, owner=owner, project=project,
-                           authorization=authorization, cli_fn=cli_fn, cwd=cwd)
-            outcomes.append({"issue": issue_ref, "pr": pr_url, **res})
-            if res.get("merged"):
-                continue
-        remaining.append(entry)
-    pending_prs[:] = remaining
-    return outcomes
+    pr = state.get("pr") or {}
+    head = pr.get("head")
+    text = runner_records.format_completion(
+        state.get("issue") or state.get("url"), "merge",
+        repo=state.get("repo"), pr=pr or None,
+        branch=pr.get("head_branch"), base=pr.get("base"),
+        initial_pr=pr, initial_head=head, final_pr=pr, final_head=head,
+        initial_evidence=runner_records.format_evidence(state, "merge"),
+        final_evidence=f"merge refused: {reason}",
+        attempts=[{"success": False, "reason": reason}],
+        publication=f"not attempted: {reason}")
+    _url, error = runner_records.post_required(
+        cli_fn, state.get("issue") or state.get("url"), text,
+        "merge refusal checkpoint", cwd=cwd)
+    return error
+
+
+def oracle_state(record):
+    """Build the runner's oracle state from a normalized snapshot record."""
+    record = record or {}
+    pr = record.get("pr")
+    return {
+        "labels": list(record.get("labels") or []),
+        "pr": pr,
+        "ci": (pr or {}).get("ci"),
+        "reviews": list((pr or {}).get("reviews") or []),
+        "review_summary": dict((pr or {}).get("review_summary") or {}),
+        "review_verdicts": list((pr or {}).get("review_verdicts") or []),
+        "pending_review_requests": list((pr or {}).get("pending_review_requests") or []),
+        "unresolved_threads": bool((pr or {}).get("unresolved_threads")),
+    }
+
+
+def action_state(record):
+    """Build the action executor's state from a normalized snapshot record."""
+    record = record or {}
+    oracle = oracle_state(record)
+    return {
+        "issue": record.get("url"),
+        "url": record.get("url"),
+        "number": record.get("number"),
+        "title": record.get("title"),
+        "body": record.get("body") or "",
+        "repo": record.get("repo"),
+        "state": record.get("state"),
+        "labels": oracle["labels"],
+        "blocked_by": list(record.get("blocked_by") or []),
+        "blocking": list(record.get("blocking") or []),
+        "pr": oracle["pr"],
+        "ci": oracle["ci"],
+        "reviews": oracle["reviews"],
+        "review_summary": oracle["review_summary"],
+        "review_verdicts": oracle["review_verdicts"],
+        "pending_review_requests": oracle["pending_review_requests"],
+        "unresolved_threads": oracle["unresolved_threads"],
+    }
+
+
+def issue_endpoint(record):
+    """Return the reporting endpoint for one observed issue, or None when active."""
+    record = record or {}
+    if str(record.get("state") or "").upper() == "CLOSED":
+        return "closed"
+    pr = record.get("pr") or {}
+    if str(pr.get("state") or "").upper() == "MERGED":
+        return "merged"
+    step = scheduler.next_step(oracle_state(record))
+    if step == "DONE":
+        return "DONE"
+    if step == "PARKED":
+        return "parked"
+    if step in ("WAITING", "wait-ci"):
+        return "waiting"
+    return None
 
 
 def should_stop_for_floor(step, remaining_minutes, floor, deterministic_pr=True):
@@ -881,62 +919,10 @@ def legacy_choice_record(item):
     return {"outcome": "selected", "issue": item_identity(item), "step": item.get("step")}
 
 
-def next_item(board, attempted=None, exclude=None):
-    """Pure function selecting the next item from board state (Decision 9).
-
-    ``exclude`` is an operator denylist of issue numbers. It applies to every
-    tier — in-flight, parked, and Ready selection — because an operator who
-    says "do not touch #1344" means it regardless of which column the issue
-    currently sits in. Before this was threaded through, `--exclude` reached
-    only the parent-issue path, so a board run silently ran excluded issues.
-    """
-    attempted = attempted or set()
-    exclude = exclude or set()
-
-    def denied(item):
-        num = item.get("number")
-        return num in exclude or item.get("issue") in exclude or item.get("url") in exclude
-
-    in_flight = board.get("in_flight") or []
-    for item in in_flight:
-        num = item.get("number")
-        if num in attempted or item.get("issue") in attempted or item.get("url") in attempted:
-            continue
-        if denied(item):
-            continue
-        if "triage:needs-attention" in (item.get("labels") or []):
-            continue
-        step = item.get("step")
-        if step not in ("DONE", "PARKED", "WAITING"):
-            return item
-
-    parked = board.get("parked") or []
-    for item in parked:
-        num = item.get("number")
-        if num in attempted or item.get("issue") in attempted or item.get("url") in attempted:
-            continue
-        if denied(item):
-            continue
-        if item.get("park_kind") in ("question", "blocker"):
-            continue
-        return item
-
-    selection = board.get("selection") or []
-    for item in selection:
-        num = item.get("number")
-        if num in attempted or item.get("issue") in attempted or item.get("url") in attempted:
-            continue
-        if denied(item):
-            continue
-        if "triage:needs-attention" in (item.get("labels") or []):
-            continue
-        return item
-    return None
-
-
 def observe_issue(issue_ref, cli_fn=run_cli, cwd=None):
     """Query live GitHub facts and pr-state for an issue."""
     facts, _ = cli_fn("facts", "--issue", str(issue_ref), cwd=cwd)
+    facts = facts if isinstance(facts, dict) else {}
     issue = facts.get("issue") or {}
     prs = issue.get("prs") or []
     # Only select an open PR; ignore closed/merged historical PRs so next_step doesn't get trapped
@@ -950,6 +936,7 @@ def observe_issue(issue_ref, cli_fn=run_cli, cwd=None):
         "title": issue.get("title"),
         "body": issue.get("body") or "",
         "repo": repo,
+        "state": issue.get("state"),
         "labels": issue.get("labels") or [],
         "blocked_by": issue.get("blocked_by") or [],
         "blocking": issue.get("blocking") or [],
@@ -958,6 +945,11 @@ def observe_issue(issue_ref, cli_fn=run_cli, cwd=None):
         "review_verdicts": [],
         "pending_review_requests": [],
         "unresolved_threads": False,
+        # A facts read that returns no issue URL cannot support an executable
+        # decision. An issue reference without a transport failure still reads
+        # its number-only target, so complete evidence needs the URL.
+        "evidence_complete": bool(issue.get("url")),
+        "errors": list(facts.get("errors") or []),
     }
     if pr and pr.get("number"):
         pr_repo = repo_from_github_url(pr.get("url")) or repo
@@ -972,12 +964,15 @@ def observe_issue(issue_ref, cli_fn=run_cli, cwd=None):
             "is_draft": pr_st.get("is_draft", pr.get("is_draft", False)),
             "state": pr_st.get("state") or pr.get("state", "OPEN"),
             "mergeable": pr_st.get("mergeable"),
+            "base_behind_by": pr_st.get("base_behind_by"),
+            "unresolved_threads": bool(pr_st.get("unresolved_threads")),
         }
         state["reviews"] = pr_st.get("reviews") or []
         state["review_summary"] = pr_st.get("review_summary") or {}
         state["comments"] = pr_st.get("comments") or []
         state["review_verdicts"] = pr_st.get("review_verdicts") or []
         state["pending_review_requests"] = pr_st.get("pending_review_requests") or []
+        state["unresolved_threads"] = bool(pr_st.get("unresolved_threads"))
     return state
 
 
@@ -993,22 +988,36 @@ def parked_pr_url(state, published=None, cli_fn=run_cli, cwd=None):
     return ((refreshed.get("pr") or {}).get("url")) or ""
 
 
-def observe_board(owner, project, cli_fn=run_cli, cwd=None, attempted=None):
-    """Read the whole board and categorize in-flight, parked, and ready items."""
-    attempted = attempted or set()
-    q_sel, _ = cli_fn("queue", "select", "--owner", owner, "--project", str(project), cwd=cwd)
+def observe_board(owner, project, cli_fn=run_cli, cwd=None):
+    """Read the whole board and categorize in-flight, parked, and ready items.
+
+    ``complete`` is false when a required board read failed, so the caller can
+    refuse to dispatch instead of treating a failed read as an empty queue.
+    """
+    q_sel, q_code = cli_fn("queue", "select", "--owner", owner, "--project", str(project), cwd=cwd)
+    q_sel = q_sel if isinstance(q_sel, dict) else {}
+    complete = bool(q_sel.get("complete", q_code == 0))
+    errors = list(q_sel.get("errors") or [])
+    if not complete and not errors:
+        errors.append({"part": "board", "error": f"queue select exited {q_code} without a complete board"})
     in_flight = []
     # Check In progress and In review columns
     for col in ("In progress", "In review"):
-        col_data, _ = cli_fn("queue", "select", "--owner", owner, "--project", str(project), f"--status={col}", cwd=cwd)
+        col_data, col_code = cli_fn("queue", "select", "--owner", owner, "--project", str(project), f"--status={col}", cwd=cwd)
+        col_data = col_data if isinstance(col_data, dict) else {}
+        if not bool(col_data.get("complete", col_code == 0)):
+            complete = False
+            errors.append({"part": col, "error": f"queue select exited {col_code} without a complete column"})
         for it in col_data.get("selection") or []:
             st = observe_issue(it.get("url") or it.get("number"), cli_fn=cli_fn, cwd=cwd)
-            st["step"] = next_step(st)
+            st["status"] = col
             in_flight.append(st)
     return {
         "in_flight": in_flight,
         "parked": q_sel.get("parked") or [],
         "selection": q_sel.get("selection") or [],
+        "complete": complete,
+        "errors": errors,
     }
 
 
@@ -1044,46 +1053,194 @@ def observe_parent(parent_ref, gh_cmd="gh", cwd=None):
     }
 
 
-def next_item_for_parent(children, attempted=None, cli_fn=run_cli, cwd=None, exclude=None,
-                         require_labels=None, exclude_labels=None, board_index=None):
-    """Select the next child, honoring board order, labels, and native blocked-by links."""
-    attempted = attempted or set()
-    exclude = exclude or set()
-    require_labels = [label for label in (require_labels or []) if label]
-    exclude_labels = [label for label in (exclude_labels or []) if label]
-    candidates = []
-    for child in children:
-        if child.get("state") == "CLOSED" or child.get("number") in exclude:
-            continue
-        ref = child.get("url") or child.get("number")
-        if ref in attempted or child.get("number") in attempted:
-            continue
-        st = observe_issue(ref, cli_fn=cli_fn, cwd=cwd)
-        labels = st.get("labels") or []
-        if "triage:needs-attention" in labels:
-            continue
-        if require_labels and not all(label in labels for label in require_labels):
-            continue
-        if exclude_labels and any(label in labels for label in exclude_labels):
-            continue
-        blockers = [blocker for blocker in st.get("blocked_by") or []
-                    if blocker.get("state") == "OPEN"]
-        if len(blockers) > 1:
-            continue
-        if len(blockers) == 1 and not find_base_pr(ref, children, cli_fn=cli_fn, cwd=cwd, child_state=st):
-            continue
-        step = next_step(st)
-        if step in ("DONE", "PARKED", "WAITING"):
-            continue
-        candidates.append({**child, "_state": st, "_step": step,
-                           "_rank": board_rank(child.get("number"), board_index)})
-    candidates.sort(key=lambda entry: entry["_rank"])
-    for entry in candidates:
-        if entry["_state"].get("pr"):
-            return {key: value for key, value in entry.items() if not key.startswith("_")}
-    for entry in candidates:
-        return {key: value for key, value in entry.items() if not key.startswith("_")}
-    return None
+def scheduler_issue_record(state, board_fields=None, cli_fn=run_cli, cwd=None, blocker_cache=None):
+    """Normalize one observed issue into the scheduler's snapshot record."""
+    fields = board_fields or {}
+    url = state.get("issue") or state.get("url") or ""
+    number = state.get("number")
+    if number is None:
+        match = re.search(r"/issues/(\d+)", str(url))
+        number = int(match.group(1)) if match else None
+    repo = state.get("repo") or repo_from_github_url(url)
+    pr = state.get("pr")
+    if isinstance(pr, dict):
+        pr = dict(pr)
+        if isinstance(pr.get("number"), str) and pr["number"].isdigit():
+            pr["number"] = int(pr["number"])
+        pr["ci"] = pr.get("ci", state.get("ci"))
+        pr["reviews"] = pr.get("reviews", state.get("reviews") or [])
+        pr["review_summary"] = pr.get("review_summary", state.get("review_summary") or {})
+        pr["review_verdicts"] = pr.get("review_verdicts", state.get("review_verdicts") or [])
+        pr["pending_review_requests"] = pr.get(
+            "pending_review_requests", state.get("pending_review_requests") or [])
+        pr["unresolved_threads"] = pr.get(
+            "unresolved_threads", bool(state.get("unresolved_threads")))
+        pr.setdefault("state", "OPEN")
+    blocked_by = []
+    for blocker in state.get("blocked_by") or []:
+        entry = dict(blocker)
+        entry["repo"] = entry.get("repo") or repo_from_github_url(entry.get("url")) or repo
+        if (str(entry.get("state") or "").upper() == "OPEN"
+                and not entry.get("pr") and entry.get("number") is not None):
+            key = (entry["repo"], entry["number"])
+            if blocker_cache is not None and key in blocker_cache:
+                blocker_pr = blocker_cache[key]
+            else:
+                ref = entry.get("url") or f"{entry['repo']}#{entry['number']}"
+                blocker_state = observe_issue(ref, cli_fn=cli_fn, cwd=cwd)
+                blocker_pr = blocker_state.get("pr")
+                if blocker_cache is not None:
+                    blocker_cache[key] = blocker_pr
+            if blocker_pr and blocker_pr.get("head_branch"):
+                entry["pr"] = {"number": blocker_pr.get("number"),
+                               "url": blocker_pr.get("url"),
+                               "state": blocker_pr.get("state") or "OPEN",
+                               "head_branch": blocker_pr.get("head_branch")}
+        blocked_by.append(entry)
+    return {
+        "repo": repo,
+        "number": number,
+        "url": url,
+        "title": state.get("title"),
+        "body": state.get("body") or "",
+        "state": state.get("state") or "OPEN",
+        "labels": list(state.get("labels") or []),
+        "status": fields.get("status") if fields.get("status") is not None else state.get("status"),
+        "priority": fields.get("priority") if fields.get("priority") is not None else state.get("priority"),
+        "size": fields.get("size") if fields.get("size") is not None else state.get("size"),
+        "pr": pr,
+        "blocked_by": blocked_by,
+        "blocking": list(state.get("blocking") or []),
+        "evidence_complete": bool(state.get("evidence_complete", True) and url and number),
+        "errors": list(state.get("errors") or []),
+    }
+
+
+def acquire_runner_snapshot(*, kind, owner=None, project=None, issue=None, parents=(),
+                            exclude=(), require_labels=(), exclude_labels=(),
+                            auto_merge=False, correction_limit=CORRECTION_LIMIT,
+                            cwd=None, cli_fn=None, observe_issue_fn=None,
+                            observe_board_fn=None, observe_parent_fn=None,
+                            board_index_fn=None, prefetched=None):
+    """Acquire one fresh, normalized snapshot for the authorized scope.
+
+    This is the runner's read-only acquisition edge over the same observation
+    helpers it uses for actions. It never writes, and it returns an incomplete
+    snapshot instead of an empty one when a required read fails. ``prefetched``
+    carries the just-completed action's own post-action observation so a
+    boundary reuses that fresh read instead of repeating it.
+    """
+    cli_fn = cli_fn or run_cli
+    observe_issue_fn = observe_issue_fn or observe_issue
+    observe_board_fn = observe_board_fn or observe_board
+    observe_parent_fn = observe_parent_fn or observe_parent
+    board_index_fn = board_index_fn or load_board_index
+    prefetched = dict(prefetched or {})
+
+    def cached(ref):
+        if ref is None:
+            return None
+        if ref in prefetched:
+            return prefetched[ref]
+        text = str(ref)
+        match = re.search(r"(\d+)\s*$", text)
+        if match:
+            number = int(match.group(1))
+            for key, value in prefetched.items():
+                key_match = re.search(r"(\d+)\s*$", str(key))
+                if key_match and int(key_match.group(1)) == number:
+                    return value
+        return None
+    issues = []
+    children = []
+    errors = []
+    complete = True
+    scope = {
+        "kind": kind,
+        "owner": owner,
+        "project": project,
+        "issue": str(issue) if issue is not None else None,
+        "parents": [str(parent) for parent in parents],
+        "exclude": sorted({int(value) for value in exclude}),
+        "require_labels": [label for label in require_labels if label],
+        "exclude_labels": [label for label in exclude_labels if label],
+    }
+    board_fields = {}
+    blocker_cache = {}
+    if kind == "issue":
+        state = cached(issue) or observe_issue_fn(issue, cli_fn=cli_fn, cwd=cwd)
+        issues.append(scheduler_issue_record(state, cli_fn=cli_fn, cwd=cwd,
+                                             blocker_cache=blocker_cache))
+    elif kind == "parent":
+        board_fields = board_index_fn(owner, project, cli_fn=cli_fn) if owner and project else {}
+        for parent_ref in parents:
+            try:
+                parent_data = observe_parent_fn(parent_ref, cwd=cwd)
+            except Exception as error:
+                errors.append({"part": f"parent {parent_ref}", "error": str(error)})
+                complete = False
+                continue
+            for child in parent_data.get("children") or []:
+                children.append(child)
+                ref = child.get("url") or child.get("number")
+                state = cached(ref) or observe_issue_fn(ref, cli_fn=cli_fn, cwd=cwd)
+                state.setdefault("state", child.get("state"))
+                state.setdefault("title", child.get("title"))
+                fields = board_fields.get(child.get("number")) or {}
+                issues.append(scheduler_issue_record(state, board_fields=fields,
+                                                     cli_fn=cli_fn, cwd=cwd,
+                                                     blocker_cache=blocker_cache))
+    else:
+        board = observe_board_fn(owner, project, cli_fn=cli_fn, cwd=cwd)
+        complete = bool(board.get("complete", True))
+        errors.extend(board.get("errors") or [])
+        board_fields = board_index_fn(owner, project, cli_fn=cli_fn) if owner and project else {}
+        seen = set()
+        for item in ((board.get("in_flight") or []) + (board.get("parked") or [])):
+            ref = item_identity(item)
+            if not ref or ref in seen:
+                continue
+            seen.add(ref)
+            fields = board_fields.get(item.get("number")) or {}
+            if fields.get("status") is None:
+                fields = {**fields, "status": item.get("status")}
+            observed = cached(ref) or item
+            issues.append(scheduler_issue_record(observed, board_fields=fields,
+                                                 cli_fn=cli_fn, cwd=cwd,
+                                                 blocker_cache=blocker_cache))
+        for item in board.get("selection") or []:
+            ref = item_identity(item)
+            if not ref or ref in seen:
+                continue
+            seen.add(ref)
+            ref = item.get("url") or item.get("issue") or item.get("number")
+            state = cached(ref) or observe_issue_fn(ref, cli_fn=cli_fn, cwd=cwd)
+            fields = board_fields.get(item.get("number")) or {
+                key: item.get(key) for key in ("priority", "size")}
+            if fields.get("status") is None:
+                fields = {**fields, "status": "Ready"}
+            issues.append(scheduler_issue_record(state, board_fields=fields,
+                                                 cli_fn=cli_fn, cwd=cwd,
+                                                 blocker_cache=blocker_cache))
+    for record in issues:
+        if not record["evidence_complete"]:
+            complete = False
+            errors.extend(record["errors"] or [{
+                "part": f"{record.get('repo')}#{record.get('number')}",
+                "error": "the issue evidence is incomplete"}])
+    return {
+        "schema_version": scheduler.SCHEMA_VERSION,
+        "captured_at": None,
+        "scope": scope,
+        "policy": {"auto_merge": bool(auto_merge),
+                   "correction_limit": int(correction_limit)},
+        "sources": {"project": {"owner": owner, "number": project,
+                                "pages": None, "complete": complete}},
+        "complete": complete,
+        "errors": errors,
+        "issues": issues,
+        "children": children,
+    }
 
 
 def find_base_pr(child_ref, children, cli_fn=run_cli, cwd=None, child_state=None):
@@ -3750,7 +3907,8 @@ def main(argv=None):
     parser.add_argument("--narrative-category", default=narrative.DEFAULT_CATEGORY, help="discussion category slug for the run notebook (default lab-notebook)")
     parser.add_argument("--no-notebook", action="store_true", help="do not publish the run narrative to GitHub Discussions")
     parser.add_argument("--dry-run-scheduler", action="store_true",
-                        help="record read-only scheduler advice at controller boundaries; never executes it")
+                        help="record read-only scheduler evidence at each controller boundary "
+                             "(the dispatcher already executes the scheduler decision)")
     parser.add_argument("--no-deterministic-pr", action="store_true",
                         help="dispatch an LLM worker session for submit-pr instead of submitting deterministically")
     parser.add_argument("--monitor-interval", type=int, default=monitor_mod.DEFAULT_INTERVAL_SECONDS,
@@ -3913,10 +4071,13 @@ def main(argv=None):
         "no_symbol_indexing": args.no_symbol_indexing,
         "deterministic_pr": not args.no_deterministic_pr,
     }
-    attempted, delivered, park_failures = set(), [], []
-    pending_auto_merge = []
+    delivered = []
+    park_failures = []
     last_model = None
-    delivery_records = []
+    issue_results = {}
+    scope_issues = {}
+    scope_states = {}
+    visited = []
 
     session_monitor = monitor_mod.Monitor(notes_dir)
     options["monitor"] = session_monitor
@@ -3930,7 +4091,8 @@ def main(argv=None):
             correction_limit=CORRECTION_LIMIT,
             log=lambda line: print(f"[{time.strftime('%X')}] {line}", flush=True))
         print(f"[{time.strftime('%X')}] Scheduler observer enabled (--dry-run-scheduler); "
-              "advice is recorded and never executed.", flush=True)
+              "it records read-only boundary evidence beside the dispatcher's own action.",
+              flush=True)
     # Bind the action's helper functions once per run. Binding inside main keeps
     # test patch targets on this module effective and passes one explicit
     # dependency object instead of a mutable service locator.
@@ -4068,135 +4230,198 @@ def main(argv=None):
             park_failures.append({"issue": issue_url, "reason": text, "output": out})
         return code
 
-    previous_states = {}
+    def issue_key(record):
+        record = record or {}
+        return (record.get("url") or record.get("issue")
+                or (f"{record.get('repo')}#{record.get('number')}"
+                    if record.get("repo") and record.get("number") is not None else None))
+
+    endpoint_rank = {"not-started": 0, "waiting": 1, "stopped": 2, "parked": 3,
+                     "DONE": 4, "merged": 5}
+
+    def record_result(issue, *, pr=None, endpoint=None, merge_commit=None):
+        """Keep one truthful result per issue; revisit updates, never duplicates."""
+        if not issue:
+            return None
+        record = issue_results.get(issue)
+        if record is None:
+            record = {"issue": issue, "models": selected_models}
+            issue_results[issue] = record
+        if pr is not None:
+            record["pr"] = pr
+        if endpoint is not None:
+            current = record.get("endpoint")
+            if current is None or endpoint_rank.get(endpoint, 0) >= endpoint_rank.get(current, 0):
+                record["endpoint"] = endpoint
+        if merge_commit:
+            record["merge_commit"] = merge_commit
+        return record
+
+    def remember_scope(records):
+        for record in records or []:
+            key = issue_key(record)
+            if not key:
+                continue
+            scope_issues[key] = record
+            state = action_state(record)
+            previous = scope_states.get(key)
+            if previous and (previous.get("pr") or {}).get("state") == "MERGED" \
+                    and (state.get("pr") or {}).get("state") != "MERGED":
+                continue
+            scope_states[key] = state
+
+    def remember_state(state):
+        key = issue_key(state)
+        if not key:
+            return
+        scope_states[key] = state
+        if state.get("pr") and state.get("pr", {}).get("state") == "MERGED":
+            record_result(key, pr=state["pr"].get("url"), endpoint="merged")
+
     selection_recorded = False
     recorded_parents = set()
-    monitor_selection = []
-    final_states = []
     throughput_marks = []
-    # Consecutive sessions that failed because the worker could not be reached.
-    # A single such failure may be a transient blip; repeated ones mean the run
-    # has lost its worker and must stop rather than park issues it never touched
-    # (#391). Reset by any healthy session.
     unreachable_streak = 0
     unreachable_issues = []
 
     def mark_throughput():
-        done = sum(1 for record in delivery_records if record.get("endpoint") == "DONE")
+        done = sum(1 for record in issue_results.values() if record.get("endpoint") == "DONE")
         if done:
             throughput_marks.append({"name": f"issue {done}",
                                      "hours_per_done": round((time.time() - start_time) / 3600 / done, 2)})
 
-    parent_children = None
+    def selection_snapshot(snapshot):
+        return [{"issue": record.get("url") or f"{record.get('repo')}#{record.get('number')}",
+                 "number": record.get("number")} for record in snapshot.get("issues") or []]
+
+    def boundary_scope(kind, parent_ref=None, issue_ref=None):
+        if kind == "parent":
+            return {"parents": [parent_ref]}
+        if kind == "issue":
+            return {"issue": issue_ref}
+        return {}
+
+    once_issue = None
     parent_index = 0
-    current_parent = None
-    board_index = {}
+    snapshot = None
+    final_snapshot = None
+    prefetched = {}
+    # Issues with an un-released durable attention stop. The stop record is the
+    # source; this run-local projection keeps the controller from dispatching
+    # them again while other authorized work continues.
+    stopped_issues = set()
     while True:
         if session_monitor.stopped:
             break
         if time.time() >= deadline_time:
             break
         if direct_issue:
-            item = {"url": direct_issue}
+            kind, scope_args = "issue", {"issue": direct_issue}
+            parent_ref = None
+            active_issue = direct_issue
+        elif once_issue:
+            kind, scope_args = "issue", {"issue": once_issue}
+            parent_ref = None
+            active_issue = once_issue
         elif parents:
             if parent_index >= len(parents):
                 print(f"[{time.strftime('%X')}] No more parent issues.")
                 break
             parent_ref = parents[parent_index]
-            if parent_children is None or current_parent != parent_ref:
-                print(f"[{time.strftime('%X')}] Reading parent issue {parent_ref}...")
-                parent_data = observe_parent(parent_ref, cwd=options.get("cwd"))
-                parent_children = parent_data.get("children") or []
-                current_parent = parent_ref
-                board_index = load_board_index(owner, project, cli_fn=run_cli)
-            if parent_ref not in recorded_parents:
-                monitor_selection.extend(parent_children or [])
-                session_monitor.selection(parent_children, required_labels=require_labels,
-                                          exclude_labels=exclude_labels)
-                session_monitor.write(force=True)
-                print(session_monitor.status_line(), flush=True)
-                recorded_parents.add(parent_ref)
-            item = next_item_for_parent(parent_children, attempted, cli_fn=run_cli, cwd=options.get("cwd"),
-                                        exclude=exclude, require_labels=require_labels,
-                                        exclude_labels=exclude_labels, board_index=board_index)
-            if item is None:
-                if observer is not None:
-                    observer.observe(
-                        boundary="parent-selection",
-                        legacy=legacy_choice_record(None),
-                        scope={"parents": [parent_ref]},
-                        context={"attempted": sorted(str(value) for value in attempted),
-                                 "active_issue": None,
-                                 "legacy_candidates": [ref for ref in
-                                                       (item_identity(child) for child in parent_children or [])
-                                                       if ref]})
-                print(f"[{time.strftime('%X')}] Parent {parent_ref} has no more actionable items.")
-                parent_index += 1
-                parent_children = None
-                current_parent = None
-                board_index = {}
-                continue
+            kind, scope_args = "parent", {"parents": [parent_ref]}
+            active_issue = None
         else:
-            print(f"[{time.strftime('%X')}] Reading board for project {owner}/{project}...")
-            board = observe_board(owner, project)
-            if not selection_recorded:
-                monitor_selection = ((board.get("parked") or [])
-                                     + (board.get("selection") or []))
-                session_monitor.selection(monitor_selection, required_labels=require_labels,
-                                          exclude_labels=exclude_labels)
+            kind, scope_args = "queue", {}
+            parent_ref = None
+            active_issue = None
+
+        print(f"[{time.strftime('%X')}] Observing {kind} scope"
+              + (f" {parent_ref}" if parent_ref else "") + "...", flush=True)
+        snapshot = acquire_runner_snapshot(
+            kind=kind, owner=owner, project=project,
+            exclude=set(exclude) | stopped_issues,
+            require_labels=require_labels, exclude_labels=exclude_labels,
+            auto_merge=args.auto_merge, correction_limit=CORRECTION_LIMIT,
+            cwd=options.get("cwd"), prefetched=prefetched, **scope_args)
+        prefetched = {}
+        final_snapshot = snapshot
+        remember_scope(snapshot.get("issues") or [])
+
+        if kind == "queue" and not selection_recorded:
+            session_monitor.selection(selection_snapshot(snapshot),
+                                      required_labels=require_labels,
+                                      exclude_labels=exclude_labels)
+            session_monitor.write(force=True)
+            print(session_monitor.status_line(), flush=True)
+            selection_recorded = True
+        if kind == "parent" and parent_ref not in recorded_parents:
+            session_monitor.selection(selection_snapshot(snapshot),
+                                      required_labels=require_labels,
+                                      exclude_labels=exclude_labels)
+            session_monitor.write(force=True)
+            print(session_monitor.status_line(), flush=True)
+            recorded_parents.add(parent_ref)
+
+        decision = scheduler.decide(snapshot)
+        chosen = decision.get("chosen")
+        if observer is not None:
+            if chosen:
+                legacy = {"outcome": "selected", "issue": chosen.get("url"),
+                          "step": chosen.get("step")}
+            else:
+                legacy = {"outcome": "no-action", "issue": None, "step": None}
+            boundary = {"queue": "queue-selection", "parent": "parent-selection",
+                        "issue": "issue-selection"}[kind]
+            observer.observe(
+                boundary=boundary, legacy=legacy,
+                scope=boundary_scope(kind, parent_ref, direct_issue or once_issue),
+                context={"active_issue": chosen.get("url") if chosen else None,
+                         "head": None})
+        if not decision.get("complete"):
+            scope_mismatch = checkout_repo_mismatch(checkout_repo,
+                                                    snapshot.get("issues") or [])
+            if scope_mismatch:
+                session_monitor.add("checkout_repo", "selection", monitor_mod.STOP,
+                                    monitor_mod.FAIL, scope_mismatch,
+                                    {"checkout_repo": checkout_repo})
                 session_monitor.write(force=True)
                 print(session_monitor.status_line(), flush=True)
-                selection_recorded = True
-            item = next_item(board, attempted, exclude=exclude)
-
-        if observer is not None and not direct_issue:
-            if parents:
-                candidates = [item_identity(child) for child in parent_children or []]
-                observer.observe(
-                    boundary="parent-selection",
-                    legacy=legacy_choice_record(item),
-                    scope={"parents": [parent_ref]},
-                    context={"attempted": sorted(str(value) for value in attempted),
-                             "active_issue": None,
-                             "legacy_candidates": [ref for ref in candidates if ref]})
-            else:
-                candidates = [item_identity(entry) for entry in
-                              (board.get("in_flight") or []) + (board.get("parked") or [])
-                              + (board.get("selection") or [])]
-                observer.observe(
-                    boundary="queue-selection",
-                    legacy=legacy_choice_record(item),
-                    scope={},
-                    context={"attempted": sorted(str(value) for value in attempted),
-                             "active_issue": None,
-                             "legacy_candidates": [ref for ref in candidates if ref]})
-
-        def drain_pending():
-            if not (args.auto_merge and pending_auto_merge):
-                return
-            for outcome in drain_auto_merge_candidates(
-                pending_auto_merge, owner=owner, project=project,
-                authorization=args.authorization, observe_fn=observe_issue,
-                merge_fn=auto_merge_pr, cli_fn=run_cli, cwd=options.get("cwd"),
-                observer=observer,
-            ):
-                if outcome.get("merged"):
-                    print(f"[{time.strftime('%X')}] Drained merge:auto PR {outcome['pr']} at {outcome.get('merge_commit')}", flush=True)
-                    notebook.merge(outcome["issue"], outcome["pr"], outcome.get("merge_commit"))
-                    for rec in delivery_records:
-                        if rec.get("issue") == outcome["issue"] or rec.get("pr") == outcome["pr"]:
-                            rec["endpoint"] = "merged"
-                            rec["merge_commit"] = outcome.get("merge_commit")
-                    for st in final_states:
-                        if (st.get("issue") == outcome["issue"]
-                                or (st.get("pr") or {}).get("url") == outcome["pr"]):
-                            if isinstance(st.get("pr"), dict):
-                                st["pr"]["state"] = "MERGED"
-        drain_pending()
-        if item is None:
-            print(f"[{time.strftime('%X')}] No more actionable items.")
+                print(f"[{time.strftime('%X')}] {scope_mismatch}", flush=True)
+                return 1
+            message = "; ".join(
+                f"{(error.get('part') + ': ') if isinstance(error, dict) and error.get('part') else ''}"
+                f"{error.get('error') if isinstance(error, dict) else error}"
+                for error in decision.get("errors") or []) or "the observation is incomplete"
+            print(f"[{time.strftime('%X')}] No executable decision: {message}", flush=True)
+            session_monitor.add("scheduler_acquisition", "boundary", monitor_mod.ALERT,
+                                monitor_mod.FAIL, message, {"errors": decision.get("errors")})
+            session_monitor.write(force=True)
             break
-        item_mismatch = checkout_repo_mismatch(checkout_repo, [item])
+        if chosen is None:
+            if parents and parent_index + 1 < len(parents):
+                print(f"[{time.strftime('%X')}] Parent {parent_ref} has no executable action; "
+                      "moving to the next parent.", flush=True)
+                parent_index += 1
+                continue
+            print(f"[{time.strftime('%X')}] No executable action for this complete observation.",
+                  flush=True)
+            break
+
+        issue_ref = chosen.get("url") or f"{chosen['repo']}#{chosen['number']}"
+        issue_record = next((record for record in snapshot.get("issues") or []
+                             if record.get("repo") == chosen.get("repo")
+                             and record.get("number") == chosen.get("number")), None)
+        if issue_record is None:
+            print(f"[{time.strftime('%X')}] HALT: the selected action is absent from the "
+                  "observation it was chosen from.", flush=True)
+            return 1
+        step = chosen["step"]
+        if args.once and once_issue is None:
+            once_issue = issue_ref
+        if issue_ref not in visited:
+            visited.append(issue_ref)
+
+        item_mismatch = checkout_repo_mismatch(checkout_repo, [issue_record])
         if item_mismatch:
             session_monitor.add("checkout_repo", "selection", monitor_mod.STOP, monitor_mod.FAIL,
                                 item_mismatch, {"checkout_repo": checkout_repo})
@@ -4204,432 +4429,330 @@ def main(argv=None):
             print(session_monitor.status_line(), flush=True)
             print(f"[{time.strftime('%X')}] {item_mismatch}", flush=True)
             return 1
-        issue_ref = item.get("url") or item.get("issue") or (str(item["number"]) if item.get("number") is not None else None)
-        print(f"[{time.strftime('%X')}] Selected item: {issue_ref} - {item.get('title')}")
-        attempted.add(issue_ref)
-        recovery, recovery_error = recover_action_history(issue_ref, cli_fn=run_cli,
-                                                          cwd=options.get("cwd"))
-        if recovery_error:
-            print(f"[{time.strftime('%X')}] Action history read failed for {issue_ref}: "
-                  f"{recovery_error}. Dispatch will halt rather than run without "
-                  "restart state.", flush=True)
-            session_monitor.add("action_history", "selection", monitor_mod.ALERT,
-                                monitor_mod.FAIL, recovery_error,
-                                {"issue": issue_ref})
-            session_monitor.write(force=True)
-        published_pr = (recovery or {}).get("published")
-        repair_attempts = (recovery or {}).get("repair_attempts", 0)
-        interrupted = (recovery or {}).get("interrupted")
-        required_release = release_required_stop(recovery)
 
-        def flush_monitor(state, step, phase_end=False):
-            # The action flushed its own pending monitor entry before returning;
-            # this records only the issue phase boundary for the caller.
-            if phase_end:
-                session_monitor.phase_end("issue", issue=state.get("issue") or issue_ref, step=step,
-                                          state=state,
-                                          remaining_minutes=(deadline_time - time.time()) / 60)
-            session_monitor.write(force=True)
-            print(session_monitor.status_line(), flush=True)
-
+        state = action_state(issue_record)
+        print(f"[{time.strftime('%X')}] Selected action: {issue_ref} {step}", flush=True)
         session_monitor.phase_start("issue", issue=issue_ref,
                                     remaining_minutes=(deadline_time - time.time()) / 60)
         session_monitor.write(force=True)
         print(session_monitor.status_line(), flush=True)
+
+        recovery, recovery_error = recover_action_history(issue_ref, cli_fn=run_cli,
+                                                          cwd=options.get("cwd"))
+        if recovery_error:
+            print(f"[{time.strftime('%X')}] Action history read failed for {issue_ref}: "
+                  f"{recovery_error}. Dispatch will halt rather than run without restart state.",
+                  flush=True)
+            session_monitor.add("action_history", "selection", monitor_mod.ALERT,
+                                monitor_mod.FAIL, recovery_error, {"issue": issue_ref})
+            session_monitor.write(force=True)
+            break
+        published_pr = (recovery or {}).get("published")
+        interrupted = (recovery or {}).get("interrupted")
+        required_release = release_required_stop(recovery)
+
+        if interrupted:
+            resolution = resolve_interrupted_action(
+                issue_ref, interrupted, state, cli_fn=run_cli, cwd=options.get("cwd"))
+            if resolution["status"] == "published":
+                error = record_recovered_outcome(issue_ref, interrupted, resolution["pr"],
+                                                 cli_fn=run_cli, cwd=options.get("cwd"))
+                if error:
+                    session_monitor.add("record_write", "issue", monitor_mod.STOP,
+                                        monitor_mod.FAIL,
+                                        f"Recovered outcome record failed: {error}",
+                                        {"issue": issue_ref})
+                    session_monitor.write(force=True)
+                    print(f"[{time.strftime('%X')}] HALT: recovered outcome record failed: {error}",
+                          flush=True)
+                    return 1
+                print(f"[{time.strftime('%X')}] Recovered interrupted action for {issue_ref}: "
+                      f"PR {resolution['pr'].get('url')} at {resolution['pr'].get('head')}; "
+                      "the action is not repeated.", flush=True)
+            else:
+                error = record_unknown_outcome(issue_ref, interrupted, resolution, state,
+                                               cli_fn=run_cli, cwd=options.get("cwd"))
+                if error:
+                    session_monitor.add("record_write", "issue", monitor_mod.STOP,
+                                        monitor_mod.FAIL,
+                                        f"Unknown-outcome stop record failed: {error}",
+                                        {"issue": issue_ref})
+                    session_monitor.write(force=True)
+                    print(f"[{time.strftime('%X')}] HALT: unknown-outcome stop record failed: {error}",
+                          flush=True)
+                    return 1
+                pr_url = parked_pr_url(state, published_pr, cli_fn=run_cli,
+                                       cwd=options.get("cwd"))
+                code = record_park(state["issue"], pr_url, resolution["cause"], kind="blocker")
+                if code != 0:
+                    session_monitor.add("record_write", "issue", monitor_mod.STOP,
+                                        monitor_mod.FAIL,
+                                        "Unknown-outcome stop write failed.",
+                                        {"issue": issue_ref, "cause": resolution["cause"]})
+                    session_monitor.write(force=True)
+                    print(f"[{time.strftime('%X')}] HALT: unknown-outcome stop write failed; the "
+                          "controller will not repeat the action.", flush=True)
+                    return 1
+                record_result(issue_ref, pr=pr_url, endpoint="parked")
+                remember_state(state)
+                stopped_issues.add(chosen["number"])
+                if args.once or direct_issue:
+                    break
+                continue
+            continue
+
         if required_release:
-            state = observe_issue(issue_ref)
-            pr_url = parked_pr_url(state, published_pr, cli_fn=run_cli,
-                                   cwd=options.get("cwd"))
-            flush_monitor(state, "PARKED", phase_end=True)
-            delivery_records.append({"issue": state.get("issue") or issue_ref,
-                                     "pr": pr_url, "endpoint": "parked",
-                                     "models": selected_models})
-            final_states.append(dict(state))
+            # The durable stop is authoritative. Do not dispatch or rewrite it;
+            # leave the issue to a person's release and keep other work moving.
+            pr_url = parked_pr_url(state, published_pr, cli_fn=run_cli, cwd=options.get("cwd"))
+            record_result(issue_ref, pr=pr_url, endpoint="parked")
+            remember_state(state)
+            stopped_issues.add(chosen["number"])
             print(f"[{time.strftime('%X')}] {issue_ref} has an exhausted-action stop at "
-                  f"{(required_release.get('url') or 'an unknown comment')}; a person's "
-                  "release is required before it is selected again.", flush=True)
+                  f"{(required_release.get('url') or 'an unknown comment')}; a person's release "
+                  "is required before it is selected again.", flush=True)
             if args.once or direct_issue:
                 break
-            # A release-required stop holds this issue only. A board or parent
-            # run must keep selecting other eligible issues.
             continue
-        # Issue reconciliation loop
-        state = None
-        state_source = None
-        worktree = None
-        count_delivery = object()
-        while True:
-            if state is None:
-                state = observe_issue(issue_ref)
-                state_source = "observe"
-                if not state.get("pr"):
-                    seeded = seed_recovered_pr(issue_ref, published_pr, cli_fn=run_cli,
-                                               cwd=options.get("cwd"))
-                    if seeded:
-                        state["pr"] = seeded
-            if interrupted:
-                resolution = resolve_interrupted_action(
-                    issue_ref, interrupted, state, cli_fn=run_cli,
+
+        delivery_pr = (state.get("pr") or {}).get("url") or (published_pr or {}).get("url")
+        repair_attempts = runner_records.count_repair_starts(
+            (recovery or {}).get("records") or [], delivery_pr=delivery_pr)
+        head = (state.get("pr") or {}).get("head")
+
+        if step not in ("park-blocker",):
+            prior = runner_records.repeated_action(
+                (recovery or {}).get("records") or [], step, head)
+            if prior:
+                cause = (f"{step} completed without changing its relevant state; "
+                         "reselection would repeat the same action.")
+                error = record_repeated_stop(issue_ref, prior, state, cause,
+                                             cli_fn=run_cli, cwd=options.get("cwd"))
+                if error:
+                    session_monitor.add("record_write", "issue", monitor_mod.STOP,
+                                        monitor_mod.FAIL,
+                                        f"Unchanged-action stop record failed: {error}",
+                                        {"issue": issue_ref})
+                    session_monitor.write(force=True)
+                    print(f"[{time.strftime('%X')}] HALT: unchanged-action stop record failed: {error}",
+                          flush=True)
+                    return 1
+                pr_url = parked_pr_url(state, published_pr, cli_fn=run_cli,
+                                       cwd=options.get("cwd"))
+                code = record_park(state["issue"], pr_url, cause)
+                if code != 0:
+                    session_monitor.add("record_write", "issue", monitor_mod.STOP,
+                                        monitor_mod.FAIL,
+                                        "Unchanged-action attention stop write failed.",
+                                        {"issue": issue_ref})
+                    session_monitor.write(force=True)
+                    print(f"[{time.strftime('%X')}] HALT: unchanged-action attention stop write "
+                          "failed.", flush=True)
+                    return 1
+                record_result(issue_ref, pr=pr_url, endpoint="parked")
+                remember_state(state)
+                stopped_issues.add(chosen["number"])
+                print(f"[{time.strftime('%X')}] {issue_ref} stopped: {cause}", flush=True)
+                if args.once or direct_issue:
+                    break
+                continue
+
+        remaining_minutes = (deadline_time - time.time()) / 60
+        if should_stop_for_floor(step, remaining_minutes, args.floor,
+                                 options.get("deterministic_pr", True)):
+            print(f"[{time.strftime('%X')}] Time budget floor reached ({remaining_minutes:.1f}m "
+                  f"< {args.floor}m) before {step}. Stopping.", flush=True)
+            park_text = phase_boundary_park(state, step, remaining_minutes, args.floor)
+            if park_text:
+                pr_url = (state.get("pr") or {}).get("url")
+                code = record_park(state["issue"], pr_url, park_text, kind="time")
+                record_result(issue_ref, pr=pr_url,
+                              endpoint="time-park" if code == 0 else "park-failed")
+                delivered.append(issue_ref)
+            remember_state(state)
+            break
+
+        if step == "merge":
+            pr = state.get("pr") or {}
+            pr_url = pr.get("url")
+            merge_head = pr.get("head")
+            repo = (repo_from_github_url(pr_url) or repo_from_github_url(issue_ref)
+                    or state.get("repo"))
+            if pr_url and merge_head and repo:
+                print(f"[{time.strftime('%X')}] Merging merge:auto PR {pr_url} "
+                      f"({merge_head[:7]})...", flush=True)
+                mres = auto_merge_pr(
+                    pr_url, merge_head, repo, owner=owner, project=project,
+                    authorization=args.authorization, cli_fn=run_cli,
                     cwd=options.get("cwd"))
-                if resolution["status"] == "published":
-                    error = record_recovered_outcome(
-                        issue_ref, interrupted, resolution["pr"], cli_fn=run_cli,
-                        cwd=options.get("cwd"))
-                    if error:
-                        session_monitor.add("record_write", "issue", monitor_mod.STOP,
-                                            monitor_mod.FAIL,
-                                            f"Recovered outcome record failed: {error}",
-                                            {"issue": state.get("issue") or issue_ref})
-                        flush_monitor(state, "recovery", phase_end=True)
-                        print(f"[{time.strftime('%X')}] HALT: recovered outcome record "
-                              f"failed: {error}", flush=True)
-                        return 1
-                    published_pr = resolution["pr"]
-                    state["pr"] = resolution["pr"]
-                    print(f"[{time.strftime('%X')}] Recovered interrupted action for "
-                          f"{issue_ref}: PR {resolution['pr'].get('url')} at "
-                          f"{resolution['pr'].get('head')}; the action is not repeated.",
-                          flush=True)
-                else:
-                    error = record_unknown_outcome(
-                        issue_ref, interrupted, resolution, state,
-                        cli_fn=run_cli, cwd=options.get("cwd"))
-                    if error:
-                        session_monitor.add("record_write", "issue", monitor_mod.STOP,
-                                            monitor_mod.FAIL,
-                                            f"Unknown-outcome stop record failed: {error}",
-                                            {"issue": state.get("issue") or issue_ref})
-                        flush_monitor(state, "recovery", phase_end=True)
-                        print(f"[{time.strftime('%X')}] HALT: unknown-outcome stop "
-                              f"record failed: {error}", flush=True)
-                        return 1
-                    pr_url = parked_pr_url(state, published_pr, cli_fn=run_cli,
-                                           cwd=options.get("cwd"))
-                    code = record_park(state["issue"], pr_url, resolution["cause"],
-                                       kind="blocker")
-                    if code != 0:
-                        session_monitor.add("record_write", "issue", monitor_mod.STOP,
-                                            monitor_mod.FAIL,
-                                            "Unknown-outcome stop write failed.",
-                                            {"issue": state.get("issue") or issue_ref,
-                                             "cause": resolution["cause"]})
-                        flush_monitor(state, "recovery", phase_end=True)
-                        print(f"[{time.strftime('%X')}] HALT: unknown-outcome stop write "
-                              "failed; the controller will not repeat the action.",
-                              flush=True)
-                        return 1
-                    delivery_records.append({"issue": state.get("issue") or issue_ref,
-                                             "pr": pr_url, "endpoint": "parked",
-                                             "models": selected_models})
-                    final_states.append(dict(state))
-                    flush_monitor(state, "recovery", phase_end=True)
+            else:
+                mres = {"merged": False, "reason": "no identified PR head or repository"}
+            if mres.get("merged"):
+                merge_commit = mres.get("merge_commit")
+                record_result(issue_ref, pr=pr_url, endpoint="merged",
+                              merge_commit=merge_commit)
+                merged_state = dict(state)
+                merged_state["pr"] = {**pr, "state": "MERGED"}
+                remember_state(merged_state)
+                delivered.append(issue_ref)
+                mark_throughput()
+                print(f"[{time.strftime('%X')}] Auto-merged {pr_url} at {merge_commit}", flush=True)
+                checkpoint = (f"**Auto-merged** — {pr_url} (`{merge_commit}`) for "
+                              f"{state.get('issue') or issue_ref}.")
+                if notebook.discussion and notebook.discussion.get("url"):
+                    checkpoint += f" Run narrative: {notebook.discussion['url']}"
+                narrative.post_issue_checkpoint(run_cli, state["issue"], checkpoint,
+                                                cwd=options.get("cwd"))
+                notebook.merge(state.get("issue") or issue_ref, pr_url, merge_commit)
+                if args.once or direct_issue:
                     break
-                interrupted = None
-            current_delivery = ((state.get("pr") or {}).get("url")
-                                or (published_pr or {}).get("url"))
-            if current_delivery != count_delivery:
-                repair_attempts = runner_records.count_repair_starts(
-                    (recovery or {}).get("records") or [],
-                    delivery_pr=current_delivery)
-                count_delivery = current_delivery
-            step = next_step(state, waive_needs_attention=args.conflict_repair)
-            if recovery_error and step not in ("DONE", "PARKED", "WAITING", "wait-ci"):
-                session_monitor.add("action_history", "issue", monitor_mod.STOP,
-                                    monitor_mod.FAIL,
-                                    f"Action history is unreadable: {recovery_error}",
-                                    {"issue": state.get("issue") or issue_ref})
-                flush_monitor(state, step, phase_end=True)
-                print(f"[{time.strftime('%X')}] HALT: action history for {issue_ref} is "
-                      f"unreadable ({recovery_error}); refusing to dispatch without "
-                      "restart state.", flush=True)
-                return 1
-            if observer is not None:
-                observer.observe(
-                    boundary="issue-reconciliation",
-                    legacy={"outcome": "reconciliation",
-                            "issue": state.get("issue") or issue_ref, "step": step},
-                    scope={"issue": state.get("issue") or issue_ref},
-                    context={"attempted": sorted(str(value) for value in attempted),
-                             "active_issue": state.get("issue") or issue_ref,
-                             "head": (state.get("pr") or {}).get("head"),
-                             "waive_needs_attention": bool(args.conflict_repair),
-                             "state_source": state_source})
-            remaining_minutes = (deadline_time - time.time()) / 60
-            flush_monitor(state, step, phase_end=step in ("DONE", "PARKED", "WAITING"))
-            if session_monitor.stopped:
-                print(f"[{time.strftime('%X')}] Monitor stop: {session_monitor.stopped}", flush=True)
-                break
-            if step not in ("DONE", "PARKED", "WAITING", "wait-ci", "park-blocker"):
-                prior = runner_records.repeated_action(
-                    (recovery or {}).get("records") or [], step,
-                    (state.get("pr") or {}).get("head"))
-                if prior:
-                    cause = (f"{step} completed without changing its relevant state; "
-                             f"reselection would repeat the same action.")
-                    error = record_repeated_stop(
-                        issue_ref, prior, state, cause, cli_fn=run_cli,
-                        cwd=options.get("cwd"))
-                    if error:
-                        session_monitor.add("record_write", "issue", monitor_mod.STOP,
-                                            monitor_mod.FAIL,
-                                            f"Unchanged-action stop record failed: {error}",
-                                            {"issue": state.get("issue") or issue_ref})
-                        flush_monitor(state, step, phase_end=True)
-                        print(f"[{time.strftime('%X')}] HALT: unchanged-action stop "
-                              f"record failed: {error}", flush=True)
-                        return 1
-                    pr_url = parked_pr_url(state, published_pr, cli_fn=run_cli,
-                                           cwd=options.get("cwd"))
-                    code = record_park(state["issue"], pr_url, cause)
-                    if code != 0:
-                        session_monitor.add("record_write", "issue", monitor_mod.STOP,
-                                            monitor_mod.FAIL,
-                                            "Unchanged-action attention stop write failed.",
-                                            {"issue": state.get("issue") or issue_ref})
-                        flush_monitor(state, step, phase_end=True)
-                        print(f"[{time.strftime('%X')}] HALT: unchanged-action attention "
-                              "stop write failed.", flush=True)
-                        return 1
-                    delivery_records.append({"issue": state.get("issue") or issue_ref,
-                                             "pr": pr_url, "endpoint": "parked",
-                                             "models": selected_models})
-                    final_states.append(dict(state))
-                    flush_monitor(state, step, phase_end=True)
-                    print(f"[{time.strftime('%X')}] {issue_ref} stopped: {cause}", flush=True)
-                    break
-            if should_stop_for_floor(step, remaining_minutes, args.floor,
-                                     options.get("deterministic_pr", True)):
-                print(f"[{time.strftime('%X')}] Time budget floor reached ({remaining_minutes:.1f}m < {args.floor}m) before {step}. Stopping.")
-                flush_monitor(state, step, phase_end=True)
-                park_text = phase_boundary_park(state, step, remaining_minutes, args.floor)
-                if park_text:
-                    pr_url = (state.get("pr") or {}).get("url")
-                    code = record_park(state["issue"], pr_url, park_text, kind="time")
-                    delivered.append(issue_ref)
-                    delivery_records.append({"issue": state.get("issue") or issue_ref, "pr": pr_url,
-                                             "endpoint": "time-park" if code == 0 else "park-failed",
-                                             "models": selected_models})
-                final_states.append(dict(state))
-                break
-            print(f"[{time.strftime('%X')}] {issue_ref}: next step is {step}")
-            if step in ("DONE", "PARKED", "WAITING"):
-                print(f"[{time.strftime('%X')}] {issue_ref} reached endpoint state: {step}")
-                delivered.append(issue_ref)
-                delivery_records.append({"issue": state.get("issue") or issue_ref,
-                                         "pr": (state.get("pr") or {}).get("url"), "endpoint": step,
-                                         "models": selected_models})
-                final_states.append(dict(state))
-                if step == "DONE":
-                    mark_throughput()
-                    if observer is not None:
-                        pr = state.get("pr") or {}
-                        pr_url = pr.get("url")
-                        head = pr.get("head")
-                        repo = (repo_from_github_url(pr_url)
-                                or repo_from_github_url(state.get("issue") or issue_ref))
-                        will_merge = bool(args.auto_merge and auto_merge_eligible(state)
-                                          and pr_url and head and repo)
-                        observer.observe(
-                            boundary="merge-check",
-                            legacy={"outcome": "merge-attempt" if will_merge else "merge-skipped",
-                                    "issue": state.get("issue") or issue_ref, "step": "merge",
-                                    "reason": None if will_merge else
-                                    "the run has no merge authority or the issue is not "
-                                    "merge:auto eligible with an identified PR head"},
-                            scope={"issue": state.get("issue") or issue_ref},
-                            context={"deferred": False, "head": head,
-                                     "active_issue": state.get("issue") or issue_ref,
-                                     "attempted": sorted(str(value) for value in attempted)})
-                    merged_now = False
-                    if args.auto_merge and auto_merge_eligible(state):
-                        pr = state.get("pr") or {}
-                        pr_url = pr.get("url")
-                        head = pr.get("head")
-                        repo = repo_from_github_url(pr_url) or repo_from_github_url(state.get("issue") or issue_ref)
-                        if pr_url and head and repo:
-                            print(f"[{time.strftime('%X')}] Eagerly merging merge:auto PR {pr_url} ({head[:7]})...", flush=True)
-                            mres = auto_merge_pr(
-                                pr_url, head, repo, owner=owner, project=project,
-                                authorization=args.authorization, cli_fn=run_cli, cwd=options.get("cwd"),
-                            )
-                            if mres.get("merged"):
-                                merged_now = True
-                                delivery_records[-1]["endpoint"] = "merged"
-                                delivery_records[-1]["merge_commit"] = mres.get("merge_commit")
-                                if isinstance(final_states[-1].get("pr"), dict):
-                                    final_states[-1]["pr"]["state"] = "MERGED"
-                                print(f"[{time.strftime('%X')}] Auto-merged {pr_url} at {mres.get('merge_commit')}", flush=True)
-                                checkpoint = f"**Auto-merged** — {pr_url} (`{mres.get('merge_commit')}`) for {state.get('issue') or issue_ref}."
-                                if notebook.discussion and notebook.discussion.get("url"):
-                                    checkpoint += f" Run narrative: {notebook.discussion['url']}"
-                                narrative.post_issue_checkpoint(run_cli, state["issue"], checkpoint, cwd=options.get("cwd"))
-                                notebook.merge(state.get("issue") or issue_ref, pr_url, mres.get("merge_commit"))
-                            else:
-                                print(f"[{time.strftime('%X')}] Auto-merge skipped for {pr_url}: {mres.get('reason')}", flush=True)
-                                delivery_records[-1]["auto_merge_skipped"] = mres.get("reason")
-                                pending_auto_merge.append({"issue": state.get("issue") or issue_ref, "pr": pr_url})
-                    if not merged_now:
-                        set_board_status(issue_ref, "In review", owner, project, cli_fn=run_cli, cwd=options.get("cwd"))
-                elif step == "WAITING" and args.auto_merge and auto_merge_eligible(state):
-                    pr_url = (state.get("pr") or {}).get("url")
-                    if pr_url:
-                        pending_auto_merge.append({"issue": state.get("issue") or issue_ref, "pr": pr_url})
-                break
-            if step == "park-blocker":
-                pr_url = parked_pr_url(state, published_pr, cli_fn=run_cli, cwd=options.get("cwd"))
-                code = record_park(state["issue"], pr_url, "Exceeded correction limit.")
-                if code != 0:
-                    session_monitor.add("record_write", "issue", monitor_mod.STOP,
-                                        monitor_mod.FAIL,
-                                        "Correction-limit stop write failed.",
-                                        {"issue": state.get("issue") or issue_ref})
-                    flush_monitor(state, step, phase_end=True)
-                    print(f"[{time.strftime('%X')}] HALT: correction-limit stop write failed.",
-                          flush=True)
-                    return 1
-                delivered.append(issue_ref)
-                delivery_records.append({"issue": state.get("issue") or issue_ref, "pr": pr_url, "endpoint": "parked", "models": selected_models})
-                final_states.append(dict(state))
-                flush_monitor(state, step, phase_end=True)
-                break
-            if step == "wait-ci":
-                time.sleep(15)
-                # No action crossed this wait; re-read the issue when it ends.
-                state = None
                 continue
-
-            prev = previous_states.get(issue_ref)
-            curr = (step, (state.get("pr") or {}).get("head"), (state.get("review_verdicts") or [{}])[-1].get("verdict"))
-            if prev == curr:
-                pr_url = parked_pr_url(state, published_pr, cli_fn=run_cli, cwd=options.get("cwd"))
-                code = record_park(state["issue"], pr_url, stall_reason(worktree, step))
-                if code != 0:
-                    session_monitor.add("record_write", "issue", monitor_mod.STOP,
-                                        monitor_mod.FAIL,
-                                        "No-progress stop write failed.",
-                                        {"issue": state.get("issue") or issue_ref})
-                    flush_monitor(state, step, phase_end=True)
-                    print(f"[{time.strftime('%X')}] HALT: no-progress stop write failed.",
-                          flush=True)
-                    return 1
-                delivered.append(issue_ref)
-                delivery_records.append({"issue": state.get("issue") or issue_ref, "pr": pr_url, "endpoint": "parked", "models": selected_models})
-                break
-            previous_states[issue_ref] = curr
-
-            # Update board status to In progress on start of implementation
-            if step == "implement-issue":
-                set_board_status(issue_ref, "In progress", owner, project, cli_fn=run_cli, cwd=options.get("cwd"))
-
-            action = runner_action.run_action(
-                state, step, issue_ref=issue_ref, options=options, deps=deps,
-                monitor=session_monitor, notebook=notebook, owner=owner, project=project,
-                notes_dir=notes_dir, published=published_pr,
-                repair_attempts=repair_attempts, last_model=last_model,
-                parent_children=parent_children, max_turns=args.max_turns,
-                selected_models=selected_models, local_providers=local_providers,
-                stale_note=stale_note, facts_refresh=facts_refresh,
-                generated_paths=generated_paths, remaining_minutes=remaining_minutes,
-                correction_limit=CORRECTION_LIMIT,
-                deadline_time=deadline_time, floor_minutes=args.floor,
-                last_release=((recovery or {}).get("release") or {}).get("url"),
-            )
-            published_pr = action.published
-            repair_attempts = action.repair_attempts
-            last_model = action.last_model
-            worktree = action.worktree
-            if action.outcome == "halt":
-                session_monitor.add("record_write", "session", monitor_mod.STOP,
-                                    monitor_mod.FAIL, action.failure or "Required checkpoint failed.",
-                                    {"issue": state.get("issue") or issue_ref,
-                                     "step": step})
-                flush_monitor(state, step, phase_end=True)
-                print(f"[{time.strftime('%X')}] HALT: {action.failure}", flush=True)
+            reason = mres.get("reason") or "merge was refused"
+            print(f"[{time.strftime('%X')}] Auto-merge skipped for {pr_url}: {reason}", flush=True)
+            error = record_merge_refusal(state, reason, cli_fn=run_cli, cwd=options.get("cwd"))
+            if error:
+                session_monitor.add("record_write", "issue", monitor_mod.STOP, monitor_mod.FAIL,
+                                    f"Merge refusal record failed: {error}",
+                                    {"issue": issue_ref, "reason": reason})
+                session_monitor.write(force=True)
+                print(f"[{time.strftime('%X')}] HALT: merge refusal record failed: {error}",
+                      flush=True)
                 return 1
-            if action.observed:
-                # Consume the action's post-action observation as the next
-                # reconciliation input; do not re-observe across this boundary.
-                state = action.observation
-                state_source = "action"
-            if action.outcome == "continue":
-                if action.observation_error:
-                    # A failed observation is not a step outcome. Preserve the
-                    # previous behavior: the caller reads the state itself.
-                    state = observe_issue(issue_ref)
-                    state_source = "observe"
-                    if not state.get("pr"):
-                        seeded = seed_recovered_pr(issue_ref, published_pr, cli_fn=run_cli,
-                                                   cwd=options.get("cwd"))
-                        if seeded:
-                            state["pr"] = seeded
-                if action.worker_ok:
-                    unreachable_streak = 0
-                    unreachable_issues = []
-                continue
-            if action.outcome == "ready":
-                delivered.append(issue_ref)
-                delivery_records.append({"issue": state.get("issue") or issue_ref,
-                                         "pr": action.pr_url or (state.get("pr") or {}).get("url"),
-                                         "endpoint": "ready", "models": selected_models})
-                if args.auto_merge and auto_merge_eligible(state):
-                    pending_auto_merge.append({
-                        "issue": state.get("issue") or issue_ref,
-                        "pr": action.pr_url or (state.get("pr") or {}).get("url"),
-                    })
-                final_states.append(dict(state))
-                flush_monitor(state, step, phase_end=True)
+            session_monitor.add("merge_refused", "issue", monitor_mod.ALERT,
+                                monitor_mod.FAIL, reason,
+                                {"issue": issue_ref, "pr": pr_url, "head": merge_head})
+            session_monitor.write(force=True)
+            if args.once or direct_issue:
+                record_result(issue_ref, pr=pr_url, endpoint="DONE")
+                remember_state(state)
                 break
-            if action.outcome == "stop":
-                unreachable_streak += 1
-                unreachable_issues.append(state["issue"])
-                session_monitor.add("worker_unreachable", "session", monitor_mod.STOP,
-                                    monitor_mod.FAIL,
-                                    format_worker_unreachable_halt(
-                                        unreachable_streak, 1, action.failure, unreachable_issues))
-                flush_monitor(state, step, phase_end=True)
-                break
-            # The action parked the issue with a named cause.
-            code = record_park(state["issue"], action.pr_url, action.failure)
+            continue
+
+        if step == "park-blocker":
+            pr_url = parked_pr_url(state, published_pr, cli_fn=run_cli, cwd=options.get("cwd"))
+            code = record_park(state["issue"], pr_url, "Exceeded correction limit.")
             if code != 0:
                 session_monitor.add("record_write", "issue", monitor_mod.STOP,
                                     monitor_mod.FAIL,
-                                    "The action's attention stop write failed.",
-                                    {"issue": state.get("issue") or issue_ref,
-                                     "step": step, "cause": action.failure})
-                flush_monitor(state, step, phase_end=True)
-                print(f"[{time.strftime('%X')}] HALT: the attention stop for {issue_ref} "
-                      "could not be recorded; the controller stops immediately.",
+                                    "Correction-limit stop write failed.",
+                                    {"issue": issue_ref})
+                session_monitor.write(force=True)
+                print(f"[{time.strftime('%X')}] HALT: correction-limit stop write failed.",
                       flush=True)
                 return 1
+            record_result(issue_ref, pr=pr_url, endpoint="parked")
+            remember_state(state)
             delivered.append(issue_ref)
-            delivery_records.append({"issue": state.get("issue") or issue_ref,
-                                     "pr": action.pr_url, "endpoint": "parked",
-                                     "models": selected_models})
-            final_states.append(dict(state))
-            flush_monitor(state, step, phase_end=True)
+            if args.once or direct_issue:
+                break
+            continue
+
+        if step == "implement-issue":
+            set_board_status(issue_ref, "In progress", owner, project, cli_fn=run_cli,
+                             cwd=options.get("cwd"))
+
+        action = runner_action.run_action(
+            state, step, issue_ref=issue_ref, options=options, deps=deps,
+            monitor=session_monitor, notebook=notebook, owner=owner, project=project,
+            notes_dir=notes_dir, published=published_pr,
+            repair_attempts=repair_attempts, last_model=last_model,
+            parent_children=(snapshot.get("children") if kind == "parent" else None),
+            max_turns=args.max_turns,
+            selected_models=selected_models, local_providers=local_providers,
+            stale_note=stale_note, facts_refresh=facts_refresh,
+            generated_paths=generated_paths, remaining_minutes=remaining_minutes,
+            correction_limit=CORRECTION_LIMIT,
+            deadline_time=deadline_time, floor_minutes=args.floor,
+            last_release=((recovery or {}).get("release") or {}).get("url"),
+        )
+        published_pr = action.published or published_pr
+        last_model = action.last_model
+        if action.observed and action.observation:
+            prefetched = {issue_ref: action.observation}
+            remember_state(action.observation)
+            record_result(
+                issue_ref,
+                pr=(action.observation.get("pr") or {}).get("url"),
+                endpoint=issue_endpoint(scheduler_issue_record(action.observation)))
+        if action.outcome == "halt":
+            session_monitor.add("record_write", "session", monitor_mod.STOP,
+                                monitor_mod.FAIL,
+                                action.failure or "Required checkpoint failed.",
+                                {"issue": issue_ref, "step": step})
+            session_monitor.write(force=True)
+            print(f"[{time.strftime('%X')}] HALT: {action.failure}", flush=True)
+            return 1
+        if action.outcome == "continue":
+            if action.worker_ok:
+                unreachable_streak = 0
+                unreachable_issues = []
+            continue
+        if action.outcome == "ready":
+            record_result(issue_ref, pr=action.pr_url or (state.get("pr") or {}).get("url"),
+                          endpoint="ready")
+            delivered.append(issue_ref)
+            remember_state(state)
+            if args.once or direct_issue:
+                break
+            continue
+        if action.outcome == "stop":
+            unreachable_streak += 1
+            unreachable_issues.append(state["issue"])
+            session_monitor.add("worker_unreachable", "session", monitor_mod.STOP,
+                                monitor_mod.FAIL,
+                                format_worker_unreachable_halt(
+                                    unreachable_streak, 1, action.failure, unreachable_issues))
+            session_monitor.write(force=True)
             break
+        # The action parked the issue with a named cause.
+        code = record_park(state["issue"], action.pr_url, action.failure)
+        if code != 0:
+            session_monitor.add("record_write", "issue", monitor_mod.STOP,
+                                monitor_mod.FAIL,
+                                "The action's attention stop write failed.",
+                                {"issue": issue_ref, "step": step,
+                                 "cause": action.failure})
+            session_monitor.write(force=True)
+            print(f"[{time.strftime('%X')}] HALT: the attention stop for {issue_ref} could not "
+                  "be recorded; the controller stops immediately.", flush=True)
+            return 1
+        record_result(issue_ref, pr=action.pr_url, endpoint="parked")
+        remember_state(state)
+        stopped_issues.add(chosen["number"])
+        delivered.append(issue_ref)
         if args.once or direct_issue:
             break
 
-    if args.auto_merge and pending_auto_merge:
-        for outcome in drain_auto_merge_candidates(
-            pending_auto_merge, owner=owner, project=project,
-            authorization=args.authorization, observe_fn=observe_issue,
-            merge_fn=auto_merge_pr, cli_fn=run_cli, cwd=options.get("cwd"),
-            observer=observer,
-        ):
-            if outcome.get("merged"):
-                print(f"[{time.strftime('%X')}] Drained merge:auto PR {outcome['pr']} at {outcome.get('merge_commit')}", flush=True)
-                notebook.merge(outcome["issue"], outcome["pr"], outcome.get("merge_commit"))
-                for rec in delivery_records:
-                    if rec.get("issue") == outcome["issue"] or rec.get("pr") == outcome["pr"]:
-                        rec["endpoint"] = "merged"
-                        rec["merge_commit"] = outcome.get("merge_commit")
-                for st in final_states:
-                    if (st.get("issue") == outcome["issue"]
-                            or (st.get("pr") or {}).get("url") == outcome["pr"]):
-                        if isinstance(st.get("pr"), dict):
-                            st["pr"]["state"] = "MERGED"
+    # Finalize one truthful result for every issue in the authorized scope.
+    review_marked = set()
+    for key, record in scope_issues.items():
+        existing = issue_results.get(key)
+        if existing and existing.get("endpoint") == "merged":
+            continue
+        endpoint = issue_endpoint(record)
+        pr_url = (record.get("pr") or {}).get("url")
+        if endpoint in ("DONE", "merged") and existing and existing.get("endpoint") == "merged":
+            continue
+        if endpoint == "DONE" and key not in review_marked:
+            # A completed delivery that was not merged stays In review. Never
+            # reset a merged issue here.
+            set_board_status(key, "In review", owner, project, cli_fn=run_cli,
+                             cwd=options.get("cwd"))
+            review_marked.add(key)
+        if endpoint:
+            record_result(key, pr=pr_url, endpoint=endpoint)
+        elif key in visited:
+            record_result(key, pr=pr_url, endpoint="stopped")
+        else:
+            record_result(key, pr=pr_url, endpoint="not-started")
+
+    delivery_records = list(issue_results.values())
+    final_states = list(scope_states.values())
+    delivered = [record.get("issue") for record in delivery_records
+                 if record.get("endpoint") not in
+                 (None, "not-started", "waiting", "stopped", "closed")]
+    selection = [{"issue": record.get("issue"), "number": monitor_mod._issue_number(record.get("issue"))}
+                 for record in delivery_records]
 
     toil_report = None
     toil_res = None
@@ -4648,7 +4771,7 @@ def main(argv=None):
     budget = {"hours": args.hours, "floor_minutes": args.floor,
               "elapsed_hours": round((time.time() - start_time) / 3600, 2),
               "remaining_minutes": round((deadline_time - time.time()) / 60, 1)}
-    session_monitor.finish(records=delivery_records, selection=list(attempted),
+    session_monitor.finish(records=delivery_records, selection=selection,
                            states=final_states, toil=toil_res,
                            phase_throughput=throughput_marks, budget=budget)
     session_monitor.write(force=True)

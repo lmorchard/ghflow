@@ -22,6 +22,51 @@ import run_queue
 
 os.environ.setdefault("GHFLOW_NO_MODEL_UNLOAD", "1")
 
+
+def decision_script(*steps, repeat_last=None):
+    """Drive main's scheduler boundary from a scripted step list in unit tests."""
+    queue = list(steps)
+
+    def decide(snapshot):
+        step = queue.pop(0) if queue else repeat_last
+        issue = (snapshot.get("issues") or [{}])[0]
+        base = {"schema_version": 1, "complete": True, "ranked": [],
+                "refusals": [], "errors": [], "explanation": None}
+        if not step or step in ("DONE", "PARKED", "WAITING"):
+            return {**base, "executable": False, "chosen": None}
+        chosen = {"repo": issue.get("repo"), "number": issue.get("number"),
+                  "url": issue.get("url") or issue.get("issue"), "step": step,
+                  "status": issue.get("status"), "priority": issue.get("priority"),
+                  "size": issue.get("size"), "in_flight": False, "stack": None,
+                  "repair": step in ("repair-conflict", "address-pr-review"),
+                  "completion": step in ("merge", "submit-pr", "review-changes"),
+                  "reasons": []}
+        return {**base, "executable": True, "chosen": chosen, "ranked": [chosen]}
+
+    return decide
+
+
+def done_issue_state(state, head="c1"):
+    """Return a ready, clean, mergeable delivery state for one issue."""
+    return {**state, "state": "OPEN",
+            "pr": {"url": "https://github.com/o/r/pull/8", "number": 8, "head": head,
+                   "is_draft": False, "state": "OPEN", "mergeable": "MERGEABLE",
+                   "base_behind_by": 0},
+            "ci": "green", "review_summary": {"state": "none"}, "pending_review_requests": [],
+            "review_verdicts": [{"head": head, "verdict": "clean"}]}
+
+
+def observe_then_done(state):
+    """Observe the starting state once, then a completed delivery."""
+    calls = {"count": 0}
+
+    def observe(ref, **kwargs):
+        calls["count"] += 1
+        return dict(state) if calls["count"] == 1 else done_issue_state(state)
+
+    return observe
+
+
 _LOCK_DIR = None
 _SAVED_LOCK_ENV = None
 _SAVED_PROVIDERS_ENV = None
@@ -416,56 +461,6 @@ class NextStepTableTests(unittest.TestCase):
         self.assertEqual(run_queue.verification_lines(body),
                          ["**Verify.** `make test` — `tests/test_x.py`."])
         self.assertEqual(run_queue.verification_lines("no verification"), [])
-
-
-class NextItemSelectionTests(unittest.TestCase):
-    """Tests for next_item board-driven selection (Decision 9)."""
-
-    def test_in_flight_advancing_item_chosen_first(self):
-        board = {
-            "in_flight": [
-                {"number": 1, "issue": "o/r#1", "step": "review-changes"},
-                {"number": 2, "issue": "o/r#2", "step": "DONE"},
-            ],
-            "parked": [{"number": 3, "issue": "o/r#3"}],
-            "selection": [{"number": 4, "issue": "o/r#4"}],
-        }
-        item = run_queue.next_item(board)
-        self.assertEqual(item["number"], 1)
-
-    def test_time_parked_chosen_when_no_in_flight(self):
-        board = {
-            "in_flight": [{"number": 1, "step": "DONE"}],
-            "parked": [{"number": 3, "issue": "o/r#3"}],
-            "selection": [{"number": 4, "issue": "o/r#4"}],
-        }
-        item = run_queue.next_item(board)
-        self.assertEqual(item["number"], 3)
-
-    def test_ready_queue_chosen_when_no_in_flight_or_parked(self):
-        board = {
-            "in_flight": [],
-            "parked": [],
-            "selection": [{"number": 4, "issue": "o/r#4"}, {"number": 5, "issue": "o/r#5"}],
-        }
-        item = run_queue.next_item(board)
-        self.assertEqual(item["number"], 4)
-
-    def test_skips_attempted_and_needs_input(self):
-        board = {
-            "in_flight": [{"number": 1, "labels": ["triage:needs-attention"]}],
-            "parked": [{"number": 3, "park_kind": "question"}],
-            "selection": [
-                {"number": 4, "labels": ["triage:needs-attention"]},
-                {"number": 5, "issue": "o/r#5"},
-            ],
-        }
-        attempted = {5}
-        self.assertIsNone(run_queue.next_item(board, attempted=attempted))
-
-    def test_empty_board_returns_none(self):
-        board = {"in_flight": [], "parked": [], "selection": []}
-        self.assertIsNone(run_queue.next_item(board))
 
 
 class PrepareConflictMergeTests(unittest.TestCase):
@@ -1626,202 +1621,6 @@ class ParentSubIssueTests(unittest.TestCase):
                 run_queue.observe_parent("999")
             self.assertIn("Failed to query parent issue", str(ctx.exception))
 
-    def test_next_item_honors_exclude_on_the_board_path(self):
-        """`--exclude` must apply to in-flight, parked, and Ready selection.
-
-        Regression: before this was threaded through, the board path called
-        next_item(board, attempted) with no exclude, so `--exclude 1344` on a
-        board run still selected #1344. The flag silently did nothing.
-        """
-        board = {
-            "in_flight": [
-                {"number": 101, "url": "https://github.com/o/r/issues/101", "step": "implement-issue"},
-                {"number": 102, "url": "https://github.com/o/r/issues/102", "step": "implement-issue"},
-            ],
-            "parked": [{"number": 201, "url": "https://github.com/o/r/issues/201"}],
-            "selection": [
-                {"number": 301, "url": "https://github.com/o/r/issues/301", "labels": []},
-                {"number": 302, "url": "https://github.com/o/r/issues/302", "labels": []},
-            ],
-        }
-
-        # No denylist: in-flight wins.
-        self.assertEqual(run_queue.next_item(board)["number"], 101)
-
-        # Excluding an in-flight issue falls through to the next in-flight one.
-        self.assertEqual(run_queue.next_item(board, exclude={101})["number"], 102)
-
-        # Excluding every in-flight issue falls through to parked.
-        self.assertEqual(run_queue.next_item(board, exclude={101, 102})["number"], 201)
-
-        # Excluding in-flight and parked falls through to Ready selection.
-        self.assertEqual(run_queue.next_item(board, exclude={101, 102, 201})["number"], 301)
-
-        # Excluding everything returns None rather than running a denied issue.
-        self.assertIsNone(
-            run_queue.next_item(board, exclude={101, 102, 201, 301, 302})
-        )
-
-    def test_next_item_exclude_matches_issue_ref_forms(self):
-        """A denylist entry must match whether the item carries a number or a ref."""
-        board = {
-            "in_flight": [],
-            "parked": [],
-            "selection": [
-                {"number": 301, "url": "https://github.com/o/r/issues/301", "labels": []},
-                {"issue": "https://github.com/o/r/issues/302", "url": "https://github.com/o/r/issues/302",
-                 "labels": []},
-            ],
-        }
-        self.assertEqual(run_queue.next_item(board, exclude={301})["url"],
-                         "https://github.com/o/r/issues/302")
-
-    def test_next_item_for_parent_prioritizes_inflight(self):
-        children = [
-            {"number": 101, "state": "OPEN", "url": "https://github.com/o/r/issues/101"},
-            {"number": 102, "state": "OPEN", "url": "https://github.com/o/r/issues/102"},
-        ]
-        # 102 has an open draft PR needing review, while 101 has no PR yet
-        def fake_observe(ref, cli_fn=None, cwd=None):
-            if "102" in str(ref):
-                return {"issue": str(ref), "number": 102, "labels": [], "pr": {"url": "p2", "is_draft": True, "head": "h2"}, "review_verdicts": []}
-            return {"issue": str(ref), "number": 101, "labels": [], "pr": None}
-
-        with patch("run_queue.observe_issue", side_effect=fake_observe):
-            chosen = run_queue.next_item_for_parent(children)
-        self.assertEqual(chosen["number"], 102)
-
-    def test_next_item_for_parent_skips_closed_and_done(self):
-        children = [
-            {"number": 101, "state": "CLOSED", "url": "https://github.com/o/r/issues/101"},
-            {"number": 102, "state": "OPEN", "url": "https://github.com/o/r/issues/102"},
-            {"number": 103, "state": "OPEN", "url": "https://github.com/o/r/issues/103"},
-        ]
-        # 102 is DONE (ready PR with green CI)
-        def fake_observe(ref, cli_fn=None, cwd=None):
-            if "102" in str(ref):
-                return {"issue": str(ref), "number": 102, "labels": [], "pr": {"url": "p2", "is_draft": False, "head": "h2"}, "ci": "green", "pending_review_requests": [],
-                        "review_verdicts": [{"head": "h2", "verdict": "clean"}]}
-            return {"issue": str(ref), "number": 103, "labels": [], "pr": None}
-
-        with patch("run_queue.observe_issue", side_effect=fake_observe):
-            chosen = run_queue.next_item_for_parent(children)
-        self.assertEqual(chosen["number"], 103)
-
-    def test_next_item_for_parent_excludes_numbers(self):
-        children = [
-            {"number": 101, "state": "OPEN", "url": "https://github.com/o/r/issues/101"},
-            {"number": 102, "state": "OPEN", "url": "https://github.com/o/r/issues/102"},
-            {"number": 103, "state": "OPEN", "url": "https://github.com/o/r/issues/103"},
-        ]
-
-        def fake_observe(ref, cli_fn=None, cwd=None):
-            if "101" in str(ref):
-                return {"issue": str(ref), "number": 101, "labels": [], "pr": {"url": "p1", "is_draft": True, "head": "h1"}, "review_verdicts": []}
-            return {"issue": str(ref), "number": int(str(ref).rstrip("/").split("/")[-1]), "labels": [], "pr": None}
-
-        with patch("run_queue.observe_issue", side_effect=fake_observe):
-            self.assertEqual(run_queue.next_item_for_parent(children, exclude={101})["number"], 102)
-            self.assertEqual(run_queue.next_item_for_parent(children, exclude={101, 102})["number"], 103)
-            self.assertIsNone(run_queue.next_item_for_parent(children, exclude={101, 102, 103}))
-
-    def test_next_item_for_parent_honors_labels_and_native_blockers(self):
-        children = [
-            {"number": 101, "state": "OPEN", "url": "https://github.com/o/r/issues/101"},
-            {"number": 102, "state": "OPEN", "url": "https://github.com/o/r/issues/102"},
-            {"number": 103, "state": "OPEN", "url": "https://github.com/o/r/issues/103"},
-            {"number": 104, "state": "OPEN", "url": "https://github.com/o/r/issues/104"},
-        ]
-
-        blocked_for_102 = [{"number": 101, "state": "OPEN"}]
-
-        def fake_observe(ref, cli_fn=None, cwd=None):
-            number = int(str(ref).rstrip("/").split("/")[-1])
-            labels = {"101": ["triage:ready"],
-                      "102": ["triage:ready"],
-                      "103": ["triage:ready"],
-                      "104": ["triage:ready"]}[str(number)]
-            blocked = blocked_for_102 if number == 102 else []
-            return {"issue": str(ref), "number": number, "labels": labels, "pr": None, "blocked_by": blocked}
-
-        board = {101: {"priority": "P1", "size": "S"}, 102: {"priority": "P0", "size": "S"},
-                 103: {"priority": "P1", "size": "S"}, 104: {"priority": "P1", "size": "XS"}}
-        with patch("run_queue.observe_issue", side_effect=fake_observe):
-            # 101 is out of scope for this selection; 102 is blocked by the still-open 101.
-            chosen = run_queue.next_item_for_parent(children, require_labels=["triage:ready"],
-                                                    board_index=board)
-            self.assertEqual(chosen["number"], 104)  # XS before the P1/S child 103
-            # Priority beats size: the now-unblocked P0 child 102 wins over 104.
-            blocked_for_102 = []
-            chosen = run_queue.next_item_for_parent(children, require_labels=["triage:ready"],
-                                                    board_index=board, exclude={101})
-            self.assertEqual(chosen["number"], 102)
-
-    def test_next_item_for_parent_keeps_a_child_blocked_by_an_open_issue_with_a_base_pr(self):
-        children = [{"number": 101, "state": "OPEN", "url": "https://github.com/o/r/issues/101"}]
-
-        def fake_observe(ref, cli_fn=None, cwd=None):
-            return {"issue": str(ref), "number": 101, "labels": ["triage:ready"], "pr": None,
-                    "blocked_by": [{"number": 99, "state": "OPEN"}]}
-
-        with patch("run_queue.observe_issue", side_effect=fake_observe), \
-                patch("run_queue.find_base_pr", return_value="https://github.com/o/r/pull/9"):
-            chosen = run_queue.next_item_for_parent(children)
-        self.assertEqual(chosen["number"], 101)
-
-    def test_next_item_for_parent_selects_a_child_with_an_open_base_pr(self):
-        children = [
-            {"number": 101, "state": "OPEN", "url": "https://github.com/o/r/issues/101"},
-            {"number": 102, "state": "OPEN", "url": "https://github.com/o/r/issues/102"},
-        ]
-
-        def fake_observe(ref, cli_fn=None, cwd=None):
-            number = int(str(ref).rstrip("/").split("/")[-1])
-            if number == 101:
-                return {"issue": str(ref), "number": 101, "labels": ["triage:ready"],
-                        "pr": {"number": 51, "url": "https://github.com/o/r/pull/51",
-                               "head_branch": "issue-101-base", "state": "OPEN",
-                               "is_draft": False, "head": "h1"},
-                        "ci": "green", "pending_review_requests": [],
-                        "review_verdicts": [{"head": "h1", "verdict": "clean"}]}
-            return {"issue": str(ref), "number": 102, "labels": ["triage:ready"], "pr": None,
-                    "blocked_by": [{"number": 101, "state": "OPEN"}]}
-
-        with patch("run_queue.observe_issue", side_effect=fake_observe):
-            chosen = run_queue.next_item_for_parent(children)
-        self.assertEqual(chosen["number"], 102)
-
-    def test_next_item_for_parent_skips_triage_needs_definition(self):
-        children = [
-            {"number": 101, "state": "OPEN", "url": "https://github.com/o/r/issues/101"},
-            {"number": 102, "state": "OPEN", "url": "https://github.com/o/r/issues/102"},
-        ]
-
-        def fake_observe(ref, cli_fn=None, cwd=None):
-            number = int(str(ref).rstrip("/").split("/")[-1])
-            labels = (["triage:needs-attention"] if number == 101
-                      else ["triage:ready"])
-            return {"issue": str(ref), "number": number, "labels": labels, "pr": None}
-
-        with patch("run_queue.observe_issue", side_effect=fake_observe):
-            chosen = run_queue.next_item_for_parent(children)
-        self.assertEqual(chosen["number"], 102)
-
-    def test_next_item_for_parent_excludes_labels(self):
-        children = [
-            {"number": 101, "state": "OPEN", "url": "https://github.com/o/r/issues/101"},
-            {"number": 102, "state": "OPEN", "url": "https://github.com/o/r/issues/102"},
-        ]
-
-        def fake_observe(ref, cli_fn=None, cwd=None):
-            number = int(str(ref).rstrip("/").split("/")[-1])
-            labels = ["on-hold"] if number == 101 else ["triage:ready"]
-            return {"issue": str(ref), "number": number, "labels": labels, "pr": None}
-
-        with patch("run_queue.observe_issue", side_effect=fake_observe):
-            chosen = run_queue.next_item_for_parent(children, exclude_labels=["on-hold"])
-        self.assertEqual(chosen["number"], 102)
-
     def test_find_base_pr_stacked_branch(self):
         children = [
             {"number": 101, "state": "OPEN", "url": "https://github.com/o/r/issues/101"},
@@ -2013,12 +1812,20 @@ class ParentSubIssueTests(unittest.TestCase):
             "blocked_by": [{"number": 101, "state": "OPEN"}], "review_verdicts": []
         }
         captured = []
+        reviewed = {"n": 0}
+        child_done = {**child_draft,
+                      "pr": {**child_draft["pr"], "is_draft": False},
+                      "ci": "green", "review_summary": {"state": "none"},
+                      "review_verdicts": [{"head": "c2", "verdict": "clean"}]}
 
         def fake_observe(ref, cli_fn=None, cwd=None):
-            return dict(base_done) if "101" in str(ref) else dict(child_draft)
+            if "101" in str(ref):
+                return dict(base_done)
+            return dict(child_done) if reviewed["n"] else dict(child_draft)
 
         def fake_session(step, issue_url, notes_dir, options, **kwargs):
             captured.append((step, options))
+            reviewed["n"] += 1
             return True, "ses_1"
 
         def fake_cli(*args, cwd=None):
@@ -2522,7 +2329,7 @@ class ParentSubIssueTests(unittest.TestCase):
              patch("run_queue.acquire_run_lock"), \
              patch("run_queue.check_active_runs"), \
              patch("run_queue.observe_issue", return_value=state), \
-             patch("run_queue.next_step", side_effect=["implement-issue", "DONE"]), \
+             patch("run_queue.scheduler.decide", new=decision_script("implement-issue", "DONE")), \
              patch("run_queue.run_session", side_effect=fake_run_session), \
              patch("run_queue.publish_committed", return_value=None), \
              patch("run_queue.run_cli", side_effect=fake_cli):
@@ -2558,7 +2365,7 @@ class ParentSubIssueTests(unittest.TestCase):
              patch("run_queue.acquire_run_lock"), \
              patch("run_queue.check_active_runs"), \
              patch("run_queue.observe_issue", return_value=state), \
-             patch("run_queue.next_step", return_value="implement-issue"), \
+             patch("run_queue.scheduler.decide", new=decision_script(repeat_last="implement-issue")), \
              patch("run_queue.run_session", side_effect=fake_run_session), \
              patch("run_queue.publish_committed", return_value=None), \
              patch("run_queue.run_cli", side_effect=fake_cli):
@@ -2882,7 +2689,7 @@ class ParentSubIssueTests(unittest.TestCase):
              patch("run_queue.check_active_runs"), \
              patch("run_queue.dispatch_facts_refresh", return_value=(refresh, refresh["path"])), \
              patch("run_queue.observe_board", return_value=board), \
-             patch("run_queue.observe_issue", return_value=issue), \
+             patch("run_queue.observe_issue", side_effect=observe_then_done(issue)), \
              patch("run_queue.publish_committed", return_value=None), \
              patch("run_queue.park_issue", return_value=({}, 0)), \
              patch("run_queue.run_session", side_effect=fake_session), \
@@ -2924,7 +2731,7 @@ class ParentSubIssueTests(unittest.TestCase):
              patch("run_queue.check_active_runs"), \
              patch("run_queue.dispatch_facts_refresh", return_value=(refresh, refresh["copy"])), \
              patch("run_queue.observe_board", return_value=board), \
-             patch("run_queue.observe_issue", return_value=issue), \
+             patch("run_queue.observe_issue", side_effect=observe_then_done(issue)), \
              patch("run_queue.publish_committed", return_value=None), \
              patch("run_queue.park_issue", return_value=({}, 0)), \
              patch("run_queue.run_session", side_effect=fake_session), \
@@ -3047,7 +2854,7 @@ class ParentSubIssueTests(unittest.TestCase):
              patch("run_queue.discover_project", return_value=("o", 12)), \
              patch("run_queue.check_active_runs"), \
              patch("run_queue.observe_board", return_value=board), \
-             patch("run_queue.observe_issue", return_value=state), \
+             patch("run_queue.observe_issue", side_effect=observe_then_done(state)), \
              patch("run_queue.publish_committed", return_value=None), \
              patch("run_queue.run_session", side_effect=fake_run_session), \
              patch("run_queue.run_cli", side_effect=fake_cli):
@@ -5058,6 +4865,20 @@ class LocalModelMainTests(unittest.TestCase):
     def run_main(self, tmp, issue, extra_args, run_session=None):
         board = {"in_flight": [], "parked": [], "selection": [{"number": 7, "issue": issue["issue"]}]}
         session = run_session or (lambda *a, **k: (True, "ses_1"))
+        completed = {"done": False}
+        done_issue = {**issue, "state": "OPEN",
+                      "pr": {"url": "https://github.com/o/r/pull/8", "head": "c1",
+                             "is_draft": False, "state": "OPEN",
+                             "mergeable": "MERGEABLE", "base_behind_by": 0},
+                      "ci": "green", "review_summary": {"state": "none"}, "pending_review_requests": [],
+                      "review_verdicts": [{"head": "c1", "verdict": "clean"}]}
+
+        def observe(ref, **kwargs):
+            return dict(done_issue) if completed["done"] else dict(issue)
+
+        def run_and_mark(*args, **kwargs):
+            completed["done"] = True
+            return session(*args, **kwargs)
 
         def fake_cli(*args, cwd=None):
             return {}, 0
@@ -5066,9 +4887,9 @@ class LocalModelMainTests(unittest.TestCase):
              patch("run_queue.acquire_run_lock"), \
              patch("run_queue.check_active_runs"), \
              patch("run_queue.observe_board", return_value=board), \
-             patch("run_queue.observe_issue", return_value=issue), \
+             patch("run_queue.observe_issue", side_effect=observe), \
              patch("run_queue.publish_committed", return_value=None), \
-             patch("run_queue.run_session", side_effect=session), \
+             patch("run_queue.run_session", side_effect=run_and_mark), \
              patch("run_queue.monitor_mod.probe_model", return_value=True), \
              patch("run_queue.run_cli", side_effect=fake_cli):
             out = io.StringIO()
@@ -6709,8 +6530,10 @@ class AutoMergeTests(unittest.TestCase):
         state = {
             "issue": "https://github.com/o/r/issues/7", "number": 7,
             "labels": ["triage:ready", "merge:auto"],
-            "pr": {"url": "https://github.com/o/r/pull/8", "head": "abcdef1234567", "is_draft": False},
-            "ci": "green", "pending_review_requests": [],
+            "pr": {"url": "https://github.com/o/r/pull/8", "head": "abcdef1234567",
+                   "is_draft": False, "state": "OPEN", "mergeable": "MERGEABLE",
+                   "base_behind_by": 0},
+            "ci": "green", "pending_review_requests": [], "review_summary": {"state": "none"},
             "review_verdicts": [{"head": "abcdef1234567", "verdict": "clean"}],
         }
         board = {"in_flight": [], "parked": [], "selection": [{"number": 7, "issue": state["issue"]}]}
@@ -6760,8 +6583,10 @@ class AutoMergeTests(unittest.TestCase):
         state = {
             "issue": "https://github.com/o/r/issues/7", "number": 7,
             "labels": ["triage:ready", "merge:auto"],
-            "pr": {"url": "https://github.com/o/r/pull/8", "head": "abcdef1234567", "is_draft": False},
-            "ci": "green", "pending_review_requests": [],
+            "pr": {"url": "https://github.com/o/r/pull/8", "head": "abcdef1234567",
+                   "is_draft": False, "state": "OPEN", "mergeable": "MERGEABLE",
+                   "base_behind_by": 0},
+            "ci": "green", "pending_review_requests": [], "review_summary": {"state": "none"},
             "review_verdicts": [{"head": "abcdef1234567", "verdict": "clean"}],
         }
         board = {"in_flight": [], "parked": [], "selection": [{"number": 7, "issue": state["issue"]}]}
@@ -6804,8 +6629,10 @@ class AutoMergeTests(unittest.TestCase):
         state = {
             "issue": "https://github.com/o/r/issues/7", "number": 7,
             "labels": ["triage:ready", "merge:auto"],
-            "pr": {"url": "https://github.com/o/r/pull/8", "head": "abcdef1234567", "is_draft": False},
-            "ci": "green", "pending_review_requests": [],
+            "pr": {"url": "https://github.com/o/r/pull/8", "head": "abcdef1234567",
+                   "is_draft": False, "state": "OPEN", "mergeable": "MERGEABLE",
+                   "base_behind_by": 0},
+            "ci": "green", "pending_review_requests": [], "review_summary": {"state": "none"},
             "review_verdicts": [{"head": "abcdef1234567", "verdict": "clean"}],
         }
         board = {"in_flight": [], "parked": [], "selection": [{"number": 7, "issue": state["issue"]}]}
@@ -6843,35 +6670,6 @@ class AutoMergeTests(unittest.TestCase):
         self.assertEqual(ret, 0)
         self.assertIn("In review", board_moves)
         self.assertIn("Auto-merge skipped", out.getvalue())
-
-    def test_drain_auto_merge_candidates_merges_ready_and_keeps_waiting(self):
-        pending = [
-            {"issue": "https://github.com/o/r/issues/1", "pr": "https://github.com/o/r/pull/10"},
-            {"issue": "https://github.com/o/r/issues/2", "pr": "https://github.com/o/r/pull/11"},
-        ]
-        observed = {
-            "https://github.com/o/r/issues/1": {
-                "issue": "https://github.com/o/r/issues/1",
-                "labels": ["merge:auto"],
-                "pr": {"url": "https://github.com/o/r/pull/10", "head": "aaaaaaa", "is_draft": False},
-                "ci": "green", "pending_review_requests": [],
-                "review_verdicts": [{"head": "aaaaaaa", "verdict": "clean"}],
-            },
-            "https://github.com/o/r/issues/2": {
-                "issue": "https://github.com/o/r/issues/2",
-                "labels": ["merge:auto"],
-                "pr": {"url": "https://github.com/o/r/pull/11", "head": "bbbbbbb", "is_draft": False},
-                "ci": "pending",
-            },
-        }
-        outcomes = run_queue.drain_auto_merge_candidates(
-            pending,
-            observe_fn=lambda ref, **k: observed[ref],
-            merge_fn=lambda pr_url, head, repo, **k: {"merged": True, "merge_commit": "m10"},
-        )
-        self.assertEqual(len(outcomes), 1)
-        self.assertTrue(outcomes[0]["merged"])
-        self.assertEqual([e["issue"] for e in pending], ["https://github.com/o/r/issues/2"])
 
     def test_auto_merge_respects_merge_hold_and_missing_label_in_main(self):
         for labels in (["triage:ready", "merge:auto", "merge:hold"], ["triage:ready"]):
@@ -6915,19 +6713,6 @@ class AutoMergeTests(unittest.TestCase):
             self.assertEqual([c for c in calls if c[:2] == ("pr", "merge-train")], [])
             self.assertIn("In review", board_moves)
 
-    def test_drain_drops_already_closed_prs_and_runs_at_post_loop_exit(self):
-        pending = [{"issue": "https://github.com/o/r/issues/1", "pr": "https://github.com/o/r/pull/10"}]
-        outcomes = run_queue.drain_auto_merge_candidates(
-            pending,
-            observe_fn=lambda ref, **k: {"issue": ref, "labels": ["merge:auto"], "pr": None},
-            merge_fn=lambda *a, **k: {"merged": True},
-        )
-        self.assertEqual(outcomes, [])
-        self.assertEqual(pending, [])
-
-
-
-class RemoteRepairConflictTests(unittest.TestCase):
     def test_compose_prompt_remote_repair_conflict(self):
         prompt = run_queue.compose_prompt(
             "/skill", "Resolve conflict in worktree", step="repair-conflict", remote=True,
@@ -7209,7 +6994,7 @@ class PublishingStepHeadGuardTests(unittest.TestCase):
              patch("run_queue.acquire_run_lock"), \
              patch("run_queue.check_active_runs"), \
              patch("run_queue.observe_issue", return_value=state), \
-             patch("run_queue.next_step", side_effect=["address-pr-review", "DONE"]), \
+             patch("run_queue.scheduler.decide", new=decision_script("address-pr-review", "DONE")), \
              patch("run_queue.run_session", side_effect=fake_run_session), \
              patch("run_queue.publish_committed", return_value=published), \
              patch("run_queue.run_cli", side_effect=fake_cli):
@@ -7280,7 +7065,7 @@ class PublishingStepHeadGuardTests(unittest.TestCase):
              patch("run_queue.acquire_run_lock"), \
              patch("run_queue.check_active_runs"), \
              patch("run_queue.observe_issue", return_value=state), \
-             patch("run_queue.next_step", side_effect=["address-pr-review", "DONE"]), \
+             patch("run_queue.scheduler.decide", new=decision_script("address-pr-review", "DONE")), \
              patch("run_queue.run_session", side_effect=fake_run_session), \
              patch("run_queue.publish_committed", side_effect=fake_publish), \
              patch("run_queue.run_cli", side_effect=fake_cli):
@@ -7320,7 +7105,7 @@ class PublishingStepHeadGuardTests(unittest.TestCase):
              patch("run_queue.acquire_run_lock"), \
              patch("run_queue.check_active_runs"), \
              patch("run_queue.observe_issue", return_value=state), \
-             patch("run_queue.next_step", return_value="repair-conflict"), \
+             patch("run_queue.scheduler.decide", new=decision_script(repeat_last="repair-conflict")), \
              patch("run_queue.run_session", side_effect=fake_run_session), \
              patch("run_queue.set_board_status"), \
              patch("run_queue.run_cli", side_effect=fake_cli):
@@ -7362,7 +7147,7 @@ class PublishingStepHeadGuardTests(unittest.TestCase):
              patch("run_queue.acquire_run_lock"), \
              patch("run_queue.check_active_runs"), \
              patch("run_queue.observe_issue", return_value=state), \
-             patch("run_queue.next_step", side_effect=["repair-conflict", "DONE"]), \
+             patch("run_queue.scheduler.decide", new=decision_script("repair-conflict", "DONE")), \
              patch("run_queue.worktree_snapshot", side_effect=fake_snapshot), \
              patch("run_queue.git_output", return_value="issue-102-feat"), \
              patch("run_queue.prepare_conflict_merge", return_value={"ok": True, "files": []}), \
@@ -7734,6 +7519,154 @@ class SchedulerObserverRunnerTests(unittest.TestCase):
                 ])
         self.assertEqual(caught.exception.code, 2)
         self.assertIn("not supported with --merge-train", error.getvalue())
+
+
+class OneActionDispatchTests(unittest.TestCase):
+    """The runner observes, decides once, and completes exactly one action."""
+
+    def pr(self, number, *, draft=False, ci="green", verdict="clean", labels=None):
+        head = f"head{number}"
+        return {"number": number, "url": f"https://github.com/o/r/pull/{number}",
+                "state": "OPEN", "is_draft": draft, "head": head,
+                "head_branch": f"issue-{number}-fix", "base": "main",
+                "mergeable": "MERGEABLE", "ci": ci, "base_behind_by": 0,
+                "reviews": [], "review_summary": {"state": "none"},
+                "review_verdicts": [{"head": head, "verdict": verdict}] if verdict else [],
+                "pending_review_requests": [], "unresolved_threads": False}
+
+    def issue(self, number, *, priority="P1", status="Ready", labels=None, pr=None,
+              state="OPEN"):
+        return {"repo": "o/r", "number": number,
+                "url": f"https://github.com/o/r/issues/{number}",
+                "title": f"issue {number}", "body": "", "state": state,
+                "labels": list(labels or []), "status": status, "priority": priority,
+                "size": "S", "pr": pr, "blocked_by": [], "blocking": [],
+                "evidence_complete": True, "errors": []}
+
+    def snapshot(self, issues, *, complete=True, errors=None, kind="queue", auto_merge=True):
+        return {"schema_version": 1, "captured_at": None,
+                "scope": {"kind": kind, "owner": "o", "project": 12,
+                          "exclude": [], "require_labels": [], "exclude_labels": [],
+                          "issue": None, "parents": []},
+                "policy": {"auto_merge": auto_merge, "correction_limit": 2},
+                "sources": {"project": {"owner": "o", "number": 12, "pages": 1,
+                                        "complete": complete}},
+                "complete": complete, "errors": list(errors or []), "issues": issues}
+
+    def run_main(self, snapshots, extra_args=(), *, observations=None, merge=None):
+        pending = list(snapshots)
+        calls = []
+
+        def acquire(**kwargs):
+            calls.append(kwargs)
+            return pending.pop(0) if pending else self.snapshot([])
+
+        steps = []
+
+        def action(state, step, **kwargs):
+            steps.append((state.get("issue"), step))
+            return runner_action.ActionResult(issue=state.get("issue"), step=step,
+                                              outcome="continue")
+
+        merged = []
+
+        def fake_merge(pr_url, head, repo, **kwargs):
+            merged.append((pr_url, head, repo))
+            return {"merged": True, "merge_commit": "m1"}
+
+        patches = [
+            patch("run_queue.discover_project", return_value=("o", 12)),
+            patch("run_queue.acquire_run_lock"),
+            patch("run_queue.check_active_runs"),
+            patch("run_queue.run_cli", return_value=({}, 0)),
+            patch("run_queue.monitor_mod.probe_model", return_value=True),
+            patch("run_queue.acquire_runner_snapshot", side_effect=acquire),
+            patch("run_queue.runner_action.run_action", side_effect=action),
+            patch("run_queue.auto_merge_pr", side_effect=fake_merge),
+            patch("run_queue.narrative.post_issue_checkpoint"),
+            patch("run_queue.set_board_status"),
+        ]
+        if merge is not None:
+            patches[7] = patch("run_queue.auto_merge_pr", side_effect=merge)
+        stack = contextlib.ExitStack()
+        try:
+            for item in patches:
+                stack.enter_context(item)
+            with tempfile.TemporaryDirectory() as tmp:
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    ret = run_queue.main(["--model", "lmstudio/test",
+                                          "--review-model", "lmstudio/review",
+                                          "--no-notebook", "--no-symbol-indexing",
+                                          "--notes-dir", tmp] + list(extra_args))
+        finally:
+            stack.close()
+        return ret, out.getvalue(), steps, merged, calls
+
+    def test_old_selection_memory_and_deferred_merge_paths_are_gone(self):
+        for name in ("next_item", "next_item_for_parent",
+                     "drain_auto_merge_candidates"):
+            self.assertFalse(hasattr(run_queue, name), name)
+
+    def test_a_new_p0_between_actions_wins_the_next_boundary(self):
+        first = self.snapshot([self.issue(1)])
+        second = self.snapshot([self.issue(1), self.issue(2, priority="P0")])
+        ret, output, steps, _, calls = self.run_main([first, second, self.snapshot([])])
+        self.assertEqual(ret, 0)
+        self.assertEqual([step for _, step in steps], ["implement-issue", "implement-issue"])
+        self.assertEqual([issue for issue, _ in steps],
+                         ["https://github.com/o/r/issues/1",
+                          "https://github.com/o/r/issues/2"])
+        self.assertGreaterEqual(len(calls), 3, "each boundary acquires fresh state")
+
+    def test_a_late_merge_auto_label_is_a_candidate_without_registration(self):
+        done = self.issue(1, status="In review", pr=self.pr(11))
+        first = self.snapshot([done, self.issue(2)])
+        done_late = self.issue(1, status="In review", labels=["merge:auto"],
+                               pr=self.pr(11))
+        second = self.snapshot([done_late, self.issue(2)])
+        ret, output, steps, merged, _ = self.run_main([first, second, self.snapshot([])])
+        self.assertEqual(ret, 0)
+        self.assertEqual(merged, [("https://github.com/o/r/pull/11", "head11", "o/r")])
+        self.assertIn(("https://github.com/o/r/issues/2", "implement-issue"), steps)
+        self.assertEqual([step for _, step in steps], ["implement-issue"])
+
+    def test_an_incomplete_observation_dispatches_nothing(self):
+        broken = self.snapshot([self.issue(1)], complete=False,
+                               errors=[{"part": "board", "error": "read failed"}])
+        ret, output, steps, merged, _ = self.run_main([broken])
+        self.assertEqual(ret, 0)
+        self.assertEqual(steps, [])
+        self.assertEqual(merged, [])
+        self.assertIn("No executable decision", output)
+
+    def test_a_waiting_only_scope_stops_with_no_action(self):
+        waiting = self.snapshot([self.issue(1, status="In review",
+                                            pr=self.pr(11, ci="pending"))])
+        ret, output, steps, merged, _ = self.run_main([waiting])
+        self.assertEqual(ret, 0)
+        self.assertEqual(steps, [])
+        self.assertEqual(merged, [])
+        self.assertIn("No executable action", output)
+
+    def test_once_keeps_the_first_item_as_the_narrowed_scope(self):
+        board = self.snapshot([self.issue(1, priority="P0")])
+        draft = self.snapshot([self.issue(1, priority="P0",
+                                          pr=self.pr(11, draft=True, verdict=None))],
+                              kind="issue")
+        reviewed = self.snapshot([self.issue(1, priority="P0", pr=self.pr(11, draft=True))],
+                                 kind="issue")
+        done = self.snapshot([self.issue(1, priority="P0", status="In review",
+                                         pr=self.pr(11))], kind="issue")
+        ret, output, steps, _, calls = self.run_main(
+            [board, draft, reviewed, done], extra_args=["--once", "--no-deterministic-pr"])
+        self.assertEqual(ret, 0)
+        self.assertEqual([step for _, step in steps],
+                         ["implement-issue", "review-changes", "submit-pr"])
+        self.assertEqual(calls[0].get("kind"), "queue")
+        self.assertEqual(calls[1].get("kind"), "issue")
+        self.assertEqual(calls[1].get("issue"), "https://github.com/o/r/issues/1")
+        self.assertTrue(all(call.get("kind") == "issue" for call in calls[1:]))
 
 
 if __name__ == "__main__":
