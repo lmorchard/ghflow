@@ -1,0 +1,697 @@
+"""Execution of one worker session for the deterministic queue runner.
+
+A worker session is one agent process for one assigned step. This module owns
+that process end to end: the handoff that starts it, the streaming stdout
+reader and event handling, context and token accounting, the idle/session/turn
+watchdogs, the git hook that stamps the session trailer, the monitor updates,
+and cleanup of the worker's process group.
+
+The entrypoint keeps deployment settings, worker command/version policy, model
+selection, CLI transport, prompt builders, and the outer queue loop. This
+module receives the few helpers it still needs through ``SessionDeps`` and
+never imports the script entrypoint. Importing this module must not install
+signal handlers; the CLI entrypoint calls ``install_termination_handlers``.
+"""
+
+import json
+import os
+import queue
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+import monitor as monitor_mod
+from runner_workspace import git_output, worker_owns_workspace
+
+DEFAULT_SESSION_TIMEOUT = 5400
+DEFAULT_STEP_IDLE_TIMEOUT = 900
+# Context thresholds are measured by step_context_tokens(), which sums uncached
+# input plus cache reads plus cache writes. On a long agentic session most of
+# that total is cache traffic, so a 100k warning fired on ordinary work: the
+# 2025-11-27 burndown produced three alerts at 105k/131k/111k while every
+# session completed normally. A warning that always fires carries no signal, so
+# the default moved to a level that means "this prompt is genuinely large".
+# Raise with --context-warn-tokens if a deployment really does run smaller.
+DEFAULT_CONTEXT_WARN_TOKENS = 200000
+DEFAULT_MAX_CONTEXT_TOKENS = 0
+SLOW_STEP_WARN_SECONDS = 120
+MAX_DEGENERATE_REASONING = 10000
+
+SESSION_HOOK = "prepare-commit-msg"
+SESSION_HOOK_SCRIPT = """#!/bin/sh
+# Add the ghflow session trailer and keep the repository's own hooks.
+original="${GHFLOW_ORIGINAL_HOOKS_PATH:-}"
+if [ -n "$original" ] && [ -x "$original/prepare-commit-msg" ]; then
+    "$original/prepare-commit-msg" "$@" || exit $?
+fi
+[ -n "${GHFLOW_SESSION:-}" ] || exit 0
+git interpret-trailers --in-place --no-divider --if-exists addIfDifferent \\
+    --trailer "Ghflow-Session: ${GHFLOW_SESSION}" "$1" || true
+exit 0
+"""
+
+# Worker processes this runner currently has open, so a SIGTERM/SIGINT can reap
+# their whole process groups instead of orphaning them. Populated by
+# run_session, drained by terminate_worker_tree via the signal handler.
+# A list, not a set: a mocked Popen in tests can be a types.SimpleNamespace,
+# which defines __eq__ and is therefore unhashable. Identity membership is all
+# this needs.
+_live_workers: "list[subprocess.Popen]" = []
+
+
+@dataclass(frozen=True)
+class SessionDeps:
+    """Helpers the session lifecycle borrows from the runner entrypoint.
+
+    ``cli_fn`` is the default CLI transport for a session; a caller may still
+    pass ``cli_fn`` explicitly to ``run_session``. The rest are the worker
+    command/version policy, the prompt builder, the primary-checkout check, and
+    the turn limit that stay outside this module's slice.
+    """
+
+    cli_fn: object
+    compose_prompt: object
+    resolve_worker_cmd: object
+    worker_run_flags: object
+    worker_major: object
+    primary_checkout_change: object
+    default_max_turns: int
+
+
+def _require_cli(cli_fn, deps):
+    """Return an available CLI transport or fail loudly when neither is bound."""
+    if cli_fn is not None:
+        return cli_fn
+    if deps is None:
+        raise RuntimeError("runner_session needs the runner's CLI transport; pass cli_fn or deps")
+    return deps.cli_fn
+
+
+def slow_step_warning(now, last_event_ts, step_idle_timeout, warned):
+    """Describe a step that has waited too long for its first event."""
+    if warned or now - last_event_ts <= SLOW_STEP_WARN_SECONDS:
+        return None
+    return (f"No session events for {int(now - last_event_ts)}s; "
+            f"waiting up to {step_idle_timeout}s")
+
+
+def format_background_jobs(jobs, limit=3):
+    """Render OpenCode ``background_wait`` jobs for an operator."""
+    parts = []
+    for job in jobs or []:
+        if not isinstance(job, dict):
+            continue
+        title = str(job.get("title") or job.get("id") or "job").strip()
+        kind = job.get("kind")
+        parts.append(f"{title} ({kind})" if kind else title)
+    if len(parts) > limit:
+        extra = len(parts) - limit
+        parts = parts[:limit] + [f"and {extra} more"]
+    return ", ".join(parts) or "unknown job"
+
+
+def context_warning(context_tokens, warn_tokens, warned, tokens=None):
+    """Describe a session that reached the context warning threshold."""
+    if warned or not warn_tokens or context_tokens < warn_tokens:
+        return None
+    detail = context_breakdown(tokens) if tokens else ""
+    return (f"Session context reached {context_tokens} tokens (warn {warn_tokens}){detail}.")
+
+
+def context_breakdown(tokens):
+    """Render the input/cache split behind a context figure.
+
+    The warning used to report a single number, and that number is the sum of
+    uncached input plus cache reads plus cache writes (see
+    ``step_context_tokens``). Without the split an operator cannot tell a
+    genuinely large prompt from an accounting artifact, so a threshold that
+    fires is not actionable.
+    """
+    tokens = tokens or {}
+    cache = tokens.get("cache") or {}
+    parts = [
+        f"input={int(tokens.get('input') or 0)}",
+        f"cache_read={int(cache.get('read') or 0)}",
+        f"cache_write={int(cache.get('write') or 0)}",
+    ]
+    return " [" + ", ".join(parts) + "]"
+
+
+def context_cap_reason(context_tokens, max_tokens):
+    """Describe a session that reached the context cap, or None."""
+    if not max_tokens or context_tokens < max_tokens:
+        return None
+    return f"Session context reached {context_tokens} tokens (cap {max_tokens})"
+
+
+def step_context_tokens(tokens):
+    """Return a step's context size, including cached prompt tokens."""
+    tokens = tokens or {}
+    cache = tokens.get("cache") or {}
+    return (int(tokens.get("input") or 0)
+            + int(cache.get("read") or 0)
+            + int(cache.get("write") or 0))
+
+
+def is_token_count(value):
+    """Return True when value is an actual numeric token count."""
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def step_token_totals(tokens):
+    """Return a step's input, cache, output, and reasoning token counts."""
+    return monitor_mod.normalize_tokens(tokens)
+
+
+def session_token_totals(parsed):
+    """Sum a parsed session log's per-turn token counts."""
+    totals = {name: 0 for name in monitor_mod.TOKEN_FIELDS}
+    for turn in parsed.get("turns") or []:
+        values = monitor_mod.normalize_tokens(turn.get("tokens"))
+        for name in monitor_mod.TOKEN_FIELDS:
+            totals[name] += values[name]
+    return totals
+
+
+def session_reference(notes_dir, session_log):
+    """Return the trailer value for a session log, relative to the notes root."""
+    notes_dir = Path(notes_dir)
+    session_log = Path(session_log)
+    try:
+        relative = session_log.relative_to(notes_dir.parent)
+    except ValueError:
+        relative = Path(session_log.name)
+    return str(relative.with_suffix(""))
+
+
+def original_hooks_path(session_cwd):
+    """Return the repository's hook directory before the session override."""
+    if not session_cwd or not Path(session_cwd).is_dir():
+        return None
+    configured = git_output(["config", "--get", "core.hooksPath"], cwd=session_cwd)
+    if configured:
+        path = Path(configured).expanduser()
+        if not path.is_absolute():
+            root = git_output(["rev-parse", "--show-toplevel"], cwd=session_cwd)
+            if root:
+                path = Path(root) / path
+        return str(path)
+    common = git_output(["rev-parse", "--path-format=absolute", "--git-common-dir"], cwd=session_cwd)
+    if common:
+        return str(Path(common) / "hooks")
+    return None
+
+
+def write_session_hooks(notes_dir, original_hooks=None):
+    """Create the hook directory and preserve every other repository hook."""
+    hooks_dir = Path(notes_dir) / "hooks"
+    hooks_dir.mkdir(parents=True, exist_ok=True)
+    original = Path(original_hooks) if original_hooks else None
+    if original and original.is_dir() and original.resolve() != hooks_dir.resolve():
+        for entry in original.iterdir():
+            if (entry.name == SESSION_HOOK or not entry.is_file()
+                    or not os.access(entry, os.X_OK)):
+                continue
+            target = hooks_dir / entry.name
+            if target.exists():
+                continue
+            target.write_text(f"#!/bin/sh\nexec {shlex.quote(str(entry))} \"$@\"\n",
+                              encoding="utf-8")
+            target.chmod(0o755)
+    hook = hooks_dir / SESSION_HOOK
+    hook.write_text(SESSION_HOOK_SCRIPT, encoding="utf-8")
+    hook.chmod(0o755)
+    return hooks_dir
+
+
+def session_git_environment(notes_dir, session_log, session_cwd):
+    """Build the git environment that adds the session trailer to session commits."""
+    env = {"GHFLOW_SESSION": session_reference(notes_dir, session_log)}
+    original = original_hooks_path(session_cwd)
+    if not original:
+        return env
+    hooks_dir = write_session_hooks(notes_dir, original)
+    env.update({
+        "GHFLOW_ORIGINAL_HOOKS_PATH": original,
+        "GIT_CONFIG_COUNT": "1",
+        "GIT_CONFIG_KEY_0": "core.hooksPath",
+        "GIT_CONFIG_VALUE_0": str(hooks_dir),
+    })
+    return env
+
+
+def terminate_worker_tree(proc, grace_seconds=10):
+    """Terminate a worker and every process it spawned.
+
+    The worker runs in its own process group (see ``run_session``), so the
+    group id equals ``proc.pid``. Signaling the group reaches ``opencode``'s
+    own children, which a plain ``proc.terminate()`` misses: on 2026-12-07 a
+    stopped burndown left an ``opencode run`` alive and still spending tokens
+    after the runner had exited.
+
+    Escalates SIGTERM (whole group) -> SIGKILL (whole group). Tolerates a
+    process that already exited or a group that has no members left.
+    """
+    # poll() is contractually an int exit code or None. Test doubles often
+    # return a MagicMock instead; treating that as "exited" would skip the
+    # terminate an aborting session needs, so only an int means exited.
+    already_exited = proc.poll()
+    if isinstance(already_exited, int):
+        return
+    pid = proc.pid
+    # Guard the group id before signaling. os.killpg(0, sig) targets the
+    # caller's own process group and os.killpg(1, sig) targets init's, so a
+    # bogus pid kills the runner (or, in a container, the whole test run).
+    # A MagicMock pid coerces to 1 via __index__, which is exactly how the
+    # scripts suite first died with SIGTERM when this was wired.
+    if not isinstance(pid, int) or pid <= 1:
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+        return
+    try:
+        os.killpg(pid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError):
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=grace_seconds)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    try:
+        os.killpg(pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        try:
+            proc.kill()
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+def reap_live_workers():
+    """Terminate every worker this runner still has open.
+
+    Called from the SIGTERM/SIGINT handler so an operator's stop (or a
+    scavenger env tear-down) does not orphan a worker that keeps running.
+    """
+    for proc in list(_live_workers):
+        terminate_worker_tree(proc)
+    _live_workers.clear()
+
+
+def install_termination_handlers():
+    """Reap worker process groups when the runner is asked to stop.
+
+    Without this, SIGTERM kills the runner only: the worker is in its own
+    session now, so it survives and keeps working with no parent to collect
+    its result. The handler re-raises with the default disposition after
+    reaping so the exit status still reflects the signal.
+    """
+    def handler(signum, _frame):
+        reap_live_workers()
+        signal.signal(signum, signal.SIG_DFL)
+        os.kill(os.getpid(), signum)
+
+    for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        try:
+            signal.signal(signum, handler)
+        except (ValueError, OSError):
+            # Non-main thread or unsupported platform: leave the default.
+            pass
+
+
+def run_session(step, issue_url, notes_dir, options, cli_fn=None, log_hook=None, deps=None):
+    """Create a handoff and execute one OpenCode session.
+
+    ``log_hook`` receives the session log path before the session is deleted, so a
+    caller can summarize it without guessing the name. ``deps`` carries the
+    helpers that stay with the entrypoint; ``cli_fn`` overrides its default CLI
+    transport for one call.
+    """
+    if deps is None:
+        raise RuntimeError("runner_session.run_session needs the runner's helpers; pass deps")
+    cli_fn = _require_cli(cli_fn, deps)
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    handoff_file = notes_dir / f"handoff-{step}-{stamp}.md"
+    args = ["handoff", step, *([issue_url] if issue_url else []), "--out", str(handoff_file), "--runner"]
+    if step == "review-changes":
+        args.append("--verdict")
+    if options.get("facts_path"):
+        args += ["--facts-path", str(options["facts_path"])]
+    if options.get("model"):
+        args += ["--review-plan", f"model {options['model']}"]
+    if options.get("deadline"):
+        args += ["--deadline", str(options["deadline"])]
+    if options.get("branch"):
+        args += ["--branch", options["branch"]]
+    if options.get("extra_text"):
+        extra_file = notes_dir / f"directive-{step}-{stamp}.md"
+        extra_file.write_text(options["extra_text"], encoding="utf-8")
+        args += ["--extra", str(extra_file)]
+    h_out, code = cli_fn(*args, cwd=options.get("cwd"))
+    if code != 0:
+        return False, f"Handoff creation failed: {h_out}"
+
+    session_monitor = options.get("monitor")
+    if session_monitor is not None:
+        session_monitor.handoff_model(step, handoff_file, options.get("model"))
+
+    remote_worker = worker_owns_workspace(options)
+    if remote_worker:
+        # The generic handoff prompt names controller paths: the controller's
+        # notes and skill directories, which do not exist in the worker's
+        # filesystem. It also describes the runner's publish path, which
+        # contradicts the worker-owned bookends. Every remote step gets the
+        # neutral preamble and the directive the runner built for it (#324).
+        prompt_text = deps.compose_prompt(options["skill_dir"], options.get("extra_text", ""),
+                                          step=step, remote=True)
+    else:
+        prompt_text = deps.compose_prompt(options["skill_dir"], h_out.get("dispatch_prompt", ""), step=step)
+    worker_cmd = deps.resolve_worker_cmd(options)
+    cmd = [worker_cmd, "run", "--auto", "--format", "json",
+           "--title", f"Queue runner {step} {stamp}"]
+    if options.get("model"):
+        cmd += ["--model", options["model"]]
+    if options.get("standalone"):
+        cmd += deps.worker_run_flags(worker_cmd)
+    cmd.append(prompt_text)
+    if shutil.which("caffeinate") and sys.platform == "darwin":
+        cmd = ["caffeinate", "-i", *cmd]
+
+    env = dict(os.environ, OPENCODE_DISABLE_AUTOUPDATE="1")
+    if remote_worker and options.get("worker_skill_dir"):
+        # This path must not be resolved on the controller: it names the skill
+        # copy inside the worker's filesystem, which the controller cannot see.
+        env["GHFLOW_CLI"] = str(Path(options["worker_skill_dir"]) / "cli" / "ghflow.py")
+    elif options.get("skill_dir"):
+        env["GHFLOW_CLI"] = str((Path(options["skill_dir"]) / "cli" / "ghflow.py").resolve())
+    # Hand the session its artifact directory. The path names the filesystem
+    # the ghflow CLI runs in: for a remote worker that is the container, which
+    # the controller cannot see, so it is built from the worker-visible skill
+    # dir rather than the controller's notes dir. The CLI refuses any agent
+    # input file outside this tree, so a stale body in a shared /tmp cannot be
+    # posted as this run's artifact (#320).
+    session_dir = notes_dir / f"session-{step}-{stamp}"
+    session_dir.mkdir(parents=True, exist_ok=True)
+    if remote_worker and options.get("worker_skill_dir"):
+        # Do not resolve worker_skill_dir on the controller: it names a path in
+        # the worker's filesystem, not the controller's.
+        worker_root = Path(options["worker_skill_dir"]).parent / ".ghflow-sessions" / notes_dir.name
+        env["GHFLOW_NOTES_DIR"] = str(worker_root)
+        env["GHFLOW_SESSION_DIR"] = str(worker_root / session_dir.name)
+    else:
+        env["GHFLOW_NOTES_DIR"] = str(notes_dir.resolve())
+        env["GHFLOW_SESSION_DIR"] = str(session_dir.resolve())
+    # A remote worker's filesystem is not the controller's. Never pass a
+    # controller path as the worker's working directory: the worker prepares its
+    # own worktree with ``worktree ensure``, and the wrapper that runs it owns
+    # the container-side cwd. ``None`` inherits the caller's cwd for a local
+    # worker command and lets a remote wrapper choose the worker's cwd (#324).
+    session_cwd = None if remote_worker else (options.get("session_cwd") or options.get("cwd"))
+    primary_cwd = options.get("cwd")
+    primary_before = None
+    if primary_cwd and session_cwd and Path(session_cwd).resolve() != Path(primary_cwd).resolve():
+        primary_before = git_output(["status", "--porcelain"], cwd=primary_cwd)
+    session_log = notes_dir / f"session-{step}-{stamp}.log"
+    if not remote_worker:
+        env.update(session_git_environment(notes_dir, session_log, session_cwd))
+    print(f"[{time.strftime('%X')}] Logging session output to {session_log}")
+    if options.get("session_cwd") and not remote_worker:
+        print(f"[{time.strftime('%X')}] Session cwd: {options['session_cwd']}", flush=True)
+    if options.get("standalone"):
+        major = deps.worker_major(worker_cmd)
+        print(f"[{time.strftime('%X')}] Worker {worker_cmd} is OpenCode {major}.x; "
+              f"{'passing --standalone' if major >= 2 else 'no --standalone (2.x only)'}", flush=True)
+    log_fp = open(session_log, "w", encoding="utf-8")
+    # Run the worker in its own process group so the runner can reap the whole
+    # tree, not just the direct child. `opencode run` spawns its own children
+    # (the agent process, shell tools); signaling only the parent leaves them
+    # alive and burning tokens with nobody reading the output. Observed when a
+    # burndown was stopped: the runner exited, an `opencode run` kept working
+    # for minutes afterward. start_new_session=setsid() on POSIX, which makes
+    # proc.pid the group leader.
+    proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, text=True, cwd=session_cwd, env=env, bufsize=1,
+                            start_new_session=True)
+    _live_workers.append(proc)
+    session_id = None
+    step_num = 0
+    max_turns = options.get("max_turns") or deps.default_max_turns
+    timeout_sec = options.get("session_timeout", DEFAULT_SESSION_TIMEOUT)
+    step_idle_timeout = options.get("step_idle_timeout", DEFAULT_STEP_IDLE_TIMEOUT)
+    start_ts = time.time()
+    last_event_ts = time.time()
+    abort_reason = None
+    # A terminal session error that is not a runner limit. OpenCode cancels the
+    # whole request when the model asks for an input an unattended run cannot
+    # answer (for example Web Search), then exits. Keeping the message lets the
+    # failure name the cancelled input instead of an empty or generic exit
+    # (#325).
+    last_error = None
+    slow_step_warned = False
+    context_warn_tokens = options.get("context_warn_tokens", DEFAULT_CONTEXT_WARN_TOKENS)
+    max_context_tokens = options.get("max_context_tokens", DEFAULT_MAX_CONTEXT_TOKENS)
+    context_warned = False
+    last_context_tokens = None
+    # Per-session token spend, accumulated from every step_finish event so the
+    # monitor can report input and cached-read volume per issue (#337).
+    session_tokens = {name: 0 for name in monitor_mod.TOKEN_FIELDS}
+    # The latest OpenCode background_wait report. OpenCode emits one only when
+    # it enters a wait, so the runner treats "the last event was a job report"
+    # as busy, not idle, and gives one extra idle window (#245).
+    background_jobs = []
+    last_event_background_wait = False
+    background_grace_used = False
+    monitor_interval = options.get("monitor_interval", monitor_mod.DEFAULT_INTERVAL_SECONDS)
+    last_sample = start_ts
+
+    def sample_session():
+        if session_monitor is None:
+            return
+        session_monitor.session_sample(
+            step=step, issue=issue_url, session_id=session_id,
+            alive=proc.poll() is None,
+            last_event_age=time.time() - last_event_ts,
+            context_tokens=last_context_tokens,
+            turns=step_num,
+            age=time.time() - start_ts,
+            limits={"step_idle_timeout": step_idle_timeout,
+                    "session_timeout": timeout_sec,
+                    "max_turns": max_turns,
+                    "context_warn_tokens": context_warn_tokens,
+                    "max_context_tokens": max_context_tokens})
+        session_monitor.write()
+        print(session_monitor.status_line(), flush=True)
+
+    def process_line(line_str):
+        nonlocal session_id, step_num, abort_reason, last_event_ts, slow_step_warned, context_warned, last_context_tokens
+        nonlocal background_jobs, last_event_background_wait, background_grace_used, last_error
+        last_event_ts = time.time()
+        slow_step_warned = False
+        last_event_background_wait = False
+        background_grace_used = False
+        log_fp.write(line_str)
+        log_fp.flush()
+        stripped = line_str.strip()
+        if not stripped:
+            return
+        try:
+            event = json.loads(stripped)
+        except json.JSONDecodeError:
+            return
+        if not session_id and event.get("sessionID"):
+            session_id = event["sessionID"]
+            print(f"[{time.strftime('%X')}] Session ID: {session_id}", flush=True)
+        ev_type = event.get("type")
+        part = event.get("part") or {}
+        if ev_type == "step_start":
+            step_num += 1
+            if step_num > max_turns:
+                abort_reason = f"Session exceeded turn limit ({max_turns})"
+        elif ev_type == "background_wait":
+            background_jobs = [job for job in (event.get("jobs") or []) if isinstance(job, dict)]
+            last_event_background_wait = True
+            print(f"[{time.strftime('%X')}] Waiting on background job(s): "
+                  f"{format_background_jobs(background_jobs)}", flush=True)
+        elif ev_type == "tool" or part.get("type") == "tool":
+            tool_name = part.get("name") or part.get("tool") or event.get("name") or "tool"
+            tool_in = (part.get("state") or {}).get("input") or {}
+            cmd_summary = tool_in.get("command") or tool_in.get("filePath") or tool_in.get("path") or ""
+            if cmd_summary:
+                cmd_summary = f" {cmd_summary[:60]}"
+            print(f"[{time.strftime('%X')}] [turn {step_num}] Tool: {tool_name}{cmd_summary}", flush=True)
+        elif ev_type == "step_finish" or part.get("type") == "step-finish":
+            tokens = part.get("tokens") or {}
+            for name, value in step_token_totals(tokens).items():
+                session_tokens[name] += value
+            in_tok = tokens.get("input", 0)
+            out_tok = tokens.get("output")
+            reason_tok = tokens.get("reasoning")
+            reason = part.get("reason") or event.get("reason")
+            context_tokens = step_context_tokens(tokens)
+            last_context_tokens = context_tokens
+            print(f"[{time.strftime('%X')}] [turn {step_num}] Step finish (in: {in_tok}, out: {out_tok} tokens, "
+                  f"context: {context_tokens})", flush=True)
+            warning = context_warning(context_tokens, context_warn_tokens, context_warned, tokens)
+            if warning:
+                print(f"[{time.strftime('%X')}] Warning: {warning}", flush=True)
+                log_fp.write(json.dumps({"type": "runner_warning", "reason": warning,
+                                         "timestamp": int(time.time() * 1000)}) + "\n")
+                log_fp.flush()
+                context_warned = True
+            cap_reason = context_cap_reason(context_tokens, max_context_tokens)
+            if cap_reason:
+                abort_reason = cap_reason
+            if not is_token_count(out_tok) or not is_token_count(reason_tok):
+                warning = (f"Step finish has no numeric token counts "
+                           f"(output={out_tok!r}, reasoning={reason_tok!r}); "
+                           f"skipping the reasoning-loop check.")
+                print(f"[{time.strftime('%X')}] Warning: {warning}", flush=True)
+                log_fp.write(json.dumps({"type": "runner_warning", "reason": warning,
+                                         "timestamp": int(time.time() * 1000)}) + "\n")
+                log_fp.flush()
+            elif out_tok == 0 and (reason_tok >= MAX_DEGENERATE_REASONING or reason == "length"):
+                abort_reason = (f"Session stalled in reasoning loop "
+                                f"(output={out_tok}, reasoning={reason_tok}, reason={reason})")
+        elif ev_type == "error":
+            err = event.get("error") or part.get("error") or {}
+            message = err.get("message") if isinstance(err, dict) else str(err or "")
+            if isinstance(err, dict) and err.get("type") == "output-limit":
+                abort_reason = f"Session output limit exceeded: {err.get('message', 'output truncated')}"
+            elif message:
+                last_error = message
+
+    sample_session()
+    event_queue = queue.Queue()
+
+    def read_output():
+        try:
+            if hasattr(proc.stdout, "readline"):
+                while True:
+                    line = proc.stdout.readline()
+                    if not line:
+                        break
+                    event_queue.put(line)
+            else:
+                for line in proc.stdout:
+                    event_queue.put(line)
+        finally:
+            event_queue.put(None)
+
+    reader = threading.Thread(target=read_output, daemon=True)
+    reader.start()
+    has_fd = hasattr(proc.stdout, "fileno")
+    try:
+        while True:
+            now = time.time()
+            if now - last_sample >= monitor_interval:
+                last_sample = now
+                sample_session()
+            if now - start_ts > timeout_sec:
+                abort_reason = (f"Session exceeded timeout ({timeout_sec}s; "
+                                f"last event {int(now - last_event_ts)}s ago)")
+                break
+            idle_elapsed = now - last_event_ts
+            if (not background_grace_used and last_event_background_wait and background_jobs
+                    and idle_elapsed >= step_idle_timeout):
+                background_grace_used = True
+                print(f"[{time.strftime('%X')}] Session is busy on background job(s): "
+                      f"{format_background_jobs(background_jobs)}; "
+                      f"giving one extra idle window (up to {step_idle_timeout * 2:g}s)", flush=True)
+            effective_idle = step_idle_timeout * (2 if background_grace_used else 1)
+            if idle_elapsed > effective_idle:
+                abort_reason = (f"Session idle timeout ({effective_idle:g}s without stream events; "
+                                f"last event {int(idle_elapsed)}s ago")
+                if last_event_background_wait and background_jobs:
+                    abort_reason += (f"; background job(s) still listed: "
+                                     f"{format_background_jobs(background_jobs)}")
+                abort_reason += ")"
+                break
+            message = slow_step_warning(now, last_event_ts, step_idle_timeout, slow_step_warned)
+            if message:
+                print(f"[{time.strftime('%X')}] {message}", flush=True)
+                slow_step_warned = True
+            if abort_reason:
+                break
+            try:
+                line = event_queue.get(timeout=1.0)
+            except queue.Empty:
+                if proc.poll() is not None:
+                    break
+                continue
+            if line is None:
+                if proc.poll() is not None:
+                    break
+                continue
+            process_line(line)
+        if abort_reason:
+            if session_id:
+                abort_reason = f"{abort_reason}; session {session_id}"
+            print(f"[{time.strftime('%X')}] {abort_reason}. Terminating session...", flush=True)
+            terminate_worker_tree(proc)
+        else:
+            proc.wait(timeout=10 if has_fd else timeout_sec)
+    finally:
+        # Remove by identity: a mocked Popen may define __eq__, so list.remove
+        # could match the wrong entry (or every equal one).
+        _live_workers[:] = [p for p in _live_workers if p is not proc]
+        if abort_reason:
+            try:
+                log_fp.write(json.dumps({"type": "runner_abort", "reason": abort_reason,
+                                         "timestamp": int(time.time() * 1000)}) + "\n")
+                log_fp.flush()
+            except Exception:
+                pass
+        log_fp.close()
+
+    if log_hook:
+        try:
+            log_hook(session_log)
+        except Exception as error:
+            print(f"[{time.strftime('%X')}] Session log hook failed: {error}", flush=True)
+
+    if session_id:
+        worker_cmd = deps.resolve_worker_cmd(options)
+        subprocess.run([worker_cmd, "session", "delete", session_id],
+                       stdin=subprocess.DEVNULL, capture_output=True)
+    if primary_before is not None:
+        change = deps.primary_checkout_change(primary_before,
+                                              git_output(["status", "--porcelain"], cwd=primary_cwd))
+        if change:
+            print(f"[{time.strftime('%X')}] Warning: the primary checkout changed during the session. "
+                  f"Work only in the task worktree.", flush=True)
+    success = proc.returncode == 0 and not abort_reason and not last_error
+    failure_reason = abort_reason
+    if not success and not failure_reason:
+        if proc.returncode:
+            failure_reason = f"Worker exited with status {proc.returncode}"
+        else:
+            failure_reason = "Session ended with an error"
+        if session_id:
+            failure_reason += f" (session {session_id})"
+        if last_error:
+            failure_reason += f"; last error: {last_error}"
+    if session_monitor is not None:
+        session_monitor.record_tokens(issue_url, session_tokens, step=step,
+                                      session_id=session_id)
+        session_monitor.session_end(step, success, failure_reason or "", session_id, session_log)
+        session_monitor.write(force=True)
+        print(session_monitor.status_line(), flush=True)
+    if abort_reason:
+        return False, abort_reason
+    if not success:
+        return False, failure_reason
+    return True, session_id or ""
