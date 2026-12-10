@@ -71,6 +71,7 @@ Follow project test-first conventions:
    python3 "$GHFLOW_CLI" gate --cmd "make test" --summary
    ```
 7. **Cannot-verify rule**: If the issue needs a measurement this environment cannot take (a container engine, an OS, a host-level tool, a network endpoint, hardware), do not infer a fix and present it as verified. Park and name the missing capability: "cannot verify: `podman` is not installed here." If the issue asks you to check a behavior and it already works, change nothing and say so — "verified, no change needed" is a correct outcome. A patch that removes working code is worse than no patch, and it still passes CI and review.
+8. **UI changes**: If the diff changes templates, components, styles, or other rendered views, capture static before and after viewport screenshots when a browser or CDP endpoint and a preview are reachable, then attach them with `python3 "$GHFLOW_CLI" exec -- gh pr comment PR_URL --body-file BODY.md --attach before.png --attach after.png`. Otherwise post "Screenshot verification unavailable: <reason>" and continue. Never block or delay the PR, and do not install a browser or paste image bytes.
 
 ## 4. Addressing review feedback
 
@@ -145,6 +146,7 @@ Focus on these criteria:
 3. **Assertion validity**: Do new tests assert the intended behavior rather than a nearby tautology?
 4. **Gates**: Read the issue's `Verify` line and run those focused tests. Run `make test` once. If the prompt supplies a pre-computed `make check` at this head, use `review inspect --no-gate` and do not repeat it.
 5. **No implementation**: Suggest fixes clearly with file and line numbers, but do not write code to resolve findings yourself.
+6. **UI changes**: When the PR changes rendered views, compare any attached before and after screenshots with the diff, and name the views they do not show. A missing capture is an evidence limit in the verdict, not a blocking finding.
 
 ## 3b. Three checks before any `clean` verdict
 

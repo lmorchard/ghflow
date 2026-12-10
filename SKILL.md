@@ -74,6 +74,12 @@ Match the user's explicit request to the operation below:
 | Audit closed issues | [sweep-audit-closed](references/tasks/sweep-audit-closed.md) | [ghflow-coord](skills/coord/SKILL.md) |
 | Write or refresh the project facts file | [prepare-project-facts](references/tasks/prepare-project-facts.md) | [ghflow-coord](skills/coord/SKILL.md) |
 
+## Companion tasks
+
+| Task | When to apply |
+|---|---|
+| [ui-screenshots](references/tasks/ui-screenshots.md) | A build or review changes rendered UI. Captures before and after images for the PR, and reports a missing capability without blocking. |
+
 ## Execute and hand off
 
 For sustained work or findings that would be costly to reconstruct, apply [Task notes](references/shared/task-notes.md). On resumption or after context compaction, read the task's existing notes before repeating research or reopening decisions. Follow the selected reference's scope and stopping point.
