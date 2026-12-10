@@ -18,15 +18,9 @@ if str(_ROOT) not in sys.path:
 import monitor as monitor_mod
 import narrative
 import runner_action
+import runner_prompts
 import runner_records
 import runner_session
-from runner_prompts import (
-    compose_prompt,
-    remote_address_pr_review_directive,
-    remote_implement_directive,
-    remote_repair_conflict_directive,
-    retry_directive,
-)
 from runner_workspace import (
     committed_count,
     execute_submit_pr,
@@ -146,7 +140,7 @@ def session_deps():
     """
     return runner_session.SessionDeps(
         cli_fn=run_cli,
-        compose_prompt=compose_prompt,
+        compose_prompt=runner_prompts.compose_prompt,
         resolve_worker_cmd=resolve_worker_cmd,
         worker_run_flags=worker_run_flags,
         worker_major=worker_major,
@@ -172,9 +166,9 @@ def action_deps():
         git_output=git_output,
         prepare_conflict_merge=prepare_conflict_merge,
         worktree_snapshot=worktree_snapshot,
-        remote_implement_directive=remote_implement_directive,
-        remote_repair_conflict_directive=remote_repair_conflict_directive,
-        remote_address_pr_review_directive=remote_address_pr_review_directive,
+        remote_implement_directive=runner_prompts.remote_implement_directive,
+        remote_repair_conflict_directive=runner_prompts.remote_repair_conflict_directive,
+        remote_address_pr_review_directive=runner_prompts.remote_address_pr_review_directive,
         extract_candidate_symbols=extract_candidate_symbols,
         find_subsystem_symbols=find_subsystem_symbols,
         format_symbol_index=format_symbol_index,
@@ -186,7 +180,7 @@ def action_deps():
         run_session=partial(runner_session.run_session, deps=session_deps()),
         session_reference=runner_session.session_reference,
         recent_session_actions=recent_session_actions,
-        retry_directive=retry_directive,
+        retry_directive=runner_prompts.retry_directive,
         publish_committed=publish_committed,
         remote_worker_publish=remote_worker_publish,
         remote_outcome_unknown=remote_outcome_unknown,
