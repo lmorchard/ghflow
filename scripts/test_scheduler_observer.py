@@ -183,6 +183,22 @@ class IntentionalPolicyDifferenceTests(unittest.TestCase):
             result, snap)
         self.assertEqual(outcome["class"], scheduler_observer.ELIGIBILITY_MISTAKE)
 
+    def test_blocking_repair_precedence_is_never_an_intentional_p0_difference(self):
+        snap = snapshot([
+            issue_record(1, status="in progress", priority="P1",
+                         labels=["triage:needs-attention"],
+                         pr=pr_record(mergeable="CONFLICTING")),
+            issue_record(2, status="ready", priority="P0"),
+        ])
+        result = decide(snap)
+        self.assertEqual(result["chosen"]["number"], 2)
+        outcome = scheduler_observer.compare(
+            {"outcome": "reconciliation", "issue": "https://github.com/o/r/issues/1",
+             "step": "repair-conflict"},
+            result, snap, {"waive_needs_attention": True})
+        self.assertNotEqual(outcome["class"],
+                            scheduler_observer.INTENTIONAL_POLICY_DIFFERENCE)
+
     def test_a_p0_that_is_not_fresh_is_not_an_intentional_difference(self):
         snap = snapshot([
             issue_record(1, status="in progress", priority="P1"),

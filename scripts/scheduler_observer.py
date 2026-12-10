@@ -171,7 +171,7 @@ def _refusal_explanation(context, refusal):
     return None
 
 
-def _intentional_p0(chosen, legacy_key, index):
+def _intentional_p0(chosen, legacy, legacy_key, index, waive_needs_attention=False):
     """Return the P0 policy reason when the captured fields support it."""
     if chosen.get("step") != "implement-issue" or chosen.get("priority") != "P0":
         return None
@@ -180,13 +180,17 @@ def _intentional_p0(chosen, legacy_key, index):
         return None
     if str(record.get("status") or "").strip().lower() != "ready":
         return None
-    legacy = index.get(legacy_key)
-    if not legacy:
+    legacy_record = index.get(legacy_key)
+    if not legacy_record:
         return None
-    if str(legacy.get("status") or "").strip().lower() not in IN_FLIGHT_STATUSES:
+    if str(legacy_record.get("status") or "").strip().lower() not in IN_FLIGHT_STATUSES:
         return None
-    step = scheduler.next_step(_oracle_state(legacy))
-    if step in scheduler.REPAIR_STEPS or step in scheduler.COMPLETION_STEPS:
+    step = legacy.get("step")
+    if not step:
+        step = scheduler.next_step(_oracle_state(legacy_record),
+                                   waive_needs_attention=waive_needs_attention)
+    if (step in scheduler.REPAIR_STEPS or step in scheduler.COMPLETION_STEPS
+            or step in ("DONE", "PARKED")):
         return None
     return (f"the advice ranks the captured eligible fresh P0 {_ref((chosen.get('repo'), chosen.get('number')))} "
             f"above the legacy in-flight choice {_ref(legacy_key)}; #363 makes that difference intentional")
@@ -328,7 +332,8 @@ def compare(legacy, decision, snapshot, context=None):
         return _difference(DISPATCH_DIFFERENCE, explanation,
                            rule="approved legacy dispatch context, not a data error")
 
-    p0_reason = _intentional_p0(chosen, legacy_key, index)
+    p0_reason = _intentional_p0(chosen, legacy, legacy_key, index,
+                                 bool(context.get("waive_needs_attention")))
     if p0_reason:
         return _difference(INTENTIONAL_POLICY_DIFFERENCE, p0_reason, rule=scheduler.RANK_LABELS[1])
 
