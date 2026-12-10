@@ -7066,6 +7066,17 @@ class SchedulerObserverRunnerTests(unittest.TestCase):
     def test_observer_on_preserves_the_legacy_sequence_for_direct_issue_scope(self):
         self.assert_observer_is_isolated("issue", "issue-reconciliation")
 
+    def test_dry_run_scheduler_refuses_merge_train_instead_of_silently_ignoring(self):
+        with contextlib.redirect_stderr(io.StringIO()) as error:
+            with self.assertRaises(SystemExit) as caught:
+                run_queue.main([
+                    "--merge-train", "--authorization", "go",
+                    "--model", "lmstudio/test", "--review-model", "lmstudio/review",
+                    "--dry-run-scheduler",
+                ])
+        self.assertEqual(caught.exception.code, 2)
+        self.assertIn("not supported with --merge-train", error.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

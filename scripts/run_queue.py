@@ -3597,6 +3597,8 @@ def main(argv=None):
         parser.error("--monitor-interval must be 0 or greater")
     if args.merge_train and (not args.authorization or not args.authorization.strip()):
         parser.error("--authorization is required with --merge-train")
+    if args.merge_train and args.dry_run_scheduler:
+        parser.error("--dry-run-scheduler observes queue boundaries; it is not supported with --merge-train")
 
     exclude = set()
     if args.exclude:
