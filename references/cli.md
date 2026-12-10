@@ -209,7 +209,7 @@ Each selection entry carries `issue`, `number`, `title`, `url`, `repo`, and `sta
 
 ## Reading next-action advice
 
-`next --owner OWNER --project NUMBER [--issue ISSUE | --parent ISSUE ...] [--exclude N,N] [--require-label LABEL] [--exclude-label LABEL] [--auto-merge] [--correction-limit N] [--top N] [--json] [--state FILE]` recommends one permitted `(issue, step)` and never executes it.
+`next --owner OWNER --project NUMBER [--issue ISSUE | --parent ISSUE ...] [--exclude N,N] [--require-label LABEL] [--exclude-label LABEL] [--auto-merge] [--correction-limit N] [--top N] [--json] [--state FILE]` recommends one permitted `(issue, step)` and never executes it. `scripts/run_queue.py` uses the same acquisition and decision core to execute one action per controller boundary; this command remains read-only advice.
 
 Live mode reads the project board once and every issue's native relationships, labels, linked PR state, head, base, CI, and review evidence. It reads no Git state and writes nothing. Queue scope is Ready, In progress, and In review; Backlog and Done are not authorized. `--issue` observes one issue. `--parent` observes the parent's native children. `--exclude` names issue numbers to skip. `--require-label` and `--exclude-label` apply to every candidate. `--auto-merge` records merge authority for advice only; a merge action also needs `merge:auto`, no `merge:hold`, an open non-draft mergeable PR, a green current head, a base at its tip, and an approved or clean-review verdict at that head.
 
