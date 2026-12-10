@@ -3758,6 +3758,13 @@ class WorkerReapingTests(unittest.TestCase):
                 pass
         install.assert_not_called()
 
+    def test_importing_the_session_module_installs_no_handlers(self):
+        """The session module is a library import, not a CLI entry point."""
+        import importlib
+        with patch("runner_session.signal.signal") as install:
+            importlib.reload(runner_session)
+        install.assert_not_called()
+
     def test_reap_live_workers_drains_the_registry(self):
         first, second = MagicMock(), MagicMock()
         for proc in (first, second):

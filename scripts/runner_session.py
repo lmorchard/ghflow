@@ -84,15 +84,6 @@ class SessionDeps:
     default_max_turns: int
 
 
-def _require_cli(cli_fn, deps):
-    """Return an available CLI transport or fail loudly when neither is bound."""
-    if cli_fn is not None:
-        return cli_fn
-    if deps is None:
-        raise RuntimeError("runner_session needs the runner's CLI transport; pass cli_fn or deps")
-    return deps.cli_fn
-
-
 def slow_step_warning(now, last_event_ts, step_idle_timeout, warned):
     """Describe a step that has waited too long for its first event."""
     if warned or now - last_event_ts <= SLOW_STEP_WARN_SECONDS:
@@ -343,7 +334,8 @@ def run_session(step, issue_url, notes_dir, options, cli_fn=None, log_hook=None,
     """
     if deps is None:
         raise RuntimeError("runner_session.run_session needs the runner's helpers; pass deps")
-    cli_fn = _require_cli(cli_fn, deps)
+    if cli_fn is None:
+        cli_fn = deps.cli_fn
     stamp = time.strftime("%Y%m%d-%H%M%S")
     handoff_file = notes_dir / f"handoff-{step}-{stamp}.md"
     args = ["handoff", step, *([issue_url] if issue_url else []), "--out", str(handoff_file), "--runner"]
