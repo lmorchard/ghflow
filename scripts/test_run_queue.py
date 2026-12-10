@@ -18,6 +18,7 @@ from unittest.mock import MagicMock, patch
 import monitor
 import runner_action
 import runner_records
+import runner_workspace
 import run_queue
 
 os.environ.setdefault("GHFLOW_NO_MODEL_UNLOAD", "1")
@@ -475,14 +476,14 @@ class PrepareConflictMergeTests(unittest.TestCase):
             return (self.Result(0) if cmd[:2] == ["git", "fetch"]
                     else self.Result(1, "CONFLICT (content)"))
 
-        result = run_queue.prepare_conflict_merge(
+        result = runner_workspace.prepare_conflict_merge(
             tempfile.gettempdir(), "main", run=fake_run, git=lambda *a, **k: "src/a.py\n")
 
         self.assertFalse(result["ok"])
         self.assertEqual(result["files"], ["src/a.py"])
 
     def test_clean_merge_has_no_files(self):
-        result = run_queue.prepare_conflict_merge(
+        result = runner_workspace.prepare_conflict_merge(
             tempfile.gettempdir(), "main", run=lambda *a, **k: self.Result(0),
             git=lambda *a, **k: "")
 
@@ -1200,7 +1201,7 @@ class ProgressRuleAndLoopTests(unittest.TestCase):
                 "pr": {"url": "https://github.com/o/r/pull/42", "number": 42, "head": "head123"},
             }
             options = {"cwd": "/repo"}
-            ok, out = run_queue.execute_submit_pr(state, "o", 12, notes_dir, options, cli_fn=fake_cli)
+            ok, out = runner_workspace.execute_submit_pr(state, "o", 12, notes_dir, options, cli_fn=fake_cli)
             self.assertTrue(ok)
             body_call = next(c for c in cli_calls if c[:2] == ("pr", "body"))
             self.assertIn("--summary", body_call)
@@ -1427,7 +1428,7 @@ class ParentSubIssueTests(unittest.TestCase):
             calls.append(args)
             return {"path": "/repo/.claude/worktrees/issue-42-add-a-thing", "base": "origin/main"}, 0
 
-        res = run_queue.prepare_worktree("https://github.com/o/r/issues/42", "Add a Thing", "o", 12,
+        res = runner_workspace.prepare_worktree("https://github.com/o/r/issues/42", "Add a Thing", "o", 12,
                                          {"cwd": "/repo"}, cli_fn=fake_cli)
         self.assertEqual(res, {"branch": "issue-42-add-a-thing", "path": "/repo/.claude/worktrees/issue-42-add-a-thing",
                                "created": True, "base": "origin/main", "setup": None})
@@ -1444,7 +1445,7 @@ class ParentSubIssueTests(unittest.TestCase):
             return {"path": "/repo/.claude/worktrees/issue-42-add-a-thing",
                     "base": "origin/issue-41-base"}, 0
 
-        res = run_queue.prepare_worktree("https://github.com/o/r/issues/42", "Add a Thing", "o", 12,
+        res = runner_workspace.prepare_worktree("https://github.com/o/r/issues/42", "Add a Thing", "o", 12,
                                          {"cwd": "/repo"}, cli_fn=fake_cli,
                                          base_branch="issue-41-base")
         self.assertEqual(res["base"], "origin/issue-41-base")
@@ -1459,7 +1460,7 @@ class ParentSubIssueTests(unittest.TestCase):
             def fake_cli(*args, cwd=None):
                 return {"path": str(existing), "action": "exists"}, 3
 
-            res = run_queue.prepare_worktree("https://github.com/o/r/issues/7", "x", None, None,
+            res = runner_workspace.prepare_worktree("https://github.com/o/r/issues/7", "x", None, None,
                                              {"cwd": "/repo"}, cli_fn=fake_cli)
         self.assertEqual(res["created"], False)
         self.assertEqual(res["branch"], "issue-7-x")
@@ -1474,7 +1475,7 @@ class ParentSubIssueTests(unittest.TestCase):
             return {"path": "/repo/.claude/worktrees/issue-7-x", "action": "exists"}, 3
 
         with contextlib.redirect_stdout(io.StringIO()):
-            res = run_queue.prepare_worktree("https://github.com/o/r/issues/7", "x", None, None,
+            res = runner_workspace.prepare_worktree("https://github.com/o/r/issues/7", "x", None, None,
                                              {"cwd": "/repo"}, cli_fn=fake_cli)
         self.assertIsNone(res)
 
@@ -1482,7 +1483,7 @@ class ParentSubIssueTests(unittest.TestCase):
         def fake_cli(*args, cwd=None):
             return {"errors": [{"part": "worktree", "error": "boom"}]}, 1
 
-        self.assertIsNone(run_queue.prepare_worktree("https://github.com/o/r/issues/9", "t", "o", 1,
+        self.assertIsNone(runner_workspace.prepare_worktree("https://github.com/o/r/issues/9", "t", "o", 1,
                                                     {"cwd": "/repo"}, cli_fn=fake_cli))
 
     def test_prepare_worktree_keeps_worktree_when_only_the_board_failed(self):
@@ -1498,7 +1499,7 @@ class ParentSubIssueTests(unittest.TestCase):
 
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
-            res = run_queue.prepare_worktree("https://github.com/o/r/issues/42", "Add a Thing", "o", 12,
+            res = runner_workspace.prepare_worktree("https://github.com/o/r/issues/42", "Add a Thing", "o", 12,
                                              {"cwd": "/repo"}, cli_fn=fake_cli)
         self.assertIsNotNone(res)
         self.assertEqual(res["path"], "/repo/.claude/worktrees/issue-42-add-a-thing")
@@ -1520,7 +1521,7 @@ class ParentSubIssueTests(unittest.TestCase):
 
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
-            res = run_queue.prepare_worktree("https://github.com/o/r/issues/42", "Add a Thing", "o", 12,
+            res = runner_workspace.prepare_worktree("https://github.com/o/r/issues/42", "Add a Thing", "o", 12,
                                              {"cwd": "/repo"}, cli_fn=fake_cli)
         self.assertIsNotNone(res)
         self.assertIn("Worktree warning: .env is not in the primary checkout", out.getvalue())
@@ -1530,7 +1531,7 @@ class ParentSubIssueTests(unittest.TestCase):
             return {"path": "/repo/.claude/worktrees/issue-42-add-a-thing",
                     "errors": [{"part": "setup", "error": "'uv sync' exited 1."}]}, 2
 
-        self.assertIsNone(run_queue.prepare_worktree("https://github.com/o/r/issues/42", "Add a Thing",
+        self.assertIsNone(runner_workspace.prepare_worktree("https://github.com/o/r/issues/42", "Add a Thing",
                                                      "o", 12, {"cwd": "/repo"}, cli_fn=fake_cli))
 
     def test_stall_reason_names_unpublished_commits(self):
@@ -1849,7 +1850,7 @@ class ParentSubIssueTests(unittest.TestCase):
         self.assertIn("Web Search", review["extra_text"])
 
     def test_published_pr_state_builds_a_draft_view(self):
-        seeded = run_queue.published_pr_state({
+        seeded = runner_workspace.published_pr_state({
             "number": 52, "url": "https://github.com/o/r/pull/52",
             "head": "c2", "head_branch": "issue-102-feat",
         })
@@ -1857,8 +1858,8 @@ class ParentSubIssueTests(unittest.TestCase):
         self.assertEqual(seeded["head"], "c2")
         self.assertTrue(seeded["is_draft"])
         self.assertEqual(seeded["state"], "OPEN")
-        self.assertIsNone(run_queue.published_pr_state(None))
-        self.assertIsNone(run_queue.published_pr_state({"number": 1}))
+        self.assertIsNone(runner_workspace.published_pr_state(None))
+        self.assertIsNone(runner_workspace.published_pr_state({"number": 1}))
 
     def test_primary_checkout_change_reports_only_a_difference(self):
         self.assertIsNone(run_queue.primary_checkout_change(None, " M x"))
@@ -3820,8 +3821,8 @@ class PublishCommittedTests(unittest.TestCase):
 
     def test_skips_when_the_session_committed_nothing(self):
         calls = []
-        with patch("run_queue.committed_count", return_value=0):
-            result = run_queue.publish_committed("https://github.com/o/r/issues/9", "Fix it", self.worktree(),
+        with patch("runner_workspace.committed_count", return_value=0):
+            result = runner_workspace.publish_committed("https://github.com/o/r/issues/9", "Fix it", self.worktree(),
                                                  "o/r", Path("/tmp"), {}, cli_fn=lambda *a, **k: calls.append(a) or ({}, 0))
         self.assertEqual(result, {"outcome": "nothing"})
         self.assertEqual(calls, [])
@@ -3837,9 +3838,9 @@ class PublishCommittedTests(unittest.TestCase):
             return self.HEAD if args[0] == "rev-parse" else "- `abc1234` Change"
 
         with tempfile.TemporaryDirectory() as tmp, \
-             patch("run_queue.committed_count", return_value=2), \
-             patch("run_queue.git_output", side_effect=fake_git):
-            result = run_queue.publish_committed("https://github.com/o/r/issues/9", "Fix it", self.worktree(),
+             patch("runner_workspace.committed_count", return_value=2), \
+             patch("runner_workspace.git_output", side_effect=fake_git):
+            result = runner_workspace.publish_committed("https://github.com/o/r/issues/9", "Fix it", self.worktree(),
                                                  "o/r", Path(tmp), {}, cli_fn=fake_cli)
             create = calls[1]
             body = Path(create[create.index("--body-file") + 1]).read_text()
@@ -3867,9 +3868,9 @@ class PublishCommittedTests(unittest.TestCase):
         worktree = self.worktree()
         worktree["setup"] = {"generated": ["openapi.json", "src/client/"]}
         with tempfile.TemporaryDirectory() as tmp, \
-             patch("run_queue.committed_count", return_value=1), \
-             patch("run_queue.git_output", side_effect=fake_git):
-            result = run_queue.publish_committed("https://github.com/o/r/issues/9", "Fix it", worktree,
+             patch("runner_workspace.committed_count", return_value=1), \
+             patch("runner_workspace.git_output", side_effect=fake_git):
+            result = runner_workspace.publish_committed("https://github.com/o/r/issues/9", "Fix it", worktree,
                                                  "o/r", Path(tmp), {}, cli_fn=fake_cli)
         self.assertEqual(result["url"], "https://github.com/o/r/pull/9")
         restores = [call for call in calls if "restore" in call]
@@ -3888,8 +3889,8 @@ class PublishCommittedTests(unittest.TestCase):
             calls.append(args)
             return {"error": "rejected"}, 1
 
-        with patch("run_queue.committed_count", return_value=1):
-            result = run_queue.publish_committed("https://github.com/o/r/issues/9", "Fix it", self.worktree(),
+        with patch("runner_workspace.committed_count", return_value=1):
+            result = runner_workspace.publish_committed("https://github.com/o/r/issues/9", "Fix it", self.worktree(),
                                                  "o/r", Path("/tmp"), {}, cli_fn=fake_cli)
         self.assertEqual(result, {"outcome": "failed", "reason": "push failed"})
         self.assertEqual(len(calls), 1)
@@ -3902,10 +3903,10 @@ class PublishCommittedTests(unittest.TestCase):
             return ({"pr": {"url": "https://github.com/o/r/pull/8"}}, 3) if args[0] == "pr" else ({}, 0)
 
         with tempfile.TemporaryDirectory() as tmp, \
-             patch("run_queue.committed_count", return_value=1) as counted, \
-             patch("run_queue.git_output", return_value=self.HEAD):
+             patch("runner_workspace.committed_count", return_value=1) as counted, \
+             patch("runner_workspace.git_output", return_value=self.HEAD):
             self.assertEqual(
-                run_queue.publish_committed("https://github.com/o/r/issues/9", "Fix it", self.worktree(),
+                runner_workspace.publish_committed("https://github.com/o/r/issues/9", "Fix it", self.worktree(),
                                             "o/r", Path(tmp), {}, base_branch="issue-8", cli_fn=fake_cli),
                 {"outcome": "nothing"})
         counted.assert_called_once_with("/repo/.claude/worktrees/issue-9-fix", "issue-8")
@@ -3926,9 +3927,9 @@ class PublishCommittedTests(unittest.TestCase):
             return "- `abc1234` Change"
 
         with tempfile.TemporaryDirectory() as tmp, \
-             patch("run_queue.committed_count", return_value=1), \
-             patch("run_queue.git_output", side_effect=fake_git):
-            run_queue.publish_committed(
+             patch("runner_workspace.committed_count", return_value=1), \
+             patch("runner_workspace.git_output", side_effect=fake_git):
+            runner_workspace.publish_committed(
                 "https://github.com/o/r/issues/9", "Fix it", self.worktree(), "o/r", Path(tmp), {},
                 base_branch="issue-8",
                 stack={"number": 8, "pr": 8, "branch": "issue-8"}, cli_fn=fake_cli)
@@ -3953,9 +3954,9 @@ class PublishCommittedTests(unittest.TestCase):
             return "- `abc1234` Change"
 
         with tempfile.TemporaryDirectory() as tmp, \
-             patch("run_queue.committed_count", return_value=1), \
-             patch("run_queue.git_output", side_effect=fake_git):
-            run_queue.publish_committed("https://github.com/o/r/issues/9", "Fix it", self.worktree(),
+             patch("runner_workspace.committed_count", return_value=1), \
+             patch("runner_workspace.git_output", side_effect=fake_git):
+            runner_workspace.publish_committed("https://github.com/o/r/issues/9", "Fix it", self.worktree(),
                                         "o/r", Path(tmp), {}, base_branch="deleted-stacked-branch", cli_fn=fake_cli)
             create = next(c for c in calls if c[:2] == ("pr", "create"))
             self.assertEqual(create[create.index("--base") + 1], "main")
@@ -3972,9 +3973,9 @@ class PublishCommittedTests(unittest.TestCase):
             wt_path.mkdir()
             worktree = {"path": str(wt_path), "branch": "issue-9-fix", "base": "origin/main"}
             counts = [0, 1]
-            with patch("run_queue.committed_count", side_effect=lambda *a: counts.pop(0)), \
-                 patch("run_queue.git_output", side_effect=[" M file.py", self.HEAD, "- `abc1234` Change"]):
-                result = run_queue.publish_committed("https://github.com/o/r/issues/9", "Fix it", worktree,
+            with patch("runner_workspace.committed_count", side_effect=lambda *a: counts.pop(0)), \
+                 patch("runner_workspace.git_output", side_effect=[" M file.py", self.HEAD, "- `abc1234` Change"]):
+                result = runner_workspace.publish_committed("https://github.com/o/r/issues/9", "Fix it", worktree,
                                                      "o/r", Path(tmp), {}, cli_fn=fake_cli)
             self.assertIsNotNone(result)
             add_call = next(c for c in calls if len(c) > 6 and c[5:7] == ("add", "-A"))
@@ -3994,9 +3995,9 @@ class PublishCommittedTests(unittest.TestCase):
             wt_path.mkdir()
             worktree = {"path": str(wt_path), "branch": "issue-9-fix", "base": "origin/main"}
             counts = [0, 1]
-            with patch("run_queue.committed_count", side_effect=lambda *a: counts.pop(0)), \
-                 patch("run_queue.git_output", side_effect=[" M file.py", self.HEAD, "- `abc1234` Change"]):
-                run_queue.publish_committed("https://github.com/o/r/issues/9", "Fix it", worktree,
+            with patch("runner_workspace.committed_count", side_effect=lambda *a: counts.pop(0)), \
+                 patch("runner_workspace.git_output", side_effect=[" M file.py", self.HEAD, "- `abc1234` Change"]):
+                runner_workspace.publish_committed("https://github.com/o/r/issues/9", "Fix it", worktree,
                                             "o/r", Path(tmp), {},
                                             session_ref="runner-x/session-y", cli_fn=fake_cli)
             commit_call = next(c for c in calls if len(c) > 6 and c[5:7] == ("commit", "-m"))
@@ -4730,6 +4731,7 @@ class DeploymentSettingsTests(unittest.TestCase):
              patch("run_queue.narrative.post_issue_checkpoint"), \
              patch("run_queue.prepare_worktree", side_effect=AssertionError("local worktree prepared")), \
              patch("run_queue.worktree_status", side_effect=AssertionError("local worktree read")), \
+             patch("runner_workspace.worktree_status", side_effect=AssertionError("local worktree read")), \
              patch("run_queue.refresh_tags", side_effect=AssertionError("local tag index")), \
              patch("run_queue.park_issue", return_value=({}, 0)), \
              patch("run_queue.run_session", side_effect=fake_run_session), \
@@ -5408,6 +5410,7 @@ class RemoteWorkerTests(unittest.TestCase):
              patch("run_queue.narrative.post_issue_checkpoint"), \
              patch("run_queue.prepare_worktree", side_effect=AssertionError("local worktree prepared")), \
              patch("run_queue.worktree_status", side_effect=AssertionError("local worktree read")), \
+             patch("runner_workspace.worktree_status", side_effect=AssertionError("local worktree read")), \
              patch("run_queue.run_precomputed_gate", side_effect=AssertionError("local gate")), \
              patch("run_queue.refresh_tags", side_effect=AssertionError("local tag index")), \
              patch("run_queue.worker_major", return_value=1), \
@@ -5466,6 +5469,7 @@ class RemoteWorkerTests(unittest.TestCase):
              patch("run_queue.narrative.post_issue_checkpoint"), \
              patch("run_queue.prepare_worktree", side_effect=AssertionError("local worktree prepared")), \
              patch("run_queue.worktree_status", side_effect=AssertionError("local worktree read")), \
+             patch("runner_workspace.worktree_status", side_effect=AssertionError("local worktree read")), \
              patch("run_queue.refresh_tags", side_effect=AssertionError("local tag index")), \
              patch("run_queue.park_issue", return_value=({}, 0)), \
              patch("run_queue.run_session", side_effect=fake_run_session), \
