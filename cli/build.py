@@ -33,8 +33,62 @@ run_gh = transport.run_gh
 run_gh_text = transport.run_gh_text
 
 
+def declared_copy_paths(root):
+    """Return the project facts ``worktree.copy`` entries at the primary checkout root."""
+    path = Path(root) / facts.PROJECT_FACTS_PATH
+    if not path.is_file():
+        return []
+    declaration, _ = facts.parse_facts_worktree(path.read_text(encoding="utf-8"))
+    return list(declaration.get("copy") or []) if declaration else []
+
+
+def _status_paths(status_output):
+    """Return the paths named by ``git status --porcelain`` output.
+
+    Rename and copy entries name both sides, so both the source and the
+    destination are returned. Other entries are kept whole, which preserves an
+    untracked filename such as ``file -> arrow.txt``. Git's C-style quoted
+    escapes are not decoded, so paths containing quotes, tabs, or backslashes
+    are compared literally; the copy refusal is best-effort for those names.
+    """
+    paths = set()
+    for line in status_output.splitlines():
+        entry = line[3:].strip() if len(line) > 3 else ""
+        if not entry:
+            continue
+        if (line[0] in "RC" or line[1] in "RC") and " -> " in entry:
+            source, destination = entry.split(" -> ", 1)
+            paths.add(source.strip('"'))
+            paths.add(destination.strip('"'))
+            continue
+        paths.add(entry.strip('"'))
+    return paths
+
+
+def _copied_paths_in_status(status_output, copies):
+    """Return status paths that are a declared copy entry or a descendant of one.
+
+    The caller must pass a status read with ``-uall``; otherwise git collapses
+    an untracked directory to one ``dir/`` path and a declared copy inside it
+    is never seen.
+    """
+    paths = _status_paths(status_output)
+    offenders = set()
+    for copy in copies:
+        entry = copy.strip().strip("/")
+        if entry.startswith("./"):
+            entry = entry[2:].strip("/")
+        if not entry:
+            continue
+        for path in paths:
+            if path == entry or path.startswith(entry + "/"):
+                offenders.add(path)
+    return sorted(offenders)
+
+
 def build_finish(message=None, cwd=None, no_gate=False, gate_command="make check", timeout=300,
-                 clean_drift=True, git=facts.run_git, gate_fn=None, *, primary_checkout):
+                 clean_drift=True, git=facts.run_git, gate_fn=None, *, primary_checkout,
+                 read_copy_paths=None):
     """Run verification gates and commit all changes in the task worktree under machine identity."""
     target = Path.cwd() if cwd is None else Path(cwd)
     try:
@@ -85,6 +139,18 @@ def build_finish(message=None, cwd=None, no_gate=False, gate_command="make check
 
     status_output = git(["status", "--porcelain"], target).strip()
     status_lines = [l for l in status_output.splitlines() if not l.strip().endswith("summary.md")]
+    # The copy check needs every untracked file, not a collapsed "dir/" entry.
+    status_all_raw = git(["status", "--porcelain", "-uall"], target) or ""
+    copies = read_copy_paths(root) if read_copy_paths else declared_copy_paths(root)
+    copied = _copied_paths_in_status(status_all_raw, copies)
+    if copied:
+        names = ", ".join(copied)
+        return {
+            "success": False,
+            "error": (f"Refusing to commit copied worktree file {names}; "
+                      "add it to .gitignore or remove it before build finish."),
+            "worktree": str(target),
+        }, 1
     if not status_lines:
         head = git(["rev-parse", "HEAD"], target).strip()
         return {
