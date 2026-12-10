@@ -7939,8 +7939,6 @@ class OneActionDispatchTests(unittest.TestCase):
         self.assertTrue(all(call.get("kind") == "issue" for call in calls[1:]))
 
 
-if __name__ == "__main__":
-    unittest.main()
 class RiskObservationTests(unittest.TestCase):
     HEAD_A = "a" * 40
     HEAD_B = "b" * 40
@@ -8222,3 +8220,71 @@ class RiskObservationTests(unittest.TestCase):
         self.assertIn("## Risk observations", summary)
         self.assertIn("would-require-review", summary)
         self.assertIn("grant no merge permission", summary)
+
+
+    def _run_observe_risk_main(self, tmp, extra_args):
+        state = self.state()
+        board = {"in_flight": [state], "parked": [], "selection": []}
+        calls = []
+
+        def fake_cli(*args, cwd=None):
+            calls.append(args)
+            if args[0] == "facts":
+                return {"base_ci": {"commit": "a", "summary": "green",
+                                    "checks": [{"name": "check", "state": "passed"}]},
+                        "project_facts": {"present": True,
+                                          "origin": {"present": True, "stale_sources": []}}}, 0
+            if args[0] == "identity":
+                return {"login": "MokaGnome", "ready": True}, 0
+            if args[0] == "exec":
+                return {"login": "MokaGnome"}, 0
+            if args[:2] == ("pr", "files"):
+                return self.files(), 0
+            if args[0] == "queue":
+                return {"rows": []}, 0
+            return {}, 0
+
+        with patch("run_queue.discover_project", return_value=("o", 12)), \
+             patch("run_queue.acquire_run_lock"), \
+             patch("run_queue.check_active_runs"), \
+             patch("run_queue.observe_board", return_value=board), \
+             patch("run_queue.scheduler.decide",
+                   return_value={"complete": True, "chosen": None}), \
+             patch("run_queue.monitor_mod.probe_model", return_value=True), \
+             patch("run_queue.run_cli", side_effect=fake_cli):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                ret = run_queue.main([
+                    "--model", "lmstudio/test", "--review-model", "lmstudio/review",
+                    "--no-symbol-indexing", "--no-notebook", "--notes-dir", tmp,
+                    *extra_args,
+                ])
+        return ret, calls, out.getvalue()
+
+    def test_main_reads_evidence_only_when_observe_risk_is_enabled(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ret, calls, _ = self._run_observe_risk_main(tmp, [])
+            self.assertEqual(ret, 0)
+            self.assertEqual([c for c in calls if c[:2] == ("pr", "files")], [])
+            report = json.loads((Path(tmp) / "monitor.json").read_text(encoding="utf-8"))
+            self.assertEqual(report["risk_observations"], [])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            policy_path = Path(tmp) / "policy.json"
+            policy_path.write_text(json.dumps({"allowed_paths": ["docs/"], "max_files": 5}),
+                                   encoding="utf-8")
+            ret, calls, out = self._run_observe_risk_main(
+                tmp, ["--observe-risk", "--risk-policy", str(policy_path)])
+            self.assertEqual(ret, 0)
+            self.assertEqual([c[:2] for c in calls if c[:2] == ("pr", "files")],
+                             [("pr", "files")])
+            report = json.loads((Path(tmp) / "monitor.json").read_text(encoding="utf-8"))
+            self.assertEqual(len(report["risk_observations"]), 1)
+            record = report["risk_observations"][0]
+            self.assertEqual(record["result"], "would-qualify")
+            self.assertFalse(record["grants_merge_permission"])
+            self.assertIn("no merge permission", record["statement"])
+
+
+if __name__ == "__main__":
+    unittest.main()
