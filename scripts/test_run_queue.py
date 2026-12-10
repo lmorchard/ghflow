@@ -17,6 +17,7 @@ from unittest.mock import MagicMock, patch
 
 import monitor
 import runner_action
+import runner_records
 import run_queue
 
 os.environ.setdefault("GHFLOW_NO_MODEL_UNLOAD", "1")
@@ -3456,9 +3457,10 @@ class NotebookPublishingTests(unittest.TestCase):
         self.assertIn("Run start", bodies[0])
         self.assertIn("- Model bullet.", bodies[1])
         self.assertIn("Run end", bodies[2])
-        self.assertEqual(len(comments), 1)
-        self.assertIn("Work started", comments[0])
+        self.assertEqual(len(comments), 2)
+        self.assertIn("Action started", comments[0])
         self.assertIn("issue-1-narrate-runs", comments[0])
+        self.assertIn("Action completed", comments[1])
 
     def test_retry_posts_a_note_for_the_successful_attempt(self):
         calls, bodies, comments, summarize, _ = self.run_once(
@@ -3468,6 +3470,9 @@ class NotebookPublishingTests(unittest.TestCase):
         self.assertTrue(summarize.call_args_list[1].args[2])
         self.assertEqual(len(bodies), 4)  # start, failed attempt, successful retry, finish
         self.assertEqual(len([b for b in bodies if "implement-issue" in b]), 2)
+        self.assertEqual(sum("Action started" in c for c in comments), 1,
+                         "one action start covers both internal sessions")
+        self.assertEqual(sum("Action completed" in c for c in comments), 1)
 
     def test_unavailable_notebook_keeps_the_run_going(self):
         calls, bodies, comments, summarize, code = self.run_once(
@@ -3475,7 +3480,7 @@ class NotebookPublishingTests(unittest.TestCase):
         self.assertEqual(code, 3)
         self.assertEqual(summarize.call_count, 0)
         self.assertEqual(len(bodies), 1)  # the start attempt only
-        self.assertEqual(len(comments), 1)
+        self.assertEqual(len(comments), 2)
 
 
 class DetachLaunchTests(unittest.TestCase):
@@ -5921,7 +5926,659 @@ class RunnerActionTests(unittest.TestCase):
         self.assertIn("1 reasoning", notes[1]["telemetry"])
 
 
+class DurableActionRecordTests(unittest.TestCase):
+    """Action boundaries are issue comments read back across a restart."""
+
+    issue = "https://github.com/o/r/issues/1"
+    pr = "https://github.com/o/r/pull/9"
+
+    def state(self, **overrides):
+        state = {"issue": self.issue, "number": 1, "title": "Fix it", "body": "",
+                 "repo": "o/r", "labels": ["triage:ready"], "pr": None,
+                 "review_verdicts": [], "reviews": []}
+        state.update(overrides)
+        return state
+
+    def worktree(self):
+        return {"path": "/tmp/wt", "branch": "issue-1-fix", "base": "origin/main",
+                "created": True}
+
+    def deps(self, **overrides):
+        defaults = dict(
+            worker_owns_workspace=lambda options=None: False,
+            issue_branch_name=lambda issue, title: "issue-1-fix",
+            find_base_pr=lambda *a, **k: None,
+            repo_from_github_url=lambda url: "o/r",
+            prepare_worktree=lambda *a, **k: self.worktree(),
+            sync_worktree_with_base=lambda *a, **k: None,
+            run_precomputed_gate=lambda *a, **k: None,
+            git_output=lambda *a, **k: None,
+            prepare_conflict_merge=lambda *a, **k: {"ok": True, "files": []},
+            worktree_snapshot=lambda *a, **k: {"path": "/tmp/wt", "dirty": 0},
+            remote_implement_directive=lambda *a, **k: "remote implement",
+            remote_repair_conflict_directive=lambda *a, **k: "remote repair",
+            remote_address_pr_review_directive=lambda *a, **k: "remote address",
+            extract_candidate_symbols=lambda *a, **k: [],
+            find_subsystem_symbols=lambda *a, **k: [],
+            format_symbol_index=lambda *a, **k: "",
+            verification_lines=lambda *a, **k: [],
+            is_verdict_blocking=lambda verdict: False,
+            resolve_step_idle_timeout=lambda model, base, local, providers: base,
+            issue_turn_limit=lambda explicit=None: explicit or 150,
+            unload_local_models=lambda *a, **k: {"status": "skipped"},
+            run_session=lambda *a, **k: (True, "ses_1"),
+            session_reference=lambda *a, **k: "runner/session",
+            recent_session_actions=lambda *a, **k: [],
+            retry_directive=lambda text, actions, step=None: text,
+            publish_committed=lambda *a, **k: None,
+            remote_worker_publish=lambda *a, **k: None,
+            remote_outcome_unknown=lambda step, branch: f"remote-outcome-unknown: {step} {branch}",
+            find_open_pr=lambda *a, **k: None,
+            parked_pr_url=lambda *a, **k: self.pr,
+            format_session_failure=lambda step, attempts: f"{step} failed in {len(attempts)} session(s)",
+            worker_unreachable_reason=lambda info: None,
+            execute_submit_pr=lambda *a, **k: (True, {"url": self.pr}),
+            guard_touching_paths=lambda *a, **k: [],
+            published_pr_state=lambda published: None,
+            session_token_totals=lambda parsed: {"input": 0, "cache_read": 0,
+                                                 "cache_write": 0, "output": 0,
+                                                 "reasoning": 0},
+            observe_issue=lambda ref: dict(self.state()),
+            run_cli=lambda *a, **k: ({}, 0),
+        )
+        defaults.update(overrides)
+        return SimpleNamespace(**defaults)
+
+    def options(self):
+        return {"cwd": "/repo", "step_idle_timeout": 900,
+                "local_step_idle_timeout": 1800, "deterministic_pr": True,
+                "no_symbol_indexing": True, "no_precompute_gates": True}
+
+    def notebook(self):
+        return SimpleNamespace(available=False, discussion=None,
+                               step=lambda *a, **k: None)
+
+    def run_step(self, deps, monitor_obj, step="implement-issue", **kwargs):
+        fields = dict(issue_ref=self.issue, options=self.options(), deps=deps,
+                      monitor=monitor_obj, notebook=self.notebook(),
+                      owner="o", project=12, notes_dir=Path("/tmp"),
+                      max_turns=150, selected_models={"implementation": "lmstudio/test",
+                                                      "review": "lmstudio/review"},
+                      local_providers=["lmstudio"], remaining_minutes=480,
+                      correction_limit=2, deadline_time=time.time() + 3600,
+                      floor_minutes=30)
+        fields.update(kwargs)
+        state = fields.pop("state", None) or self.state()
+        return runner_action.run_action(state, step, **fields)
+
+    def record_cli(self, events, posts, fail_on=()):
+        def cli(*args, cwd=None):
+            if args[:2] == ("issue", "comment"):
+                index = len(posts)
+                body = Path(args[args.index("--text") + 1]).read_text(encoding="utf-8")
+                posts.append(body)
+                events.append(f"post{index}")
+                if index in fail_on:
+                    return {"errors": [{"part": "write", "error": "gh failed"}]}, 1
+                return {"comment": {"url":
+                        f"https://github.com/o/r/issues/1#issuecomment-{index + 1}"}}, 0
+            if args[:3] == ("exec", "--", "gh"):
+                return {"comments": []}, 0
+            return {}, 0
+        return cli
+
+    def test_start_record_is_written_before_the_session_and_outcome_after_it(self):
+        events, posts = [], []
+
+        def prepare(*args, **kwargs):
+            events.append("prepare")
+            return self.worktree()
+
+        def session(*args, **kwargs):
+            events.append("session")
+            return True, "ses_1"
+
+        def publish(*args, **kwargs):
+            events.append("publish")
+            return {"url": self.pr, "head": "new1"}
+
+        deps = self.deps(run_cli=self.record_cli(events, posts),
+                         prepare_worktree=prepare, run_session=session,
+                         publish_committed=publish)
+        with tempfile.TemporaryDirectory() as tmp:
+            mon = monitor.Monitor(Path(tmp), write=False)
+            result = self.run_step(deps, mon)
+
+        self.assertEqual(result.outcome, "continue")
+        self.assertEqual(events, ["post0", "prepare", "session", "publish", "post1"])
+        self.assertIn("## Action started", posts[0])
+        self.assertIn("## Action completed", posts[1])
+        self.assertIn(f"`{self.pr}`", posts[1])
+        self.assertIn("`new1`", posts[1])
+
+    def test_failed_start_write_halts_before_preparation_or_dispatch(self):
+        prepared, sessions = [], []
+
+        def cli(*args, cwd=None):
+            if args[:2] == ("issue", "comment"):
+                return {"errors": [{"part": "write", "error": "gh failed"}]}, 1
+            return {"comments": []}, 0
+
+        deps = self.deps(run_cli=cli,
+                         prepare_worktree=lambda *a, **k: prepared.append(a) or self.worktree(),
+                         run_session=lambda *a, **k: sessions.append(a) or (True, "s"))
+        with tempfile.TemporaryDirectory() as tmp:
+            mon = monitor.Monitor(Path(tmp), write=False)
+            result = self.run_step(deps, mon)
+
+        self.assertEqual(result.outcome, "halt")
+        self.assertIn("action start", result.failure)
+        self.assertEqual(prepared, [])
+        self.assertEqual(sessions, [])
+
+    def test_failed_outcome_write_halts_before_another_action(self):
+        posts = []
+
+        def cli(*args, cwd=None):
+            if args[:2] == ("issue", "comment"):
+                body = Path(args[args.index("--text") + 1]).read_text(encoding="utf-8")
+                posts.append(body)
+                if "## Action completed" in body:
+                    return {}, 1
+                return {"comment": {"url": "https://x/1"}}, 0
+            return {"comments": []}, 0
+
+        deps = self.deps(run_cli=cli)
+        with tempfile.TemporaryDirectory() as tmp:
+            mon = monitor.Monitor(Path(tmp), write=False)
+            result = self.run_step(deps, mon)
+
+        self.assertEqual(result.outcome, "halt")
+        self.assertIn("continue checkpoint", result.failure)
+        self.assertEqual(sum("Action started" in body for body in posts), 1)
+        self.assertEqual(sum("Action completed" in body for body in posts), 1)
+
+    def test_partial_write_is_read_back_without_a_second_post(self):
+        posts, calls = [], []
+
+        def cli(*args, cwd=None):
+            prior = list(posts)
+            if args[:2] == ("issue", "comment"):
+                body = Path(args[args.index("--text") + 1]).read_text(encoding="utf-8")
+                posts.append(body)
+                return {}, 2
+            if args[:3] == ("exec", "--", "gh") and posts:
+                return {"comments": [{"url": f"https://x/{index}",
+                                      "body": prior[index]}
+                                     for index in range(len(prior))]}, 0
+            return {}, 0
+
+        with tempfile.TemporaryDirectory() as tmp:
+            mon = monitor.Monitor(Path(tmp), write=False)
+            result = self.run_step(self.deps(run_cli=cli), mon)
+
+        self.assertEqual(result.outcome, "continue")
+        self.assertEqual(sum("Action started" in body for body in posts), 1)
+        self.assertEqual(sum("Action completed" in body for body in posts), 1)
+
+    def test_both_failed_sessions_after_partial_publication_keep_pr_head_and_causes(self):
+        runs = [(False, "first exploded"), (False, "retry exploded")]
+        publications = [{"url": self.pr, "number": 9, "head": "pushed1"},
+                        {"outcome": "failed", "reason": "push rejected"}]
+        posts = []
+
+        def cli(*args, cwd=None):
+            if args[:2] == ("issue", "comment"):
+                posts.append(Path(args[args.index("--text") + 1]).read_text(encoding="utf-8"))
+                return {"comment": {"url": f"https://x/{len(posts)}"}}, 0
+            return {"comments": []}, 0
+
+        deps = self.deps(run_cli=cli,
+                         run_session=lambda *a, **k: runs.pop(0),
+                         publish_committed=lambda *a, **k: publications.pop(0))
+        with tempfile.TemporaryDirectory() as tmp:
+            mon = monitor.Monitor(Path(tmp), write=False)
+            result = self.run_step(deps, mon)
+
+        self.assertEqual(result.outcome, "park")
+        completed = posts[-1]
+        self.assertIn("## Action completed", completed)
+        self.assertIn("first exploded", completed)
+        self.assertIn("retry exploded", completed)
+        self.assertIn(self.pr, completed)
+        self.assertIn("`pushed1`", completed)
+        self.assertIn("partial:", completed)
+        self.assertIn("push rejected", completed)
+
+    def test_repair_limit_stops_before_dispatch_and_records_the_existing_limit(self):
+        sessions, posts = [], []
+
+        def cli(*args, cwd=None):
+            if args[:2] == ("issue", "comment"):
+                posts.append(Path(args[args.index("--text") + 1]).read_text(encoding="utf-8"))
+                return {"comment": {"url": f"https://x/{len(posts)}"}}, 0
+            return {"comments": []}, 0
+
+        state = self.state(pr={"url": self.pr, "head": "old",
+                               "head_branch": "issue-1-fix", "state": "OPEN",
+                               "mergeable": "CONFLICTING"})
+        deps = self.deps(run_cli=cli,
+                         run_session=lambda *a, **k: sessions.append(a) or (True, "s"))
+        with tempfile.TemporaryDirectory() as tmp:
+            mon = monitor.Monitor(Path(tmp), write=False)
+            result = self.run_step(deps, mon, step="repair-conflict", state=state,
+                                   repair_attempts=2)
+
+        self.assertEqual(result.outcome, "park")
+        self.assertEqual(sessions, [])
+        self.assertIn("correction limit", result.failure)
+        completed = posts[-1]
+        self.assertIn("Correction count: 3", completed)
+        self.assertIn("correction limit 2", completed)
+        self.assertIn("Release required: yes", completed)
+
+    def test_interrupted_boundary_reads_the_live_pr_and_recovers_the_effect(self):
+        start = runner_records.parse_records([{
+            "url": "https://github.com/o/r/issues/1#issuecomment-1",
+            "body": runner_records.format_start(
+                self.issue, "implement-issue", repo="o/r", branch="issue-1-fix",
+                base="main", pr={"url": self.pr, "number": 9},
+                initial_pr={"url": self.pr, "head": "before1"},
+                initial_head="before1")}])[0]
+        with tempfile.TemporaryDirectory() as tmp:
+            published_state = self.state(pr={"url": self.pr, "head": "after2",
+                                             "head_branch": "issue-1-fix",
+                                             "state": "OPEN"})
+            resolution = run_queue.resolve_interrupted_action(
+                self.issue, start, published_state,
+                cli_fn=lambda *a, **k: ({}, 0), cwd=tmp)
+            self.assertEqual(resolution["status"], "published")
+            self.assertEqual(resolution["pr"]["url"], self.pr)
+
+            unchanged_state = self.state(pr={"url": self.pr, "head": "before1",
+                                             "head_branch": "issue-1-fix",
+                                             "state": "OPEN"})
+            unresolved = run_queue.resolve_interrupted_action(
+                self.issue, start, unchanged_state,
+                cli_fn=lambda *a, **k: ({}, 0), cwd=tmp)
+            self.assertEqual(unresolved["status"], "unknown")
+            self.assertIn("cannot be established", unresolved["cause"])
+
+    def test_restart_reuses_the_recorded_draft_pr_for_review(self):
+        recovery = runner_records.recover(runner_records.parse_records([{
+            "url": "https://github.com/o/r/issues/1#issuecomment-1",
+            "body": runner_records.format_completion(
+                self.issue, "implement-issue", start="https://x/1", repo="o/r",
+                pr={"url": self.pr, "number": 9}, branch="issue-1-fix", base="main",
+                initial_pr={}, initial_head="before1",
+                final_pr={"url": self.pr, "head": "after2"}, final_head="after2",
+                attempts=[{"success": True, "reason": "ses"}],
+                publication=f"published PR `{self.pr}` at head `after2`")}]))
+        seeded = run_queue.seed_recovered_pr(
+            self.issue, recovery["published"],
+            cli_fn=lambda *a, **k: ([{"url": self.pr, "number": 9,
+                                      "headRefOid": "live3", "isDraft": True,
+                                      "baseRefName": "main"}], 0),
+            cwd="/repo")
+        state = self.state(pr=seeded)
+        self.assertEqual(state["pr"]["url"], self.pr)
+        self.assertEqual(state["pr"]["head"], "live3",
+                         "the live PR is read after the checkpoint identity")
+        self.assertEqual(run_queue.next_step(state), "review-changes")
+
+    def test_exhausted_stop_blocks_reselection_until_a_release_is_recorded(self):
+        issue = "https://github.com/o/r/issues/7"
+        stop = runner_records.stop_details(
+            "implement-issue produced no commit; PR head still abc1234",
+            limit="unchanged head", evidence="PR head still abc1234",
+            next_action="inspect the head", release_required=True)
+        comments = [
+            {"url": "https://x/1", "body": runner_records.format_start(
+                issue, "implement-issue", repo="o/r", branch="issue-7-fix",
+                base="main", initial_pr={}, initial_head="abc1234")},
+            {"url": "https://x/2", "body": runner_records.format_completion(
+                issue, "implement-issue", start="https://x/1", repo="o/r",
+                branch="issue-7-fix", base="main", initial_pr={},
+                initial_head="abc1234", final_pr={}, final_head="abc1234",
+                attempts=[{"success": True, "reason": "ses"}],
+                publication="unchanged: no committed work", stop=stop)},
+        ]
+        state = {"issue": issue, "number": 7, "title": "Fix it", "labels": ["triage:ready"],
+                 "pr": None}
+        board = {"in_flight": [], "parked": [], "selection": [{"number": 7, "issue": issue}]}
+        sessions = []
+        posts = []
+
+        def cli(*args, cwd=None):
+            if args[:2] == ("issue", "comment"):
+                posts.append(Path(args[args.index("--text") + 1]).read_text(encoding="utf-8"))
+                return {"comment": {"url": f"https://x/{len(posts) + 2}"}}, 0
+            if args[:3] == ("exec", "--", "gh"):
+                return {"comments": comments}, 0
+            if args[0] == "facts":
+                return {"identity": {"login": "MokaGnome", "ready": True}}, 0
+            return {}, 0
+
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch("run_queue.discover_project", return_value=("o", 12)), \
+             patch("run_queue.acquire_run_lock"), \
+             patch("run_queue.check_active_runs"), \
+             patch("run_queue.observe_board", return_value=board), \
+             patch("run_queue.observe_issue", return_value=dict(state)), \
+             patch("run_queue.run_session",
+                   side_effect=lambda *a, **k: sessions.append(a) or (True, "s")), \
+             patch("run_queue.run_cli", side_effect=cli):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                ret = run_queue.main(["--model", "lmstudio/test",
+                                      "--review-model", "lmstudio/review", "--once",
+                                      "--no-notebook", "--no-symbol-indexing",
+                                      "--notes-dir", tmp])
+        self.assertEqual(ret, 0)
+        self.assertEqual(sessions, [], "no action runs while a release is required")
+        self.assertIn("release is required", out.getvalue())
+
+    def test_unknown_outcome_stop_records_the_release_requirement_and_start(self):
+        issue = "https://github.com/o/r/issues/9"
+        start_url = "https://github.com/o/r/issues/9#issuecomment-1"
+        comments = [{"url": start_url, "body": runner_records.format_start(
+            issue, "implement-issue", repo="o/r", branch="issue-9-fix",
+            base="main", initial_pr={}, initial_head="abc1234")}]
+        state = {"issue": issue, "number": 9, "title": "Fix it", "repo": "o/r",
+                 "labels": ["triage:ready"], "pr": None,
+                 "review_verdicts": [], "reviews": []}
+        board = {"in_flight": [], "parked": [],
+                 "selection": [{"number": 9, "issue": issue}]}
+        sessions, posts = [], []
+
+        def cli(*args, cwd=None):
+            if args[:2] == ("issue", "comment"):
+                posts.append(Path(args[args.index("--text") + 1]).read_text(encoding="utf-8"))
+                return {"comment": {"url": "https://x/2"}}, 0
+            if args[:3] == ("exec", "--", "gh"):
+                return {"comments": comments}, 0
+            return {}, 0
+
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch("run_queue.discover_project", return_value=("o", 12)), \
+             patch("run_queue.acquire_run_lock"), \
+             patch("run_queue.check_active_runs"), \
+             patch("run_queue.observe_board", return_value=board), \
+             patch("run_queue.observe_issue", return_value=dict(state)), \
+             patch("run_queue.run_session",
+                   side_effect=lambda *a, **k: sessions.append(a) or (True, "s")), \
+             patch("run_queue.run_cli", side_effect=cli):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                ret = run_queue.main(["--model", "lmstudio/test",
+                                      "--review-model", "lmstudio/review", "--once",
+                                      "--no-notebook", "--no-symbol-indexing",
+                                      "--notes-dir", tmp])
+        self.assertEqual(ret, 0)
+        self.assertEqual(sessions, [], "an unknown outcome is never repeated")
+        completed = [body for body in posts if "## Action completed" in body]
+        self.assertEqual(len(completed), 1)
+        self.assertIn(f"- Start: `{start_url}`", completed[0])
+        self.assertIn("- Stop: attention", completed[0])
+        self.assertIn("- Release required: yes", completed[0])
+
+    def _unknown_outcome_records(self, issue, start_url, completion_url):
+        stop = runner_records.stop_details(
+            "Interrupted action outcome unknown", limit="outcome unknown",
+            evidence=f"start `{start_url}`; live head `unknown`",
+            next_action="inspect the live PR", release_required=True)
+        return [
+            {"url": start_url, "body": runner_records.format_start(
+                issue, "implement-issue", repo="o/r", branch="issue-9-fix",
+                base="main", initial_pr={}, initial_head="abc1234")},
+            {"url": completion_url, "body": runner_records.format_completion(
+                issue, "implement-issue", start=start_url, repo="o/r",
+                branch="issue-9-fix", base="main", initial_pr={},
+                initial_head="abc1234", final_pr={}, final_head="unknown",
+                attempts=[{"success": False, "reason": "outcome unknown"}],
+                publication="unknown: the interrupted action's effect could not be established",
+                stop=stop)},
+        ]
+
+    def test_unknown_outcome_stop_blocks_reselection_until_a_release_resumes_it(self):
+        issue = "https://github.com/o/r/issues/9"
+        start_url = "https://github.com/o/r/issues/9#issuecomment-1"
+        completion_url = "https://github.com/o/r/issues/9#issuecomment-2"
+        release_url = "https://github.com/o/r/issues/9#issuecomment-3"
+        records = self._unknown_outcome_records(issue, start_url, completion_url)
+        release = {"url": release_url, "body": runner_records.format_release(
+            completion_url, "Les authorized one more attempt", "implement-issue")}
+        state = {"issue": issue, "number": 9, "title": "Fix it", "repo": "o/r",
+                 "labels": ["triage:ready"], "pr": None,
+                 "review_verdicts": [], "reviews": []}
+        board = {"in_flight": [], "parked": [],
+                 "selection": [{"number": 9, "issue": issue, "labels": ["triage:ready"]}]}
+
+        sessions = []
+
+        def run(comments, session, park):
+            def cli(*args, cwd=None):
+                if args[:2] == ("issue", "comment"):
+                    return {"comment": {"url": "https://x/9"}}, 0
+                if args[:3] == ("exec", "--", "gh"):
+                    return {"comments": comments}, 0
+                return {}, 0
+
+            with tempfile.TemporaryDirectory() as tmp, \
+                 patch("run_queue.discover_project", return_value=("o", 12)), \
+                 patch("run_queue.acquire_run_lock"), \
+                 patch("run_queue.check_active_runs"), \
+                 patch("run_queue.observe_board", return_value=board), \
+                 patch("run_queue.observe_issue", return_value=dict(state)), \
+                 patch("run_queue.run_session", side_effect=session), \
+                 patch("run_queue.run_cli", side_effect=cli):
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    ret = run_queue.main(["--model", "lmstudio/test",
+                                          "--review-model", "lmstudio/review", "--once",
+                                          "--no-notebook", "--no-symbol-indexing",
+                                          "--notes-dir", tmp])
+            return ret, out.getvalue()
+
+        with patch("run_queue.park_issue") as park:
+            ret, output = run(
+                records, lambda *a, **k: sessions.append(a) or (True, "s"), park)
+            self.assertEqual(ret, 0)
+            self.assertEqual(sessions, [], "without a release the stop holds the issue")
+            self.assertIn("release is required", output)
+            park.assert_not_called()
+
+            def select(*args, **kwargs):
+                sessions.append(args)
+                raise _StopAtValidation()
+
+            with self.assertRaises(_StopAtValidation):
+                run(records + [release], select, park)
+            self.assertEqual([args[0] for args in sessions], ["implement-issue"],
+                             "the released action is selected again instead of re-parking")
+            park.assert_not_called()
+
+    def test_a_release_required_stop_continues_a_board_run_to_the_next_issue(self):
+        first = "https://github.com/o/r/issues/31"
+        second = "https://github.com/o/r/issues/32"
+        first_records = self._unknown_outcome_records(
+            first, "https://x/31-start", "https://x/31-stop")
+        board = {"in_flight": [], "parked": [],
+                 "selection": [{"number": 31, "issue": first},
+                               {"number": 32, "issue": second}]}
+        states = {
+            first: {"issue": first, "number": 31, "title": "First",
+                    "labels": ["triage:ready"], "pr": None},
+            second: {"issue": second, "number": 32, "title": "Second",
+                     "labels": ["triage:ready"], "pr": None},
+        }
+        sessions = []
+
+        def cli(*args, cwd=None):
+            if args[:3] == ("exec", "--", "gh"):
+                return {"comments": first_records if first in " ".join(args) else []}, 0
+            return {}, 0
+
+        def select(step, issue_ref, *a, **k):
+            sessions.append((step, issue_ref))
+            raise _StopAtValidation()
+
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch("run_queue.discover_project", return_value=("o", 12)), \
+             patch("run_queue.acquire_run_lock"), \
+             patch("run_queue.check_active_runs"), \
+             patch("run_queue.observe_board", return_value=board), \
+             patch("run_queue.observe_issue",
+                   side_effect=lambda ref, **k: dict(states[ref])), \
+             patch("run_queue.run_session", side_effect=select), \
+             patch("run_queue.park_issue") as park, \
+             patch("run_queue.run_cli", side_effect=cli):
+            with self.assertRaises(_StopAtValidation):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    run_queue.main(["--model", "lmstudio/test",
+                                    "--review-model", "lmstudio/review",
+                                    "--no-notebook", "--no-symbol-indexing",
+                                    "--notes-dir", tmp])
+        self.assertEqual(sessions, [("implement-issue", second)],
+                         "the second eligible issue is processed after the stop")
+        park.assert_not_called()
+
+    def test_a_release_required_stop_ends_once_and_direct_issue_runs(self):
+        first = "https://github.com/o/r/issues/31"
+        second = "https://github.com/o/r/issues/32"
+        first_records = self._unknown_outcome_records(
+            first, "https://x/31-start", "https://x/31-stop")
+        board = {"in_flight": [], "parked": [],
+                 "selection": [{"number": 31, "issue": first},
+                               {"number": 32, "issue": second}]}
+        state = {"issue": first, "number": 31, "title": "First",
+                 "labels": ["triage:ready"], "pr": None}
+
+        def cli(*args, cwd=None):
+            if args[:3] == ("exec", "--", "gh"):
+                return {"comments": first_records}, 0
+            return {}, 0
+
+        for extra in (["--once"], ["--issue", first]):
+            sessions = []
+            with tempfile.TemporaryDirectory() as tmp, \
+                 patch("run_queue.discover_project", return_value=("o", 12)), \
+                 patch("run_queue.acquire_run_lock"), \
+                 patch("run_queue.check_active_runs"), \
+                 patch("run_queue.observe_board", return_value=board), \
+                 patch("run_queue.observe_issue", return_value=dict(state)), \
+                 patch("run_queue.run_session",
+                       side_effect=lambda *a, **k: sessions.append(a) or (True, "s")), \
+                 patch("run_queue.run_cli", side_effect=cli):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    ret = run_queue.main(["--model", "lmstudio/test",
+                                          "--review-model", "lmstudio/review",
+                                          "--no-notebook", "--no-symbol-indexing",
+                                          "--notes-dir", tmp] + extra)
+            self.assertEqual(ret, 0)
+            self.assertEqual(sessions, [], f"{extra} stops after the stopped item")
+
+    def test_a_failed_attention_stop_halts_before_the_next_issue(self):
+        first = "https://github.com/o/r/issues/21"
+        second = "https://github.com/o/r/issues/22"
+        board = {"in_flight": [], "parked": [],
+                 "selection": [{"number": 21, "issue": first},
+                               {"number": 22, "issue": second}]}
+        sessions = []
+
+        def observe(issue_ref, cli_fn=None, cwd=None):
+            return {"issue": str(issue_ref),
+                    "number": 21 if "21" in str(issue_ref) else 22,
+                    "title": "Fix it", "body": "", "repo": "o/r",
+                    "labels": ["triage:ready"], "pr": None,
+                    "review_verdicts": [], "reviews": []}
+
+        def cli(*args, cwd=None):
+            if args[:3] == ("exec", "--", "gh"):
+                return {"comments": []}, 0
+            if args[:2] == ("issue", "comment"):
+                return {"comment": {"url": "https://x/1"}}, 0
+            return {}, 0
+
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch("run_queue.discover_project", return_value=("o", 12)), \
+             patch("run_queue.acquire_run_lock"), \
+             patch("run_queue.check_active_runs"), \
+             patch("run_queue.observe_board", return_value=board), \
+             patch("run_queue.observe_issue", side_effect=observe), \
+             patch("run_queue.run_session",
+                   side_effect=lambda step, *a, **k: sessions.append(step) or (False, "boom")), \
+             patch("run_queue.park_issue", return_value=({"errors": ["label"]}, 1)), \
+             patch("run_queue.run_cli", side_effect=cli):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                ret = run_queue.main(["--model", "lmstudio/test",
+                                      "--review-model", "lmstudio/review", "--once",
+                                      "--no-notebook", "--no-symbol-indexing",
+                                      "--notes-dir", tmp])
+        self.assertEqual(ret, 1)
+        self.assertEqual(sessions, ["implement-issue", "implement-issue"],
+                         "only the first issue's two sessions ran; the next dispatch halted")
+        self.assertIn("HALT", out.getvalue())
+
+    def test_restart_stops_a_repeated_unchanged_review_instead_of_rerunning(self):
+        issue = "https://github.com/o/r/issues/8"
+        pr = "https://github.com/o/r/pull/12"
+        comments = [
+            {"url": "https://x/1", "body": runner_records.format_start(
+                issue, "review-changes", repo="o/r", branch="issue-8-fix",
+                base="main", pr={"url": pr, "number": 12},
+                initial_pr={"url": pr, "head": "abc1234"}, initial_head="abc1234")},
+            {"url": "https://x/2", "body": runner_records.format_completion(
+                issue, "review-changes", start="https://x/1", repo="o/r",
+                pr={"url": pr, "number": 12}, branch="issue-8-fix", base="main",
+                initial_pr={"head": "abc1234"}, initial_head="abc1234",
+                final_pr={"url": pr, "head": "abc1234"}, final_head="abc1234",
+                attempts=[{"success": True, "reason": "ses"}],
+                publication="not applicable")},
+        ]
+        state = {"issue": issue, "number": 8, "title": "Fix it",
+                 "labels": ["triage:ready"],
+                 "pr": {"url": pr, "number": 12, "head": "abc1234",
+                        "head_branch": "issue-8-fix", "base": "main",
+                        "is_draft": True, "state": "OPEN"},
+                 "review_verdicts": [], "reviews": []}
+        board = {"in_flight": [], "parked": [], "selection": [{"number": 8, "issue": issue}]}
+        sessions, posts = [], []
+
+        def cli(*args, cwd=None):
+            if args[:2] == ("issue", "comment"):
+                posts.append(Path(args[args.index("--text") + 1]).read_text(encoding="utf-8"))
+                return {"comment": {"url": f"https://x/{len(posts) + 2}"}}, 0
+            if args[:3] == ("exec", "--", "gh"):
+                return {"comments": comments}, 0
+            return {}, 0
+
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch("run_queue.discover_project", return_value=("o", 12)), \
+             patch("run_queue.acquire_run_lock"), \
+             patch("run_queue.check_active_runs"), \
+             patch("run_queue.observe_board", return_value=board), \
+             patch("run_queue.observe_issue", return_value=dict(state)), \
+             patch("run_queue.run_session",
+                   side_effect=lambda *a, **k: sessions.append(a) or (True, "s")), \
+             patch("run_queue.run_cli", side_effect=cli):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                ret = run_queue.main(["--model", "lmstudio/test",
+                                      "--review-model", "lmstudio/review", "--once",
+                                      "--no-notebook", "--no-symbol-indexing",
+                                      "--notes-dir", tmp])
+        self.assertEqual(ret, 0)
+        self.assertEqual(sessions, [], "the unchanged review is not dispatched again")
+        self.assertIn("reselection would repeat", out.getvalue())
+        self.assertTrue(any("Release required: yes" in body for body in posts))
+        self.assertTrue(any("reselection would repeat" in body for body in posts))
+
+
+
 class MonitorIntegrationTests(unittest.TestCase):
+
     def test_main_writes_monitor_reports_and_status_line(self):
         facts = {
             "identity": {"login": "MokaGnome", "ready": True},
@@ -7020,7 +7677,8 @@ class SchedulerObserverRunnerTests(unittest.TestCase):
 
         def clean(value):
             if isinstance(value, str):
-                return re.sub(r"ghflow-checkpoint-[A-Za-z0-9_]+", "ghflow-checkpoint-X", value)
+                return re.sub(r"ghflow-(?:checkpoint|action-record)-[A-Za-z0-9_]+",
+                              "ghflow-record-X", value)
             if isinstance(value, (list, tuple)):
                 return tuple(clean(item) for item in value)
             if isinstance(value, dict):

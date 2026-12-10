@@ -1,0 +1,530 @@
+"""Durable action records for the deterministic queue runner.
+
+An action is one selected ``(issue, step)`` including its internal retry. Its
+records are native issue comments with visible headings and named fields, so a
+controller restart can read the action boundary back from GitHub without a
+local journal or scheduler database.
+
+The start record is written and read back before the action's effects. The
+completion record is written and read back before another action can be
+selected. A failed or uncertain required write is reported to the caller,
+which halts the controller instead of continuing from an unrecorded boundary.
+After an uncertain write, the existing comments are read by identity; the
+record is never posted a second time to resolve the uncertainty.
+
+The optional run notebook and its best-effort checkpoints remain diagnostic.
+They are not a durable write.
+"""
+
+import re
+import shutil
+import tempfile
+from pathlib import Path
+from urllib.parse import urlparse
+
+
+START_HEADING = "## Action started"
+COMPLETED_HEADING = "## Action completed"
+RELEASE_HEADING = "## Release"
+RECORD_HEADINGS = (START_HEADING, COMPLETED_HEADING, RELEASE_HEADING)
+
+PUBLISHING_STEPS = ("implement-issue", "repair-conflict", "address-pr-review")
+
+_FIELD_LINE = re.compile(r"^-\s+([A-Za-z][A-Za-z ]*):\s*(.*)$")
+
+
+def _field_block(fields):
+    lines = []
+    for key, value in fields.items():
+        if value is None or value == "":
+            continue
+        lines.append(f"- {key}: {value}")
+    return "\n".join(lines)
+
+
+def format_state(pr):
+    """Describe the PR state that the selected step can change."""
+    pr = pr or {}
+    head = pr.get("head") or "unknown"
+    if "is_draft" in pr or "draft" in pr:
+        draft = "yes" if pr.get("is_draft", pr.get("draft")) else "no"
+    else:
+        draft = "unknown"
+    state = pr.get("state") or "unknown"
+    mergeable = pr.get("mergeable") or "unknown"
+    return f"head `{head}`; draft {draft}; state {state}; mergeable {mergeable}"
+
+
+def format_evidence(state, step):
+    """Describe the step-relevant evidence a completion must preserve."""
+    state = state or {}
+    pr = state.get("pr") or {}
+    parts = []
+    if step in ("review-changes", "submit-pr", "address-pr-review"):
+        head = pr.get("head")
+        verdicts = [entry for entry in (state.get("review_verdicts") or [])
+                    if isinstance(entry, dict)]
+        verdict = next((entry for entry in reversed(verdicts)
+                        if entry.get("head") == head), None)
+        if verdict:
+            text = f"current-head verdict `{verdict.get('verdict') or 'unknown'}`"
+            reference = verdict.get("url") or verdict.get("comment_url")
+            if reference:
+                text += f" (`{reference}`)"
+            parts.append(text)
+        blocking = sum(1 for review in state.get("reviews") or []
+                       if review.get("state") == "CHANGES_REQUESTED")
+        blocking += sum(1 for entry in verdicts if _verdict_blocking(entry))
+        parts.append(f"blocking reviews {blocking}")
+        if state.get("ci"):
+            parts.append(f"CI `{state['ci']}`")
+        pending = state.get("pending_review_requests") or []
+        if pending:
+            parts.append(f"pending review requests {len(pending)}")
+        if state.get("unresolved_threads"):
+            parts.append("unresolved review threads")
+    if step in PUBLISHING_STEPS:
+        parts.append(f"head `{pr.get('head') or 'unknown'}`")
+        parts.append(f"mergeable `{pr.get('mergeable') or 'unknown'}`")
+    if step == "submit-pr":
+        parts.append(f"draft `{'yes' if pr.get('is_draft', pr.get('draft')) else 'no'}`")
+    return "; ".join(parts) or "none"
+
+
+_BLOCKING_SECTION = re.compile(r"##\s*Blocking findings[ \t]*\n(.*?)(?:\n##|\Z)",
+                               re.IGNORECASE | re.DOTALL)
+_NON_BLOCKING_VALUES = ("", "none", "no blocking findings", "no blockers",
+                        "none —", "none -", "- none", "- no blocking findings")
+
+
+def _verdict_blocking(entry):
+    entry = entry or {}
+    state = entry.get("verdict")
+    if state == "blocked":
+        return True
+    if state != "findings":
+        return False
+    match = _BLOCKING_SECTION.search(entry.get("body") or "")
+    if match:
+        value = match.group(1).strip().lower().rstrip(".")
+        return value not in _NON_BLOCKING_VALUES
+    return True
+
+
+def format_delivery(repo=None, pr=None, branch=None, base=None, pr_unknown=False):
+    """Return the named delivery fields for a start or completion record."""
+    pr = pr or {}
+    if pr.get("url"):
+        pr_value = f"`{pr['url']}`"
+        if pr.get("number"):
+            pr_value += f" (#{pr['number']})"
+    else:
+        pr_value = "unknown" if pr_unknown else "absent"
+    return {
+        "Repository": f"`{repo}`" if repo else "unknown",
+        "PR": pr_value,
+        "Head branch": f"`{branch}`" if branch else "unknown",
+        "Base": f"`{base}`" if base else "unknown",
+    }
+
+
+def format_start(issue, step, *, repo=None, pr=None, branch=None, base=None,
+                 initial_pr=None, initial_head=None, correction_count=None,
+                 pr_unknown=False, initial_evidence=None, last_release=None):
+    """Build the visible start record written before action effects."""
+    fields = {"Issue": issue, "Action": "started", "Step": f"`{step}`"}
+    fields.update(format_delivery(repo=repo, pr=pr, branch=branch, base=base,
+                                  pr_unknown=pr_unknown))
+    fields["Initial head"] = f"`{initial_head}`" if initial_head else "unknown"
+    fields["Initial state"] = format_state(initial_pr)
+    if initial_evidence:
+        fields["Initial evidence"] = initial_evidence
+    if correction_count is not None:
+        fields["Correction count"] = str(correction_count)
+    if last_release:
+        fields["Last release"] = f"`{last_release}`"
+    return f"{START_HEADING}\n\n{_field_block(fields)}\n"
+
+
+def format_completion(issue, step, *, start=None, repo=None, pr=None, branch=None,
+                      base=None, initial_pr=None, initial_head=None,
+                      final_pr=None, final_head=None, attempts=None,
+                      publication=None, correction_count=None, stop=None,
+                      last_release=None, pr_unknown=False,
+                      initial_evidence=None, final_evidence=None):
+    """Build the completion record, including a stop when one occurred."""
+    fields = {"Issue": issue, "Action": "completed", "Step": f"`{step}`",
+              "Start": f"`{start}`" if start else "unknown"}
+    fields.update(format_delivery(repo=repo, pr=pr, branch=branch, base=base,
+                                  pr_unknown=pr_unknown))
+    fields["Initial head"] = f"`{initial_head}`" if initial_head else "unknown"
+    fields["Initial state"] = format_state(initial_pr)
+    if initial_evidence:
+        fields["Initial evidence"] = initial_evidence
+    fields["Final head"] = f"`{final_head}`" if final_head else "unknown"
+    fields["Final state"] = format_state(final_pr)
+    if final_evidence:
+        fields["Final evidence"] = final_evidence
+    if attempts:
+        fields["Attempts"] = describe_attempts(attempts)
+    fields["Publication"] = publication or "not applicable"
+    if correction_count is not None:
+        fields["Correction count"] = str(correction_count)
+    if last_release:
+        fields["Last release"] = f"`{last_release}`"
+    if stop:
+        fields["Stop"] = stop.get("kind") or "attention"
+        fields["Cause"] = stop.get("cause") or "unknown"
+        fields["Limit"] = stop.get("limit") or "unknown"
+        fields["Evidence"] = stop.get("evidence") or "unknown"
+        fields["Release required"] = "yes" if stop.get("release_required") else "no"
+        fields["Next human action"] = stop.get("next_action") or "unknown"
+    return f"{COMPLETED_HEADING}\n\n{_field_block(fields)}\n"
+
+
+def format_release(stopped_action, authorization, next_step):
+    """Build a person-authored release record for the existing resumption path."""
+    fields = {"Stopped action": f"`{stopped_action}`" if stopped_action else "unknown",
+              "Authorization": authorization or "unknown",
+              "Authorized next step": f"`{next_step}`" if next_step else "unknown"}
+    return f"{RELEASE_HEADING}\n\n{_field_block(fields)}\n"
+
+
+def describe_attempts(attempts):
+    parts = []
+    for index, attempt in enumerate(attempts or [], start=1):
+        success = "succeeded" if attempt.get("success") else "failed"
+        reason = str(attempt.get("reason") or "").strip().replace("\n", " ")
+        if len(reason) > 180:
+            reason = reason[:177] + "..."
+        parts.append(f"session {index} {success} ({reason or 'no detail'})")
+    return "; ".join(parts) or "none"
+
+
+def describe_publication(events, step, worker_owned=False):
+    """Name known published, unchanged, failed, and unknown publication results.
+
+    ``events`` holds one entry per publication attempt. A partial publication
+    keeps the known PR and head before naming the later failure.
+    """
+    events = [event for event in (events or []) if event is not None]
+    publishing = step in PUBLISHING_STEPS
+    if not publishing:
+        return "not applicable"
+    published = []
+    failed = []
+    unchanged = False
+    for event in events:
+        if not isinstance(event, dict):
+            continue
+        if event.get("url"):
+            published.append(event)
+        elif event.get("outcome") == "failed":
+            failed.append(event.get("reason") or "unknown error")
+        elif event.get("outcome") == "nothing":
+            unchanged = True
+    parts = []
+    if published:
+        first = published[0]
+        text = f"published PR `{first['url']}`"
+        if first.get("number"):
+            text += f" (#{first['number']})"
+        if first.get("head"):
+            text += f" at head `{first['head']}`"
+        parts.append(text)
+    if failed:
+        parts.append("failed: " + "; ".join(failed))
+    if unchanged and not published:
+        parts.append("unchanged: no committed work")
+    if not parts:
+        return ("unknown: remote worker publication is unreadable" if worker_owned
+                else "unknown: no publication result")
+    result = "; ".join(parts)
+    if published and failed:
+        result = "partial: " + result
+    return result
+
+
+def _parse_body(body, url=None, author=None):
+    text = (body or "").strip()
+    if not text:
+        return None
+    first_line = text.splitlines()[0].strip()
+    kind = None
+    for heading, name in ((START_HEADING, "started"),
+                          (COMPLETED_HEADING, "completed"),
+                          (RELEASE_HEADING, "release")):
+        if first_line == heading:
+            kind = name
+            break
+    if kind is None:
+        return None
+    fields = {}
+    for line in text.splitlines()[1:]:
+        match = _FIELD_LINE.match(line.strip())
+        if not match:
+            continue
+        key = " ".join(match.group(1).lower().split())
+        fields[key] = match.group(2).strip()
+    return {"kind": kind, "url": url, "author": author, "body": text,
+            "fields": fields}
+
+
+def parse_records(comments):
+    """Return action records parsed from issue comments in GitHub order."""
+    records = []
+    for comment in comments or []:
+        if not isinstance(comment, dict):
+            continue
+        author = comment.get("author")
+        if isinstance(author, dict):
+            author = author.get("login")
+        record = _parse_body(comment.get("body"), url=comment.get("url"),
+                             author=author)
+        if record:
+            records.append(record)
+    return records
+
+
+def _normalized(text):
+    return " ".join((text or "").split())
+
+
+def _issue_repo(issue):
+    parsed = urlparse(str(issue or ""))
+    parts = [part for part in parsed.path.split("/") if part]
+    if len(parts) >= 2 and parsed.netloc:
+        return parts[0], parts[1]
+    if "/" in str(issue or ""):
+        parts = [part for part in str(issue).split("/") if part]
+        if len(parts) >= 2 and parts[0] != "https:":
+            return parts[0], parts[1]
+    return None, None
+
+
+def read_records(cli_fn, issue, cwd=None):
+    """Read action records from an issue's comments.
+
+    Returns ``(records, error)``. An unreadable response is an error so the
+    caller can fail safe instead of resetting history from a partial read.
+    """
+    owner, repo = _issue_repo(issue)
+    args = ["exec", "--", "gh", "issue", "view", str(issue),
+            "--json", "comments"]
+    if owner and repo:
+        args += ["--repo", f"{owner}/{repo}"]
+    try:
+        out, code = cli_fn(*args, cwd=cwd)
+    except Exception as error:  # an unavailable read is not an empty history
+        return [], f"issue comment read failed: {error}"
+    if code != 0:
+        detail = out.get("stderr") or out.get("error") if isinstance(out, dict) else out
+        return [], f"issue comment read failed (exit {code}): {detail}"
+    comments = out.get("comments") if isinstance(out, dict) else None
+    if not isinstance(comments, list):
+        # A successful read with no comments list carries no history. The
+        # caller still requires a written record before each action.
+        return [], None
+    return parse_records(comments), None
+
+
+def _post_comment(cli_fn, issue, text, cwd=None):
+    tmp = Path(tempfile.mkdtemp(prefix="ghflow-action-record-"))
+    try:
+        path = tmp / "record.md"
+        path.write_text(text, encoding="utf-8")
+        return cli_fn("issue", "comment", str(issue), "--text", str(path), cwd=cwd)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def post_required(cli_fn, issue, text, operation, cwd=None):
+    """Post one required record and read it back.
+
+    Returns ``(comment_url, error)``. Exit 0 confirms the CLI's own read-back.
+    An uncertain exit (2) is resolved by reading the existing comments and
+    looking for this exact body; the record is never posted twice.
+    """
+    try:
+        out, code = _post_comment(cli_fn, issue, text, cwd=cwd)
+    except Exception as error:
+        return None, f"{operation} write failed: {error}"
+    if code == 0:
+        url = None
+        if isinstance(out, dict):
+            url = (out.get("comment") or {}).get("url") or out.get("comment_url")
+            if not url and isinstance(out.get("comment"), str):
+                url = out.get("comment")
+        return url, None
+    records, read_error = read_records(cli_fn, issue, cwd=cwd)
+    if read_error:
+        return None, (f"{operation} write was uncertain (exit {code}) and its read-back "
+                      f"failed: {read_error}")
+    target = _normalized(text)
+    for record in records:
+        if _normalized(record.get("body")) == target:
+            return record.get("url"), None
+    return None, (f"{operation} write failed (exit {code}); no matching comment was "
+                  "read back")
+
+
+def _pr_url(value):
+    match = re.match(r"`([^`]+)`", value or "")
+    return match.group(1) if match else None
+
+
+def delivered_pr(record):
+    """Return the PR identity a record names, or None when it is absent."""
+    pr = _pr_url((record or {}).get("fields", {}).get("pr"))
+    return pr
+
+
+def _record_head(record, key):
+    value = record.get("fields", {}).get(key) or ""
+    match = re.match(r"`([^`]+)`", value)
+    if match and match.group(1) != "unknown":
+        return match.group(1)
+    return None
+
+
+def record_head(record, key):
+    """Return a backticked SHA field from a record, or None when unknown."""
+    return _record_head(record or {}, key)
+
+
+def _is_stop(record):
+    return (record.get("kind") == "completed"
+            and bool(record.get("fields", {}).get("stop")))
+
+
+def _completion_for(records, start_url):
+    if not start_url:
+        return None
+    for record in records:
+        if record.get("kind") != "completed":
+            continue
+        start = (record.get("fields", {}).get("start") or "").strip("`")
+        if start == start_url:
+            return record
+    return None
+
+
+def is_release(record):
+    """Return True for a release that names a stopped action and authorization."""
+    if (record or {}).get("kind") != "release":
+        return False
+    fields = record.get("fields") or {}
+    reference = (fields.get("stopped action") or "").strip().strip("`")
+    authorization = (fields.get("authorization") or "").strip()
+    return bool(reference and reference.lower() != "unknown"
+                and authorization and authorization.lower() != "unknown")
+
+
+def release_index(records):
+    """Return the index of the latest valid release, or -1."""
+    index = -1
+    for position, record in enumerate(records or []):
+        if is_release(record):
+            index = position
+    return index
+
+
+def repair_start_records(records):
+    """Return repair starts after the latest explicit release boundary."""
+    records = list(records or [])
+    boundary = release_index(records) + 1
+    return [record for record in records[boundary:]
+            if record.get("kind") == "started"
+            and (record.get("fields", {}).get("step") or "").strip("`")
+            == "repair-conflict"]
+
+
+def count_repair_starts(records, delivery_pr=None):
+    """Count selected repair actions for one delivery after its release boundary."""
+    starts = repair_start_records(records)
+    if delivery_pr is None:
+        return len(starts)
+    return sum(1 for record in starts if delivered_pr(record) == delivery_pr)
+
+
+def repeated_action(records, step, head):
+    """Return the last successful action when the same step and head repeat.
+
+    Only a completed action without a stop counts. A failure stop is an
+    ordinary retry point, and an exhausted stop is handled by its release
+    requirement. Comparing the step and its observable head keeps a new
+    commit eligible while stopping a restart from re-running a no-op action.
+    """
+    records = list(records or [])
+    boundary = release_index(records) + 1
+    for record in reversed(records[boundary:]):
+        if record.get("kind") != "completed":
+            continue
+        if _is_stop(record):
+            return None
+        recorded_step = (record.get("fields", {}).get("step") or "").strip("`")
+        if recorded_step != step:
+            return None
+        prior_head = _record_head(record, "final head")
+        if prior_head == (head or None):
+            return record
+        return None
+    return None
+
+
+def recover(records):
+    """Reconstruct the durable action state after a restart.
+
+    The release record is the explicit human boundary. Repair starts, stops,
+    and the latest publication are counted only after it. An unmatched start
+    is an interrupted boundary the caller must resolve from the live PR.
+    """
+    records = list(records or [])
+    boundary_index = release_index(records)
+    boundary = records[boundary_index + 1:]
+    repair_starts = [record for record in boundary
+                     if record.get("kind") == "started"
+                     and (record.get("fields", {}).get("step") or "").strip("`")
+                     == "repair-conflict"]
+    stops = [record for record in boundary if _is_stop(record)]
+    interrupted = None
+    # Only the current boundary can interrupt: a release clears every earlier
+    # start, so scanning all records would keep a released start unmatched and
+    # re-park the issue on every restart.
+    unmatched = [record for record in boundary
+                 if record.get("kind") == "started"
+                 and _completion_for(boundary, record.get("url")) is None]
+    if unmatched:
+        interrupted = unmatched[-1]
+    published = None
+    for record in reversed(records):
+        if record.get("kind") != "completed":
+            continue
+        pr = delivered_pr(record)
+        head = _record_head(record, "final head") or _record_head(record, "initial head")
+        if pr:
+            published = {"url": pr, "number": None, "head": head,
+                         "head_branch": (record.get("fields", {}).get("head branch")
+                                         or "").strip("`") or None,
+                         "base": (record.get("fields", {}).get("base") or "").strip("`") or None}
+            break
+    latest_stop = stops[-1] if stops else None
+    needs_release = any(
+        (record.get("fields", {}).get("release required") or "").lower() == "yes"
+        for record in stops)
+    return {
+        "records": records,
+        "release": records[boundary_index] if boundary_index >= 0 else None,
+        "repair_attempts": len(repair_starts),
+        "stops": stops,
+        "latest_stop": latest_stop,
+        "needs_release": needs_release,
+        "interrupted": interrupted,
+        "published": published,
+    }
+
+
+def stop_details(cause, *, limit, evidence, next_action, release_required=False):
+    return {"kind": "attention", "cause": cause, "limit": limit,
+            "evidence": evidence, "next_action": next_action,
+            "release_required": release_required}
