@@ -22,6 +22,7 @@ These are observed versions, not minimum supported versions.
 - Independent review: [review-changes](../references/tasks/review-changes.md) uses a fresh context and, by default, a different model recorded from runtime or dispatch metadata. See [Review](../references/shared/review.md).
 - Board work: when a task uses a project board, select that board, use its actual Status options, and make sure the machine identity has writer access. See [Board status](../references/shared/board-status.md) and [Machine account access](#machine-account-access).
 - Merge: [merge-pr](../references/tasks/merge-pr.md) needs separate, explicit authorization under [Authorization](../references/shared/authorization.md#limits).
+- UI screenshots: [ui-screenshots](../references/tasks/ui-screenshots.md) uses a reachable browser or DevTools Protocol endpoint, a runnable preview, and an attachment route. The `--attach` flag needs `gh` 2.99.0 or later; an older version needs an authenticated browser session. Without these, the task reports the gap and continues.
 
 Apply each [user-approved review exception](../references/shared/review.md#user-approved-exceptions) within its recorded scope. Report unavailable dispatch or model information. Self-review does not replace independent review. Direct operations remain usable without a coordinator, subject to their own requirements.
 

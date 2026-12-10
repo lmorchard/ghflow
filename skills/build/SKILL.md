@@ -36,6 +36,8 @@ Match your assigned task to the operation below:
 | Implement an issue through local commits | [implement-issue](../../references/tasks/implement-issue.md) |
 | Address PR review feedback and repair tests | [address-pr-review](../../references/tasks/address-pr-review.md) |
 
+When a change alters rendered UI, apply [ui-screenshots](../../references/tasks/ui-screenshots.md). It attaches before and after images to the PR, or reports the missing capability and continues; it never blocks delivery.
+
 ## Worktree discipline
 
 Work exclusively inside your assigned worktree. Follow the project's test-first conventions:

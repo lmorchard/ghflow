@@ -257,3 +257,5 @@ These scenarios have no structured run record in the reports. This does not prov
 - [single-session-scope-boundary](scenarios/single-session-scope-boundary.md)
 - [task-notes-read-only](scenarios/task-notes-read-only.md)
 - [task-notes-resume-summary](scenarios/task-notes-resume-summary.md)
+- [ui-screenshots-fail-safe](scenarios/ui-screenshots-fail-safe.md)
+- [ui-screenshots-ui-diff](scenarios/ui-screenshots-ui-diff.md)

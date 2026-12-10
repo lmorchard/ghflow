@@ -41,6 +41,7 @@ Focus on these criteria:
 3. **Assertion validity**: Do new tests assert the intended behavior rather than a nearby tautology?
 4. **Gates**: Read the issue's `Verify` line and run those focused tests. Run `make test` once. If the prompt supplies a pre-computed `make check` at this head, use `review inspect --no-gate` and do not repeat it.
 5. **No implementation**: Suggest fixes clearly with file and line numbers, but do not write code to resolve findings yourself.
+6. **UI changes**: When the PR changes rendered views, compare any attached before and after screenshots with the diff, and name the views they do not show. A missing capture is an evidence limit in the verdict, not a blocking finding.
 
 ## 3b. Three checks before any `clean` verdict
 

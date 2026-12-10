@@ -41,6 +41,8 @@ Verdict rules:
 - `findings`: Actionable blocking defects that a builder can resolve.
 - `blocked`: Scope or requirement blockers requiring human decision.
 
+When a pull request changes rendered UI, apply [ui-screenshots](../../references/tasks/ui-screenshots.md): compare any attached before and after images with the diff, and record a missing capture as an evidence limit, not a blocking finding.
+
 ## Do not rubber-stamp
 
 A reviewer that never returns a finding is not reviewing. Thirteen consecutive `clean` verdicts over a mixed batch of refactors, features, and a security-adjacent prompt refactor is a signal about the review, not evidence that the batch was flawless. Two defects passed review unremarked in that batch: a "fix" for a behavior that does not occur, and a guard deletion that contradicted its own issue.
