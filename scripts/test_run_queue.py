@@ -1571,7 +1571,10 @@ class ParentSubIssueTests(unittest.TestCase):
             return {"issue": str(issue_ref), "number": 1, "labels": ["triage:ready"], "pr": None}
 
         def fake_run_session(step, issue_url, notes_dir, options, cli_fn=None, log_hook=None):
-            return True, "ses_id"
+            # Fail both attempts so the one-action loop reaches its park
+            # endpoint; a successful step over a fixture that never advances
+            # would be re-selected forever.
+            return False, "ses_failed"
 
         board = {"in_flight": [], "parked": [], "selection": [{"number": 1, "issue": "https://github.com/o/r/issues/1"}]}
         with tempfile.TemporaryDirectory() as tmp, \
@@ -1782,7 +1785,7 @@ class ParentSubIssueTests(unittest.TestCase):
         self.assertTrue(any("In progress" in str(m) for m in board_moves))
         # The runner created the worktree and named it in the directive
         self.assertIn("/tmp/wt/issue-102", extra)
-        self.assertEqual(child2_session[2].get("branch"), "issue-102")
+        self.assertEqual(child2_session[2].get("branch"), "issue-102-child-2")
         self.assertIn("created now", extra)
         self.assertIn("project checkout", extra)
         self.assertIn("do not re-export", extra)
@@ -2256,7 +2259,7 @@ class ParentSubIssueTests(unittest.TestCase):
 
         def fake_observe(ref, cli_fn=None, cwd=None):
             observes["n"] += 1
-            if observes["n"] <= 2:
+            if observes["n"] <= 1:
                 return {**base, "pr": None}
             return {**base,
                     "pr": {"number": 52, "url": "https://github.com/o/r/pull/52",
@@ -3406,9 +3409,9 @@ class DetachLaunchTests(unittest.TestCase):
 class NotebookMergeTests(unittest.TestCase):
     """Successful runner merges must appear in the run notebook discussion.
 
-    These drive ``main`` through the three merge call sites: the eager branch
-    after DONE, the deferred drain between queue items, and the deferred drain
-    at completion.
+    Merges are scheduler actions now, so these drive ``main`` through the merge
+    action boundary: a queue-scope run that merges two items in order, and a
+    ``--once`` run whose merge entry precedes the run-end entry.
     """
 
     issue = "https://github.com/o/r/issues/1"
@@ -3422,7 +3425,9 @@ class NotebookMergeTests(unittest.TestCase):
                  "review_verdicts": [{"head": head, "verdict": "clean"}]}
         if pr_url:
             state["pr"] = {"url": pr_url, "head": head, "is_draft": False,
-                           "state": pr_state}
+                           "state": pr_state, "mergeable": "MERGEABLE",
+                           "base_behind_by": 0}
+        state.setdefault("review_summary", {"state": "none"})
         return state
 
     def run_main(self, board, observe, merge_train, extra_args=(), discussion_code=0,
@@ -3505,14 +3510,15 @@ class NotebookMergeTests(unittest.TestCase):
         self.assertTrue(any("Auto-merged" in comment for comment in comments))
         self.assertNotIn("In review", moves)
 
-    def test_deferred_between_items_posts_an_entry_before_the_next_item(self):
-        waiting = self.make_state(pr_url=self.pr, pending=["reviewer"], head="h1")
-        done_one = self.make_state(pr_url=self.pr, head="h1")
-        done_two = self.make_state(issue="https://github.com/o/r/issues/2", number=2,
-                                   pr_url="https://github.com/o/r/pull/11",
-                                   labels=["triage:ready"], head="h2")
-        observed = {self.issue: [waiting, done_one],
-                    "https://github.com/o/r/issues/2": [done_two]}
+    def test_a_merge_entry_is_posted_before_the_next_item_action(self):
+        first = self.make_state(pr_url=self.pr, head="h1")
+        first_merged = {**first, "pr": {**first["pr"], "state": "MERGED"}}
+        second_issue = "https://github.com/o/r/issues/2"
+        second = self.make_state(issue=second_issue, number=2,
+                                 pr_url="https://github.com/o/r/pull/11", head="h2")
+        second_merged = {**second, "pr": {**second["pr"], "state": "MERGED"}}
+        observed = {self.issue: [first, first_merged],
+                    second_issue: [second, second, second_merged]}
 
         def observe(ref, **k):
             queue = observed[ref]
@@ -3520,29 +3526,27 @@ class NotebookMergeTests(unittest.TestCase):
 
         board = {"in_flight": [], "parked": [],
                  "selection": [{"number": 1, "issue": self.issue},
-                               {"number": 2, "issue": "https://github.com/o/r/issues/2"}]}
+                               {"number": 2, "issue": second_issue}]}
         ret, calls, bodies, comments, moves, out = self.run_main(
             board, observe,
             lambda: ({"merged": [{"pr": "o/r#10", "merge_commit": "mergecommit-deferred"}]}, 0))
 
         self.assertEqual(ret, 0)
         merged = self.merged_body(bodies)
-        self.assertEqual(len(merged), 1)
+        self.assertEqual(len(merged), 2)
         self.assertIn("mergecommit-deferred", merged[0])
         self.assertIn(self.issue, merged[0])
-        self.assertNotIn("prhead-1", merged[0])
-        self.assertIn("In review", moves)  # item 2 was selected after the drain
+        self.assertIn(second_issue, merged[1])
+        self.assertLess(bodies.index(merged[0]), bodies.index(merged[1]))
         self.assertIn("Run end", bodies[-1])
-        self.assertNotEqual(bodies[-1], merged[0])
+        self.assertNotEqual(bodies[-1], merged[-1])
 
-    def test_final_drain_posts_an_entry_before_run_end(self):
-        waiting = self.make_state(pr_url=self.pr, pending=["reviewer"], head="h1")
-        done = self.make_state(pr_url=self.pr)
-        queue = [waiting, done]
+    def test_run_end_follows_the_merge_entry(self):
+        state = self.make_state(pr_url=self.pr)
         board = {"in_flight": [], "parked": [],
                  "selection": [{"number": 1, "issue": self.issue}]}
         ret, calls, bodies, comments, moves, out = self.run_main(
-            board, lambda ref, **k: dict(queue.pop(0)),
+            board, lambda ref, **k: dict(state),
             lambda: ({"merged": [{"pr": "o/r#10", "merge_commit": "mergecommit-final"}]}, 0),
             extra_args=("--once",))
 
@@ -4003,6 +4007,17 @@ class PublishCommittedTests(unittest.TestCase):
         state = {"issue": "https://github.com/o/r/issues/1", "number": 1, "title": "Fix it", "repo": "o/r",
                  "labels": ["triage:ready"], "pr": None}
         published, sessions = [], []
+        done = {**state,
+                "pr": {"url": "https://github.com/o/r/pull/9", "number": 9,
+                       "head": "abc1234", "head_branch": "issue-1-fix-it",
+                       "state": "OPEN", "is_draft": False},
+                "ci": "green", "pending_review_requests": [],
+                "review_verdicts": [{"head": "abc1234", "verdict": "clean"}]}
+        observes = {"n": 0}
+
+        def fake_observe(issue_ref, cli_fn=None, cwd=None):
+            observes["n"] += 1
+            return dict(state) if observes["n"] == 1 else dict(done)
 
         def fake_cli(*args, cwd=None):
             return {}, 0
@@ -4019,7 +4034,7 @@ class PublishCommittedTests(unittest.TestCase):
              patch("run_queue.discover_project", return_value=("o", 12)), \
              patch("run_queue.check_active_runs"), \
              patch("run_queue.observe_board", return_value=board), \
-             patch("run_queue.observe_issue", return_value=state), \
+             patch("run_queue.observe_issue", side_effect=fake_observe), \
              patch("run_queue.prepare_worktree", return_value=worktree), \
              patch("run_queue.run_session", side_effect=fake_session), \
              patch("run_queue.publish_committed", side_effect=lambda *a, **k: published.append((a, k))), \
@@ -5164,7 +5179,18 @@ class StaleFactsDirectiveTests(unittest.TestCase):
 
         state = {"issue": "https://github.com/o/r/issues/7", "number": 7, "title": "Fix it",
                  "labels": ["triage:ready"], "pr": None}
+        done = {**state,
+                "pr": {"url": "https://github.com/o/r/pull/8", "number": 8,
+                       "head": "abc1234", "head_branch": "issue-7-fix-it",
+                       "state": "OPEN", "is_draft": False},
+                "ci": "green", "pending_review_requests": [],
+                "review_verdicts": [{"head": "abc1234", "verdict": "clean"}]}
+        observes = {"n": 0}
         facts = {"project_facts": {"origin": {"stale_sources": [{"path": "Makefile"}]}}}
+
+        def fake_observe(issue_ref, cli_fn=None, cwd=None):
+            observes["n"] += 1
+            return dict(state) if observes["n"] == 1 else dict(done)
 
         def fake_cli(*args, cwd=None):
             if args and args[0] == "facts":
@@ -5179,7 +5205,7 @@ class StaleFactsDirectiveTests(unittest.TestCase):
              patch("run_queue.check_active_runs"), \
              patch("run_queue.acquire_run_lock"), \
              patch("run_queue.observe_board", return_value=board), \
-             patch("run_queue.observe_issue", return_value=state), \
+             patch("run_queue.observe_issue", side_effect=fake_observe), \
              patch("run_queue.publish_committed", return_value=None), \
              patch("run_queue.run_session", side_effect=fake_run_session), \
              patch("run_queue.run_cli", side_effect=fake_cli):
@@ -7497,8 +7523,6 @@ class SchedulerObserverRunnerTests(unittest.TestCase):
                                     "unavailable comparison")
             self.assertIn(boundary, kinds)
             self.assertIn("intentional policy difference", classes)
-            if mode != "issue":
-                self.assertIn("acquisition difference", classes)
 
     def test_observer_on_preserves_the_legacy_sequence_for_board_scope(self):
         self.assert_observer_is_isolated("queue", "queue-selection")
@@ -7507,7 +7531,7 @@ class SchedulerObserverRunnerTests(unittest.TestCase):
         self.assert_observer_is_isolated("parent", "parent-selection")
 
     def test_observer_on_preserves_the_legacy_sequence_for_direct_issue_scope(self):
-        self.assert_observer_is_isolated("issue", "issue-reconciliation")
+        self.assert_observer_is_isolated("issue", "issue-selection")
 
     def test_dry_run_scheduler_refuses_merge_train_instead_of_silently_ignoring(self):
         with contextlib.redirect_stderr(io.StringIO()) as error:
@@ -7553,7 +7577,7 @@ class OneActionDispatchTests(unittest.TestCase):
                                         "complete": complete}},
                 "complete": complete, "errors": list(errors or []), "issues": issues}
 
-    def run_main(self, snapshots, extra_args=(), *, observations=None, merge=None):
+    def run_main(self, snapshots, extra_args=(), *, observations=None, merge=None, cli=None):
         pending = list(snapshots)
         calls = []
 
@@ -7574,20 +7598,20 @@ class OneActionDispatchTests(unittest.TestCase):
             merged.append((pr_url, head, repo))
             return {"merged": True, "merge_commit": "m1"}
 
+        cli_patch = (patch("run_queue.run_cli", side_effect=cli) if cli is not None
+                     else patch("run_queue.run_cli", return_value=({}, 0)))
         patches = [
             patch("run_queue.discover_project", return_value=("o", 12)),
             patch("run_queue.acquire_run_lock"),
             patch("run_queue.check_active_runs"),
-            patch("run_queue.run_cli", return_value=({}, 0)),
+            cli_patch,
             patch("run_queue.monitor_mod.probe_model", return_value=True),
             patch("run_queue.acquire_runner_snapshot", side_effect=acquire),
             patch("run_queue.runner_action.run_action", side_effect=action),
-            patch("run_queue.auto_merge_pr", side_effect=fake_merge),
+            patch("run_queue.auto_merge_pr", side_effect=merge or fake_merge),
             patch("run_queue.narrative.post_issue_checkpoint"),
             patch("run_queue.set_board_status"),
         ]
-        if merge is not None:
-            patches[7] = patch("run_queue.auto_merge_pr", side_effect=merge)
         stack = contextlib.ExitStack()
         try:
             for item in patches:
@@ -7630,6 +7654,127 @@ class OneActionDispatchTests(unittest.TestCase):
         self.assertEqual(merged, [("https://github.com/o/r/pull/11", "head11", "o/r")])
         self.assertIn(("https://github.com/o/r/issues/2", "implement-issue"), steps)
         self.assertEqual([step for _, step in steps], ["implement-issue"])
+
+    def test_a_late_merge_auto_label_on_a_waiting_pr_is_a_candidate(self):
+        waiting = {**self.issue(1, status="In review", pr=self.pr(11)),
+                   "pending_review_requests": ["les"]}
+        first = self.snapshot([waiting, self.issue(2)])
+        late = self.issue(1, status="In review", labels=["merge:auto"], pr=self.pr(11))
+        second = self.snapshot([late, self.issue(2)])
+        ret, output, steps, merged, _ = self.run_main([first, second, self.snapshot([])])
+        self.assertEqual(ret, 0)
+        self.assertEqual(merged, [("https://github.com/o/r/pull/11", "head11", "o/r")])
+        self.assertEqual([step for _, step in steps], ["implement-issue"])
+        self.assertIn(("https://github.com/o/r/issues/2", "implement-issue"), steps)
+
+    def test_checks_finishing_between_steps_make_a_merge_candidate(self):
+        pending = self.issue(1, status="In review", pr=self.pr(11, ci="pending"))
+        first = self.snapshot([pending, self.issue(2)])
+        green = self.issue(1, status="In review", labels=["merge:auto"],
+                           pr=self.pr(11))
+        second = self.snapshot([green, self.issue(2)])
+        ret, output, steps, merged, _ = self.run_main([first, second, self.snapshot([])])
+        self.assertEqual(ret, 0)
+        self.assertEqual(merged, [("https://github.com/o/r/pull/11", "head11", "o/r")])
+        self.assertEqual([step for _, step in steps], ["implement-issue"])
+
+    def test_a_merge_auto_label_added_after_submission_is_a_candidate(self):
+        draft = self.issue(1, status="In progress", pr=self.pr(11, draft=True))
+        first = self.snapshot([draft, self.issue(2)])
+        late = self.issue(1, status="In review", labels=["merge:auto"], pr=self.pr(11))
+        second = self.snapshot([late, self.issue(2)])
+        ret, output, steps, merged, _ = self.run_main([first, second, self.snapshot([])])
+        self.assertEqual(ret, 0)
+        self.assertEqual([step for _, step in steps], ["submit-pr"])
+        self.assertEqual(merged, [("https://github.com/o/r/pull/11", "head11", "o/r")])
+
+    def test_a_merge_is_permitted_below_the_time_floor(self):
+        done = self.issue(1, status="In review", labels=["merge:auto"], pr=self.pr(11))
+        ret, output, steps, merged, _ = self.run_main(
+            [self.snapshot([done]), self.snapshot([])],
+            extra_args=["--hours", "0.001"])
+        self.assertEqual(ret, 0)
+        self.assertEqual(steps, [])
+        self.assertEqual(merged, [("https://github.com/o/r/pull/11", "head11", "o/r")])
+        self.assertIn("Auto-merged", output)
+
+    def test_merge_permission_refusals_do_not_starve_other_work(self):
+        cases = ((["merge:auto", "merge:hold"], True),
+                 ([], True),
+                 (["merge:auto"], False))
+        for labels, auto_merge in cases:
+            with self.subTest(labels=labels, auto_merge=auto_merge):
+                done = self.issue(1, status="In review", labels=labels,
+                                  pr=self.pr(11))
+                ret, output, steps, merged, _ = self.run_main(
+                    [self.snapshot([done, self.issue(2)], auto_merge=auto_merge),
+                     self.snapshot([])])
+                self.assertEqual(ret, 0)
+                self.assertEqual(merged, [])
+                self.assertIn(("https://github.com/o/r/issues/2", "implement-issue"),
+                              steps)
+
+    def test_a_refused_merge_records_its_reason_and_continues(self):
+        done = self.issue(1, status="In review", labels=["merge:auto"], pr=self.pr(11))
+        held = self.issue(1, status="In review", labels=["merge:auto", "merge:hold"],
+                          pr=self.pr(11))
+        posted = []
+
+        def cli(*args, cwd=None):
+            if args[:2] == ("issue", "comment"):
+                posted.append(Path(args[args.index("--text") + 1]).read_text(encoding="utf-8"))
+            return {}, 0
+
+        def refuse(pr_url, head, repo, **kwargs):
+            return {"merged": False, "reason": "the base moved"}
+
+        ret, output, steps, merged, _ = self.run_main(
+            [self.snapshot([done, self.issue(2)]),
+             self.snapshot([held, self.issue(2)]),
+             self.snapshot([])],
+            merge=refuse, cli=cli)
+        self.assertEqual(ret, 0)
+        self.assertEqual(merged, [])
+        self.assertIn(("https://github.com/o/r/issues/2", "implement-issue"), steps)
+        self.assertTrue(any("the base moved" in body for body in posted),
+                        "the live refusal reason must be recorded")
+
+    def test_an_unchanged_merge_action_stops_from_durable_records(self):
+        done = self.issue(1, status="In review", labels=["merge:auto"], pr=self.pr(11))
+        prior = runner_records.format_completion(
+            done["url"], "merge", repo="o/r", pr=done["pr"],
+            branch="issue-11-fix", base="main",
+            initial_pr=done["pr"], initial_head="head11",
+            final_pr=done["pr"], final_head="head11",
+            attempts=[{"success": True, "reason": "merged"}],
+            publication="merged: `mergecommit`")
+        comments = [{"body": prior, "url": "https://github.com/o/r/issues/1#comment-1",
+                     "author": {"login": "MokaGnome"}}]
+        parks = []
+        merges = []
+
+        def cli(*args, cwd=None):
+            if args[:5] == ("exec", "--", "gh", "issue", "view"):
+                return {"comments": comments}, 0
+            if args and args[0] == "park":
+                parks.append(Path(args[args.index("--text") + 1]).read_text(encoding="utf-8"))
+            return {}, 0
+
+        def merge(pr_url, head, repo, **kwargs):
+            merges.append(pr_url)
+            return {"merged": True, "merge_commit": "must-not-merge"}
+
+        ret, output, steps, merged, _ = self.run_main(
+            [self.snapshot([done, self.issue(2)]),
+             self.snapshot([self.issue(2)]),
+             self.snapshot([])],
+            merge=merge, cli=cli)
+        self.assertEqual(ret, 0)
+        self.assertEqual(merges, [], "a reselected unchanged merge must not run again")
+        self.assertEqual(merged, [])
+        self.assertTrue(parks, "the reselected merge must record an attention stop")
+        self.assertIn("reselection would repeat the same action", parks[0])
+        self.assertIn(("https://github.com/o/r/issues/2", "implement-issue"), steps)
 
     def test_an_incomplete_observation_dispatches_nothing(self):
         broken = self.snapshot([self.issue(1)], complete=False,
