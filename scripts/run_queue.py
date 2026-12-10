@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Deterministic runner that drives unattended delivery from the project board."""
 import argparse
+import fnmatch
+import hashlib
 import json
 import os
 import re
@@ -2386,10 +2388,10 @@ def guard_touching_paths(state, options, cli_fn=run_cli, cwd=None, git=None):
     guard file is in the diff so it asks the right question; nothing in the
     diff itself announces it.
 
-    Paths come from local git in the prepared review worktree, not from the
-    GitHub API: `ghflow pr` has no changed-files command and `pr-state` does not
-    carry them. Returns an empty list when the worktree or diff is unavailable,
-    which keeps the note advisory rather than blocking.
+    Paths come from local git in the prepared review worktree. Returns an empty
+    list when the worktree or diff is unavailable, which keeps the note
+    advisory rather than blocking. Risk observation uses the controller's
+    ``pr files`` read instead; this guard note stays a reviewer hint.
     """
     from pathlib import Path as _Path
 
@@ -2410,6 +2412,359 @@ def guard_touching_paths(state, options, cli_fn=run_cli, cwd=None, git=None):
     return sorted(set(hits))[:8]
 
 
+# Risk observation is read-only evidence. It never merges, never writes a
+# label, and never changes merge authorization: merge:hold wins, merge:auto
+# keeps its existing path, and neither label only gets an observation.
+RISK_MERGE_LABELS = ("merge:auto", "merge:hold")
+
+# Raw signals, not policy. Lockfiles and generated files are counted so an
+# operator can see them; a policy may treat them however it likes.
+RISK_LOCKFILE_NAMES = frozenset({
+    "bun.lock", "bun.lockb", "Cargo.lock", "composer.lock", "deno.lock",
+    "Gemfile.lock", "go.sum", "package-lock.json", "npm-shrinkwrap.json",
+    "Pipfile.lock", "pnpm-lock.yaml", "poetry.lock", "uv.lock", "yarn.lock",
+})
+RISK_GENERATED_SUFFIXES = (".min.js", ".min.css", ".map", ".generated.js", ".generated.css")
+RISK_GENERATED_SEGMENTS = ("/generated/", "/dist/", "/build/", "/node_modules/", "/.next/")
+
+
+def empty_risk_policy(status="policy-not-configured", path=None, errors=None):
+    """Return a policy record for an absent, unreadable, or invalid selection."""
+    return {
+        "status": status,
+        "path": str(path) if path else None,
+        "identity": None,
+        "allowed_paths": [],
+        "protected_paths": [],
+        "max_files": None,
+        "max_lines": None,
+        "errors": list(errors or []),
+    }
+
+
+def _risk_path_list(value, name, errors):
+    if value is None:
+        return []
+    if not isinstance(value, list) or any(
+            not isinstance(entry, str) or not entry.strip() for entry in value):
+        errors.append({"part": name, "error": f"`{name}` must be a list of non-empty strings"})
+        return []
+    return [entry.strip() for entry in value]
+
+
+def _risk_limit(data, name, errors):
+    value = data.get(name)
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        errors.append({"part": name, "error": f"`{name}` must be a positive integer"})
+        return None
+    return value
+
+
+def load_risk_policy(path):
+    """Read the trusted operator policy once; its content hash is its identity.
+
+    A PR cannot supply or weaken this policy. When no path is given the runner
+    still observes raw signals and reports ``policy-not-configured``. An
+    unreadable or invalid file is visible as an error and never becomes a pass.
+    """
+    if not path:
+        return empty_risk_policy()
+    try:
+        raw = Path(path).read_bytes()
+    except OSError as error:
+        return empty_risk_policy("policy-invalid", path,
+                                 [{"part": "policy", "error": str(error)}])
+    identity = "sha256:" + hashlib.sha256(raw).hexdigest()
+    errors = []
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        policy = empty_risk_policy("policy-invalid", path,
+                                   [{"part": "policy", "error": str(error)}])
+        policy["identity"] = identity
+        return policy
+    if not isinstance(data, dict):
+        policy = empty_risk_policy("policy-invalid", path,
+                                   [{"part": "policy", "error": "the policy must be a JSON object"}])
+        policy["identity"] = identity
+        return policy
+    known = {"allowed_paths", "protected_paths", "max_files", "max_lines"}
+    unknown = sorted(set(data) - known)
+    if unknown:
+        errors.append({"part": "policy", "error": f"unknown policy keys: {', '.join(unknown)}"})
+    allowed = _risk_path_list(data.get("allowed_paths"), "allowed_paths", errors)
+    protected = _risk_path_list(data.get("protected_paths"), "protected_paths", errors)
+    max_files = _risk_limit(data, "max_files", errors)
+    max_lines = _risk_limit(data, "max_lines", errors)
+    if not errors and not (allowed or protected or max_files is not None or max_lines is not None):
+        errors.append({"part": "policy",
+                       "error": "the policy defines no candidate constraints"})
+    status = "policy-invalid" if errors else "configured"
+    return {
+        "status": status,
+        "path": str(path),
+        "identity": identity,
+        "allowed_paths": allowed,
+        "protected_paths": protected,
+        "max_files": max_files,
+        "max_lines": max_lines,
+        "errors": errors,
+    }
+
+
+def risk_path_match(path, patterns):
+    """Return the first policy entry that covers ``path``, or None."""
+    for raw in patterns or []:
+        pattern = str(raw).strip()
+        if not pattern:
+            continue
+        if any(ch in pattern for ch in "*?["):
+            if fnmatch.fnmatchcase(path, pattern):
+                return pattern
+            continue
+        prefix = pattern.rstrip("/")
+        if path == prefix or path.startswith(prefix + "/"):
+            return pattern
+    return None
+
+
+def risk_signal_counts(paths):
+    """Count raw lockfile and generated-file paths; this is not a risk rule."""
+    lockfiles = []
+    generated = []
+    for path in paths or []:
+        name = str(path).rsplit("/", 1)[-1]
+        lowered = "/" + str(path).lower().lstrip("/")
+        if name in RISK_LOCKFILE_NAMES:
+            lockfiles.append(path)
+        elif name.lower().endswith(RISK_GENERATED_SUFFIXES) or any(
+                segment in lowered for segment in RISK_GENERATED_SEGMENTS):
+            generated.append(path)
+    return {"lockfiles": sorted(set(lockfiles)), "generated": sorted(set(generated))}
+
+
+def evaluate_risk_candidate(evidence, policy):
+    """Classify one complete diff against a fixed policy.
+
+    Returns ``(result, reasons, matches)``. ``result`` is
+    ``would-qualify``, ``would-require-review``, or ``unknown``. No result
+    grants merge permission. Incomplete, binary, or unreadable evidence is
+    unknown, never an empty safe diff. Threshold equality is accepted; only an
+    excess requires review.
+    """
+    evidence = evidence or {}
+    problems = []
+    if not evidence.get("complete"):
+        problems.append("diff evidence is incomplete")
+    for error in evidence.get("errors") or []:
+        if isinstance(error, dict):
+            problems.append(f"diff read error: {error.get('error')}")
+    binary = evidence.get("binary") or []
+    if binary:
+        problems.append("binary file evidence: " + ", ".join(binary[:8]))
+    unavailable = evidence.get("patch_unavailable") or []
+    if unavailable:
+        problems.append("patch unavailable for: " + ", ".join(unavailable[:8]))
+    if problems:
+        return "unknown", problems, {"allowed": [], "protected": [], "uncovered": []}
+
+    policy = policy or {}
+    if policy.get("status") != "configured":
+        if policy.get("status") == "policy-not-configured":
+            return "unknown", ["policy-not-configured"], {
+                "allowed": [], "protected": [], "uncovered": []}
+        detail = "; ".join(str(error.get("error")) for error in policy.get("errors") or [])
+        return "unknown", [f"policy is invalid: {detail or 'unknown error'}"], {
+            "allowed": [], "protected": [], "uncovered": []}
+
+    matches = {"allowed": [], "protected": [], "uncovered": []}
+    seen = set()
+    for path in evidence.get("paths") or []:
+        if path in seen:
+            continue
+        seen.add(path)
+        rule = risk_path_match(path, policy.get("protected_paths"))
+        if rule:
+            matches["protected"].append({"path": path, "rule": rule})
+        allowed_rule = risk_path_match(path, policy.get("allowed_paths"))
+        if allowed_rule:
+            matches["allowed"].append({"path": path, "rule": allowed_rule})
+        elif policy.get("allowed_paths"):
+            matches["uncovered"].append(path)
+
+    reasons = []
+    if matches["protected"]:
+        reasons.append("protected path match: " + ", ".join(
+            f"{entry['path']} ({entry['rule']})" for entry in matches["protected"][:8]))
+    if matches["uncovered"]:
+        reasons.append("paths outside the candidate allowlist: "
+                       + ", ".join(matches["uncovered"][:8]))
+    counts = evidence.get("counts") or {}
+    max_files = policy.get("max_files")
+    if max_files is not None and counts.get("files", 0) > max_files:
+        reasons.append(f"file count {counts.get('files', 0)} exceeds max_files {max_files}")
+    max_lines = policy.get("max_lines")
+    if max_lines is not None and counts.get("changed_lines", 0) > max_lines:
+        reasons.append(
+            f"changed lines {counts.get('changed_lines', 0)} exceed max_lines {max_lines}")
+    if reasons:
+        return "would-require-review", reasons, matches
+    return "would-qualify", [], matches
+
+
+def risk_readiness(state):
+    """Return current-head CI and review readiness, reported separately.
+
+    A candidate risk pass does not imply merge readiness and this record never
+    authorizes a merge.
+    """
+    state = state or {}
+    pr = state.get("pr") or {}
+    head = pr.get("head")
+    verdicts = pr.get("review_verdicts") or state.get("review_verdicts") or []
+    at_head = [verdict for verdict in verdicts
+               if isinstance(verdict, dict) and verdict.get("head") == head]
+    return {
+        "ci": pr.get("ci") or state.get("ci"),
+        "review_verdicts_at_head": at_head,
+        "pending_review_requests": pr.get("pending_review_requests")
+        or state.get("pending_review_requests") or [],
+        "draft": bool(pr.get("is_draft")),
+        "note": "readiness is separate from candidate eligibility and grants no merge permission",
+    }
+
+
+def build_risk_observation(state, files_result, policy):
+    """Build one deterministic, revision-bound observation record."""
+    state = state or {}
+    pr = state.get("pr") or {}
+    files_result = files_result or {}
+    counts = dict(files_result.get("counts") or {})
+    evidence = {
+        "complete": bool(files_result.get("complete")),
+        "errors": list(files_result.get("errors") or []),
+        "counts": {
+            "files": counts.get("files", 0),
+            "additions": counts.get("additions", 0),
+            "deletions": counts.get("deletions", 0),
+            "changed_lines": counts.get("changed_lines", 0),
+        },
+        "paths": list(files_result.get("paths") or []),
+        "renames": list(files_result.get("renames") or []),
+        "binary": list(files_result.get("binary") or []),
+        "patch_unavailable": list(files_result.get("patch_unavailable") or []),
+    }
+    signals = risk_signal_counts(evidence["paths"])
+    evidence["lockfiles"] = signals["lockfiles"]
+    evidence["generated"] = signals["generated"]
+    evidence["lockfile_count"] = len(signals["lockfiles"])
+    evidence["generated_count"] = len(signals["generated"])
+    result, reasons, matches = evaluate_risk_candidate(evidence, policy)
+    policy = policy or {}
+    return {
+        "issue": state.get("issue") or state.get("url"),
+        "pr": pr.get("url"),
+        "number": pr.get("number"),
+        "head": pr.get("head"),
+        "base": pr.get("base"),
+        "labels": sorted(set(state.get("labels") or [])),
+        "policy": {
+            "status": policy.get("status"),
+            "identity": policy.get("identity"),
+            "path": policy.get("path"),
+            "errors": list(policy.get("errors") or []),
+        },
+        "result": result,
+        "reasons": reasons,
+        "matches": matches,
+        "evidence": evidence,
+        "readiness": risk_readiness(state),
+        "grants_merge_permission": False,
+        "statement": "observation only; this result grants no merge permission",
+    }
+
+
+class RiskObserver:
+    """Observe risk-policy candidates at existing controller checkpoints.
+
+    Disabled observation performs no reads. Enabled observation reads one PR's
+    changed files only when the linked issue has neither merge label and the
+    exact (PR, head, base, policy identity) has not been observed. It never
+    writes a label, never merges, and never changes a scheduler decision.
+    """
+
+    def __init__(self, policy=None, monitor=None, cli_fn=run_cli, cwd=None,
+                 enabled=True):
+        self.policy = policy if policy is not None else empty_risk_policy()
+        self.monitor = monitor
+        self.cli_fn = cli_fn
+        self.cwd = cwd
+        self.enabled = enabled
+        self.seen = {}
+        self.records = []
+
+    def _key(self, pr_url, head, base):
+        return (pr_url, head, base,
+                self.policy.get("identity") or self.policy.get("status"))
+
+    def maybe_observe(self, state):
+        if not self.enabled:
+            return None
+        state = state or {}
+        labels = set(state.get("labels") or [])
+        # merge:hold wins even when both labels exist; merge:auto keeps its
+        # existing path unchanged. Only the unlabelled case is observed.
+        if set(RISK_MERGE_LABELS) & labels:
+            return None
+        pr = state.get("pr")
+        if not isinstance(pr, dict):
+            return None
+        if str(pr.get("state") or "OPEN").upper() != "OPEN":
+            return None
+        pr_url = pr.get("url")
+        head = pr.get("head")
+        base = pr.get("base")
+        number = pr.get("number")
+        repo = (state.get("repo") or repo_from_github_url(pr_url)
+                or repo_from_github_url(state.get("issue") or state.get("url")))
+        if not (pr_url and head and base and number and repo):
+            return None
+        key = self._key(pr_url, head, base)
+        if key in self.seen:
+            return None
+        try:
+            files_result, code = self.cli_fn(
+                "pr", "files", str(number), f"--repo={repo}", cwd=self.cwd)
+        except Exception as error:  # observation errors must not stop delivery
+            files_result, code = {"complete": False,
+                                  "errors": [{"part": "files", "error": str(error)}]}, 1
+        if not isinstance(files_result, dict):
+            files_result = {"complete": False,
+                            "errors": [{"part": "files",
+                                        "error": f"pr files exited {code} without a record"}]}
+        elif code != 0 and files_result.get("complete"):
+            files_result = dict(files_result)
+            files_result["complete"] = False
+            files_result.setdefault("errors", []).append(
+                {"part": "files", "error": f"pr files exited {code}"})
+        record = build_risk_observation(state, files_result, self.policy)
+        self.seen[key] = record
+        self.records.append(record)
+        if self.monitor is not None:
+            self.monitor.record_risk_observation(record)
+            if not record["evidence"]["complete"]:
+                errors = "; ".join(str(error.get("error"))
+                                   for error in record["evidence"]["errors"])
+                self.monitor.add(
+                    "risk_observation", "boundary", monitor_mod.ALERT, monitor_mod.FAIL,
+                    f"Risk observation for {pr_url} is incomplete: {errors}",
+                    {"issue": record["issue"], "pr": pr_url,
+                     "head": head, "errors": record["evidence"]["errors"]})
+        return record
+
+
 def format_run_summary(records, park_failures, notes_dir, start_time, cwd=None, facts_refresh=None,
                        session_monitor=None, model_note=None, remote_workspace=False):
     """Render the run's deliveries, parked items, worktree state, and token totals."""
@@ -2423,6 +2778,31 @@ def format_run_summary(records, park_failures, notes_dir, start_time, cwd=None, 
                   f"- Reports: `{snapshot['reports']['json']}` and `{snapshot['reports']['markdown']}`."]
         for alert in snapshot["alerts"]:
             lines.append(f"- {alert['name']} ({alert['phase']}): {alert['message']}")
+        risk_observations = snapshot.get("risk_observations") or []
+        if risk_observations:
+            lines += ["", "## Risk observations", "",
+                      "Observation only: these results grant no merge permission, change no "
+                      "label, and change no merge decision.", "",
+                      "| Issue | PR | Head | Result | Files | Lines | Policy | Readiness |",
+                      "| --- | --- | --- | --- | --- | --- | --- | --- |"]
+            for record in risk_observations:
+                evidence = record.get("evidence") or {}
+                counts = evidence.get("counts") or {}
+                policy = record.get("policy") or {}
+                readiness = record.get("readiness") or {}
+                lines.append("| " + " | ".join([
+                    str(record.get("issue") or ""),
+                    str(record.get("pr") or ""),
+                    str(record.get("head") or "")[:8],
+                    str(record.get("result") or ""),
+                    str(counts.get("files", 0)),
+                    str(counts.get("changed_lines", 0)),
+                    str(policy.get("identity") or policy.get("status") or ""),
+                    f"ci={readiness.get('ci')}, draft={readiness.get('draft')}",
+                ]) + " |")
+            for record in risk_observations:
+                for reason in record.get("reasons") or []:
+                    lines.append(f"- {record.get('pr')}: {reason}")
         token_issues = (snapshot.get("tokens") or {}).get("issues") or {}
         if token_issues:
             lines += ["", "## Token spend", "",
@@ -2723,6 +3103,13 @@ def main(argv=None):
                         help="deprecated alias for --worker-cmd")
     parser.add_argument("--auto-merge", action="store_true",
                         help="eagerly merge DONE issues carrying the merge:auto label")
+    parser.add_argument("--observe-risk", action="store_true",
+                        help="record read-only risk-policy observations for open PRs whose "
+                             "linked issue has neither merge:auto nor merge:hold; it never "
+                             "merges, relabels, or changes merge authorization")
+    parser.add_argument("--risk-policy", metavar="FILE",
+                        help="trusted operator JSON policy for --observe-risk: allowed_paths, "
+                             "protected_paths, max_files, and max_lines")
     parser.add_argument("--merge-train", action="store_true",
                         help="run merge-train with sequential conflict repair + review before re-merging")
     repair = parser.add_mutually_exclusive_group()
@@ -2757,6 +3144,8 @@ def main(argv=None):
         parser.error("--monitor-interval must be 0 or greater")
     if args.merge_train and (not args.authorization or not args.authorization.strip()):
         parser.error("--authorization is required with --merge-train")
+    if args.risk_policy and not args.observe_risk:
+        parser.error("--risk-policy requires --observe-risk")
     if args.merge_train and args.dry_run_scheduler:
         parser.error("--dry-run-scheduler observes queue boundaries; it is not supported with --merge-train")
 
@@ -2884,6 +3273,26 @@ def main(argv=None):
     session_monitor = monitor_mod.Monitor(notes_dir)
     options["monitor"] = session_monitor
     options["monitor_interval"] = args.monitor_interval
+    risk_observer = None
+    if args.observe_risk:
+        risk_policy = load_risk_policy(args.risk_policy)
+        if risk_policy["status"] != "configured":
+            detail = "; ".join(str(error.get("error"))
+                               for error in risk_policy.get("errors") or [])
+            message = (detail or "no trusted risk policy was selected")
+            session_monitor.add("risk_policy", "preflight", monitor_mod.ALERT,
+                                monitor_mod.FAIL, message,
+                                {"status": risk_policy["status"],
+                                 "path": risk_policy.get("path"),
+                                 "identity": risk_policy.get("identity")})
+            print(f"[{time.strftime('%X')}] Risk observation policy: {risk_policy['status']} "
+                  f"({message}); observations stay unknown and normal execution continues.",
+                  flush=True)
+        risk_observer = RiskObserver(risk_policy, monitor=session_monitor,
+                                     cli_fn=run_cli, cwd=options.get("cwd"))
+        print(f"[{time.strftime('%X')}] Risk observation enabled (policy "
+              f"{risk_policy.get('identity') or risk_policy['status']}); observation only, "
+              "no merge or label changes.", flush=True)
     observer = None
     if args.dry_run_scheduler:
         observer = build_scheduler_observer(
@@ -3149,6 +3558,11 @@ def main(argv=None):
         prefetched = {}
         final_snapshot = snapshot
         remember_scope(snapshot.get("issues") or [])
+        if risk_observer is not None:
+            # Existing snapshot checkpoint: dedupe by exact head/base/policy
+            # before any new read.
+            for record in snapshot.get("issues") or []:
+                risk_observer.maybe_observe(record)
 
         if kind == "queue" and not selection_recorded:
             session_monitor.selection(selection_snapshot(snapshot),
@@ -3473,6 +3887,8 @@ def main(argv=None):
         if action.observed and action.observation:
             prefetched = {issue_ref: action.observation}
             remember_state(action.observation)
+            if risk_observer is not None:
+                risk_observer.maybe_observe(action.observation)
             record_result(
                 issue_ref,
                 pr=(action.observation.get("pr") or {}).get("url"),

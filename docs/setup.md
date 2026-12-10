@@ -205,6 +205,15 @@ python3 /PATH/TO/ghflow/scripts/run_queue.py --project OWNER/NUMBER --hours 8 \
 
 `--dry-run-scheduler` records read-only `ghflow next` advice beside the runner's own choice at every existing boundary: queue or parent selection, between-step reconciliation, merge checks, and deferred merge drains. For each boundary it reads one normalized snapshot, asks the decision core over that snapshot, and writes a comparison record under `scheduler-observer/` in the run notes directory. A record names the boundary, snapshot identity and schema version, policy and code identity, authorized scope, acquisition completeness and errors, the actual legacy choice, the proposed action or no-action, the full ranking, eligibility refusals, ranking reasons, and the rule that explains each difference. The same file holds the normalized snapshot for offline replay with `ghflow next --state FILE`, and a monitor event links the record. The legacy choice stays authoritative: the observer never starts a worker, merges, or changes a retry, wait, stop, or selection decision. Without the flag the runner performs no scheduler acquisition and writes no comparison records. `--merge-train` refuses the flag, because its merge loop has no observed queue boundary.
 
+`--observe-risk` records read-only risk-policy observations for open PRs whose linked issue carries neither `merge:auto` nor `merge:hold`. It never merges, never writes a label, and never changes merge authorization. `merge:hold` wins, including when both labels exist, and `merge:auto` keeps every existing launch, review, CI, and merge check. An observation binds the exact PR head and base to a complete changed-file read from GitHub, including both sides of renames. It reports file and line counts, protected-path and allowlist matches, generated and lockfile counts, and current-head CI/review readiness.
+The result is `would-qualify`, `would-require-review`, or `unknown`, and no result grants merge permission. Readiness is separate: a candidate risk pass does not mean the PR is ready to merge. The optional policy is trusted operator input in a JSON file:
+
+```json
+{ "allowed_paths": ["docs/"], "protected_paths": [".github/workflows/"], "max_files": 10, "max_lines": 400 }
+```
+
+Path entries are prefixes or glob patterns. `max_files` and `max_lines` are positive limits; equality is accepted and an excess requires review. The policy content hash is its identity. A changed policy, head, or base produces a fresh observation; a PR cannot supply or weaken its own policy. Without `--risk-policy`, the runner still records raw signals plus `policy-not-configured` and an `unknown` result, and normal execution continues. Disabled observation performs no new evidence reads. Observation errors are visible but do not stop independent delivery. Records appear in `monitor.json`, `monitor.md`, and the run summary.
+
 To start a long run without shell glue, check the preconditions, launch it detached, and inspect it with one command each:
 
 ```sh

@@ -175,6 +175,7 @@ class Monitor:
         self.counts = {}
         self.budget = {}
         self.tokens = {"run": empty_token_totals(), "issues": {}}
+        self.risk_observations = []
         self._write_enabled = write
         self._last_write = 0.0
         self._finished = False
@@ -214,6 +215,16 @@ class Monitor:
         """Return a copy of the per-issue and run token totals."""
         return {"run": dict(self.tokens["run"]),
                 "issues": {key: dict(value) for key, value in self.tokens["issues"].items()}}
+
+    def record_risk_observation(self, record):
+        """Keep one read-only risk-policy observation; it never changes delivery."""
+        self.risk_observations.append(record)
+        record = record or {}
+        self.event("risk_observation", issue=record.get("issue"), pr=record.get("pr"),
+                   head=record.get("head"), base=record.get("base"),
+                   result=record.get("result"),
+                   policy=(record.get("policy") or {}).get("identity"))
+        return record
 
     # -- preflight -----------------------------------------------------
 
@@ -784,6 +795,7 @@ class Monitor:
             "alerts": alerts,
             "checks": self.checks,
             "events": self.events,
+            "risk_observations": list(self.risk_observations),
             "reports": {
                 "json": str(self.notes_dir / JSON_NAME),
                 "markdown": str(self.notes_dir / MARKDOWN_NAME),
@@ -805,6 +817,32 @@ class Monitor:
                 lines.append(f"- **{alert['name']}** ({alert['phase']}, {alert['level']}): {alert['message']}")
                 if alert["evidence"]:
                     lines.append(f"  Evidence: `{json.dumps(alert['evidence'], sort_keys=True)}`")
+            lines.append("")
+        observations = snapshot.get("risk_observations") or []
+        if observations:
+            lines += ["## Risk observations", "",
+                      "Observation only. These results grant no merge permission and change no label.",
+                      "",
+                      "| Issue | PR | Head | Result | Files | Lines | Policy | Readiness |",
+                      "| --- | --- | --- | --- | --- | --- | --- | --- |"]
+            for record in observations:
+                evidence = record.get("evidence") or {}
+                counts = evidence.get("counts") or {}
+                policy = record.get("policy") or {}
+                readiness = record.get("readiness") or {}
+                head = str(record.get("head") or "")[:8]
+                lines.append("| " + " | ".join([
+                    str(record.get("issue") or ""),
+                    str(record.get("pr") or ""),
+                    head,
+                    str(record.get("result") or ""),
+                    str(counts.get("files", 0)),
+                    str(counts.get("changed_lines", 0)),
+                    str(policy.get("identity") or policy.get("status") or ""),
+                    f"ci={readiness.get('ci')}, draft={readiness.get('draft')}",
+                ]) + " |")
+                for reason in record.get("reasons") or []:
+                    lines.append(f"  - {reason}")
             lines.append("")
         issues = snapshot["tokens"]["issues"]
         if issues:
