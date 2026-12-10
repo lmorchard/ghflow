@@ -6612,6 +6612,105 @@ class BuildFinishTests(unittest.TestCase):
         self.assertIn("foo.txt", diff)
         self.assertNotIn("openapi.json", diff)
 
+    def _passing_gate(self, command, cwd, timeout):
+        return ({"success": True, "summary": "make check passed (exit 0)"}, 0)
+
+    def _head(self):
+        return subprocess.run(["git", "rev-parse", "HEAD"], cwd=self.wt,
+                              capture_output=True, text=True).stdout.strip()
+
+    def _status(self):
+        return subprocess.run(["git", "status", "--porcelain"], cwd=self.wt,
+                              capture_output=True, text=True).stdout
+
+    def _committed_files(self):
+        return subprocess.run(["git", "show", "HEAD", "--name-only", "--format="], cwd=self.wt,
+                              capture_output=True, text=True).stdout.split()
+
+    def test_refuses_unignored_copied_file_before_identity_and_commit(self):
+        (self.wt / ".env").write_text("SECRET=1\n")
+        (self.wt / "foo.txt").write_text("edit")
+        head = self._head()
+        with patch("build.resolve_identity",
+                   side_effect=AssertionError("identity resolved before copy refusal")):
+            res, code = build_finish(message="feat: foo", cwd=self.wt, gate_fn=self._passing_gate,
+                                     primary_checkout=worktree.primary_checkout,
+                                     read_copy_paths=lambda root: [".env"])
+        self.assertEqual(code, 1)
+        self.assertFalse(res["success"])
+        self.assertIn("Refusing to commit copied worktree file", res["error"])
+        self.assertIn(".env", res["error"])
+        self.assertEqual(self._head(), head)
+        staged = subprocess.run(["git", "diff", "--cached", "--name-only"], cwd=self.wt,
+                                capture_output=True, text=True).stdout
+        self.assertEqual(staged, "")
+        self.assertIn(".env", self._status())
+
+    def test_refuses_descendant_of_declared_copy_directory(self):
+        (self.wt / "config").mkdir()
+        (self.wt / "config" / "local.json").write_text("{}\n")
+        head = self._head()
+        res, code = build_finish(message="feat: config", cwd=self.wt, gate_fn=self._passing_gate,
+                                 primary_checkout=worktree.primary_checkout,
+                                 read_copy_paths=lambda root: ["config"])
+        self.assertEqual(code, 1)
+        self.assertIn("config", res["error"])
+        self.assertEqual(self._head(), head)
+
+    def test_gitignored_copy_passes_and_intended_file_commits(self):
+        git_env = dict(os.environ, GIT_AUTHOR_NAME="Test", GIT_AUTHOR_EMAIL="test@example.com",
+                       GIT_COMMITTER_NAME="Test", GIT_COMMITTER_EMAIL="test@example.com")
+        (self.wt / ".gitignore").write_text(".env\n")
+        subprocess.run(["git", "add", ".gitignore"], cwd=self.wt, check=True)
+        subprocess.run(["git", "commit", "-m", "chore: ignore env"], cwd=self.wt, env=git_env, check=True)
+        (self.wt / ".env").write_text("SECRET=1\n")
+        (self.wt / "foo.txt").write_text("edit")
+        with patch("build.resolve_identity", return_value={"name": "MokaGnome", "email": "moka@example.com"}), \
+             patch("build.identity_env", return_value={}):
+            res, code = build_finish(message="feat: foo", cwd=self.wt, gate_fn=self._passing_gate,
+                                     primary_checkout=worktree.primary_checkout,
+                                     read_copy_paths=lambda root: [".env"])
+        self.assertEqual(code, 0)
+        self.assertEqual(res["action"], "committed")
+        committed = self._committed_files()
+        self.assertIn("foo.txt", committed)
+        self.assertNotIn(".env", committed)
+
+    def test_absent_declared_copy_does_not_fail(self):
+        (self.wt / "foo.txt").write_text("edit")
+        with patch("build.resolve_identity", return_value={"name": "MokaGnome", "email": "moka@example.com"}), \
+             patch("build.identity_env", return_value={}):
+            res, code = build_finish(message="feat: foo", cwd=self.wt, gate_fn=self._passing_gate,
+                                     primary_checkout=worktree.primary_checkout,
+                                     read_copy_paths=lambda root: [".env"])
+        self.assertEqual(code, 0)
+        self.assertEqual(res["action"], "committed")
+        self.assertIn("foo.txt", self._committed_files())
+
+    def test_default_reader_refuses_copy_declared_in_project_facts(self):
+        (self.repo / ".ghflow").mkdir()
+        (self.repo / ".ghflow" / "project.md").write_text(
+            "---\nworktree:\n  copy:\n    - .env\n---\n# Facts\n")
+        (self.wt / ".env").write_text("SECRET=1\n")
+        (self.wt / "foo.txt").write_text("edit")
+        head = self._head()
+        res, code = build_finish(message="feat: foo", cwd=self.wt, gate_fn=self._passing_gate,
+                                 primary_checkout=worktree.primary_checkout)
+        self.assertEqual(code, 1)
+        self.assertIn(".env", res["error"])
+        self.assertEqual(self._head(), head)
+
+    def test_no_declared_copy_commits_ordinary_file(self):
+        (self.wt / "foo.txt").write_text("edit")
+        with patch("build.resolve_identity", return_value={"name": "MokaGnome", "email": "moka@example.com"}), \
+             patch("build.identity_env", return_value={}):
+            res, code = build_finish(message="feat: foo", cwd=self.wt, gate_fn=self._passing_gate,
+                                     primary_checkout=worktree.primary_checkout,
+                                     read_copy_paths=lambda root: [])
+        self.assertEqual(code, 0)
+        self.assertEqual(res["action"], "committed")
+        self.assertIn("foo.txt", self._committed_files())
+
 
 class BuildPublishTests(unittest.TestCase):
     def setUp(self):
