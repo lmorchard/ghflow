@@ -296,14 +296,17 @@ def run_cli(*args, cwd=None, cli_path=None):
             out = json.loads(proc.stdout)
         except json.JSONDecodeError:
             out = {"raw": proc.stdout}
-    if not out:
+    if out is None:
         out = {}
     if proc.returncode != 0:
         err = proc.stderr.strip()
-        if err:
-            out["stderr"] = err
-            if "error" not in out:
-                out["error"] = err
+        if isinstance(out, dict):
+            if err:
+                out["stderr"] = err
+                if "error" not in out:
+                    out["error"] = err
+        else:
+            out = {"error": err, "raw": out}
     return out, proc.returncode
 
 

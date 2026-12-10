@@ -2957,6 +2957,40 @@ class ParentSubIssueTests(unittest.TestCase):
         self.assertIn("do not repeat a command", extra)
 
 
+class RunCliJsonTests(unittest.TestCase):
+    """run_cli preserves parsed JSON, including falsy values (ghflow#420)."""
+
+    def _cli(self, source):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        path = Path(tmp.name) / "fake_cli.py"
+        path.write_text(textwrap.dedent(source), encoding="utf-8")
+        return path
+
+    def test_empty_json_list_is_preserved(self):
+        out, code = run_queue.run_cli("exec", "--", "gh", "pr", "list",
+                                      cli_path=self._cli("print('[]')\n"))
+        self.assertEqual((out, code), ([], 0))
+
+    def test_other_falsy_json_values_are_preserved(self):
+        cases = (("'false'", False), ("'0'", 0), ("'\"\"'", ""))
+        for source, expected in cases:
+            with self.subTest(source=source):
+                out, code = run_queue.run_cli(
+                    "anything", cli_path=self._cli(f"print({source})\n"))
+                self.assertEqual((out, code), (expected, 0))
+
+    def test_blank_stdout_is_still_unreadable(self):
+        out, code = run_queue.run_cli("anything", cli_path=self._cli("pass\n"))
+        self.assertEqual((out, code), ({}, 0))
+
+    def test_nonzero_list_output_returns_a_dict_without_crashing(self):
+        out, code = run_queue.run_cli("anything", cli_path=self._cli(
+            "import sys\nprint('[1]')\nprint('boom', file=sys.stderr)\nsys.exit(1)\n"))
+        self.assertEqual(code, 1)
+        self.assertEqual(out, {"error": "boom", "raw": [1]})
+
+
 class FactsRefreshProtectedBranchTests(unittest.TestCase):
     """Behavior of the protected-branch refresh PR fallback (ghflow#362)."""
 
@@ -3074,6 +3108,13 @@ class FactsRefreshProtectedBranchTests(unittest.TestCase):
 
         return cli
 
+    def _json_cli(self, source):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        path = Path(tmp.name) / "fake_cli.py"
+        path.write_text(textwrap.dedent(source), encoding="utf-8")
+        return path
+
     def _state_with_candidate(self, remote, root, url="https://github.com/o/r/pull/5"):
         return {"prs": [{"number": 5, "url": url, "headRefName": "facts-refresh-old",
                          "baseRefName": "main",
@@ -3130,6 +3171,56 @@ class FactsRefreshProtectedBranchTests(unittest.TestCase):
             self.assertEqual(len(state["prs"]), 1)
             self.assertEqual(state["prs"][0]["baseRefName"], "main")
             self.assertEqual(state["prs"][0]["headRefOid"], record["head"])
+
+    def test_no_open_refresh_prs_creates_the_first_one_through_run_cli(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            primary, remote = self._repo(tmp)
+            state = {"prs": [], "urls": {}}
+            base = self._cli(remote, root, state)
+            list_cli = self._json_cli("print('[]')\n")
+
+            def cli(*args, cwd=None):
+                if args[:3] == ("exec", "--", "gh") and args[3:5] == ("pr", "list"):
+                    return run_queue.run_cli(*args, cwd=cwd, cli_path=list_cli)
+                return base(*args, cwd=cwd)
+
+            record, path = run_queue.dispatch_facts_refresh(
+                self._facts(primary), {"cwd": str(primary)}, Path(tmp), cli_fn=cli)
+
+            self.assertEqual(record["status"], "pending", record)
+            self.assertEqual(record["mode"], "pr-created")
+            self.assertEqual(len(state["prs"]), 1)
+            self.assertEqual(state["prs"][0]["baseRefName"], "main")
+
+    def test_blank_refresh_pr_list_is_still_an_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            primary, remote = self._repo(tmp)
+            state = {"prs": [], "urls": {}}
+            base = self._cli(remote, root, state)
+            blank_cli = self._json_cli("pass\n")
+
+            def cli(*args, cwd=None):
+                if args[:3] == ("exec", "--", "gh") and args[3:5] == ("pr", "list"):
+                    return run_queue.run_cli(*args, cwd=cwd, cli_path=blank_cli)
+                return base(*args, cwd=cwd)
+
+            record, path = run_queue.dispatch_facts_refresh(
+                self._facts(primary), {"cwd": str(primary)}, Path(tmp), cli_fn=cli)
+
+            self.assertEqual(record["status"], "failed", record)
+            self.assertIn("could not be read", record["reason"])
+            self.assertEqual(state["prs"], [])
+
+    def test_empty_list_result_is_readable_and_a_dict_is_not(self):
+        prs, error = run_queue.list_refresh_prs("o/r", "main", ".",
+                                                cli_fn=lambda *a, **k: ([], 0))
+        self.assertEqual((prs, error), ([], None))
+        prs, error = run_queue.list_refresh_prs("o/r", "main", ".",
+                                                cli_fn=lambda *a, **k: ({}, 0))
+        self.assertIsNone(prs)
+        self.assertIn("could not be read", error)
 
     def test_same_sources_reuse_the_open_refresh_pr_without_a_commit(self):
         with tempfile.TemporaryDirectory() as tmp:
