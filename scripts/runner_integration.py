@@ -21,10 +21,24 @@ if str(CLI_DIR) not in sys.path:
     sys.path.insert(0, str(CLI_DIR))
 
 import run_queue  # noqa: E402
+import runner_session  # noqa: E402
 from fake_model import FakeModel, FakeModelServer  # noqa: E402
 from session import parse_session_log  # noqa: E402
 
 OPENCODE = shutil.which("opencode")
+
+
+def session_deps():
+    """Bind the runner's real helpers for one direct session call."""
+    return runner_session.SessionDeps(
+        cli_fn=run_queue.run_cli,
+        compose_prompt=run_queue.compose_prompt,
+        resolve_worker_cmd=run_queue.resolve_worker_cmd,
+        worker_run_flags=run_queue.worker_run_flags,
+        worker_major=run_queue.worker_major,
+        primary_checkout_change=run_queue.primary_checkout_change,
+        default_max_turns=run_queue.DEFAULT_MAX_TURNS,
+    )
 
 
 def opencode_major():
@@ -122,8 +136,9 @@ class RunnerIntegrationTests(unittest.TestCase):
                 return {"dispatch_prompt": "Do the task."}, 0
 
             with patch.dict(os.environ, environment.env), patch("subprocess.run", side_effect=fake_run):
-                ok, session_id = run_queue.run_session(
-                    "implement-issue", "https://github.com/o/r/issues/1", notes, options, cli_fn=fake_cli)
+                ok, session_id = runner_session.run_session(
+                    "implement-issue", "https://github.com/o/r/issues/1", notes, options,
+                    cli_fn=fake_cli, deps=session_deps())
 
             self.assertTrue(ok, session_id)
             self.assertTrue(session_id.startswith("ses_"), session_id)

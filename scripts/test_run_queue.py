@@ -18,10 +18,30 @@ from unittest.mock import MagicMock, patch
 import monitor
 import runner_action
 import runner_records
+import runner_session
 import runner_workspace
 import run_queue
 
 os.environ.setdefault("GHFLOW_NO_MODEL_UNLOAD", "1")
+
+
+def session_deps():
+    """Bind the runner's real helpers for a direct call to the session module."""
+    return runner_session.SessionDeps(
+        cli_fn=run_queue.run_cli,
+        compose_prompt=run_queue.compose_prompt,
+        resolve_worker_cmd=run_queue.resolve_worker_cmd,
+        worker_run_flags=run_queue.worker_run_flags,
+        worker_major=run_queue.worker_major,
+        primary_checkout_change=run_queue.primary_checkout_change,
+        default_max_turns=run_queue.DEFAULT_MAX_TURNS,
+    )
+
+
+def run_session(*args, **kwargs):
+    """Call one session with the runner's dependency bindings in place."""
+    kwargs.setdefault("deps", session_deps())
+    return runner_session.run_session(*args, **kwargs)
 
 
 def decision_script(*steps, repeat_last=None):
@@ -255,8 +275,8 @@ class NextStepTableTests(unittest.TestCase):
         }
         self.assertEqual(run_queue.next_step(state, correction_limit=2), "park-blocker")
     def test_default_step_idle_timeout_is_900(self):
-        self.assertEqual(run_queue.DEFAULT_STEP_IDLE_TIMEOUT, 900)
-        self.assertEqual(run_queue.SLOW_STEP_WARN_SECONDS, 120)
+        self.assertEqual(runner_session.DEFAULT_STEP_IDLE_TIMEOUT, 900)
+        self.assertEqual(runner_session.SLOW_STEP_WARN_SECONDS, 120)
 
 
     def test_human_changes_requested_on_draft_triggers_address_review(self):
@@ -384,16 +404,16 @@ class NextStepTableTests(unittest.TestCase):
         self.assertEqual(run_queue.issue_turn_limit(42), 42)
 
     def test_context_helpers(self):
-        self.assertIsNone(run_queue.context_warning(99999, 100000, False))
-        self.assertIn("100000", run_queue.context_warning(100000, 100000, False))
-        self.assertIsNone(run_queue.context_warning(100000, 100000, True))
-        self.assertIsNone(run_queue.context_cap_reason(100000, 0))
-        self.assertIsNone(run_queue.context_cap_reason(99999, 100000))
-        self.assertIn("cap 100000", run_queue.context_cap_reason(100000, 100000))
-        self.assertEqual(run_queue.step_context_tokens(
+        self.assertIsNone(runner_session.context_warning(99999, 100000, False))
+        self.assertIn("100000", runner_session.context_warning(100000, 100000, False))
+        self.assertIsNone(runner_session.context_warning(100000, 100000, True))
+        self.assertIsNone(runner_session.context_cap_reason(100000, 0))
+        self.assertIsNone(runner_session.context_cap_reason(99999, 100000))
+        self.assertIn("cap 100000", runner_session.context_cap_reason(100000, 100000))
+        self.assertEqual(runner_session.step_context_tokens(
             {"input": 500, "cache": {"read": 105000, "write": 7}}), 105507)
-        self.assertEqual(run_queue.step_context_tokens({"input": 10}), 10)
-        self.assertEqual(run_queue.step_context_tokens({}), 0)
+        self.assertEqual(runner_session.step_context_tokens({"input": 10}), 10)
+        self.assertEqual(runner_session.step_context_tokens({}), 0)
 
     def test_guard_touching_paths_flags_guard_files(self):
         """A reviewer must be told when the diff reaches a permission boundary."""
@@ -436,7 +456,7 @@ class NextStepTableTests(unittest.TestCase):
         A bare total cannot distinguish a genuinely large prompt from cache
         traffic, so an operator reading the alert cannot tell whether to act.
         """
-        text = run_queue.context_warning(
+        text = runner_session.context_warning(
             150000, 100000, False,
             {"input": 9000, "cache": {"read": 140000, "write": 1000}})
         self.assertIn("input=9000", text)
@@ -449,9 +469,9 @@ class NextStepTableTests(unittest.TestCase):
         A warning that fires on every long session is noise; the default must
         sit above ordinary cache-inflated totals.
         """
-        self.assertGreater(run_queue.DEFAULT_CONTEXT_WARN_TOKENS, 131000)
-        self.assertIsNone(run_queue.context_warning(
-            131000, run_queue.DEFAULT_CONTEXT_WARN_TOKENS, False))
+        self.assertGreater(runner_session.DEFAULT_CONTEXT_WARN_TOKENS, 131000)
+        self.assertIsNone(runner_session.context_warning(
+            131000, runner_session.DEFAULT_CONTEXT_WARN_TOKENS, False))
 
     def test_negative_context_limits_are_rejected(self):
         with self.assertRaises(SystemExit):
@@ -544,7 +564,7 @@ class ProjectDiscoveryTests(unittest.TestCase):
              patch("run_queue.run_cli", return_value=({}, 0)), \
              patch("run_queue.observe_board", return_value={"in_flight": [], "parked": [], "selection": []}):
             # When both --provider and --model given without slash
-            with patch("run_queue.run_session") as mock_session:
+            with patch("runner_session.run_session") as mock_session:
                 run_queue.main(["--provider", "lmstudio", "--model", "qwen3.8-27b", "--review-model", "qwen3.8-27b-review", "--once", "--no-notebook"])
             # Check options dict passed to run_session if it ran, or test arg parsing
             parser = argparse.ArgumentParser()
@@ -786,7 +806,7 @@ class ProgressRuleAndLoopTests(unittest.TestCase):
 
             with patch("subprocess.Popen", return_value=mock_proc), \
                  patch("subprocess.run", side_effect=fake_subproc_run):
-                ok, ses_id = run_queue.run_session("review-changes", "https://github.com/o/r/issues/1",
+                ok, ses_id = run_session("review-changes", "https://github.com/o/r/issues/1",
                                                    notes_dir, options, cli_fn=fake_cli)
             self.assertTrue(ok)
             self.assertEqual(ses_id, "ses_test123")
@@ -817,7 +837,7 @@ class ProgressRuleAndLoopTests(unittest.TestCase):
                        "facts_path": "/wt/.ghflow/project.md"}
             with patch("subprocess.Popen", return_value=mock_proc), \
                  patch("subprocess.run"):
-                ok, _ = run_queue.run_session("prepare-project-facts", None, notes_dir,
+                ok, _ = run_session("prepare-project-facts", None, notes_dir,
                                               options, cli_fn=fake_cli)
             self.assertTrue(ok)
             handoff = cli_calls[0]
@@ -846,7 +866,7 @@ class ProgressRuleAndLoopTests(unittest.TestCase):
 
             with patch("subprocess.Popen", return_value=mock_proc) as popen, \
                  patch("subprocess.run", side_effect=fake_subproc_run):
-                ok, ses_id = run_queue.run_session("implement-issue", "https://github.com/o/r/issues/1",
+                ok, ses_id = run_session("implement-issue", "https://github.com/o/r/issues/1",
                                                    notes_dir, options, cli_fn=lambda *a, **k: ({}, 0))
             self.assertTrue(ok)
             # Popen invocation uses worker_cmd. On darwin run_session prepends
@@ -875,7 +895,7 @@ class ProgressRuleAndLoopTests(unittest.TestCase):
                        "session_cwd": "/tmp/task-worktree"}
             with patch("subprocess.Popen", return_value=mock_proc) as popen, \
                  patch("subprocess.run"):
-                ok, _ = run_queue.run_session("implement-issue", "https://github.com/o/r/issues/1",
+                ok, _ = run_session("implement-issue", "https://github.com/o/r/issues/1",
                                               notes_dir, options, cli_fn=lambda *a, **k: ({"dispatch_prompt": "p"}, 0))
             self.assertTrue(ok)
             kwargs = popen.call_args.kwargs
@@ -899,7 +919,7 @@ class ProgressRuleAndLoopTests(unittest.TestCase):
             options = {"skill_dir": str(notes_dir), "max_turns": 2}
             with patch("subprocess.Popen", return_value=mock_proc), \
                  patch("subprocess.run"):
-                ok, reason = run_queue.run_session("implement-issue", "https://github.com/o/r/issues/1",
+                ok, reason = run_session("implement-issue", "https://github.com/o/r/issues/1",
                                                    notes_dir, options, cli_fn=lambda *a, **k: ({}, 0))
             self.assertFalse(ok)
             self.assertIn("exceeded turn limit", reason)
@@ -917,7 +937,7 @@ class ProgressRuleAndLoopTests(unittest.TestCase):
             options = {"skill_dir": str(notes_dir)}
             with patch("subprocess.Popen", return_value=mock_proc), \
                  patch("subprocess.run"):
-                ok, reason = run_queue.run_session("implement-issue", "https://github.com/o/r/issues/1",
+                ok, reason = run_session("implement-issue", "https://github.com/o/r/issues/1",
                                                    notes_dir, options, cli_fn=lambda *a, **k: ({}, 0))
             self.assertFalse(ok)
             self.assertIn("stalled in reasoning loop", reason)
@@ -935,7 +955,7 @@ class ProgressRuleAndLoopTests(unittest.TestCase):
             options = {"skill_dir": str(notes_dir)}
             with patch("subprocess.Popen", return_value=mock_proc), \
                  patch("subprocess.run"):
-                ok, reason = run_queue.run_session("implement-issue", "https://github.com/o/r/issues/1",
+                ok, reason = run_session("implement-issue", "https://github.com/o/r/issues/1",
                                                    notes_dir, options, cli_fn=lambda *a, **k: ({}, 0))
             self.assertFalse(ok)
             self.assertIn("output limit exceeded", reason)
@@ -954,7 +974,7 @@ class ProgressRuleAndLoopTests(unittest.TestCase):
             options = {"skill_dir": str(notes_dir)}
             with patch("subprocess.Popen", return_value=mock_proc), \
                  patch("subprocess.run"):
-                ok, reason = run_queue.run_session("implement-issue", "https://github.com/o/r/issues/1",
+                ok, reason = run_session("implement-issue", "https://github.com/o/r/issues/1",
                                                    notes_dir, options, cli_fn=lambda *a, **k: ({}, 0))
             self.assertFalse(ok)
             self.assertIn("Web Search", reason)
@@ -975,7 +995,7 @@ class ProgressRuleAndLoopTests(unittest.TestCase):
             options = {"skill_dir": str(notes_dir)}
             with patch("subprocess.Popen", return_value=mock_proc), \
                  patch("subprocess.run"):
-                ok, reason = run_queue.run_session("implement-issue", "https://github.com/o/r/issues/1",
+                ok, reason = run_session("implement-issue", "https://github.com/o/r/issues/1",
                                                    notes_dir, options, cli_fn=lambda *a, **k: ({}, 0))
             self.assertFalse(ok)
             self.assertIn("Session ended with an error", reason)
@@ -990,7 +1010,7 @@ class ProgressRuleAndLoopTests(unittest.TestCase):
             options = {"skill_dir": str(notes_dir)}
             with patch("subprocess.Popen", return_value=mock_proc), \
                  patch("subprocess.run"):
-                ok, reason = run_queue.run_session("implement-issue", "https://github.com/o/r/issues/1",
+                ok, reason = run_session("implement-issue", "https://github.com/o/r/issues/1",
                                                    notes_dir, options, cli_fn=lambda *a, **k: ({}, 0))
             self.assertFalse(ok)
             self.assertIn("Worker exited with status 1", reason)
@@ -1008,7 +1028,7 @@ class ProgressRuleAndLoopTests(unittest.TestCase):
             with patch("subprocess.Popen", return_value=mock_proc), \
                  patch("subprocess.run"), \
                  patch("time.time", side_effect=[100.0, 100.0, 200.0, 200.0, 200.0]):
-                ok, reason = run_queue.run_session("implement-issue", "https://github.com/o/r/issues/1",
+                ok, reason = run_session("implement-issue", "https://github.com/o/r/issues/1",
                                                    notes_dir, options, cli_fn=lambda *a, **k: ({}, 0))
             self.assertFalse(ok)
             self.assertIn("exceeded timeout", reason)
@@ -1026,7 +1046,7 @@ class ProgressRuleAndLoopTests(unittest.TestCase):
                  patch("subprocess.run"), \
                  patch("select.select", return_value=([], [], [])), \
                  patch("time.time", side_effect=[100.0, 100.0, 100.0, 200.0, 200.0, 200.0]):
-                ok, reason = run_queue.run_session("implement-issue", "https://github.com/o/r/issues/1",
+                ok, reason = run_session("implement-issue", "https://github.com/o/r/issues/1",
                                                    notes_dir, options, cli_fn=lambda *a, **k: ({}, 0))
             self.assertFalse(ok)
             self.assertIn("idle timeout", reason)
@@ -1035,7 +1055,7 @@ class ProgressRuleAndLoopTests(unittest.TestCase):
     def test_review_directives_applied_to_initial_review_and_submit(self):
         captured_options = []
 
-        def fake_run_session(step, issue_url, notes_dir, options, cli_fn=None, log_hook=None):
+        def fake_run_session(step, issue_url, notes_dir, options, cli_fn=None, log_hook=None, **kwargs):
             captured_options.append((step, dict(options)))
             return True, "ses_id"
 
@@ -1064,7 +1084,7 @@ class ProgressRuleAndLoopTests(unittest.TestCase):
                  patch("run_queue.check_active_runs"), \
                  patch("run_queue.observe_board", return_value=board), \
                  patch("run_queue.observe_issue", side_effect=fake_observe), \
-                 patch("run_queue.run_session", side_effect=fake_run_session), \
+                 patch("runner_session.run_session", side_effect=fake_run_session), \
                  patch("run_queue.run_cli", return_value=({}, 0)):
                 run_queue.main(["--model", "lmstudio/test", "--review-model", "lmstudio/review", "--once", "--no-notebook", "--no-deterministic-pr", "--notes-dir", str(notes_dir)])
 
@@ -1107,7 +1127,7 @@ class ProgressRuleAndLoopTests(unittest.TestCase):
             idx = min(len(step_calls), len(states) - 1)
             return dict(states[idx])
 
-        def fake_run_session(step, issue_url, notes_dir, options, cli_fn=None, log_hook=None):
+        def fake_run_session(step, issue_url, notes_dir, options, cli_fn=None, log_hook=None, **kwargs):
             step_calls.append(step)
             return True, "ses_id"
 
@@ -1122,7 +1142,7 @@ class ProgressRuleAndLoopTests(unittest.TestCase):
                  patch("run_queue.check_active_runs"), \
                  patch("run_queue.observe_board", return_value=board), \
                  patch("run_queue.observe_issue", side_effect=fake_observe), \
-                 patch("run_queue.run_session", side_effect=fake_run_session), \
+                 patch("runner_session.run_session", side_effect=fake_run_session), \
                  patch("run_queue.run_cli", return_value=({}, 0)) as mock_cli:
                 ret = run_queue.main(["--model", "lmstudio/test", "--review-model", "lmstudio/review", "--once", "--no-notebook", "--no-deterministic-pr", "--notes-dir", str(notes_dir)])
                 self.assertEqual(ret, 0)
@@ -1158,7 +1178,7 @@ class ProgressRuleAndLoopTests(unittest.TestCase):
             observe_count += 1
             return dict(states[idx])
 
-        def fake_run_session(step, issue_url, notes_dir, options, cli_fn=None, log_hook=None):
+        def fake_run_session(step, issue_url, notes_dir, options, cli_fn=None, log_hook=None, **kwargs):
             step_calls.append(step)
             return True, "ses_id"
 
@@ -1173,7 +1193,7 @@ class ProgressRuleAndLoopTests(unittest.TestCase):
                  patch("run_queue.check_active_runs"), \
                  patch("run_queue.observe_board", return_value=board), \
                  patch("run_queue.observe_issue", side_effect=fake_observe), \
-                 patch("run_queue.run_session", side_effect=fake_run_session), \
+                 patch("runner_session.run_session", side_effect=fake_run_session), \
                  patch("run_queue.run_cli", return_value=({}, 0)) as mock_cli:
                 ret = run_queue.main(["--model", "lmstudio/test", "--review-model", "lmstudio/review", "--once", "--no-notebook", "--notes-dir", str(notes_dir)])
                 self.assertEqual(ret, 0)
@@ -1248,7 +1268,7 @@ class RealStreamReaderTests(unittest.TestCase):
 
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
-            result = run_queue.run_session(
+            result = run_session(
                 "implement-issue", "https://github.com/o/r/issues/1", notes,
                 options, cli_fn=fake_cli)
         return result, out.getvalue()
@@ -1571,7 +1591,7 @@ class ParentSubIssueTests(unittest.TestCase):
         def fake_observe(issue_ref, cli_fn=None, cwd=None):
             return {"issue": str(issue_ref), "number": 1, "labels": ["triage:ready"], "pr": None}
 
-        def fake_run_session(step, issue_url, notes_dir, options, cli_fn=None, log_hook=None):
+        def fake_run_session(step, issue_url, notes_dir, options, cli_fn=None, log_hook=None, **kwargs):
             # Fail both attempts so the one-action loop reaches its park
             # endpoint; a successful step over a fixture that never advances
             # would be re-selected forever.
@@ -1583,7 +1603,7 @@ class ParentSubIssueTests(unittest.TestCase):
              patch("run_queue.check_active_runs"), \
              patch("run_queue.observe_board", return_value=board), \
              patch("run_queue.observe_issue", side_effect=fake_observe), \
-             patch("run_queue.run_session", side_effect=fake_run_session), \
+             patch("runner_session.run_session", side_effect=fake_run_session), \
              patch("run_queue.run_cli", side_effect=fake_run_cli):
             status = run_queue.main(["--model", "lmstudio/test", "--review-model", "lmstudio/review", "--once", "--no-notebook", "--notes-dir", tmp])
         self.assertEqual(status, 1)
@@ -1748,7 +1768,7 @@ class ParentSubIssueTests(unittest.TestCase):
             return dict(child2_done)
 
         captured_sessions = []
-        def fake_run_session(step, issue_url, notes_dir, options, cli_fn=None, log_hook=None):
+        def fake_run_session(step, issue_url, notes_dir, options, cli_fn=None, log_hook=None, **kwargs):
             nonlocal session_called
             session_called = True
             captured_sessions.append((step, issue_url, dict(options)))
@@ -1769,7 +1789,7 @@ class ParentSubIssueTests(unittest.TestCase):
             with patch("run_queue.observe_parent", return_value=parent_data), \
                  patch("run_queue.check_active_runs"), \
                  patch("run_queue.observe_issue", side_effect=fake_observe), \
-                 patch("run_queue.run_session", side_effect=fake_run_session), \
+                 patch("runner_session.run_session", side_effect=fake_run_session), \
                  patch("run_queue.run_cli", side_effect=fake_cli):
                 ret = run_queue.main(["--model", "lmstudio/test", "--review-model", "lmstudio/review", "--parent", "100", "--project", "o/12", "--no-notebook", "--notes-dir", str(notes_dir)])
                 self.assertEqual(ret, 0)
@@ -1839,7 +1859,7 @@ class ParentSubIssueTests(unittest.TestCase):
              patch("run_queue.observe_parent", return_value=parent_data), \
              patch("run_queue.check_active_runs"), \
              patch("run_queue.observe_issue", side_effect=fake_observe), \
-             patch("run_queue.run_session", side_effect=fake_session), \
+             patch("runner_session.run_session", side_effect=fake_session), \
              patch("run_queue.run_cli", side_effect=fake_cli):
             ret = run_queue.main(["--model", "lmstudio/test", "--review-model", "lmstudio/review", "--parent", "100", "--project", "o/12",
                                   "--no-notebook", "--no-precompute-gates", "--notes-dir", tmp])
@@ -1902,10 +1922,10 @@ class ParentSubIssueTests(unittest.TestCase):
         self.assertEqual(run_queue.retry_directive("Base.", []), "Base.")
 
     def test_slow_step_warning_helper(self):
-        self.assertIsNone(run_queue.slow_step_warning(1120, 1000, 900, False))
-        self.assertEqual(run_queue.slow_step_warning(1121, 1000, 900, False),
+        self.assertIsNone(runner_session.slow_step_warning(1120, 1000, 900, False))
+        self.assertEqual(runner_session.slow_step_warning(1121, 1000, 900, False),
                          "No session events for 121s; waiting up to 900s")
-        self.assertIsNone(run_queue.slow_step_warning(2000, 1000, 900, True))
+        self.assertIsNone(runner_session.slow_step_warning(2000, 1000, 900, True))
 
     def test_stale_facts_warning_names_the_sources(self):
         facts = {"project_facts": {"origin": {"stale_sources": [
@@ -2211,7 +2231,7 @@ class ParentSubIssueTests(unittest.TestCase):
 
         sessions, cli_calls = [], []
 
-        def fake_run_session(step, issue_url, notes_dir, options, cli_fn=None, log_hook=None):
+        def fake_run_session(step, issue_url, notes_dir, options, cli_fn=None, log_hook=None, **kwargs):
             sessions.append((step, dict(options)))
             return True, "ses_id"
 
@@ -2231,7 +2251,7 @@ class ParentSubIssueTests(unittest.TestCase):
              patch("run_queue.acquire_run_lock"), \
              patch("run_queue.check_active_runs"), \
              patch("run_queue.observe_issue", side_effect=fake_observe), \
-             patch("run_queue.run_session", side_effect=fake_run_session), \
+             patch("runner_session.run_session", side_effect=fake_run_session), \
              patch("run_queue.publish_committed", side_effect=fake_publish), \
              patch("run_queue.run_cli", side_effect=fake_cli):
             ret = run_queue.main(["--parent", "100", "--project", "o/12", "--no-notebook",
@@ -2271,7 +2291,7 @@ class ParentSubIssueTests(unittest.TestCase):
 
         sessions = []
 
-        def fake_run_session(step, issue_url, notes_dir, options, cli_fn=None, log_hook=None):
+        def fake_run_session(step, issue_url, notes_dir, options, cli_fn=None, log_hook=None, **kwargs):
             sessions.append((step, dict(options)))
             if len(sessions) == 1:
                 log = Path(notes_dir) / "session-fail.log"
@@ -2296,7 +2316,7 @@ class ParentSubIssueTests(unittest.TestCase):
              patch("run_queue.acquire_run_lock"), \
              patch("run_queue.check_active_runs"), \
              patch("run_queue.observe_issue", side_effect=fake_observe), \
-             patch("run_queue.run_session", side_effect=fake_run_session), \
+             patch("runner_session.run_session", side_effect=fake_run_session), \
              patch("run_queue.run_cli", side_effect=fake_cli):
             ret = run_queue.main(["--model", "lmstudio/test", "--review-model", "lmstudio/review", "--parent", "100", "--project", "o/12", "--no-notebook",
                                   "--no-symbol-indexing", "--step-idle-timeout", "1200",
@@ -2319,7 +2339,7 @@ class ParentSubIssueTests(unittest.TestCase):
                  "title": "Child 2", "labels": ["triage:ready"], "pr": None}
         sessions = []
 
-        def fake_run_session(step, issue_url, notes_dir, options, cli_fn=None, log_hook=None):
+        def fake_run_session(step, issue_url, notes_dir, options, cli_fn=None, log_hook=None, **kwargs):
             sessions.append((step, dict(options)))
             return True, "ses_ok"
 
@@ -2334,7 +2354,7 @@ class ParentSubIssueTests(unittest.TestCase):
              patch("run_queue.check_active_runs"), \
              patch("run_queue.observe_issue", return_value=state), \
              patch("run_queue.scheduler.decide", new=decision_script("implement-issue", "DONE")), \
-             patch("run_queue.run_session", side_effect=fake_run_session), \
+             patch("runner_session.run_session", side_effect=fake_run_session), \
              patch("run_queue.publish_committed", return_value=None), \
              patch("run_queue.run_cli", side_effect=fake_cli):
             ret = run_queue.main(["--issue", state["issue"],
@@ -2353,7 +2373,7 @@ class ParentSubIssueTests(unittest.TestCase):
                  "title": "Child 2", "labels": ["triage:ready"], "pr": None}
         parks = []
 
-        def fake_run_session(step, issue_url, notes_dir, options, cli_fn=None, log_hook=None):
+        def fake_run_session(step, issue_url, notes_dir, options, cli_fn=None, log_hook=None, **kwargs):
             return False, ("Session idle timeout (1800s without stream events; "
                            "last event 1800s ago; session ses_stalled)")
 
@@ -2370,7 +2390,7 @@ class ParentSubIssueTests(unittest.TestCase):
              patch("run_queue.check_active_runs"), \
              patch("run_queue.observe_issue", return_value=state), \
              patch("run_queue.scheduler.decide", new=decision_script(repeat_last="implement-issue")), \
-             patch("run_queue.run_session", side_effect=fake_run_session), \
+             patch("runner_session.run_session", side_effect=fake_run_session), \
              patch("run_queue.publish_committed", return_value=None), \
              patch("run_queue.run_cli", side_effect=fake_cli):
             ret = run_queue.main(["--issue", state["issue"],
@@ -2415,7 +2435,7 @@ class ParentSubIssueTests(unittest.TestCase):
              patch("run_queue.acquire_run_lock"), \
              patch("run_queue.check_active_runs"), \
              patch("run_queue.observe_issue", return_value={**base, "pr": None}), \
-             patch("run_queue.run_session", return_value=(False, "boom")), \
+             patch("runner_session.run_session", return_value=(False, "boom")), \
              patch("run_queue.publish_committed", side_effect=fake_publish), \
              patch("run_queue.run_cli", side_effect=fake_cli):
             ret = run_queue.main(["--model", "lmstudio/test", "--review-model", "lmstudio/review", "--parent", "100", "--project", "o/12", "--no-notebook",
@@ -2471,12 +2491,12 @@ class ParentSubIssueTests(unittest.TestCase):
             def fake_cli(*args, cwd=None):
                 return {"dispatch_prompt": "do it"}, 0
 
-            with patch("run_queue.git_output", side_effect=["", "", "", " M changed"]), \
-                 patch("run_queue.subprocess.Popen", return_value=FakeProc(lines)), \
-                 patch("run_queue.subprocess.run"):
+            with patch("runner_session.git_output", side_effect=["", "", "", " M changed"]), \
+                 patch("runner_session.subprocess.Popen", return_value=FakeProc(lines)), \
+                 patch("runner_session.subprocess.run"):
                 out = io.StringIO()
                 with contextlib.redirect_stdout(out):
-                    ok, _ = run_queue.run_session(
+                    ok, _ = run_session(
                         "implement-issue", "https://github.com/o/r/issues/1", notes,
                         options, cli_fn=fake_cli)
 
@@ -2528,14 +2548,13 @@ class ParentSubIssueTests(unittest.TestCase):
             def fake_cli(*args, cwd=None):
                 return {"dispatch_prompt": "do it"}, 0
 
-            with patch("run_queue.git_output", return_value=""), \
-                 patch("run_queue.subprocess.Popen", return_value=FakeProc()), \
-                 patch("run_queue.subprocess.run"), \
-                 patch("run_queue.select.select", return_value=([], [], [])), \
-                 patch("run_queue.time.time", side_effect=[0, 0, 1, 121, 122]):
+            with patch("runner_session.git_output", return_value=""), \
+                 patch("runner_session.subprocess.Popen", return_value=FakeProc()), \
+                 patch("runner_session.subprocess.run"), \
+                 patch("runner_session.time.time", side_effect=[0, 0, 1, 121, 122]):
                 out = io.StringIO()
                 with contextlib.redirect_stdout(out):
-                    ok, _ = run_queue.run_session(
+                    ok, _ = run_session(
                         "implement-issue", "https://github.com/o/r/issues/1", notes,
                         options, cli_fn=fake_cli)
 
@@ -2591,12 +2610,12 @@ class ParentSubIssueTests(unittest.TestCase):
             def fake_cli(*args, cwd=None):
                 return {"dispatch_prompt": "do it"}, 0
 
-            with patch("run_queue.git_output", return_value=""), \
-                 patch("run_queue.subprocess.Popen", return_value=FakeProc([line, line])), \
-                 patch("run_queue.subprocess.run"):
+            with patch("runner_session.git_output", return_value=""), \
+                 patch("runner_session.subprocess.Popen", return_value=FakeProc([line, line])), \
+                 patch("runner_session.subprocess.run"):
                 out = io.StringIO()
                 with contextlib.redirect_stdout(out):
-                    ok, _ = run_queue.run_session(
+                    ok, _ = run_session(
                         "implement-issue", "https://github.com/o/r/issues/1", notes,
                         options, cli_fn=fake_cli)
             self.assertTrue(ok)
@@ -2607,10 +2626,10 @@ class ParentSubIssueTests(unittest.TestCase):
             self.assertIn("105500", log_text)
 
             options["max_context_tokens"] = 100000
-            with patch("run_queue.git_output", return_value=""), \
-                 patch("run_queue.subprocess.Popen", return_value=FakeProc([line])), \
-                 patch("run_queue.subprocess.run"):
-                ok, reason = run_queue.run_session(
+            with patch("runner_session.git_output", return_value=""), \
+                 patch("runner_session.subprocess.Popen", return_value=FakeProc([line])), \
+                 patch("runner_session.subprocess.run"):
+                ok, reason = run_session(
                     "implement-issue", "https://github.com/o/r/issues/1", notes,
                     options, cli_fn=fake_cli)
             self.assertFalse(ok)
@@ -2682,7 +2701,7 @@ class ParentSubIssueTests(unittest.TestCase):
                 return facts, 0
             return {}, 0
 
-        def fake_session(step, issue_url, notes_dir, options, cli_fn=None, log_hook=None):
+        def fake_session(step, issue_url, notes_dir, options, cli_fn=None, log_hook=None, **kwargs):
             captured.append((step, options))
             return True, "ses_1"
 
@@ -2696,7 +2715,7 @@ class ParentSubIssueTests(unittest.TestCase):
              patch("run_queue.observe_issue", side_effect=observe_then_done(issue)), \
              patch("run_queue.publish_committed", return_value=None), \
              patch("run_queue.park_issue", return_value=({}, 0)), \
-             patch("run_queue.run_session", side_effect=fake_session), \
+             patch("runner_session.run_session", side_effect=fake_session), \
              patch("run_queue.run_cli", side_effect=fake_cli):
             out = io.StringIO()
             with contextlib.redirect_stdout(out):
@@ -2724,7 +2743,7 @@ class ParentSubIssueTests(unittest.TestCase):
                 return facts, 0
             return {}, 0
 
-        def fake_session(step, issue_url, notes_dir, options, cli_fn=None, log_hook=None):
+        def fake_session(step, issue_url, notes_dir, options, cli_fn=None, log_hook=None, **kwargs):
             captured.append((step, options))
             return True, "ses_1"
 
@@ -2738,7 +2757,7 @@ class ParentSubIssueTests(unittest.TestCase):
              patch("run_queue.observe_issue", side_effect=observe_then_done(issue)), \
              patch("run_queue.publish_committed", return_value=None), \
              patch("run_queue.park_issue", return_value=({}, 0)), \
-             patch("run_queue.run_session", side_effect=fake_session), \
+             patch("runner_session.run_session", side_effect=fake_session), \
              patch("run_queue.run_cli", side_effect=fake_cli):
             out = io.StringIO()
             with contextlib.redirect_stdout(out):
@@ -2806,7 +2825,7 @@ class ParentSubIssueTests(unittest.TestCase):
                 return dict(done[number])
             return {"issue": str(ref), "number": number, "labels": ["triage:ready"], "pr": None}
 
-        def fake_run_session(step, issue_url, notes_dir, options, cli_fn=None, log_hook=None):
+        def fake_run_session(step, issue_url, notes_dir, options, cli_fn=None, log_hook=None, **kwargs):
             number = int(str(issue_url).rstrip("/").split("/")[-1])
             done[number] = {
                 "issue": issue_url, "number": number, "labels": ["triage:ready"],
@@ -2828,7 +2847,7 @@ class ParentSubIssueTests(unittest.TestCase):
              patch("run_queue.observe_parent", side_effect=fake_observe_parent), \
              patch("run_queue.check_active_runs"), \
              patch("run_queue.observe_issue", side_effect=fake_observe), \
-             patch("run_queue.run_session", side_effect=lambda *a, **k: (sessions.append(a[1]), fake_run_session(*a, **k))[1]), \
+             patch("runner_session.run_session", side_effect=lambda *a, **k: (sessions.append(a[1]), fake_run_session(*a, **k))[1]), \
              patch("run_queue.run_cli", side_effect=fake_cli):
             ret = run_queue.main(["--model", "lmstudio/test", "--review-model", "lmstudio/review", "--parent", "100", "--parent", "200", "--project", "o/12",
                                   "--no-notebook", "--notes-dir", tmp])
@@ -2838,7 +2857,7 @@ class ParentSubIssueTests(unittest.TestCase):
     def test_reused_worktree_directive_asks_for_resumption(self):
         captured = {}
 
-        def fake_run_session(step, issue_url, notes_dir, options, cli_fn=None, log_hook=None):
+        def fake_run_session(step, issue_url, notes_dir, options, cli_fn=None, log_hook=None, **kwargs):
             captured.update(options)
             return True, "ses_id"
 
@@ -2860,7 +2879,7 @@ class ParentSubIssueTests(unittest.TestCase):
              patch("run_queue.observe_board", return_value=board), \
              patch("run_queue.observe_issue", side_effect=observe_then_done(state)), \
              patch("run_queue.publish_committed", return_value=None), \
-             patch("run_queue.run_session", side_effect=fake_run_session), \
+             patch("runner_session.run_session", side_effect=fake_run_session), \
              patch("run_queue.run_cli", side_effect=fake_cli):
             run_queue.main(["--model", "lmstudio/test", "--review-model", "lmstudio/review", "--once", "--no-notebook", "--notes-dir", tmp])
         extra = captured.get("extra_text", "")
@@ -3235,7 +3254,7 @@ class NotebookPublishingTests(unittest.TestCase):
             discussion_code = discussion_result.get("_code", 0)
             discussion_out = {k: v for k, v in discussion_result.items() if k != "_code"}
 
-        def fake_session(step, issue_url, notes_dir, options, cli_fn=None, log_hook=None):
+        def fake_session(step, issue_url, notes_dir, options, cli_fn=None, log_hook=None, **kwargs):
             log = Path(notes_dir) / f"session-{step}.log"
             log.write_text('{"type": "step_start"}\n', encoding="utf-8")
             if log_hook:
@@ -3251,7 +3270,7 @@ class NotebookPublishingTests(unittest.TestCase):
                  patch("run_queue.observe_issue", side_effect=fake_observe), \
                  patch("run_queue.prepare_worktree", return_value={
                      "branch": "issue-1-narrate-runs", "path": "/tmp/wt", "created": True}), \
-                 patch("run_queue.run_session", side_effect=fake_session), \
+                 patch("runner_session.run_session", side_effect=fake_session), \
                  patch("run_queue.publish_committed", return_value=None), \
                  patch("run_queue.narrative.summarize_session",
                        return_value=("- Model bullet.", "model")) as summarize, \
@@ -3666,7 +3685,7 @@ class WorkerReapingTests(unittest.TestCase):
         proc.poll.return_value = None
         proc.wait.return_value = 0
         with patch("os.killpg") as killpg:
-            run_queue.terminate_worker_tree(proc)
+            runner_session.terminate_worker_tree(proc)
         killpg.assert_called_once()
         self.assertEqual(killpg.call_args[0][0], 4242)
         self.assertEqual(killpg.call_args[0][1], signal.SIGTERM)
@@ -3677,7 +3696,7 @@ class WorkerReapingTests(unittest.TestCase):
         proc.poll.return_value = None
         proc.wait.side_effect = [subprocess.TimeoutExpired("w", 10), 0]
         with patch("os.killpg") as killpg:
-            run_queue.terminate_worker_tree(proc, grace_seconds=1)
+            runner_session.terminate_worker_tree(proc, grace_seconds=1)
         self.assertEqual([c[0][1] for c in killpg.call_args_list],
                          [signal.SIGTERM, signal.SIGKILL])
 
@@ -3691,7 +3710,7 @@ class WorkerReapingTests(unittest.TestCase):
         proc.pid = 4242
         proc.wait.return_value = 0
         with patch("os.killpg") as killpg:
-            run_queue.terminate_worker_tree(proc)
+            runner_session.terminate_worker_tree(proc)
         killpg.assert_called_once()
 
     def test_terminate_worker_tree_noop_when_already_exited(self):
@@ -3699,7 +3718,7 @@ class WorkerReapingTests(unittest.TestCase):
         proc.pid = 4242
         proc.poll.return_value = 0
         with patch("os.killpg") as killpg:
-            run_queue.terminate_worker_tree(proc)
+            runner_session.terminate_worker_tree(proc)
         killpg.assert_not_called()
         proc.terminate.assert_not_called()
 
@@ -3715,7 +3734,7 @@ class WorkerReapingTests(unittest.TestCase):
             proc.pid = bad_pid
             proc.poll.return_value = None
             with patch("os.killpg") as killpg:
-                run_queue.terminate_worker_tree(proc, grace_seconds=1)
+                runner_session.terminate_worker_tree(proc, grace_seconds=1)
             killpg.assert_not_called()
             proc.terminate.assert_called_once()
 
@@ -3726,7 +3745,7 @@ class WorkerReapingTests(unittest.TestCase):
         re-raise a SIGTERM against the test runner, which killed the scripts
         suite the first time this was wired.
         """
-        with patch("run_queue.install_termination_handlers") as install, \
+        with patch("runner_session.install_termination_handlers") as install, \
              patch("run_queue.discover_project"), \
              patch("run_queue.acquire_run_lock"), \
              patch("run_queue.check_active_runs"), \
@@ -3739,19 +3758,26 @@ class WorkerReapingTests(unittest.TestCase):
                 pass
         install.assert_not_called()
 
+    def test_importing_the_session_module_installs_no_handlers(self):
+        """The session module is a library import, not a CLI entry point."""
+        import importlib
+        with patch("runner_session.signal.signal") as install:
+            importlib.reload(runner_session)
+        install.assert_not_called()
+
     def test_reap_live_workers_drains_the_registry(self):
         first, second = MagicMock(), MagicMock()
         for proc in (first, second):
             proc.pid = 1
             proc.poll.return_value = None
             proc.wait.return_value = 0
-        run_queue._live_workers[:] = [first, second]
+        runner_session._live_workers[:] = [first, second]
         try:
             with patch("os.killpg"):
-                run_queue.reap_live_workers()
-            self.assertEqual(run_queue._live_workers, [])
+                runner_session.reap_live_workers()
+            self.assertEqual(runner_session._live_workers, [])
         finally:
-            run_queue._live_workers.clear()
+            runner_session._live_workers.clear()
 
 
 class SessionTrailerTests(unittest.TestCase):
@@ -3781,7 +3807,7 @@ class SessionTrailerTests(unittest.TestCase):
 
     def test_reference_is_relative_to_the_notes_root(self):
         self.assertEqual(
-            run_queue.session_reference(Path("/n/runner-x"), Path("/n/runner-x/session-a.log")),
+            runner_session.session_reference(Path("/n/runner-x"), Path("/n/runner-x/session-a.log")),
             "runner-x/session-a")
 
     def test_hook_adds_trailer_and_keeps_repository_hooks(self):
@@ -3792,7 +3818,7 @@ class SessionTrailerTests(unittest.TestCase):
             log = notes / "session-implement-issue-20261122-101733.log"
             log.write_text("log\n", encoding="utf-8")
             env = dict(os.environ)
-            env.update(run_queue.session_git_environment(notes, log, repo))
+            env.update(runner_session.session_git_environment(notes, log, repo))
             subprocess.run(["git", "commit", "--allow-empty", "-m", "trailer test"],
                            cwd=repo, env=env, check=True, capture_output=True, text=True)
             message = run("log", "-1", "--format=%B").stdout
@@ -4023,7 +4049,7 @@ class PublishCommittedTests(unittest.TestCase):
         def fake_cli(*args, cwd=None):
             return {}, 0
 
-        def fake_session(step, issue_url, notes_dir, options, cli_fn=None, log_hook=None):
+        def fake_session(step, issue_url, notes_dir, options, cli_fn=None, log_hook=None, **kwargs):
             sessions.append((step, options))
             return True, "ses"
 
@@ -4037,7 +4063,7 @@ class PublishCommittedTests(unittest.TestCase):
              patch("run_queue.observe_board", return_value=board), \
              patch("run_queue.observe_issue", side_effect=fake_observe), \
              patch("run_queue.prepare_worktree", return_value=worktree), \
-             patch("run_queue.run_session", side_effect=fake_session), \
+             patch("runner_session.run_session", side_effect=fake_session), \
              patch("run_queue.publish_committed", side_effect=lambda *a, **k: published.append((a, k))), \
              patch("run_queue.park_issue", return_value=({}, 0)), \
              patch("run_queue.run_cli", side_effect=fake_cli):
@@ -4594,7 +4620,7 @@ class TokenSummaryTests(unittest.TestCase):
                         "output": 10, "reasoning": 3}},
             {"tokens": {"input": 50, "output": 5}},
         ]}
-        self.assertEqual(run_queue.session_token_totals(parsed),
+        self.assertEqual(runner_session.session_token_totals(parsed),
                          {"input": 150, "cache_read": 900, "cache_write": 20,
                           "output": 15, "reasoning": 3})
 
@@ -4709,7 +4735,7 @@ class DeploymentSettingsTests(unittest.TestCase):
     def test_worker_skill_dir_from_config_enables_remote_mode(self):
         captured = {}
 
-        def fake_run_session(step, issue_url, notes_dir, options, cli_fn=None, log_hook=None):
+        def fake_run_session(step, issue_url, notes_dir, options, cli_fn=None, log_hook=None, **kwargs):
             captured.update(options)
             return False, "stopped"
 
@@ -4734,7 +4760,7 @@ class DeploymentSettingsTests(unittest.TestCase):
              patch("runner_workspace.worktree_status", side_effect=AssertionError("local worktree read")), \
              patch("run_queue.refresh_tags", side_effect=AssertionError("local tag index")), \
              patch("run_queue.park_issue", return_value=({}, 0)), \
-             patch("run_queue.run_session", side_effect=fake_run_session), \
+             patch("runner_session.run_session", side_effect=fake_run_session), \
              patch("run_queue.run_cli", side_effect=fake_cli):
             with contextlib.redirect_stdout(io.StringIO()):
                 ret = run_queue.main([
@@ -4821,11 +4847,11 @@ class WorkerFlagTests(unittest.TestCase):
                 return {"dispatch_prompt": "do it"}, 0
 
             with patch("run_queue.worker_major", return_value=1), \
-                 patch("run_queue.git_output", side_effect=["", "", "", ""]), \
-                 patch("run_queue.subprocess.Popen", side_effect=fake_popen), \
-                 patch("run_queue.subprocess.run"):
+                 patch("runner_session.git_output", side_effect=["", "", "", ""]), \
+                 patch("runner_session.subprocess.Popen", side_effect=fake_popen), \
+                 patch("runner_session.subprocess.run"):
                 with contextlib.redirect_stdout(io.StringIO()):
-                    run_queue.run_session("implement-issue", "https://github.com/o/r/issues/1",
+                    run_session("implement-issue", "https://github.com/o/r/issues/1",
                                           notes, options, cli_fn=fake_cli)
         self.assertIn("cmd", captured)
         self.assertNotIn("--standalone", captured["cmd"])
@@ -4863,11 +4889,11 @@ class WorkerFlagTests(unittest.TestCase):
                 return {"dispatch_prompt": "do it"}, 0
 
             with patch("run_queue.worker_major", return_value=2), \
-                 patch("run_queue.git_output", side_effect=["", "", "", ""]), \
-                 patch("run_queue.subprocess.Popen", side_effect=fake_popen), \
-                 patch("run_queue.subprocess.run"):
+                 patch("runner_session.git_output", side_effect=["", "", "", ""]), \
+                 patch("runner_session.subprocess.Popen", side_effect=fake_popen), \
+                 patch("runner_session.subprocess.run"):
                 with contextlib.redirect_stdout(io.StringIO()):
-                    run_queue.run_session("implement-issue", "https://github.com/o/r/issues/1",
+                    run_session("implement-issue", "https://github.com/o/r/issues/1",
                                           notes, options, cli_fn=fake_cli)
         self.assertIn("--standalone", captured["cmd"])
 
@@ -4906,7 +4932,7 @@ class LocalModelMainTests(unittest.TestCase):
              patch("run_queue.observe_board", return_value=board), \
              patch("run_queue.observe_issue", side_effect=observe), \
              patch("run_queue.publish_committed", return_value=None), \
-             patch("run_queue.run_session", side_effect=run_and_mark), \
+             patch("runner_session.run_session", side_effect=run_and_mark), \
              patch("run_queue.monitor_mod.probe_model", return_value=True), \
              patch("run_queue.run_cli", side_effect=fake_cli):
             out = io.StringIO()
@@ -5175,7 +5201,7 @@ class StaleFactsDirectiveTests(unittest.TestCase):
     def test_stale_sources_are_named_in_the_implement_directive(self):
         captured = {}
 
-        def fake_run_session(step, issue_url, notes_dir, options, cli_fn=None, log_hook=None):
+        def fake_run_session(step, issue_url, notes_dir, options, cli_fn=None, log_hook=None, **kwargs):
             captured.update(options)
             return True, "ses_id"
 
@@ -5209,7 +5235,7 @@ class StaleFactsDirectiveTests(unittest.TestCase):
              patch("run_queue.observe_board", return_value=board), \
              patch("run_queue.observe_issue", side_effect=fake_observe), \
              patch("run_queue.publish_committed", return_value=None), \
-             patch("run_queue.run_session", side_effect=fake_run_session), \
+             patch("runner_session.run_session", side_effect=fake_run_session), \
              patch("run_queue.run_cli", side_effect=fake_cli):
             run_queue.main(["--model", "lmstudio/test", "--review-model", "lmstudio/review", "--once", "--no-notebook", "--no-symbol-indexing", "--notes-dir", tmp])
 
@@ -5266,11 +5292,11 @@ class RemoteWorkerTests(unittest.TestCase):
             notes = Path(tmp)
             options = dict(options, cwd=str(notes))
             with patch("run_queue.worker_major", return_value=1), \
-                 patch("run_queue.git_output", return_value=None), \
-                 patch("run_queue.subprocess.Popen", side_effect=fake_popen), \
-                 patch("run_queue.subprocess.run"):
+                 patch("runner_session.git_output", return_value=None), \
+                 patch("runner_session.subprocess.Popen", side_effect=fake_popen), \
+                 patch("runner_session.subprocess.run"):
                 with contextlib.redirect_stdout(io.StringIO()):
-                    run_queue.run_session(step, "https://github.com/o/r/issues/1",
+                    run_session(step, "https://github.com/o/r/issues/1",
                                           notes, options, cli_fn=fake_cli)
         return captured
 
@@ -5363,11 +5389,11 @@ class RemoteWorkerTests(unittest.TestCase):
                 "model": None, "standalone": False,
             }
             with patch("run_queue.worker_major", return_value=1), \
-                 patch("run_queue.git_output", return_value=None), \
-                 patch("run_queue.subprocess.Popen", side_effect=fake_popen), \
-                 patch("run_queue.subprocess.run"), \
+                 patch("runner_session.git_output", return_value=None), \
+                 patch("runner_session.subprocess.Popen", side_effect=fake_popen), \
+                 patch("runner_session.subprocess.run"), \
                  contextlib.redirect_stdout(io.StringIO()):
-                run_queue.run_session("review-changes", "https://github.com/o/r/issues/1",
+                run_session("review-changes", "https://github.com/o/r/issues/1",
                                       notes, options, cli_fn=lambda *a, **kw: ({"dispatch_prompt": "do it"}, 0))
             notes_env = Path(captured["env"]["GHFLOW_NOTES_DIR"])
             session_env = Path(captured["env"]["GHFLOW_SESSION_DIR"])
@@ -5396,7 +5422,7 @@ class RemoteWorkerTests(unittest.TestCase):
             parks.append(text)
             return {}, 0
 
-        real_run_session = run_queue.run_session
+        real_run_session = runner_session.run_session
 
         def session_with_fake_cli(*args, **kwargs):
             kwargs.setdefault("cli_fn", fake_cli)
@@ -5415,7 +5441,7 @@ class RemoteWorkerTests(unittest.TestCase):
              patch("run_queue.refresh_tags", side_effect=AssertionError("local tag index")), \
              patch("run_queue.worker_major", return_value=1), \
              patch("run_queue.park_issue", side_effect=fake_park), \
-             patch("run_queue.run_session", side_effect=session_with_fake_cli), \
+             patch("runner_session.run_session", side_effect=session_with_fake_cli), \
              patch("run_queue.run_cli", side_effect=fake_cli):
             worker = self._write_worker(tmp)
             out = io.StringIO()
@@ -5448,7 +5474,7 @@ class RemoteWorkerTests(unittest.TestCase):
     def test_environment_variable_enables_remote_mode(self):
         captured = {}
 
-        def fake_run_session(step, issue_url, notes_dir, options, cli_fn=None, log_hook=None):
+        def fake_run_session(step, issue_url, notes_dir, options, cli_fn=None, log_hook=None, **kwargs):
             captured.update(options)
             return False, "stopped"
 
@@ -5472,7 +5498,7 @@ class RemoteWorkerTests(unittest.TestCase):
              patch("runner_workspace.worktree_status", side_effect=AssertionError("local worktree read")), \
              patch("run_queue.refresh_tags", side_effect=AssertionError("local tag index")), \
              patch("run_queue.park_issue", return_value=({}, 0)), \
-             patch("run_queue.run_session", side_effect=fake_run_session), \
+             patch("runner_session.run_session", side_effect=fake_run_session), \
              patch("run_queue.run_cli", side_effect=fake_cli):
             with contextlib.redirect_stdout(io.StringIO()):
                 ret = run_queue.main([
@@ -5762,7 +5788,7 @@ class RunnerActionTests(unittest.TestCase):
             return runs.pop(0)
 
         deps = self.deps(run_session=session,
-                         session_token_totals=run_queue.session_token_totals)
+                         session_token_totals=runner_session.session_token_totals)
         with tempfile.TemporaryDirectory() as tmp:
             mon = monitor.Monitor(Path(tmp), write=False)
             with patch("runner_action.narrative.summarize_session",
@@ -6116,7 +6142,7 @@ class DurableActionRecordTests(unittest.TestCase):
              patch("run_queue.check_active_runs"), \
              patch("run_queue.observe_board", return_value=board), \
              patch("run_queue.observe_issue", return_value=dict(state)), \
-             patch("run_queue.run_session",
+             patch("runner_session.run_session",
                    side_effect=lambda *a, **k: sessions.append(a) or (True, "s")), \
              patch("run_queue.run_cli", side_effect=cli):
             out = io.StringIO()
@@ -6156,7 +6182,7 @@ class DurableActionRecordTests(unittest.TestCase):
              patch("run_queue.check_active_runs"), \
              patch("run_queue.observe_board", return_value=board), \
              patch("run_queue.observe_issue", return_value=dict(state)), \
-             patch("run_queue.run_session",
+             patch("runner_session.run_session",
                    side_effect=lambda *a, **k: sessions.append(a) or (True, "s")), \
              patch("run_queue.run_cli", side_effect=cli):
             out = io.StringIO()
@@ -6221,7 +6247,7 @@ class DurableActionRecordTests(unittest.TestCase):
                  patch("run_queue.check_active_runs"), \
                  patch("run_queue.observe_board", return_value=board), \
                  patch("run_queue.observe_issue", return_value=dict(state)), \
-                 patch("run_queue.run_session", side_effect=session), \
+                 patch("runner_session.run_session", side_effect=session), \
                  patch("run_queue.run_cli", side_effect=cli):
                 out = io.StringIO()
                 with contextlib.redirect_stdout(out):
@@ -6281,7 +6307,7 @@ class DurableActionRecordTests(unittest.TestCase):
              patch("run_queue.observe_board", return_value=board), \
              patch("run_queue.observe_issue",
                    side_effect=lambda ref, **k: dict(states[ref])), \
-             patch("run_queue.run_session", side_effect=select), \
+             patch("runner_session.run_session", side_effect=select), \
              patch("run_queue.park_issue") as park, \
              patch("run_queue.run_cli", side_effect=cli):
             with self.assertRaises(_StopAtValidation):
@@ -6318,7 +6344,7 @@ class DurableActionRecordTests(unittest.TestCase):
                  patch("run_queue.check_active_runs"), \
                  patch("run_queue.observe_board", return_value=board), \
                  patch("run_queue.observe_issue", return_value=dict(state)), \
-                 patch("run_queue.run_session",
+                 patch("runner_session.run_session",
                        side_effect=lambda *a, **k: sessions.append(a) or (True, "s")), \
                  patch("run_queue.run_cli", side_effect=cli):
                 with contextlib.redirect_stdout(io.StringIO()):
@@ -6357,7 +6383,7 @@ class DurableActionRecordTests(unittest.TestCase):
              patch("run_queue.check_active_runs"), \
              patch("run_queue.observe_board", return_value=board), \
              patch("run_queue.observe_issue", side_effect=observe), \
-             patch("run_queue.run_session",
+             patch("runner_session.run_session",
                    side_effect=lambda step, *a, **k: sessions.append(step) or (False, "boom")), \
              patch("run_queue.park_issue", return_value=({"errors": ["label"]}, 1)), \
              patch("run_queue.run_cli", side_effect=cli):
@@ -6411,7 +6437,7 @@ class DurableActionRecordTests(unittest.TestCase):
              patch("run_queue.check_active_runs"), \
              patch("run_queue.observe_board", return_value=board), \
              patch("run_queue.observe_issue", return_value=dict(state)), \
-             patch("run_queue.run_session",
+             patch("runner_session.run_session",
                    side_effect=lambda *a, **k: sessions.append(a) or (True, "s")), \
              patch("run_queue.run_cli", side_effect=cli):
             out = io.StringIO()
@@ -6517,7 +6543,7 @@ class MonitorIntegrationTests(unittest.TestCase):
              patch("run_queue.observe_issue", return_value=state), \
              patch("run_queue.prepare_worktree", return_value={
                  "path": "/tmp/wt", "branch": "issue-7-fix-it", "created": True}), \
-             patch("run_queue.run_session", return_value=(False, "boom")), \
+             patch("runner_session.run_session", return_value=(False, "boom")), \
              patch("run_queue.publish_committed", return_value=None), \
              patch("run_queue.set_board_status"), \
              patch("run_queue.run_cli", side_effect=fake_cli):
@@ -6809,7 +6835,7 @@ class AutoMergeTests(unittest.TestCase):
              patch("run_queue.acquire_run_lock"), \
              patch("run_queue.check_active_runs"), \
              patch("run_queue.observe_issue", side_effect=lambda *a, **k: next(observed_seq)), \
-             patch("run_queue.run_session", side_effect=fake_run_session), \
+             patch("runner_session.run_session", side_effect=fake_run_session), \
              patch("run_queue.set_board_status"), \
              patch("run_queue.run_cli", side_effect=fake_cli):
             out = io.StringIO()
@@ -6940,7 +6966,7 @@ class AutoMergeTests(unittest.TestCase):
              patch("run_queue.acquire_run_lock"), \
              patch("run_queue.check_active_runs"), \
              patch("run_queue.observe_issue", side_effect=lambda *a, **k: next(observed)), \
-             patch("run_queue.run_session", side_effect=fake_session), \
+             patch("runner_session.run_session", side_effect=fake_session), \
              patch("run_queue.set_board_status"), \
              patch("run_queue.run_cli", side_effect=fake_cli):
             out = io.StringIO()
@@ -7008,7 +7034,7 @@ class PublishingStepHeadGuardTests(unittest.TestCase):
         state = self._state()
         sessions, parks = [], []
 
-        def fake_run_session(step, issue_url, notes_dir, options, cli_fn=None, log_hook=None):
+        def fake_run_session(step, issue_url, notes_dir, options, cli_fn=None, log_hook=None, **kwargs):
             sessions.append(step)
             return True, "ses_id"
 
@@ -7025,7 +7051,7 @@ class PublishingStepHeadGuardTests(unittest.TestCase):
              patch("run_queue.check_active_runs"), \
              patch("run_queue.observe_issue", return_value=state), \
              patch("run_queue.scheduler.decide", new=decision_script("address-pr-review", "DONE")), \
-             patch("run_queue.run_session", side_effect=fake_run_session), \
+             patch("runner_session.run_session", side_effect=fake_run_session), \
              patch("run_queue.publish_committed", return_value=published), \
              patch("run_queue.run_cli", side_effect=fake_cli):
             out = io.StringIO()
@@ -7075,7 +7101,7 @@ class PublishingStepHeadGuardTests(unittest.TestCase):
         published = [{"url": "https://github.com/o/r/pull/52", "number": 52,
                       "head": "pushed5678"}, None]
 
-        def fake_run_session(step, issue_url, notes_dir, options, cli_fn=None, log_hook=None):
+        def fake_run_session(step, issue_url, notes_dir, options, cli_fn=None, log_hook=None, **kwargs):
             sessions.append(step)
             return (False, "ses_fail") if len(sessions) == 1 else (True, "ses_ok")
 
@@ -7096,7 +7122,7 @@ class PublishingStepHeadGuardTests(unittest.TestCase):
              patch("run_queue.check_active_runs"), \
              patch("run_queue.observe_issue", return_value=state), \
              patch("run_queue.scheduler.decide", new=decision_script("address-pr-review", "DONE")), \
-             patch("run_queue.run_session", side_effect=fake_run_session), \
+             patch("runner_session.run_session", side_effect=fake_run_session), \
              patch("run_queue.publish_committed", side_effect=fake_publish), \
              patch("run_queue.run_cli", side_effect=fake_cli):
             out = io.StringIO()
@@ -7136,7 +7162,7 @@ class PublishingStepHeadGuardTests(unittest.TestCase):
              patch("run_queue.check_active_runs"), \
              patch("run_queue.observe_issue", return_value=state), \
              patch("run_queue.scheduler.decide", new=decision_script(repeat_last="repair-conflict")), \
-             patch("run_queue.run_session", side_effect=fake_run_session), \
+             patch("runner_session.run_session", side_effect=fake_run_session), \
              patch("run_queue.set_board_status"), \
              patch("run_queue.run_cli", side_effect=fake_cli):
             out = io.StringIO()
@@ -7163,7 +7189,7 @@ class PublishingStepHeadGuardTests(unittest.TestCase):
             probes.append(1)
             return {"path": None, "dirty": None} if len(probes) == 1 else {"path": "/tmp/wt", "dirty": 0}
 
-        def fake_run_session(step, issue_url, notes_dir, options, cli_fn=None, log_hook=None):
+        def fake_run_session(step, issue_url, notes_dir, options, cli_fn=None, log_hook=None, **kwargs):
             sessions.append(step)
             return True, "ses_id"
 
@@ -7181,7 +7207,7 @@ class PublishingStepHeadGuardTests(unittest.TestCase):
              patch("run_queue.worktree_snapshot", side_effect=fake_snapshot), \
              patch("run_queue.git_output", return_value="issue-102-feat"), \
              patch("run_queue.prepare_conflict_merge", return_value={"ok": True, "files": []}), \
-             patch("run_queue.run_session", side_effect=fake_run_session), \
+             patch("runner_session.run_session", side_effect=fake_run_session), \
              patch("run_queue.run_cli", side_effect=fake_cli):
             out = io.StringIO()
             with contextlib.redirect_stdout(out):
@@ -7263,7 +7289,7 @@ class CheckoutRepoValidationTests(unittest.TestCase):
              patch("run_queue.acquire_run_lock"), \
              patch("run_queue.check_active_runs"), \
              patch("run_queue.dispatch_facts_refresh") as refresh, \
-             patch("run_queue.run_session") as session, \
+             patch("runner_session.run_session") as session, \
              patch("run_queue.run_cli", side_effect=fake_cli):
             out = io.StringIO()
             with contextlib.redirect_stdout(out):
@@ -7304,7 +7330,7 @@ class CheckoutRepoValidationTests(unittest.TestCase):
              patch("run_queue.check_active_runs"), \
              patch("run_queue.observe_board", return_value=board), \
              patch("run_queue.set_board_status") as board_move, \
-             patch("run_queue.run_session") as session, \
+             patch("runner_session.run_session") as session, \
              patch("run_queue.run_cli", side_effect=fake_cli):
             out = io.StringIO()
             with contextlib.redirect_stdout(out):
@@ -7356,7 +7382,7 @@ class CheckoutRepoValidationTests(unittest.TestCase):
              patch("run_queue.acquire_run_lock"), \
              patch("run_queue.check_active_runs"), \
              patch("run_queue.observe_issue", side_effect=lambda *a, **k: next(observed)), \
-             patch("run_queue.run_session", side_effect=fake_session), \
+             patch("runner_session.run_session", side_effect=fake_session), \
              patch("run_queue.set_board_status"), \
              patch("run_queue.run_cli", side_effect=fake_cli):
             out = io.StringIO()
@@ -7400,7 +7426,7 @@ class SchedulerObserverRunnerTests(unittest.TestCase):
         def fake_observe(issue_ref, cli_fn=None, cwd=None):
             return dict(states[min(len(step_calls), len(states) - 1)])
 
-        def fake_run_session(step, issue_url, notes_dir, options, cli_fn=None, log_hook=None):
+        def fake_run_session(step, issue_url, notes_dir, options, cli_fn=None, log_hook=None, **kwargs):
             step_calls.append(step)
             return True, "ses_id"
 
@@ -7422,7 +7448,7 @@ class SchedulerObserverRunnerTests(unittest.TestCase):
             patch("run_queue.discover_project", return_value=("o", 12)),
             patch("run_queue.check_active_runs"),
             patch("run_queue.observe_issue", side_effect=fake_observe),
-            patch("run_queue.run_session", side_effect=fake_run_session),
+            patch("runner_session.run_session", side_effect=fake_run_session),
             patch("run_queue.run_cli", mock_cli),
         ]
         if mode == "queue":

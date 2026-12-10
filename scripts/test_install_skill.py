@@ -106,6 +106,13 @@ class InstallationTests(unittest.TestCase):
                                 text=True, capture_output=True)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("verify-commit", result.stdout)
+        # The runner entry point must also start from the installed source link
+        # and an unrelated cwd, including its session flags and defaults.
+        runner = installed / "scripts/run_queue.py"
+        result = subprocess.run(["python3", str(runner), "--help"], cwd=self.root,
+                                text=True, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("--session-timeout", result.stdout)
         # Identity config must come from the caller, not the workflow checkout.
         config = self.root / ".ghflow/identity.json"
         config.parent.mkdir()
