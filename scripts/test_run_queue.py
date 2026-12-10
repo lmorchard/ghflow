@@ -7939,5 +7939,360 @@ class OneActionDispatchTests(unittest.TestCase):
         self.assertTrue(all(call.get("kind") == "issue" for call in calls[1:]))
 
 
+class RiskObservationTests(unittest.TestCase):
+    HEAD_A = "a" * 40
+    HEAD_B = "b" * 40
+
+    def policy(self, **overrides):
+        policy = {
+            "status": "configured",
+            "identity": "sha256:test",
+            "path": "policy.json",
+            "allowed_paths": ["docs/"],
+            "protected_paths": [],
+            "max_files": 5,
+            "max_lines": 100,
+            "errors": [],
+        }
+        policy.update(overrides)
+        return policy
+
+    def state(self, labels=None, head=None, base="main", ci="green",
+              verdicts=None, number=9):
+        return {
+            "issue": "https://github.com/o/r/issues/1",
+            "repo": "o/r",
+            "labels": list(labels or []),
+            "ci": ci,
+            "review_verdicts": list(verdicts or []),
+            "pr": {
+                "number": number,
+                "url": f"https://github.com/o/r/pull/{number}",
+                "head": head or self.HEAD_A,
+                "base": base,
+                "state": "OPEN",
+                "is_draft": False,
+                "ci": ci,
+                "review_verdicts": list(verdicts or []),
+            },
+        }
+
+    def files(self, paths=("docs/a.md",), additions=2, deletions=1, complete=True,
+              binary=None, patch_unavailable=None, renames=None, file_count=None):
+        path_list = list(paths)
+        return {
+            "complete": complete,
+            "errors": [] if complete else [{"part": "files", "error": "read failed"}],
+            "paths": path_list,
+            "renames": list(renames or []),
+            "binary": list(binary or []),
+            "patch_unavailable": list(patch_unavailable or []),
+            "counts": {
+                "files": len(path_list) if file_count is None else file_count,
+                "additions": additions,
+                "deletions": deletions,
+                "changed_lines": additions + deletions,
+            },
+        }
+
+    def test_label_combinations_are_never_observed_and_authorization_is_unchanged(self):
+        def fail(*args, **kwargs):
+            raise AssertionError("a labelled issue must not read its PR files")
+
+        for enabled in (True, False):
+            observer = run_queue.RiskObserver(policy=self.policy(), cli_fn=fail,
+                                              enabled=enabled)
+            for labels in (["merge:hold"], ["merge:auto"],
+                           ["merge:auto", "merge:hold"]):
+                self.assertIsNone(observer.maybe_observe(self.state(labels=labels)))
+            self.assertEqual(observer.seen, {})
+        # The existing eager-merge gate keeps its label-only semantics.
+        self.assertTrue(run_queue.auto_merge_eligible({"labels": ["merge:auto"]}))
+        self.assertFalse(run_queue.auto_merge_eligible({"labels": ["merge:hold"]}))
+        self.assertFalse(run_queue.auto_merge_eligible(
+            {"labels": ["merge:auto", "merge:hold"]}))
+        self.assertFalse(run_queue.auto_merge_eligible({"labels": []}))
+
+    def test_qualifying_unlabelled_pr_is_observed_without_merge_or_relabel(self):
+        calls = []
+
+        def cli(*args, cwd=None):
+            calls.append(args)
+            return self.files(), 0
+
+        run_monitor = monitor.Monitor(Path("."), write=False)
+        observer = run_queue.RiskObserver(policy=self.policy(), monitor=run_monitor, cli_fn=cli)
+        record = observer.maybe_observe(self.state())
+
+        self.assertEqual(record["result"], "would-qualify")
+        self.assertFalse(record["grants_merge_permission"])
+        self.assertIn("no merge permission", record["statement"])
+        self.assertEqual([call[:2] for call in calls], [("pr", "files")])
+        self.assertEqual(len(run_monitor.snapshot()["risk_observations"]), 1)
+        self.assertEqual(run_monitor.alerts(), [])
+
+    def test_complete_collection_matches_renames_protected_paths_and_signal_counts(self):
+        files = self.files(
+            paths=["old/auth.py", "new/auth.py", "docs/a.md",
+                   "package-lock.json", "dist/app.min.js"],
+            additions=10, deletions=2, file_count=5,
+            renames=[{"from": "old/auth.py", "to": "new/auth.py"}])
+        policy = self.policy(allowed_paths=["docs/"], protected_paths=["old/"],
+                             max_files=10, max_lines=100)
+        record = run_queue.build_risk_observation(self.state(), files, policy)
+        evidence = record["evidence"]
+
+        self.assertEqual(evidence["counts"]["files"], 5)
+        self.assertEqual(evidence["counts"]["changed_lines"], 12)
+        self.assertIn("old/auth.py", evidence["paths"])
+        self.assertIn("new/auth.py", evidence["paths"])
+        self.assertEqual(record["matches"]["protected"],
+                         [{"path": "old/auth.py", "rule": "old/"}])
+        self.assertEqual(evidence["lockfile_count"], 1)
+        self.assertEqual(evidence["lockfiles"], ["package-lock.json"])
+        self.assertEqual(evidence["generated_count"], 1)
+        self.assertEqual(evidence["generated"], ["dist/app.min.js"])
+        self.assertEqual(record["result"], "would-require-review")
+        self.assertTrue(any("protected path" in reason for reason in record["reasons"]))
+        self.assertTrue(any("allowlist" in reason for reason in record["reasons"]))
+
+    def test_threshold_equality_is_accepted_and_excess_requires_review(self):
+        evidence = {
+            "complete": True, "errors": [], "binary": [], "patch_unavailable": [],
+            "paths": ["docs/a.md", "docs/b.md", "docs/c.md"],
+            "counts": {"files": 3, "additions": 60, "deletions": 40,
+                       "changed_lines": 100},
+        }
+        policy = self.policy(max_files=3, max_lines=100)
+        result, reasons, _ = run_queue.evaluate_risk_candidate(evidence, policy)
+        self.assertEqual(result, "would-qualify")
+        self.assertEqual(reasons, [])
+
+        over_files = dict(evidence, counts=dict(evidence["counts"], files=4))
+        result, reasons, _ = run_queue.evaluate_risk_candidate(over_files, policy)
+        self.assertEqual(result, "would-require-review")
+        self.assertTrue(any("file count 4" in reason for reason in reasons))
+
+        over_lines = dict(evidence, counts=dict(evidence["counts"], changed_lines=101))
+        result, reasons, _ = run_queue.evaluate_risk_candidate(over_lines, policy)
+        self.assertEqual(result, "would-require-review")
+        self.assertTrue(any("changed lines 101" in reason for reason in reasons))
+
+    def test_unknown_binary_incomplete_and_missing_policy_never_qualify(self):
+        policy = self.policy()
+        evidence = {
+            "complete": True, "errors": [], "binary": [], "patch_unavailable": [],
+            "paths": ["docs/a.md"],
+            "counts": {"files": 1, "additions": 1, "deletions": 0, "changed_lines": 1},
+        }
+        for bad in (
+            dict(evidence, complete=False),
+            dict(evidence, binary=["logo.png"]),
+            dict(evidence, patch_unavailable=["huge.txt"]),
+        ):
+            result, reasons, _ = run_queue.evaluate_risk_candidate(bad, policy)
+            self.assertEqual(result, "unknown")
+            self.assertTrue(reasons)
+
+        result, reasons, _ = run_queue.evaluate_risk_candidate(
+            evidence, run_queue.load_risk_policy(None))
+        self.assertEqual(result, "unknown")
+        self.assertEqual(reasons, ["policy-not-configured"])
+
+    def test_readiness_is_reported_separately_from_path_and_size_eligibility(self):
+        stale = [{"head": "old", "verdict": "clean"}]
+        record = run_queue.build_risk_observation(
+            self.state(ci="pending", verdicts=stale),
+            self.files(), self.policy())
+        self.assertEqual(record["result"], "would-qualify")
+        self.assertEqual(record["readiness"]["ci"], "pending")
+        self.assertEqual(record["readiness"]["review_verdicts_at_head"], [])
+        self.assertIn("no merge permission", record["readiness"]["note"])
+        self.assertNotIn("ready", record["result"])
+
+        current = [{"head": self.HEAD_A, "verdict": "clean"}]
+        record = run_queue.build_risk_observation(
+            self.state(ci="green", verdicts=current), self.files(), self.policy())
+        self.assertEqual(record["readiness"]["review_verdicts_at_head"], current)
+
+    def test_policy_identity_and_head_base_change_produce_fresh_observations(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "policy.json"
+            path.write_text(json.dumps({"allowed_paths": ["docs/"], "max_files": 5}),
+                            encoding="utf-8")
+            first = run_queue.load_risk_policy(str(path))
+            second = run_queue.load_risk_policy(str(path))
+            self.assertEqual(first["status"], "configured")
+            self.assertEqual(first["identity"], second["identity"])
+            self.assertTrue(first["identity"].startswith("sha256:"))
+
+            path.write_text(json.dumps({"allowed_paths": ["docs/"], "max_files": 6}),
+                            encoding="utf-8")
+            changed = run_queue.load_risk_policy(str(path))
+            self.assertNotEqual(first["identity"], changed["identity"])
+
+        calls = []
+
+        def cli(*args, cwd=None):
+            calls.append(args)
+            return self.files(), 0
+
+        observer = run_queue.RiskObserver(policy=first, cli_fn=cli)
+        self.assertIsNotNone(observer.maybe_observe(self.state()))
+        self.assertIsNone(observer.maybe_observe(self.state()))
+        self.assertIsNotNone(observer.maybe_observe(self.state(head=self.HEAD_B)))
+        self.assertIsNotNone(observer.maybe_observe(self.state(head=self.HEAD_B, base="release")))
+        self.assertEqual(len(observer.records), 3)
+        self.assertEqual(len(calls), 3)
+
+        fresh = run_queue.RiskObserver(policy=changed, cli_fn=cli)
+        self.assertIsNotNone(fresh.maybe_observe(self.state()))
+        self.assertEqual(len(calls), 4)
+
+    def test_pr_cannot_supply_or_weaken_its_own_policy(self):
+        state = self.state()
+        state["policy"] = {"status": "configured", "allowed_paths": [],
+                           "protected_paths": [], "max_files": 9999, "max_lines": 9999}
+        state["risk_policy"] = {"status": "configured", "allowed_paths": []}
+        files = self.files(paths=["scripts/secret.py"], file_count=1)
+        record = run_queue.build_risk_observation(
+            state, files, self.policy(allowed_paths=["docs/"]))
+        self.assertEqual(record["result"], "would-require-review")
+        self.assertTrue(any("allowlist" in reason for reason in record["reasons"]))
+
+    def test_missing_policy_reports_raw_signals_and_continues(self):
+        observer = run_queue.RiskObserver(
+            policy=run_queue.load_risk_policy(None),
+            cli_fn=lambda *args, cwd=None: (self.files(additions=7, deletions=3), 0))
+        record = observer.maybe_observe(self.state())
+        self.assertEqual(record["result"], "unknown")
+        self.assertEqual(record["reasons"], ["policy-not-configured"])
+        self.assertEqual(record["policy"]["status"], "policy-not-configured")
+        self.assertEqual(record["evidence"]["counts"]["changed_lines"], 10)
+        self.assertEqual(record["evidence"]["counts"]["files"], 1)
+
+    def test_invalid_and_failed_evidence_are_visible_but_nonfatal(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "policy.json"
+            path.write_text("{not json", encoding="utf-8")
+            policy = run_queue.load_risk_policy(str(path))
+        self.assertEqual(policy["status"], "policy-invalid")
+
+        run_monitor = monitor.Monitor(Path("."), write=False)
+
+        def failed(*args, cwd=None):
+            raise RuntimeError("gh exploded")
+
+        observer = run_queue.RiskObserver(policy=policy, monitor=run_monitor, cli_fn=failed)
+        record = observer.maybe_observe(self.state())
+        self.assertEqual(record["result"], "unknown")
+        self.assertFalse(record["evidence"]["complete"])
+        self.assertTrue(any("gh exploded" in str(error.get("error"))
+                            for error in record["evidence"]["errors"]))
+        alerts = run_monitor.alerts()
+        self.assertEqual([alert["name"] for alert in alerts], ["risk_observation"])
+
+        malformed = monitor.Monitor(Path("."), write=False)
+        malformed_observer = run_queue.RiskObserver(
+            policy=self.policy(), monitor=malformed,
+            cli_fn=lambda *args, **kwargs: ({"complete": True, "counts": "bad"}, 0))
+        self.assertIsNone(malformed_observer.maybe_observe(self.state()))
+        self.assertEqual([alert["name"] for alert in malformed.alerts()],
+                         ["risk_observation"])
+
+    def test_disabled_observation_adds_no_reads_or_records(self):
+        calls = []
+        observer = run_queue.RiskObserver(
+            policy=self.policy(), enabled=False,
+            cli_fn=lambda *args, **kwargs: calls.append(args))
+        self.assertIsNone(observer.maybe_observe(self.state()))
+        self.assertEqual(calls, [])
+        self.assertEqual(observer.records, [])
+
+    def test_monitor_markdown_and_run_summary_show_observations_and_reasons(self):
+        run_monitor = monitor.Monitor(Path("."), write=False)
+        record = run_queue.build_risk_observation(
+            self.state(), self.files(paths=["scripts/x.py"], file_count=1),
+            self.policy())
+        run_monitor.record_risk_observation(record)
+        snapshot = run_monitor.snapshot()
+        self.assertEqual(snapshot["risk_observations"], [record])
+        markdown = run_monitor.render_markdown()
+        self.assertIn("## Risk observations", markdown)
+        self.assertIn("would-require-review", markdown)
+        self.assertIn("no merge permission", markdown)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            summary = run_queue.format_run_summary(
+                [], [], Path(tmp), time.time(), session_monitor=run_monitor)
+        self.assertIn("## Risk observations", summary)
+        self.assertIn("would-require-review", summary)
+        self.assertIn("grant no merge permission", summary)
+
+
+    def _run_observe_risk_main(self, tmp, extra_args):
+        state = self.state()
+        board = {"in_flight": [state], "parked": [], "selection": []}
+        calls = []
+
+        def fake_cli(*args, cwd=None):
+            calls.append(args)
+            if args[0] == "facts":
+                return {"base_ci": {"commit": "a", "summary": "green",
+                                    "checks": [{"name": "check", "state": "passed"}]},
+                        "project_facts": {"present": True,
+                                          "origin": {"present": True, "stale_sources": []}}}, 0
+            if args[0] == "identity":
+                return {"login": "MokaGnome", "ready": True}, 0
+            if args[0] == "exec":
+                return {"login": "MokaGnome"}, 0
+            if args[:2] == ("pr", "files"):
+                return self.files(), 0
+            if args[0] == "queue":
+                return {"rows": []}, 0
+            return {}, 0
+
+        with patch("run_queue.discover_project", return_value=("o", 12)), \
+             patch("run_queue.acquire_run_lock"), \
+             patch("run_queue.check_active_runs"), \
+             patch("run_queue.observe_board", return_value=board), \
+             patch("run_queue.scheduler.decide",
+                   return_value={"complete": True, "chosen": None}), \
+             patch("run_queue.monitor_mod.probe_model", return_value=True), \
+             patch("run_queue.run_cli", side_effect=fake_cli):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                ret = run_queue.main([
+                    "--model", "lmstudio/test", "--review-model", "lmstudio/review",
+                    "--no-symbol-indexing", "--no-notebook", "--notes-dir", tmp,
+                    *extra_args,
+                ])
+        return ret, calls, out.getvalue()
+
+    def test_main_reads_evidence_only_when_observe_risk_is_enabled(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ret, calls, _ = self._run_observe_risk_main(tmp, [])
+            self.assertEqual(ret, 0)
+            self.assertEqual([c for c in calls if c[:2] == ("pr", "files")], [])
+            report = json.loads((Path(tmp) / "monitor.json").read_text(encoding="utf-8"))
+            self.assertEqual(report["risk_observations"], [])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            policy_path = Path(tmp) / "policy.json"
+            policy_path.write_text(json.dumps({"allowed_paths": ["docs/"], "max_files": 5}),
+                                   encoding="utf-8")
+            ret, calls, out = self._run_observe_risk_main(
+                tmp, ["--observe-risk", "--risk-policy", str(policy_path)])
+            self.assertEqual(ret, 0)
+            self.assertEqual([c[:2] for c in calls if c[:2] == ("pr", "files")],
+                             [("pr", "files")])
+            report = json.loads((Path(tmp) / "monitor.json").read_text(encoding="utf-8"))
+            self.assertEqual(len(report["risk_observations"]), 1)
+            record = report["risk_observations"][0]
+            self.assertEqual(record["result"], "would-qualify")
+            self.assertFalse(record["grants_merge_permission"])
+            self.assertIn("no merge permission", record["statement"])
+
+
 if __name__ == "__main__":
     unittest.main()

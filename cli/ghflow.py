@@ -3200,6 +3200,9 @@ def main(argv=None):
     pr_comment_cmd.add_argument("pr", help="PR URL, or PR number with --repo")
     pr_comment_cmd.add_argument("--repo", help="OWNER/NAME when giving a PR number")
     pr_comment_cmd.add_argument("--body-file", required=True, metavar="FILE", help="UTF-8 file with the comment body")
+    pr_files_cmd = pr_commands.add_parser("files", help="List every changed file of a PR, including both sides of renames.")
+    pr_files_cmd.add_argument("pr", help="PR URL, or PR number with --repo")
+    pr_files_cmd.add_argument("--repo", help="OWNER/NAME when giving a PR number")
     pr_merge_cmd = pr_commands.add_parser("merge", help="Merge a PR with a verified head and read the merged state back.")
     pr_merge_cmd.add_argument("pr", help="PR URL, or PR number with --repo")
     pr_merge_cmd.add_argument("--repo", help="OWNER/NAME when giving a PR number")
@@ -3708,6 +3711,9 @@ def main(argv=None):
     elif args.command == "pr" and args.pr_command == "comment":
         repo, number = parse_pr(args.pr, args.repo)
         result, status = pr_comment(repo, number, args.body_file, identity=resolve_identity_or_none())
+    elif args.command == "pr" and args.pr_command == "files":
+        repo, number = parse_pr(args.pr, args.repo)
+        result, status = observe.pr_changed_files(repo, number)
     elif args.command == "pr" and args.pr_command == "merge":
         repo, number = parse_pr(args.pr, args.repo)
         result, status = merge.pr_merge(repo, number, args.method, args.expect_head,

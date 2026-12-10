@@ -441,6 +441,107 @@ def pr_state(repo, number, gh=run_gh, gh_paginated=run_gh_paginated, bare_login=
     return result, 2 if errors else 0
 
 
+def pr_changed_files(repo, number, gh_paginated=run_gh_paginated):
+    """Read every changed file of a PR, including both sides of renames.
+
+    ``gh_paginated`` reads all pages of the REST files endpoint. ``complete`` is
+    false when any page or entry cannot be validated. A caller must not treat an
+    incomplete record as an empty safe diff: a binary file has no patch, and a
+    missing or truncated page is unknown evidence, not a small change.
+    """
+    errors = []
+    try:
+        raw = gh_paginated(f"repos/{repo}/pulls/{number}/files")
+        response_type(raw, list, "The changed files")
+    except (GhError, json.JSONDecodeError, TypeError, KeyError, ValueError) as error:
+        return {
+            "repo": repo,
+            "number": number,
+            "complete": False,
+            "files": [],
+            "paths": [],
+            "renames": [],
+            "binary": [],
+            "patch_unavailable": [],
+            "counts": {"files": 0, "additions": 0, "deletions": 0, "changed_lines": 0},
+            "errors": [{"part": "files", "error": str(error)}],
+        }, 1
+    files = []
+    paths = []
+    renames = []
+    binary = []
+    patch_unavailable = []
+    additions = 0
+    deletions = 0
+    for index, item in enumerate(raw):
+        part = f"file {index + 1}"
+        try:
+            response_type(item, dict, f"The {part} response")
+            filename = response_string(item.get("filename"), f"The {part} filename")
+            status = response_string(item.get("status"), f"The {part} status")
+            file_additions = response_integer(item.get("additions"), f"The {part} additions")
+            file_deletions = response_integer(item.get("deletions"), f"The {part} deletions")
+            changes = response_integer(item.get("changes"), f"The {part} changes")
+            previous = item.get("previous_filename")
+            if previous is not None:
+                previous = response_string(previous, f"The {part} previous filename")
+            if status == "renamed" and not previous:
+                raise ValueError(f"The {part} is a rename without a previous filename.")
+            if changes != file_additions + file_deletions:
+                raise ValueError(
+                    f"The {part} change count {changes} does not equal "
+                    f"{file_additions} additions plus {file_deletions} deletions."
+                )
+        except (TypeError, KeyError, ValueError) as error:
+            errors.append({"part": part, "error": str(error)})
+            continue
+        patch_available = isinstance(item.get("patch"), str)
+        entry = {
+            "filename": filename,
+            "previous_filename": previous,
+            "status": status,
+            "additions": file_additions,
+            "deletions": file_deletions,
+            "changes": changes,
+            "patch_available": patch_available,
+            # GitHub omits the patch for binary files. A file with no patch and
+            # no line counts is binary; a file with no patch and line counts has
+            # an unavailable patch. Neither one is safe evidence.
+            "binary": not patch_available and changes == 0,
+        }
+        files.append(entry)
+        additions += file_additions
+        deletions += file_deletions
+        if filename not in paths:
+            paths.append(filename)
+        if previous and previous not in paths:
+            paths.append(previous)
+        if status == "renamed" and previous:
+            renames.append({"from": previous, "to": filename})
+        if entry["binary"]:
+            binary.append(filename)
+        elif not patch_available:
+            patch_unavailable.append(filename)
+    counts = {
+        "files": len(files),
+        "additions": additions,
+        "deletions": deletions,
+        "changed_lines": additions + deletions,
+    }
+    return {
+        "repo": repo,
+        "number": number,
+        "complete": not errors,
+        "files": files,
+        "paths": paths,
+        "renames": renames,
+        "binary": binary,
+        "patch_unavailable": patch_unavailable,
+        "counts": counts,
+        "errors": errors,
+    }, 2 if errors else 0
+
+
 def login_matches(actual, expected):
     """Compare GitHub logins without case sensitivity; an absent login never matches."""
     return actual is not None and actual.lower() == expected.strip().lower()

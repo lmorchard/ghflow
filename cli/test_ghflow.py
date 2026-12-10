@@ -18,7 +18,7 @@ import facts
 from ghflow import discussion_post, discussion_read, format_discussion_read, issue_comment, GhError, guard_primary_checkout, git_subcommand, is_git_write_command, board_set_status_guarded, budget, estimate_tokens, preamble_text, queue_items, queue_select, queue_summary, queue_preflight, queue_status, park_delivery, review_inspect, review_verdict, run_gate, pr_body, pr_review_post, pr_comment, pr_create, write_handoff, board_set_field, board_set_status, identity_env, IdentityError, main, parse_issue, pr_ready, PREAMBLE_TOKEN_BUDGET, resolve_identity, run_gh
 from facts import (audit_issue, cited_paths, parse_facts_sources, parse_facts_worktree, parse_remote,
                    project_facts, read_runtime, read_skill_source, strip_jsonc)
-from observe import parse_review_verdicts, pr_state, review_summary, verify_commit
+from observe import parse_review_verdicts, pr_state, review_summary, verify_commit, pr_changed_files
 from merge import pr_merge, pr_merge_batch, pr_merge_train, merge_block_reason, review_covers_head, merge_hold_reason
 from build import build_finish, build_publish, build_complete
 import worktree
@@ -214,6 +214,61 @@ class CiTests(unittest.TestCase):
                 self.assertEqual(result["checks"], checks)
                 self.assertEqual(result["errors"][0]["part"], "required_checks")
                 self.assertIn("HTTP 403", result["errors"][0]["error"])
+
+
+class ChangedFilesTests(unittest.TestCase):
+    def test_reads_every_page_and_both_sides_of_a_rename(self):
+        pages = [
+            [{"filename": "docs/a.md", "status": "modified", "additions": 2,
+              "deletions": 1, "changes": 3, "patch": "@@ -1 +1 @@"},
+             {"filename": "src/new.py", "previous_filename": "src/old.py",
+              "status": "renamed", "additions": 0, "deletions": 0,
+              "changes": 0, "patch": ""}],
+            [{"filename": "docs/b.md", "status": "added", "additions": 5,
+              "deletions": 0, "changes": 5, "patch": "@@ -0,0 +1 @@"}],
+        ]
+        seen = {}
+
+        def paginated(path):
+            seen["path"] = path
+            return [item for page in pages for item in page]
+
+        result, status = pr_changed_files("o/r", 7, gh_paginated=paginated)
+        self.assertEqual(status, 0)
+        self.assertTrue(result["complete"])
+        self.assertEqual(seen["path"], "repos/o/r/pulls/7/files")
+        self.assertEqual(result["counts"],
+                         {"files": 3, "additions": 7, "deletions": 1, "changed_lines": 8})
+        self.assertEqual(result["paths"], ["docs/a.md", "src/new.py", "src/old.py", "docs/b.md"])
+        self.assertEqual(result["renames"], [{"from": "src/old.py", "to": "src/new.py"}])
+
+    def test_binary_and_unavailable_patch_are_explicit(self):
+        files = [
+            {"filename": "logo.png", "status": "added", "additions": 0,
+             "deletions": 0, "changes": 0},
+            {"filename": "huge.txt", "status": "modified", "additions": 4000,
+             "deletions": 0, "changes": 4000},
+        ]
+        result, status = pr_changed_files("o/r", 7, gh_paginated=lambda path: files)
+        self.assertEqual(status, 0)
+        self.assertTrue(result["complete"])
+        self.assertEqual(result["binary"], ["logo.png"])
+        self.assertEqual(result["patch_unavailable"], ["huge.txt"])
+
+    def test_inconsistent_and_failed_reads_are_incomplete(self):
+        inconsistent = [{"filename": "a.md", "status": "modified", "additions": 1,
+                         "deletions": 1, "changes": 9, "patch": ""}]
+        result, status = pr_changed_files("o/r", 7, gh_paginated=lambda path: inconsistent)
+        self.assertEqual(status, 2)
+        self.assertFalse(result["complete"])
+
+        def failed(path):
+            raise GhError("HTTP 502")
+
+        result, status = pr_changed_files("o/r", 7, gh_paginated=failed)
+        self.assertEqual(status, 1)
+        self.assertFalse(result["complete"])
+        self.assertEqual(result["errors"][0]["part"], "files")
 
 
 class ReviewTests(unittest.TestCase):
