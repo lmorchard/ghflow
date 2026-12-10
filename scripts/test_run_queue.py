@@ -22,6 +22,7 @@ import runner_records
 import runner_session
 import runner_workspace
 import run_queue
+import worker
 
 os.environ.setdefault("GHFLOW_NO_MODEL_UNLOAD", "1")
 
@@ -4710,7 +4711,7 @@ class DeploymentSettingsTests(unittest.TestCase):
         for name, spec in run_queue.SETTINGS.items():
             with self.subTest(name=name):
                 self.assertTrue(spec.get("env"))
-                self.assertIn(spec.get("kind"), ("str", "path", "list", "bool"))
+                self.assertIn(spec.get("kind"), ("str", "path", "list", "bool", "object"))
                 self.assertTrue(spec.get("absent"))
                 self.assertTrue("default" in spec or spec.get("required"))
 
@@ -4962,6 +4963,220 @@ class WorkerFlagTests(unittest.TestCase):
                     run_session("implement-issue", "https://github.com/o/r/issues/1",
                                           notes, options, cli_fn=fake_cli)
         self.assertIn("--standalone", captured["cmd"])
+
+
+class WorkerDescriptorTests(unittest.TestCase):
+    """The descriptor is resolved once and drives every consumer."""
+
+    def setUp(self):
+        run_queue._WORKER_MAJOR_CACHE.clear()
+        self.addCleanup(run_queue._WORKER_MAJOR_CACHE.clear)
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.config = Path(self._tmp.name) / "ghflow.json"
+        patcher = patch.object(run_queue, "GHFLOW_CONFIG_PATH", self.config)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def resolve(self, descriptor, worker_cmd="myagent"):
+        return run_queue.resolve_worker_descriptor(
+            {"worker_cmd": worker_cmd, "worker_descriptor": descriptor})
+
+    def test_generic_defaults_are_empty_and_never_probe(self):
+        with patch.object(run_queue.subprocess, "run") as run:
+            descriptor = self.resolve({"dialect": "generic"})
+        run.assert_not_called()
+        self.assertEqual(descriptor.dialect, "generic")
+        self.assertEqual(descriptor.isolation_args, ())
+        self.assertIsNone(descriptor.cleanup)
+        self.assertEqual(descriptor.env, {})
+        self.assertIsNone(descriptor.command("models"))
+        self.assertIsNone(descriptor.command("session_list"))
+        self.assertFalse(descriptor.version_probe)
+
+    def test_opencode_defaults_keep_todays_policy(self):
+        with patch("run_queue.worker_major", return_value=2), \
+             patch("run_queue.worker_version_text", return_value="2.0.29"):
+            descriptor = self.resolve(None, worker_cmd="opencode")
+        self.assertEqual(descriptor.dialect, "opencode")
+        self.assertEqual(descriptor.isolation_args, ("--standalone",))
+        self.assertEqual(descriptor.cleanup_command("ses_1"),
+                         ["opencode", "session", "delete", "ses_1"])
+        self.assertEqual(descriptor.env, {"OPENCODE_DISABLE_AUTOUPDATE": "1"})
+        self.assertEqual(descriptor.command("models"), ["opencode", "models"])
+        self.assertEqual(descriptor.command("session_list"),
+                         ["opencode", "session", "list", "--format", "json"])
+        self.assertIn("OpenCode 2.x", descriptor.diagnostic())
+
+    def test_unrelated_version_never_selects_standalone_or_opencode(self):
+        proc = SimpleNamespace(returncode=0, stdout="myagent 9.0.0\n", stderr="")
+        with patch.object(run_queue.subprocess, "run", return_value=proc):
+            descriptor = self.resolve({"dialect": "generic", "version_probe": True})
+        self.assertEqual(descriptor.dialect, "generic")
+        self.assertEqual(descriptor.isolation_args, ())
+        self.assertEqual(descriptor.version_text, "myagent 9.0.0\n")
+        self.assertNotIn("OpenCode", descriptor.diagnostic())
+        self.assertNotIn("--standalone", descriptor.diagnostic())
+
+    def test_cli_descriptor_wins_over_environment_and_file(self):
+        self.config.write_text(json.dumps({"worker": {"dialect": "opencode"}}), encoding="utf-8")
+        with patch.dict(os.environ, {"GHFLOW_WORKER_DESCRIPTOR": '{"dialect": "opencode"}'}):
+            descriptor = self.resolve({"dialect": "generic"})
+        self.assertEqual(descriptor.dialect, "generic")
+
+    def test_invalid_dialect_is_rejected(self):
+        with self.assertRaises(worker.WorkerConfigError):
+            self.resolve({"dialect": "mystery"})
+
+    def test_isolation_arguments_are_separate_and_exact(self):
+        descriptor = self.resolve({"dialect": "generic",
+                                   "isolation_args": ["--isolated", "--flag=a b", "/tmp/x"]})
+        self.assertEqual(descriptor.isolation_args, ("--isolated", "--flag=a b", "/tmp/x"))
+
+    def test_unobserved_opencode_version_is_not_reported_as_a_major(self):
+        with patch("run_queue.worker_major", return_value=1), \
+             patch("run_queue.worker_version_text", return_value=""):
+            descriptor = self.resolve(None, worker_cmd="opencode")
+        self.assertIn("version unreadable", descriptor.diagnostic())
+        self.assertNotIn("OpenCode 1.x", descriptor.diagnostic())
+
+
+class GenericWorkerSessionTests(unittest.TestCase):
+    """A stub adapter completes a step without OpenCode commands."""
+
+    class FakeStdout(list):
+        def fileno(self):
+            return 0
+
+        def close(self):
+            pass
+
+    def _run(self, descriptor, tmp, stdout_lines=None, cleanup_run=None):
+        notes = Path(tmp)
+        skill = notes / "skill"
+        skill.mkdir()
+        (skill / "SKILL.md").write_text("# skill\n", encoding="utf-8")
+        captured = {}
+        lines = stdout_lines if stdout_lines is not None else [
+            '{"type": "step_start", "sessionID": "ses_generic"}\n',
+            '{"type": "step_finish"}\n']
+
+        def fake_popen(cmd, **kwargs):
+            captured["cmd"] = cmd
+            captured["env"] = kwargs.get("env")
+            return SimpleNamespace(stdout=self.FakeStdout(lines),
+                                   poll=MagicMock(return_value=0),
+                                   wait=MagicMock(return_value=0), returncode=0)
+
+        options = {"cwd": str(notes), "session_cwd": str(notes), "skill_dir": str(skill),
+                   "model": None, "standalone": True, "worker_descriptor": descriptor}
+        calls = []
+
+        def fake_run(cmd, **kwargs):
+            calls.append((cmd, kwargs))
+            if cleanup_run is not None:
+                return cleanup_run(cmd, **kwargs)
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        def fake_cli(*args, cwd=None):
+            return {"dispatch_prompt": "do it"}, 0
+
+        with patch("runner_session.subprocess.Popen", side_effect=fake_popen), \
+             patch("runner_session.subprocess.run", side_effect=fake_run), \
+             patch("runner_session.git_output", side_effect=["", "", "", ""]):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                result = run_session("implement-issue", "https://github.com/o/r/issues/1",
+                                     notes, options, cli_fn=fake_cli)
+        return result, captured, calls, out.getvalue()
+
+    def _generic(self, **extra):
+        raw = {"dialect": "generic", **extra}
+        return run_queue.resolve_worker_descriptor(
+            {"worker_cmd": "myagent", "worker_descriptor": raw})
+
+    def test_generic_session_has_no_version_model_or_session_commands(self):
+        descriptor = self._generic(isolation_args=["--isolated"],
+                                   env={"MYAGENT_NO_TELEMETRY": "1"})
+        with tempfile.TemporaryDirectory() as tmp:
+            result, captured, calls, output = self._run(descriptor, tmp)
+        self.assertEqual(result, (True, "ses_generic"))
+        cmd = captured["cmd"]
+        if cmd[:2] == ["caffeinate", "-i"]:
+            cmd = cmd[2:]
+        self.assertEqual(cmd[:3], ["myagent", "run", "--auto"])
+        self.assertEqual(cmd.count("--isolated"), 1)
+        self.assertIn("--format", cmd)
+        self.assertNotIn("--standalone", cmd)
+        env = captured["env"]
+        self.assertNotIn("OPENCODE_DISABLE_AUTOUPDATE", env)
+        self.assertEqual(env["MYAGENT_NO_TELEMETRY"], "1")
+        # No declared cleanup: the reported session id is left alone.
+        self.assertEqual(calls, [])
+        self.assertNotIn("session delete", output)
+
+    def test_declared_cleanup_receives_the_session_id(self):
+        descriptor = self._generic(cleanup={"command": ["myagent", "session", "rm",
+                                                        "{session_id}"]})
+        with tempfile.TemporaryDirectory() as tmp:
+            result, _captured, calls, _output = self._run(descriptor, tmp)
+        self.assertEqual(result[0], True)
+        self.assertIn(["myagent", "session", "rm", "ses_generic"], [call[0] for call in calls])
+
+    def test_cleanup_failure_warns_and_preserves_the_result(self):
+        def failing(cmd, **kwargs):
+            return SimpleNamespace(returncode=7, stdout="", stderr="no such session")
+
+        descriptor = self._generic(cleanup={"command": ["myagent", "cleanup",
+                                                        "{session_id}"], "timeout": 5})
+        with tempfile.TemporaryDirectory() as tmp:
+            result, _captured, _calls, output = self._run(descriptor, tmp, cleanup_run=failing)
+        self.assertEqual(result, (True, "ses_generic"))
+        self.assertIn("myagent", output)
+        self.assertIn("exited 7", output)
+        self.assertIn("no such session", output)
+
+    def test_cleanup_spawn_error_and_timeout_warn_without_aborting(self):
+        descriptor = self._generic(cleanup={"command": ["myagent", "cleanup",
+                                                        "{session_id}"]})
+        for error, needle in ((OSError("missing"), "failed to start"),
+                              (subprocess.TimeoutExpired(cmd="myagent", timeout=1), "timed out")):
+            with self.subTest(error=type(error).__name__):
+                def failing(cmd, **kwargs):
+                    raise error
+
+                with tempfile.TemporaryDirectory() as tmp:
+                    result, _captured, _calls, output = self._run(
+                        descriptor, tmp, cleanup_run=failing)
+                self.assertEqual(result, (True, "ses_generic"))
+                self.assertIn(needle, output)
+
+
+class DescriptorChecksTests(unittest.TestCase):
+    def setUp(self):
+        # tearDownModule's preflight fixture patches probe_model module-wide;
+        # these cases exercise the real capability-aware probe.
+        _PROBE_PATCH.stop()
+        self.addCleanup(_PROBE_PATCH.start)
+
+    def test_session_list_check_is_skipped_for_a_generic_adapter(self):
+        descriptor = run_queue.resolve_worker_descriptor(
+            {"worker_cmd": "myagent", "worker_descriptor": {"dialect": "generic"}})
+        with patch.object(run_queue.subprocess, "run") as run:
+            run_queue.check_active_runs(descriptor=descriptor)
+        run.assert_not_called()
+
+    def test_undelcared_model_check_is_unknown_not_success(self):
+        self.assertIsNone(monitor.probe_model("lor/one", None))
+        with patch.object(monitor.subprocess, "run") as run:
+            self.assertIsNone(monitor.probe_model("lor/one", None))
+        run.assert_not_called()
+
+    def test_declared_model_command_is_used(self):
+        proc = SimpleNamespace(returncode=0, stdout="lor/one\nother/model\n", stderr="")
+        with patch.object(monitor.subprocess, "run", return_value=proc) as run:
+            self.assertTrue(monitor.probe_model("one", ["myagent", "models"]))
+        self.assertEqual(run.call_args[0][0], ["myagent", "models"])
 
 
 class LocalModelMainTests(unittest.TestCase):

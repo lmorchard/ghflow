@@ -27,6 +27,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import monitor as monitor_mod
+import worker
 from runner_workspace import git_output, worker_owns_workspace
 
 DEFAULT_SESSION_TIMEOUT = 5400
@@ -372,18 +373,29 @@ def run_session(step, issue_url, notes_dir, options, cli_fn=None, log_hook=None,
                                           step=step, remote=True)
     else:
         prompt_text = deps.compose_prompt(options["skill_dir"], h_out.get("dispatch_prompt", ""), step=step)
-    worker_cmd = deps.resolve_worker_cmd(options)
+    descriptor = options.get("worker_descriptor")
+    if descriptor is not None:
+        worker_cmd = descriptor.cmd
+    else:
+        worker_cmd = deps.resolve_worker_cmd(options)
     cmd = [worker_cmd, "run", "--auto", "--format", "json",
            "--title", f"Queue runner {step} {stamp}"]
     if options.get("model"):
         cmd += ["--model", options["model"]]
     if options.get("standalone"):
-        cmd += deps.worker_run_flags(worker_cmd)
+        if descriptor is not None:
+            cmd += list(descriptor.isolation_args)
+        else:
+            cmd += deps.worker_run_flags(worker_cmd)
     cmd.append(prompt_text)
     if shutil.which("caffeinate") and sys.platform == "darwin":
         cmd = ["caffeinate", "-i", *cmd]
 
-    env = dict(os.environ, OPENCODE_DISABLE_AUTOUPDATE="1")
+    env = dict(os.environ)
+    if descriptor is not None:
+        env.update(descriptor.env)
+    else:
+        env["OPENCODE_DISABLE_AUTOUPDATE"] = "1"
     if remote_worker and options.get("worker_skill_dir"):
         # This path must not be resolved on the controller: it names the skill
         # copy inside the worker's filesystem, which the controller cannot see.
@@ -424,9 +436,12 @@ def run_session(step, issue_url, notes_dir, options, cli_fn=None, log_hook=None,
     if options.get("session_cwd") and not remote_worker:
         print(f"[{time.strftime('%X')}] Session cwd: {options['session_cwd']}", flush=True)
     if options.get("standalone"):
-        major = deps.worker_major(worker_cmd)
-        print(f"[{time.strftime('%X')}] Worker {worker_cmd} is OpenCode {major}.x; "
-              f"{'passing --standalone' if major >= 2 else 'no --standalone (2.x only)'}", flush=True)
+        if descriptor is not None:
+            print(f"[{time.strftime('%X')}] {descriptor.diagnostic()}", flush=True)
+        else:
+            major = deps.worker_major(worker_cmd)
+            print(f"[{time.strftime('%X')}] Worker {worker_cmd} is OpenCode {major}.x; "
+                  f"{'passing --standalone' if major >= 2 else 'no --standalone (2.x only)'}", flush=True)
     log_fp = open(session_log, "w", encoding="utf-8")
     # Run the worker in its own process group so the runner can reap the whole
     # tree, not just the direct child. `opencode run` spawns its own children
@@ -656,9 +671,14 @@ def run_session(step, issue_url, notes_dir, options, cli_fn=None, log_hook=None,
             print(f"[{time.strftime('%X')}] Session log hook failed: {error}", flush=True)
 
     if session_id:
-        worker_cmd = deps.resolve_worker_cmd(options)
-        subprocess.run([worker_cmd, "session", "delete", session_id],
-                       stdin=subprocess.DEVNULL, capture_output=True)
+        if descriptor is not None:
+            worker.run_cleanup(
+                descriptor, session_id,
+                print_fn=lambda line: print(f"[{time.strftime('%X')}] {line}", flush=True))
+        else:
+            worker_cmd = deps.resolve_worker_cmd(options)
+            subprocess.run([worker_cmd, "session", "delete", session_id],
+                           stdin=subprocess.DEVNULL, capture_output=True)
     if primary_before is not None:
         change = deps.primary_checkout_change(primary_before,
                                               git_output(["status", "--porcelain"], cwd=primary_cwd))

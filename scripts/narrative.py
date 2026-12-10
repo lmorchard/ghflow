@@ -17,6 +17,8 @@ import tempfile
 import time
 from pathlib import Path
 
+import worker
+
 DEFAULT_CATEGORY = "lab-notebook"
 EXCERPT_CHARS = 12000
 SUMMARY_TIMEOUT_SECONDS = 240
@@ -78,30 +80,31 @@ def deterministic_summary(step, issue, success, info, pr_url=None, head=None):
 def resolve_worker_cmd(options=None):
     """Resolve the executable command for running worker sessions.
 
-    Precedence:
-    1. options["worker_cmd"]
-    2. options["opencode_cmd"] (deprecated alias)
-    3. GHFLOW_WORKER_CMD environment variable
-    4. GHFLOW_OPENCODE_CMD environment variable (deprecated alias)
-    5. "opencode" default
+    Precedence is the runner's shared one: an explicit command, the deprecated
+    alias, the environment variables, then ``opencode``. The settings-file key
+    is applied by the runner; the notebook receives the resolved descriptor.
     """
-    opts = options or {}
-    return (
-        opts.get("worker_cmd")
-        or opts.get("opencode_cmd")
-        or os.environ.get("GHFLOW_WORKER_CMD")
-        or os.environ.get("GHFLOW_OPENCODE_CMD")
-        or "opencode"
-    )
+    return worker.resolve_worker_cmd(options)
 
 
 def parse_worker_major(version):
     """Return the worker's major version from its --version text, or 1 when unreadable."""
-    match = re.search(r"(\d+)\.\d+", version or "")
-    return int(match.group(1)) if match else 1
+    major = worker.parse_opencode_major(version)
+    return 1 if major is None else major
 
 
 _WORKER_MAJOR_CACHE = {}
+
+
+def worker_version_text(worker_cmd=None):
+    """Return the cached --version text for the worker ("" when unreadable)."""
+    worker_cmd = worker_cmd or resolve_worker_cmd()
+    entry = _WORKER_MAJOR_CACHE.get(worker_cmd)
+    if entry is None:
+        text = worker.worker_version_text(worker_cmd)
+        entry = (text, parse_worker_major(text))
+        _WORKER_MAJOR_CACHE[worker_cmd] = entry
+    return entry[0]
 
 
 def worker_major(worker_cmd=None):
@@ -111,18 +114,12 @@ def worker_major(worker_cmd=None):
     instead of running. The probe is best-effort: an unreadable version falls
     back to 1, the conservative choice.
     """
-    worker = worker_cmd or resolve_worker_cmd()
-    if worker in _WORKER_MAJOR_CACHE:
-        return _WORKER_MAJOR_CACHE[worker]
-    version = ""
-    try:
-        proc = subprocess.run([worker, "--version"], capture_output=True, text=True, timeout=10)
-        version = (proc.stdout or "") + (proc.stderr or "")
-    except (OSError, subprocess.SubprocessError):
-        version = ""
-    major = parse_worker_major(version)
-    _WORKER_MAJOR_CACHE[worker] = major
-    return major
+    worker_cmd = worker_cmd or resolve_worker_cmd()
+    entry = _WORKER_MAJOR_CACHE.get(worker_cmd)
+    if entry is None:
+        worker_version_text(worker_cmd)
+        entry = _WORKER_MAJOR_CACHE[worker_cmd]
+    return entry[1]
 
 
 def worker_run_flags(worker_cmd=None):
@@ -130,14 +127,22 @@ def worker_run_flags(worker_cmd=None):
     return ["--standalone"] if worker_major(worker_cmd) >= 2 else []
 
 
+def worker_descriptor(options=None):
+    """Return the run's resolved descriptor, resolving one when absent."""
+    options = options or {}
+    resolved = options.get("worker_descriptor")
+    if isinstance(resolved, worker.WorkerDescriptor):
+        return resolved
+    return worker.resolve_descriptor(
+        options, run_flags=worker_run_flags, major_fn=worker_major,
+        version_text_fn=worker_version_text)
+
+
 def delete_summary_session(run, options, session_id, print_fn=print):
-    """Delete one OpenCode session created by the summary call; never raise."""
-    worker_cmd = resolve_worker_cmd(options)
-    try:
-        run([worker_cmd, "session", "delete", session_id],
-            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
-    except Exception as error:
-        print_fn(f"[notebook] summary session cleanup failed: {error}")
+    """Run the declared session cleanup for one summary call; never raise."""
+    descriptor = worker_descriptor(options)
+    worker.run_cleanup(descriptor, session_id, run=run,
+                       print_fn=lambda line: print_fn(f"[notebook] {line}"))
 
 
 def summary_prompt(step, issue, success, info, excerpt):
@@ -166,15 +171,16 @@ def summarize_session(step, issue, success, info, log_path, options, run=subproc
     fallback = deterministic_summary(step, issue, success, info)
     if not excerpt:
         return fallback, "facts"
-    worker_cmd = resolve_worker_cmd(options)
-    cmd = [worker_cmd, "run", "--auto", "--format", "json",
+    descriptor = worker_descriptor(options)
+    cmd = [descriptor.cmd, "run", "--auto", "--format", "json",
            "--title", f"Run notebook summary {time.strftime('%Y%m%d-%H%M%S')}"]
     if options.get("model"):
         cmd += ["--model", options["model"]]
     if options.get("standalone"):
-        cmd += worker_run_flags(worker_cmd)
+        cmd += list(descriptor.isolation_args)
     cmd.append(summary_prompt(step, issue, success, info, excerpt))
-    env = dict(os.environ, OPENCODE_DISABLE_AUTOUPDATE="1")
+    env = dict(os.environ)
+    env.update(descriptor.env)
     try:
         proc = run(cmd, capture_output=True, text=True, timeout=SUMMARY_TIMEOUT_SECONDS,
                    cwd=options.get("cwd"), env=env)

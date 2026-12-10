@@ -23,6 +23,7 @@ import runner_action
 import runner_prompts
 import runner_records
 import runner_session
+import worker
 from runner_workspace import (
     committed_count,
     execute_submit_pr,
@@ -82,6 +83,12 @@ SETTINGS = {
         "kind": "str",
         "default": "opencode",
         "absent": "falls back to `opencode` on PATH",
+    },
+    "worker": {
+        "env": worker.DESCRIPTOR_ENV,
+        "kind": "object",
+        "default": None,
+        "absent": "the built-in OpenCode dialect with today's behavior",
     },
     "worker_skill_dir": {
         "env": "GHFLOW_WORKER_SKILL_DIR",
@@ -225,6 +232,27 @@ def parse_worker_major(version):
 _WORKER_MAJOR_CACHE = {}
 
 
+def worker_version_text(worker_cmd=None):
+    """Return the cached --version text for worker_cmd ("" when unreadable).
+
+    The probe runs once per command.  ``worker_major`` fills this cache, so
+    diagnostics can report an observed version without a second subprocess and
+    without inventing one when the probe failed.
+    """
+    cmd = worker_cmd or resolve_worker_cmd()
+    entry = _WORKER_MAJOR_CACHE.get(cmd)
+    if entry is None:
+        text = ""
+        try:
+            proc = subprocess.run([cmd, "--version"], capture_output=True, text=True, timeout=10)
+            text = (proc.stdout or "") + (proc.stderr or "")
+        except (OSError, subprocess.SubprocessError):
+            text = ""
+        entry = (text, parse_worker_major(text))
+        _WORKER_MAJOR_CACHE[cmd] = entry
+    return entry[0]
+
+
 def worker_major(worker_cmd=None):
     """Return the OpenCode major version for worker_cmd, cached per command.
 
@@ -232,23 +260,29 @@ def worker_major(worker_cmd=None):
     instead of running, which fails every session. The probe is best-effort: an
     unreadable version falls back to 1, the conservative choice.
     """
-    worker = worker_cmd or resolve_worker_cmd()
-    if worker in _WORKER_MAJOR_CACHE:
-        return _WORKER_MAJOR_CACHE[worker]
-    version = ""
-    try:
-        proc = subprocess.run([worker, "--version"], capture_output=True, text=True, timeout=10)
-        version = (proc.stdout or "") + (proc.stderr or "")
-    except (OSError, subprocess.SubprocessError):
-        version = ""
-    major = parse_worker_major(version)
-    _WORKER_MAJOR_CACHE[worker] = major
-    return major
+    cmd = worker_cmd or resolve_worker_cmd()
+    entry = _WORKER_MAJOR_CACHE.get(cmd)
+    if entry is None:
+        worker_version_text(cmd)
+        entry = _WORKER_MAJOR_CACHE[cmd]
+    return entry[1]
 
 
 def worker_run_flags(worker_cmd=None):
     """Return the flags that start an isolated worker run for this OpenCode major."""
     return ["--standalone"] if worker_major(worker_cmd) >= 2 else []
+
+
+def resolve_worker_descriptor(options=None):
+    """Resolve one worker descriptor for the run.
+
+    The command, dialect, isolation, cleanup, environment, and declared
+    optional commands are fixed here and reused by task sessions, notebook
+    summaries, startup checks, and merge-train conflict repair.
+    """
+    return worker.resolve_descriptor(
+        options, config=load_config(), run_flags=worker_run_flags,
+        major_fn=worker_major, version_text_fn=worker_version_text)
 
 
 def run_cli(*args, cwd=None, cli_path=None):
@@ -352,6 +386,16 @@ def _coerce_setting(kind, value):
         if isinstance(value, (list, tuple)):
             return [str(item).strip() for item in value if str(item).strip()]
         return [item.strip() for item in str(value).split(",") if item.strip()]
+    if kind == "object":
+        if isinstance(value, dict):
+            return value
+        try:
+            parsed = json.loads(str(value))
+        except ValueError as error:
+            raise SettingsError(f"worker descriptor is not valid JSON: {error}") from error
+        if not isinstance(parsed, dict):
+            raise SettingsError("worker descriptor must be a JSON object.")
+        return parsed
     text = str(value).strip()
     if kind == "path":
         # A settings file may write ~/bin/opencode; expand it once here so every
@@ -691,12 +735,20 @@ def is_runner_or_session_process_alive(current_pid=None):
         return True
 
 
-def check_active_runs(worker_cmd=None, process_checker=None):
+def check_active_runs(worker_cmd=None, process_checker=None, descriptor=None):
     """Raise RuntimeError if an unattended session was active in the last 30 minutes and its process is alive."""
-    cmd = worker_cmd or resolve_worker_cmd()
-    if not shutil.which(cmd):
-        return
-    proc = subprocess.run([cmd, "session", "list", "--format", "json"], stdin=subprocess.DEVNULL,
+    if descriptor is not None:
+        command = descriptor.command("session_list")
+        if not command:
+            # No declared session-list operation: the check is skipped, not a
+            # success. A generic adapter is never handed OpenCode's subcommand.
+            return
+    else:
+        cmd = worker_cmd or resolve_worker_cmd()
+        if not shutil.which(cmd):
+            return
+        command = [cmd, "session", "list", "--format", "json"]
+    proc = subprocess.run(command, stdin=subprocess.DEVNULL,
                           capture_output=True, text=True)
     if proc.returncode != 0:
         return
@@ -3113,6 +3165,9 @@ def main(argv=None):
                         help="worker executable command (e.g. opencode, custom wrapper; default: opencode or GHFLOW_WORKER_CMD)")
     parser.add_argument("--opencode-cmd", dest="worker_cmd",
                         help="deprecated alias for --worker-cmd")
+    parser.add_argument("--worker-descriptor", metavar="JSON",
+                        help="per-run worker descriptor as a JSON object; overrides "
+                             f"{worker.DESCRIPTOR_ENV} and the settings file's worker key")
     parser.add_argument("--auto-merge", action="store_true",
                         help="eagerly merge DONE issues carrying the merge:auto label")
     parser.add_argument("--observe-risk", action="store_true",
@@ -3247,7 +3302,13 @@ def main(argv=None):
         return launch_status
 
     notes_dir.mkdir(parents=True, exist_ok=True)
-    resolved_cmd = resolve_worker_cmd({"worker_cmd": args.worker_cmd})
+    try:
+        descriptor = resolve_worker_descriptor(
+            {"worker_cmd": args.worker_cmd, "worker_descriptor": args.worker_descriptor})
+    except (worker.WorkerConfigError, SettingsError) as error:
+        parser.error(str(error))
+    resolved_cmd = descriptor.cmd
+    print(f"[{time.strftime('%X')}] Worker {descriptor.diagnostic()}", flush=True)
     if args.merge_train:
         scripts_dir = str(Path(__file__).resolve().parent)
         if scripts_dir not in sys.path:
@@ -3256,6 +3317,7 @@ def main(argv=None):
         return merge_train_mod.run_from_queue_args(
             args, model=model, review_model=review_model,
             owner=owner, project=project, worker_cmd=resolved_cmd,
+            worker_descriptor=args.worker_descriptor,
         )
     options = {
         "model": model, "review_model": review_model,
@@ -3264,6 +3326,7 @@ def main(argv=None):
         "worker_workspace": "remote" if args.worker_skill_dir else "local",
         "worker_cmd": resolved_cmd,
         "opencode_cmd": resolved_cmd,
+        "worker_descriptor": descriptor,
         "deadline": deadline_str, "cwd": os.getcwd(), "standalone": True,
         "max_turns": args.max_turns, "session_timeout": args.session_timeout,
         "step_idle_timeout": args.step_idle_timeout,
@@ -3333,7 +3396,7 @@ def main(argv=None):
     if not args.allow_concurrent:
         try:
             acquire_run_lock(notes_dir, target)
-            check_active_runs(worker_cmd=resolved_cmd)
+            check_active_runs(descriptor=descriptor)
         except RuntimeError as error:
             lock_info = {"error": str(error)}
             session_monitor.add("runner_lock", "preflight", monitor_mod.STOP,
@@ -3357,8 +3420,8 @@ def main(argv=None):
     identity_out, _ = run_cli("identity", cwd=options.get("cwd"))
     exec_user, _ = run_cli("exec", "--", "gh", "api", "user", cwd=options.get("cwd"))
     exec_login = exec_user.get("login") if isinstance(exec_user, dict) else None
-    model_available = monitor_mod.probe_model(model, resolved_cmd)
-    review_available = monitor_mod.probe_model(review_model, resolved_cmd)
+    model_available = monitor_mod.probe_model(model, descriptor.command("models"))
+    review_available = monitor_mod.probe_model(review_model, descriptor.command("models"))
     endpoint_url = os.environ.get("LLAMA_CPP_BASE_URL") if args.monitor_endpoint else None
     endpoint_ok = monitor_mod.probe_endpoint(endpoint_url) if endpoint_url else None
     session_monitor.preflight(facts_out, identity=identity_out, exec_login=exec_login,

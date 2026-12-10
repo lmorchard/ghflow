@@ -241,6 +241,8 @@ def build_repair_command(args, issue_url):
         cmd += ["--project", str(args.project)]
     if getattr(args, "worker_cmd", None):
         cmd += ["--worker-cmd", args.worker_cmd]
+    if getattr(args, "worker_descriptor", None):
+        cmd += ["--worker-descriptor", str(args.worker_descriptor)]
     if getattr(args, "worker_skill_dir", None):
         cmd += ["--worker-skill-dir", args.worker_skill_dir]
     for prov in (getattr(args, "local_provider", None) or []):
@@ -420,7 +422,8 @@ def coordinate_merge_train(args, refs, *,
     return 0 if not remaining_conflicts else 3
 
 
-def run_from_queue_args(queue_args, *, model, review_model, owner=None, project=None, worker_cmd=None):
+def run_from_queue_args(queue_args, *, model, review_model, owner=None, project=None,
+                        worker_cmd=None, worker_descriptor=None):
     """Bridge ``run_queue.py --merge-train`` into ``coordinate_merge_train``."""
     repo = getattr(queue_args, "repo", None) or repo_from_cwd()
     if not repo:
@@ -459,6 +462,7 @@ def run_from_queue_args(queue_args, *, model, review_model, owner=None, project=
         context_warn_tokens=getattr(queue_args, "context_warn_tokens", 100000),
         skill_dir=getattr(queue_args, "skill_dir", str(ROOT)),
         worker_cmd=worker_cmd,
+        worker_descriptor=worker_descriptor,
         worker_skill_dir=getattr(queue_args, "worker_skill_dir", None),
         local_provider=list(getattr(queue_args, "local_provider", None) or []),
         allow_remote_models=getattr(queue_args, "allow_remote_models", False),
@@ -495,6 +499,8 @@ def main(argv=None):
     parser.add_argument("--context-warn-tokens", type=int, default=100000)
     parser.add_argument("--skill-dir", default=str(ROOT))
     parser.add_argument("--worker-cmd", help="worker command forwarded to run_queue.py")
+    parser.add_argument("--worker-descriptor",
+                        help="worker descriptor JSON forwarded to run_queue.py")
     parser.add_argument("--worker-skill-dir", help="worker skill dir forwarded to run_queue.py")
     parser.add_argument("--local-provider", action="append", default=[])
     parser.add_argument("--allow-remote-models", action="store_true")

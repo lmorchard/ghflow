@@ -3,6 +3,8 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import monitor
 
@@ -19,6 +21,31 @@ def healthy_facts():
                     "checks": [{"name": "check", "state": "passed"}]},
         "project_facts": {"present": True, "origin": {"present": True, "stale_sources": []}},
     }
+
+
+class CapabilityAwareModelTests(unittest.TestCase):
+    """A model check exists only when the worker descriptor declares it."""
+
+    def test_missing_command_is_unknown_not_success(self):
+        with patch.object(monitor.subprocess, "run") as run:
+            self.assertIsNone(monitor.probe_model("local/model", None))
+        run.assert_not_called()
+
+    def test_declared_command_is_passed_through(self):
+        proc = SimpleNamespace(returncode=0, stdout="local/model\n", stderr="")
+        with patch.object(monitor.subprocess, "run", return_value=proc) as run:
+            self.assertTrue(monitor.probe_model("local/model", ["myagent", "models"]))
+        self.assertEqual(run.call_args[0][0], ["myagent", "models"])
+
+    def test_preflight_text_names_no_agent(self):
+        running = monitor.Monitor(".", write=False)
+        running.preflight(healthy_facts(),
+                          identity={"login": "MokaGnome", "ready": True},
+                          exec_login="MokaGnome", lock={"pid": 1},
+                          model="local/model", model_available=False)
+        text = "\n".join(entry["message"] for entry in running.checks)
+        self.assertIn("worker's model command", text)
+        self.assertNotIn("opencode", text.lower())
 
 
 class PreflightTests(unittest.TestCase):

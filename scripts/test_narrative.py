@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import narrative
+import worker
 
 
 class FakeCli:
@@ -236,6 +237,108 @@ class SummaryTests(unittest.TestCase):
                 {"worker_cmd": "custom-agent"}, run=run, print_fn=lambda *a: None)
         self.assertEqual((summary, source), ("- Done.", "model"))
         self.assertEqual(calls[0][0], "custom-agent")
+
+
+class DescriptorSummaryTests(unittest.TestCase):
+    """The notebook summary uses the run's resolved worker descriptor."""
+
+    def _log(self, tmp):
+        path = Path(tmp) / "session.log"
+        path.write_text("tool output the model should read", encoding="utf-8")
+        return path
+
+    def test_generic_summary_has_no_opencode_commands_or_environment(self):
+        calls = []
+
+        def run(cmd, **kwargs):
+            calls.append((cmd, kwargs))
+            return SimpleNamespace(returncode=0, stderr="", stdout="\n".join([
+                json.dumps({"type": "step_start", "sessionID": "ses_g"}),
+                json.dumps({"type": "text", "part": {"type": "text", "text": "- Done."}}),
+            ]))
+
+        descriptor = worker.build_descriptor(
+            "myagent", {"dialect": "generic", "isolation_args": ["--isolated"],
+                        "env": {"MYAGENT_NO_TELEMETRY": "1"}})
+        with tempfile.TemporaryDirectory() as tmp:
+            summary, source = narrative.summarize_session(
+                "implement-issue", "https://github.com/o/r/issues/1", True, "ses_1",
+                self._log(tmp), {"worker_descriptor": descriptor, "standalone": True},
+                run=run, print_fn=lambda *a: None)
+        self.assertEqual((summary, source), ("- Done.", "model"))
+        self.assertEqual(len(calls), 1)  # no version probe and no cleanup
+        cmd, kwargs = calls[0]
+        self.assertEqual(cmd[:3], ["myagent", "run", "--auto"])
+        self.assertIn("--isolated", cmd)
+        self.assertNotIn("--standalone", cmd)
+        self.assertNotIn("OPENCODE_DISABLE_AUTOUPDATE", kwargs["env"])
+        self.assertEqual(kwargs["env"]["MYAGENT_NO_TELEMETRY"], "1")
+
+    def test_forwarded_descriptor_is_not_resolved_again(self):
+        descriptor = worker.build_descriptor("myagent", {"dialect": "generic"})
+        calls = []
+
+        def run(cmd, **kwargs):
+            calls.append(cmd)
+            return SimpleNamespace(returncode=0, stderr="", stdout=json.dumps(
+                {"type": "text", "part": {"type": "text", "text": "- Done."}}) + "\n")
+
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch("narrative.worker.resolve_descriptor",
+                   side_effect=AssertionError("descriptor must be reused")):
+            summary, source = narrative.summarize_session(
+                "implement-issue", "https://github.com/o/r/issues/1", True, "ses_1",
+                self._log(tmp), {"worker_descriptor": descriptor}, run=run,
+                print_fn=lambda *a: None)
+        self.assertEqual((summary, source), ("- Done.", "model"))
+        self.assertEqual(calls[0][0], "myagent")
+
+    def test_declared_cleanup_gets_the_summary_session_id(self):
+        calls = []
+
+        def run(cmd, **kwargs):
+            calls.append((cmd, kwargs))
+            if cmd[1:2] == ["session"]:
+                return SimpleNamespace(returncode=0, stdout="", stderr="")
+            return SimpleNamespace(returncode=0, stderr="", stdout="\n".join([
+                json.dumps({"type": "step_start", "sessionID": "ses_g"}),
+                json.dumps({"type": "text", "part": {"type": "text", "text": "- Done."}}),
+            ]))
+
+        descriptor = worker.build_descriptor(
+            "myagent", {"dialect": "generic",
+                        "cleanup": {"command": ["myagent", "session", "rm", "{session_id}"]}})
+        with tempfile.TemporaryDirectory() as tmp:
+            narrative.summarize_session(
+                "implement-issue", "https://github.com/o/r/issues/1", True, "ses_1",
+                self._log(tmp), {"worker_descriptor": descriptor}, run=run,
+                print_fn=lambda *a: None)
+        self.assertIn(["myagent", "session", "rm", "ses_g"], [call[0] for call in calls])
+
+    def test_cleanup_failure_warns_and_the_summary_survives(self):
+        warnings = []
+
+        def run(cmd, **kwargs):
+            if cmd[1:2] in (["session"], ["cleanup"]):
+                return SimpleNamespace(returncode=4, stdout="", stderr="cleanup refused")
+            return SimpleNamespace(returncode=0, stderr="", stdout="\n".join([
+                json.dumps({"type": "step_start", "sessionID": "ses_g"}),
+                json.dumps({"type": "text", "part": {"type": "text", "text": "- Done."}}),
+            ]))
+
+        descriptor = worker.build_descriptor(
+            "myagent", {"dialect": "generic",
+                        "cleanup": {"command": ["myagent", "cleanup", "{session_id}"]}})
+        with tempfile.TemporaryDirectory() as tmp:
+            summary, source = narrative.summarize_session(
+                "implement-issue", "https://github.com/o/r/issues/1", True, "ses_1",
+                self._log(tmp), {"worker_descriptor": descriptor}, run=run,
+                print_fn=lambda line, *a: warnings.append(line))
+        self.assertEqual((summary, source), ("- Done.", "model"))
+        joined = "\n".join(warnings)
+        self.assertIn("myagent", joined)
+        self.assertIn("exited 4", joined)
+        self.assertIn("cleanup refused", joined)
 
 
 class RunNotebookTests(unittest.TestCase):
