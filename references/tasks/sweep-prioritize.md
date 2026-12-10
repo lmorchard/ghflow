@@ -47,7 +47,7 @@ Once rankings are confirmed, dispatch a subagent to update the project board und
 
 1. If the issue is not on the board, add it with `python3 "$GHFLOW_CLI" board set-status ISSUE_URL --owner OWNER --project NUMBER --status "Backlog"`. Do not use set-status to move an issue that is already on the board.
 2. Set the confirmed `Priority` with `python3 "$GHFLOW_CLI" board set-field ISSUE_URL --owner OWNER --project NUMBER --field "Priority" --value "P1"`, and the confirmed `Size` the same way with `--field "Size"`, under [Other single-select fields](../shared/board-status.md#other-single-select-fields).
-3. Confirm each read-back. Do not use raw `gh project item-edit` commands.
+3. Confirm each read-back. Do not use raw `gh project item-edit` commands. <!-- allow-bare-gh: names the forbidden command, not a run instruction -->
 
 An issue keeps its Status: a promotion to `P0` or `P1` leaves it in `Backlog` for curation, and a demotion of an issue in an active column is a separate decision under [Priority tiers](../shared/board-status.md#priority-tiers).
 

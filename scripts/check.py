@@ -23,13 +23,32 @@ BARE_GH_WRITE = re.compile(
     r"pr\s+(?:merge|update-branch|edit|close|reopen|comment|review|ready|create)|"
     r"issue\s+(?:edit|close|reopen|comment|create|pin|unpin|delete)|"
     r"repo\s+edit|"
-    r"api\s+(?:-X|--method)\s+(?:PUT|POST|DELETE)\b"
+    r"project\s+item-(?:edit|add)|"
+    r"label\s+(?:create|edit|delete)|"
+    r"release\s+(?:create|edit|delete)|"
+    r"workflow\s+run|"
+    r"secret\s+(?:set|delete)|"
+    r"variable\s+(?:set|delete)"
     r")"
 )
+# `gh api` needs the rest of the line to tell a write from a read. The lint
+# reads one line at a time: it cannot see a mutation inside a heredoc, a shell
+# variable, or a script, and it does not parse shell.
+BARE_GH_API = re.compile(r"\bgh\s+api\b")
+GH_WRITE_METHOD = re.compile(r"(?:-X|--method)\s+(?:PUT|PATCH|POST|DELETE)\b")
+GH_READ_METHOD = re.compile(r"(?:-X|--method)\s+GET\b")
+GH_FIELD_FLAG = re.compile(r"(?:-f|--raw-field|-F|--field|--input)\b")
+GRAPHQL_MUTATION = re.compile(r"query\s*=[^\n]*?\bmutation\b")
+# A `git` invocation that sets commit attribution and must run under the
+# identity. `git branch`, `git worktree`, `git tag`, and `git add` do not set
+# attribution and stay out.
+BARE_GIT_WRITE = re.compile(r"\bgit\s+(?:push|commit)\b")
 # An identity wrapper directly before a `gh` write.
 EXEC_PREFIX = re.compile(r'(?:ghflow|\$GHFLOW_CLI"?)\s+exec\s+--\s*$')
 # Marks a line whose bare `gh` write is deliberate, with the reason recorded.
 ALLOW_MARKER = "allow-bare-gh"
+# The same marker for a deliberate bare `git` write.
+ALLOW_BARE_GIT = "allow-bare-git"
 # The read tool truncates a prose line at this many UTF-8 bytes and asks for a
 # raw re-read.
 MAX_PROSE_LINE = 768
@@ -47,6 +66,24 @@ def frontmatter(text):
         if sep:
             fields[key.strip()] = value.strip()
     return fields
+
+
+def linked_markdown(entries):
+    """Return the Markdown files reachable by relative links from the entries."""
+    reachable = set()
+    queue = [path.resolve() for path in entries]
+    while queue:
+        path = queue.pop()
+        if path in reachable:
+            continue
+        reachable.add(path)
+        for target in LINK.findall(path.read_text()):
+            if re.match(r"^[a-z]+:", target) or target.startswith("#"):
+                continue
+            resolved = (path.parent / target.split("#")[0]).resolve()
+            if resolved.suffix == ".md" and resolved.is_file():
+                queue.append(resolved)
+    return reachable
 
 
 def check_skills(root=ROOT):
@@ -85,6 +122,12 @@ def check_skills(root=ROOT):
             errors.append(f"{task.relative_to(root)}: not reachable from entry skills")
         if frontmatter(task.read_text()) is not None:
             errors.append(f"{task.relative_to(root)}: task reference has skill frontmatter")
+    reachable = linked_markdown(expected)
+    for reference in sorted((root / "references").rglob("*.md")):
+        if reference.is_relative_to(root / "references/tasks"):
+            continue
+        if reference.resolve() not in reachable:
+            errors.append(f"{reference.relative_to(root)}: not reachable from an entry skill")
     for path in paths:
         rel = path.relative_to(root)
         fields = frontmatter(path.read_text())
@@ -196,30 +239,63 @@ def instruction_markdown(root=ROOT):
     ]
 
 
-def check_bare_gh_writes(root=ROOT):
-    """Flag documented gh write commands that do not run under the agent identity."""
+def bare_gh_write_spans(line):
+    """Return the spans of documented gh writes on one line."""
+    spans = [match.span() for match in BARE_GH_WRITE.finditer(line)]
+    for match in BARE_GH_API.finditer(line):
+        rest = line[match.end():]
+        endpoint = rest.strip().split(maxsplit=1)
+        is_graphql = bool(endpoint and endpoint[0] == "graphql")
+        if GH_WRITE_METHOD.search(rest):
+            spans.append(match.span())
+        elif is_graphql:
+            if GRAPHQL_MUTATION.search(rest):
+                spans.append(match.span())
+        elif GH_FIELD_FLAG.search(rest) and not GH_READ_METHOD.search(rest):
+            spans.append(match.span())
+    return spans
+
+
+def bare_write_errors(root, spans, marker, diagnostic):
+    """Flag instruction lines with a write that no exec prefix guards."""
     errors = []
     for path in instruction_markdown(root):
         name = path.relative_to(root).as_posix()
         for number, line in enumerate(path.read_text().splitlines(), start=1):
-            if ALLOW_MARKER in line:
+            if marker in line:
                 continue
-            matches = list(BARE_GH_WRITE.finditer(line))
+            matches = spans(line)
             if not matches:
                 continue
-            if all(EXEC_PREFIX.search(line[:match.start()]) for match in matches):
+            if all(EXEC_PREFIX.search(line[:start]) for start, _ in matches):
                 continue
-            errors.append(
-                f"{name}:{number}: bare gh write; run it under the identity with"
-                " a ghflow write command or 'ghflow exec -- gh ...', or mark the"
-                f" line with <!-- {ALLOW_MARKER}: reason -->")
+            errors.append(f"{name}:{number}: {diagnostic}")
     return errors
+
+
+def check_bare_gh_writes(root=ROOT):
+    """Flag documented gh write commands that do not run under the agent identity."""
+    return bare_write_errors(
+        root, bare_gh_write_spans, ALLOW_MARKER,
+        "bare gh write; run it under the identity with a ghflow write command or"
+        " 'ghflow exec -- gh ...', or mark the line with"
+        f" <!-- {ALLOW_MARKER}: reason -->")
+
+
+def check_bare_git_writes(root=ROOT):
+    """Flag documented git push and git commit commands without the wrapper."""
+    return bare_write_errors(
+        root, lambda line: [match.span() for match in BARE_GIT_WRITE.finditer(line)],
+        ALLOW_BARE_GIT,
+        "bare git write; run it under the identity with 'ghflow exec -- git ...',"
+        f" or mark the line with <!-- {ALLOW_BARE_GIT}: reason -->")
 
 
 def check_line_width(root=ROOT):
     """Fail on a prose line that the read tool would truncate."""
     errors = []
-    files = [root / "SKILL.md", *sorted((root / "references").rglob("*.md"))]
+    files = [root / "SKILL.md", *sorted((root / "references").rglob("*.md")),
+             *sorted((root / "skills").glob("*/SKILL.md"))]
     for path in files:
         if not path.is_file():
             continue
@@ -242,7 +318,7 @@ def check_line_width(root=ROOT):
 
 def main():
     errors = (check_skills() + bundle_skill.check_bundles(ROOT) + check_links() + check_scenario_skills()
-              + check_bare_gh_writes() + check_line_width())
+              + check_bare_gh_writes() + check_bare_git_writes() + check_line_width())
     for error in errors:
         print(error, file=sys.stderr)
     return 1 if errors else 0

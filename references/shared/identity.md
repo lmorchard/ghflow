@@ -83,7 +83,7 @@ Run every GitHub write under the selected identity. Prefer a `ghflow` write comm
 
 `facts` and `pr-state` report `effective_gh_login` and `identity_mismatch`. `effective_gh_login` is the login that a plain `gh` call in this environment uses. `identity_mismatch` is `true` when that login differs from the selected login, `false` when it matches, and `null` when the check could not run. Read these fields before a write. When `identity_mismatch` is `true`, a plain `gh` call would use the wrong account: run writes only through `ghflow` write commands or `ghflow exec`, and report the mismatch in your result.
 
-Before a direct `git commit`, `ghflow exec` requires a selected author name and email.
+Before a direct `git commit`, `ghflow exec` requires a selected author name and email. <!-- allow-bare-git: names the command, not a run instruction -->
 This check does not require a GitHub read, so a local commit can remain offline.
 The command does not inspect scripts or other arbitrary subprocesses for hidden writes.
 

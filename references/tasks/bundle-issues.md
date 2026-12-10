@@ -46,7 +46,7 @@ When the user approves a bundle:
    - Include a concise problem statement, the shared boundary, and success criteria for the whole initiative.
    - Apply the `theme` label to identify it as a thematic parent umbrella issue. If the label does not exist, create it:
      ```bash
-     gh label create "theme" --repo OWNER/REPO --description "Thematic parent umbrella issue" --color "6f42c1"
+     python3 "$GHFLOW_CLI" exec -- gh label create "theme" --repo OWNER/REPO --description "Thematic parent umbrella issue" --color "6f42c1"
      ```
    - For an existing parent issue, ensure the `theme` label is applied.
 2. Link the child issues to the parent using native GitHub sub-issue relationships:
