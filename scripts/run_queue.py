@@ -22,6 +22,7 @@ if str(_ROOT) not in sys.path:
 import monitor as monitor_mod
 import narrative
 import runner_action
+import runner_records
 from cli.scheduler import auto_merge_eligible, is_verdict_blocking, next_step
 
 DEFAULT_FLOOR_MINUTES = 30
@@ -2386,6 +2387,33 @@ def published_pr_state(published):
     }
 
 
+def seed_recovered_pr(issue_ref, published, cli_fn=run_cli, cwd=None):
+    """Recover a checkpoint's PR identity, then read the live PR directly.
+
+    The issue-to-PR link can lag a restart. The record names the branch, so a
+    repository/head-branch lookup can find the same PR without creating a
+    duplicate. When the lookup finds nothing, the recorded identity is the
+    fallback and the next reconciliation keeps the same PR.
+    """
+    seeded = published_pr_state(published)
+    if not seeded:
+        return None
+    branch = seeded.get("head_branch")
+    repo = repo_from_github_url(issue_ref)
+    found = find_open_pr(repo, branch, cwd, cli_fn=cli_fn) if repo and branch else None
+    if not found:
+        return seeded
+    return {
+        "number": found.get("number"),
+        "url": found.get("url") or seeded.get("url"),
+        "head": found.get("headRefOid") or seeded.get("head"),
+        "head_branch": branch,
+        "base": found.get("baseRefName") or seeded.get("base"),
+        "is_draft": found.get("isDraft", True),
+        "state": "OPEN",
+    }
+
+
 def stale_facts_warning(facts):
     """Return a warning when origin's project facts name stale sources."""
     project = (facts or {}).get("project_facts") or {}
@@ -3080,6 +3108,132 @@ def format_symbol_index(symbol_results):
             else:
                 lines.append(f"- `{sym}` at `{loc}`")
     return "\n".join(lines)
+
+
+def recover_action_history(issue_ref, cli_fn=run_cli, cwd=None):
+    """Read the issue's durable action records and reconstruct restart state.
+
+    Returns ``(recovery, error)``. An unreadable history is an error so the
+    caller can fail safe instead of resetting correction counts from a partial
+    read.
+    """
+    records, error = runner_records.read_records(cli_fn, issue_ref, cwd=cwd)
+    if error:
+        return None, error
+    return runner_records.recover(records), None
+
+
+def _start_identity(record):
+    fields = (record or {}).get("fields") or {}
+    def value(key):
+        return (fields.get(key) or "").strip().strip("`") or None
+    return {
+        "pr": runner_records.delivered_pr(record),
+        "head": runner_records.record_head(record, "initial head"),
+        "branch": value("head branch"),
+        "base": value("base"),
+        "repo": value("repository"),
+    }
+
+
+def resolve_interrupted_action(issue_ref, start_record, state, cli_fn=run_cli, cwd=None):
+    """Read the live PR for an unmatched action start before further writes.
+
+    Returns a dict with ``status`` ``published`` when the live PR proves the
+    action produced a publication, or ``unknown`` when it cannot be
+    established. The caller records the resolved outcome or an unknown-outcome
+    attention stop; it never repeats the action or creates a second PR.
+    """
+    identity = _start_identity(start_record)
+    live_pr = state.get("pr") or {}
+    if not live_pr.get("url") and identity.get("branch") and identity.get("repo"):
+        found = find_open_pr(identity["repo"], identity["branch"], cwd, cli_fn=cli_fn)
+        if found:
+            live_pr = {"url": found.get("url"), "number": found.get("number"),
+                       "head": found.get("headRefOid"),
+                       "head_branch": identity["branch"],
+                       "is_draft": found.get("isDraft"),
+                       "state": "OPEN"}
+    if not live_pr.get("url"):
+        return {"status": "unknown", "identity": identity,
+                "cause": ("Interrupted action outcome unknown: no open PR was found "
+                          f"for branch `{identity.get('branch') or 'unknown'}`.")}
+    live_head = live_pr.get("head")
+    initial_head = identity.get("head")
+    moved = bool(initial_head and live_head and live_head != initial_head)
+    if moved or not identity.get("pr"):
+        return {"status": "published", "pr": live_pr, "identity": identity}
+    return {"status": "unknown", "identity": identity,
+            "cause": (f"Interrupted action outcome unknown: PR `{live_pr.get('url')}` "
+                      f"is still at `{initial_head or 'unknown'}`; the action's effect "
+                      "cannot be established.")}
+
+
+def record_recovered_outcome(issue_ref, start_record, pr, cli_fn=run_cli, cwd=None):
+    """Write the completion for a resolved interrupted boundary; return error."""
+    identity = _start_identity(start_record)
+    start_url = (start_record or {}).get("url")
+    issue = (start_record or {}).get("fields", {}).get("issue") or issue_ref
+    publication = (f"published: recovered effect from PR `{pr.get('url')}` at head "
+                   f"`{pr.get('head') or 'unknown'}`; the action was not repeated")
+    text = runner_records.format_completion(
+        issue, (start_record or {}).get("fields", {}).get("step", "").strip("`"),
+        start=start_url, repo=identity.get("repo"),
+        pr={"url": identity.get("pr")} if identity.get("pr") else pr,
+        branch=identity.get("branch"), base=identity.get("base"),
+        initial_pr={"head": identity.get("head")},
+        initial_head=identity.get("head"), final_pr=pr, final_head=pr.get("head"),
+        initial_evidence=((start_record or {}).get("fields", {}).get("initial evidence")
+                          or "unknown"),
+        final_evidence=(f"recovered PR state: head `{pr.get('head') or 'unknown'}`; "
+                        "no second publication attempted"),
+        attempts=[{"success": True,
+                   "reason": "recovered after restart; no second publication was attempted"}],
+        publication=publication)
+    _url, error = runner_records.post_required(
+        cli_fn, issue, text, "recovered outcome checkpoint", cwd=cwd)
+    return error
+
+
+def record_repeated_stop(issue_ref, prior, state, cause, cli_fn=run_cli, cwd=None):
+    """Record the unchanged-action stop a reselected step would otherwise repeat."""
+    fields = (prior or {}).get("fields") or {}
+    step = (fields.get("step") or "").strip("`")
+    pr = state.get("pr") or {}
+    head = pr.get("head")
+    stop = runner_records.stop_details(
+        cause, limit="unchanged relevant state on reselection",
+        evidence=f"completed action `{prior.get('url') or 'unknown'}` selected again "
+                 f"at head `{head or 'unknown'}`",
+        next_action=("Inspect the completed action and the live PR. Record a release "
+                     "comment naming this action and the authorization before the "
+                     "attention label is replaced."),
+        release_required=True)
+    text = runner_records.format_completion(
+        state.get("issue") or issue_ref, step,
+        start=(fields.get("start") or "").strip("`") or None, repo=state.get("repo"), pr=pr or None,
+        branch=fields.get("head branch", "").strip("`") or None,
+        base=fields.get("base", "").strip("`") or None,
+        initial_pr=pr, initial_head=head, final_pr=pr, final_head=head,
+        initial_evidence=(fields.get("final evidence") or "unknown"),
+        final_evidence=(f"unchanged: head `{head or 'unknown'}`; the completed "
+                        "action's evidence was not extended"),
+        attempts=[{"success": True,
+                   "reason": "no new action dispatched; the reselected step was unchanged"}],
+        publication="unchanged: no new work was published",
+        stop=stop)
+    _url, error = runner_records.post_required(
+        cli_fn, state.get("issue") or issue_ref, text,
+        "unchanged-action stop checkpoint", cwd=cwd)
+    return error
+
+
+def release_required_stop(recovery):
+    """Return the exhausted stop that still waits for a person's release."""
+    for record in reversed((recovery or {}).get("stops") or []):
+        if ((record.get("fields", {}).get("release required") or "").lower() == "yes"):
+            return record
+    return None
 
 
 def park_issue(issue_url, pr_url, kind, text_or_reason, notes_dir, cli_fn=run_cli, cwd=None):
@@ -4007,8 +4161,20 @@ def main(argv=None):
         issue_ref = item.get("url") or item.get("issue") or (str(item["number"]) if item.get("number") is not None else None)
         print(f"[{time.strftime('%X')}] Selected item: {issue_ref} - {item.get('title')}")
         attempted.add(issue_ref)
-        published_pr = None
-        repair_attempts = 0
+        recovery, recovery_error = recover_action_history(issue_ref, cli_fn=run_cli,
+                                                          cwd=options.get("cwd"))
+        if recovery_error:
+            print(f"[{time.strftime('%X')}] Action history read failed for {issue_ref}: "
+                  f"{recovery_error}. Dispatch will halt rather than run without "
+                  "restart state.", flush=True)
+            session_monitor.add("action_history", "selection", monitor_mod.ALERT,
+                                monitor_mod.FAIL, recovery_error,
+                                {"issue": issue_ref})
+            session_monitor.write(force=True)
+        published_pr = (recovery or {}).get("published")
+        repair_attempts = (recovery or {}).get("repair_attempts", 0)
+        interrupted = (recovery or {}).get("interrupted")
+        required_release = release_required_stop(recovery)
 
         def flush_monitor(state, step, phase_end=False):
             # The action flushed its own pending monitor entry before returning;
@@ -4024,19 +4190,97 @@ def main(argv=None):
                                     remaining_minutes=(deadline_time - time.time()) / 60)
         session_monitor.write(force=True)
         print(session_monitor.status_line(), flush=True)
+        if required_release:
+            state = observe_issue(issue_ref)
+            pr_url = parked_pr_url(state, published_pr, cli_fn=run_cli,
+                                   cwd=options.get("cwd"))
+            flush_monitor(state, "PARKED", phase_end=True)
+            delivery_records.append({"issue": state.get("issue") or issue_ref,
+                                     "pr": pr_url, "endpoint": "parked",
+                                     "models": selected_models})
+            final_states.append(dict(state))
+            print(f"[{time.strftime('%X')}] {issue_ref} has an exhausted-action stop at "
+                  f"{(required_release.get('url') or 'an unknown comment')}; a person's "
+                  "release is required before it is selected again.", flush=True)
+            break
         # Issue reconciliation loop
         state = None
         state_source = None
         worktree = None
+        count_delivery = object()
         while True:
             if state is None:
                 state = observe_issue(issue_ref)
                 state_source = "observe"
                 if not state.get("pr"):
-                    seeded = published_pr_state(published_pr)
+                    seeded = seed_recovered_pr(issue_ref, published_pr, cli_fn=run_cli,
+                                               cwd=options.get("cwd"))
                     if seeded:
                         state["pr"] = seeded
+            if interrupted:
+                resolution = resolve_interrupted_action(
+                    issue_ref, interrupted, state, cli_fn=run_cli,
+                    cwd=options.get("cwd"))
+                if resolution["status"] == "published":
+                    error = record_recovered_outcome(
+                        issue_ref, interrupted, resolution["pr"], cli_fn=run_cli,
+                        cwd=options.get("cwd"))
+                    if error:
+                        session_monitor.add("record_write", "issue", monitor_mod.STOP,
+                                            monitor_mod.FAIL,
+                                            f"Recovered outcome record failed: {error}",
+                                            {"issue": state.get("issue") or issue_ref})
+                        flush_monitor(state, "recovery", phase_end=True)
+                        print(f"[{time.strftime('%X')}] HALT: recovered outcome record "
+                              f"failed: {error}", flush=True)
+                        return 1
+                    published_pr = resolution["pr"]
+                    state["pr"] = resolution["pr"]
+                    print(f"[{time.strftime('%X')}] Recovered interrupted action for "
+                          f"{issue_ref}: PR {resolution['pr'].get('url')} at "
+                          f"{resolution['pr'].get('head')}; the action is not repeated.",
+                          flush=True)
+                else:
+                    pr_url = parked_pr_url(state, published_pr, cli_fn=run_cli,
+                                           cwd=options.get("cwd"))
+                    code = record_park(state["issue"], pr_url, resolution["cause"],
+                                       kind="blocker")
+                    if code != 0:
+                        session_monitor.add("record_write", "issue", monitor_mod.STOP,
+                                            monitor_mod.FAIL,
+                                            "Unknown-outcome stop write failed.",
+                                            {"issue": state.get("issue") or issue_ref,
+                                             "cause": resolution["cause"]})
+                        flush_monitor(state, "recovery", phase_end=True)
+                        print(f"[{time.strftime('%X')}] HALT: unknown-outcome stop write "
+                              "failed; the controller will not repeat the action.",
+                              flush=True)
+                        return 1
+                    delivery_records.append({"issue": state.get("issue") or issue_ref,
+                                             "pr": pr_url, "endpoint": "parked",
+                                             "models": selected_models})
+                    final_states.append(dict(state))
+                    flush_monitor(state, "recovery", phase_end=True)
+                    break
+                interrupted = None
+            current_delivery = ((state.get("pr") or {}).get("url")
+                                or (published_pr or {}).get("url"))
+            if current_delivery != count_delivery:
+                repair_attempts = runner_records.count_repair_starts(
+                    (recovery or {}).get("records") or [],
+                    delivery_pr=current_delivery)
+                count_delivery = current_delivery
             step = next_step(state, waive_needs_attention=args.conflict_repair)
+            if recovery_error and step not in ("DONE", "PARKED", "WAITING", "wait-ci"):
+                session_monitor.add("action_history", "issue", monitor_mod.STOP,
+                                    monitor_mod.FAIL,
+                                    f"Action history is unreadable: {recovery_error}",
+                                    {"issue": state.get("issue") or issue_ref})
+                flush_monitor(state, step, phase_end=True)
+                print(f"[{time.strftime('%X')}] HALT: action history for {issue_ref} is "
+                      f"unreadable ({recovery_error}); refusing to dispatch without "
+                      "restart state.", flush=True)
+                return 1
             if observer is not None:
                 observer.observe(
                     boundary="issue-reconciliation",
@@ -4053,6 +4297,44 @@ def main(argv=None):
             if session_monitor.stopped:
                 print(f"[{time.strftime('%X')}] Monitor stop: {session_monitor.stopped}", flush=True)
                 break
+            if step not in ("DONE", "PARKED", "WAITING", "wait-ci", "park-blocker"):
+                prior = runner_records.repeated_action(
+                    (recovery or {}).get("records") or [], step,
+                    (state.get("pr") or {}).get("head"))
+                if prior:
+                    cause = (f"{step} completed without changing its relevant state; "
+                             f"reselection would repeat the same action.")
+                    error = record_repeated_stop(
+                        issue_ref, prior, state, cause, cli_fn=run_cli,
+                        cwd=options.get("cwd"))
+                    if error:
+                        session_monitor.add("record_write", "issue", monitor_mod.STOP,
+                                            monitor_mod.FAIL,
+                                            f"Unchanged-action stop record failed: {error}",
+                                            {"issue": state.get("issue") or issue_ref})
+                        flush_monitor(state, step, phase_end=True)
+                        print(f"[{time.strftime('%X')}] HALT: unchanged-action stop "
+                              f"record failed: {error}", flush=True)
+                        return 1
+                    pr_url = parked_pr_url(state, published_pr, cli_fn=run_cli,
+                                           cwd=options.get("cwd"))
+                    code = record_park(state["issue"], pr_url, cause)
+                    if code != 0:
+                        session_monitor.add("record_write", "issue", monitor_mod.STOP,
+                                            monitor_mod.FAIL,
+                                            "Unchanged-action attention stop write failed.",
+                                            {"issue": state.get("issue") or issue_ref})
+                        flush_monitor(state, step, phase_end=True)
+                        print(f"[{time.strftime('%X')}] HALT: unchanged-action attention "
+                              "stop write failed.", flush=True)
+                        return 1
+                    delivery_records.append({"issue": state.get("issue") or issue_ref,
+                                             "pr": pr_url, "endpoint": "parked",
+                                             "models": selected_models})
+                    final_states.append(dict(state))
+                    flush_monitor(state, step, phase_end=True)
+                    print(f"[{time.strftime('%X')}] {issue_ref} stopped: {cause}", flush=True)
+                    break
             if should_stop_for_floor(step, remaining_minutes, args.floor,
                                      options.get("deterministic_pr", True)):
                 print(f"[{time.strftime('%X')}] Time budget floor reached ({remaining_minutes:.1f}m < {args.floor}m) before {step}. Stopping.")
@@ -4133,7 +4415,16 @@ def main(argv=None):
                 break
             if step == "park-blocker":
                 pr_url = parked_pr_url(state, published_pr, cli_fn=run_cli, cwd=options.get("cwd"))
-                record_park(state["issue"], pr_url, "Exceeded correction limit.")
+                code = record_park(state["issue"], pr_url, "Exceeded correction limit.")
+                if code != 0:
+                    session_monitor.add("record_write", "issue", monitor_mod.STOP,
+                                        monitor_mod.FAIL,
+                                        "Correction-limit stop write failed.",
+                                        {"issue": state.get("issue") or issue_ref})
+                    flush_monitor(state, step, phase_end=True)
+                    print(f"[{time.strftime('%X')}] HALT: correction-limit stop write failed.",
+                          flush=True)
+                    return 1
                 delivered.append(issue_ref)
                 delivery_records.append({"issue": state.get("issue") or issue_ref, "pr": pr_url, "endpoint": "parked", "models": selected_models})
                 final_states.append(dict(state))
@@ -4149,7 +4440,16 @@ def main(argv=None):
             curr = (step, (state.get("pr") or {}).get("head"), (state.get("review_verdicts") or [{}])[-1].get("verdict"))
             if prev == curr:
                 pr_url = parked_pr_url(state, published_pr, cli_fn=run_cli, cwd=options.get("cwd"))
-                record_park(state["issue"], pr_url, stall_reason(worktree, step))
+                code = record_park(state["issue"], pr_url, stall_reason(worktree, step))
+                if code != 0:
+                    session_monitor.add("record_write", "issue", monitor_mod.STOP,
+                                        monitor_mod.FAIL,
+                                        "No-progress stop write failed.",
+                                        {"issue": state.get("issue") or issue_ref})
+                    flush_monitor(state, step, phase_end=True)
+                    print(f"[{time.strftime('%X')}] HALT: no-progress stop write failed.",
+                          flush=True)
+                    return 1
                 delivered.append(issue_ref)
                 delivery_records.append({"issue": state.get("issue") or issue_ref, "pr": pr_url, "endpoint": "parked", "models": selected_models})
                 break
@@ -4170,11 +4470,20 @@ def main(argv=None):
                 generated_paths=generated_paths, remaining_minutes=remaining_minutes,
                 correction_limit=CORRECTION_LIMIT,
                 deadline_time=deadline_time, floor_minutes=args.floor,
+                last_release=((recovery or {}).get("release") or {}).get("url"),
             )
             published_pr = action.published
             repair_attempts = action.repair_attempts
             last_model = action.last_model
             worktree = action.worktree
+            if action.outcome == "halt":
+                session_monitor.add("record_write", "session", monitor_mod.STOP,
+                                    monitor_mod.FAIL, action.failure or "Required checkpoint failed.",
+                                    {"issue": state.get("issue") or issue_ref,
+                                     "step": step})
+                flush_monitor(state, step, phase_end=True)
+                print(f"[{time.strftime('%X')}] HALT: {action.failure}", flush=True)
+                return 1
             if action.observed:
                 # Consume the action's post-action observation as the next
                 # reconciliation input; do not re-observe across this boundary.
@@ -4187,7 +4496,8 @@ def main(argv=None):
                     state = observe_issue(issue_ref)
                     state_source = "observe"
                     if not state.get("pr"):
-                        seeded = published_pr_state(published_pr)
+                        seeded = seed_recovered_pr(issue_ref, published_pr, cli_fn=run_cli,
+                                                   cwd=options.get("cwd"))
                         if seeded:
                             state["pr"] = seeded
                 if action.worker_ok:
@@ -4217,7 +4527,18 @@ def main(argv=None):
                 flush_monitor(state, step, phase_end=True)
                 break
             # The action parked the issue with a named cause.
-            record_park(state["issue"], action.pr_url, action.failure)
+            code = record_park(state["issue"], action.pr_url, action.failure)
+            if code != 0:
+                session_monitor.add("record_write", "issue", monitor_mod.STOP,
+                                    monitor_mod.FAIL,
+                                    "The action's attention stop write failed.",
+                                    {"issue": state.get("issue") or issue_ref,
+                                     "step": step, "cause": action.failure})
+                flush_monitor(state, step, phase_end=True)
+                print(f"[{time.strftime('%X')}] HALT: the attention stop for {issue_ref} "
+                      "could not be recorded; the controller stops immediately.",
+                      flush=True)
+                return 1
             delivered.append(issue_ref)
             delivery_records.append({"issue": state.get("issue") or issue_ref,
                                      "pr": action.pr_url, "endpoint": "parked",

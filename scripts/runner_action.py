@@ -24,6 +24,7 @@ import time
 from dataclasses import dataclass
 
 import narrative
+import runner_records
 
 
 PUBLISHING_STEPS = ("implement-issue", "repair-conflict", "address-pr-review")
@@ -79,7 +80,9 @@ class ActionResult:
 
     ``outcome`` is ``continue`` (the step finished; reconcile again),
     ``park`` (stop this issue for ``failure``), ``stop`` (stop the run for
-    ``failure``), or ``ready`` (submission succeeded below the budget floor).
+    ``failure``), ``halt`` (a required durable write failed; stop the run
+    before another action is selected), or ``ready`` (submission succeeded
+    below the budget floor).
     """
 
     issue: str
@@ -168,7 +171,8 @@ def run_action(state, step, *, issue_ref, options, deps, monitor, notebook, owne
                last_model=None, parent_children=None, max_turns=None,
                selected_models=None, local_providers=None, stale_note=None,
                facts_refresh=None, generated_paths=None, remaining_minutes=None,
-               correction_limit, deadline_time=None, floor_minutes=0):
+               correction_limit, deadline_time=None, floor_minutes=0,
+               last_release=None):
     """Run one complete selected controller action and return its result.
 
     The caller owns selection, reconciliation, endpoint decisions, and run-level
@@ -201,39 +205,143 @@ def run_action(state, step, *, issue_ref, options, deps, monitor, notebook, owne
         if verification else ""
     )
 
+    action_branch = ((state.get("pr") or {}).get("head_branch")
+                     or (deps.issue_branch_name(issue, state.get("title"))
+                         if step in runner_records.PUBLISHING_STEPS else None))
+    action_base = worktree_base or (state.get("pr") or {}).get("base")
+    initial_pr = state.get("pr") or {}
+    initial_head = ((published or {}).get("head")
+                    or initial_pr.get("head"))
+    start_url = None
+    attempts = []
+    publication_events = []
+    is_repair = step == "repair-conflict"
+    if is_repair:
+        repair_attempts += 1
+
     def result(outcome, **fields):
         return ActionResult(issue=issue, step=step, outcome=outcome,
                             repair_attempts=repair_attempts,
                             last_model=last_model, published=published,
                             worktree=worktree, **fields)
 
-    def finish_continue(worker_ok=True):
+    def record_start():
+        nonlocal start_url
+        text = runner_records.format_start(
+            state.get("issue") or issue_ref, step,
+            repo=state.get("repo"), pr=initial_pr or None, branch=action_branch,
+            base=action_base, initial_pr=initial_pr, initial_head=initial_head,
+            initial_evidence=runner_records.format_evidence(state, step),
+            correction_count=repair_attempts if is_repair else None,
+            last_release=last_release)
+        start_url, error = runner_records.post_required(
+            deps.run_cli, state.get("issue") or issue_ref, text,
+            "action start checkpoint", cwd=options.get("cwd"))
+        return error
+
+    def record_outcome(outcome, *, final_pr=None, final_head=None, stop=None,
+                       publication=None, extra=None, final_state=None):
+        if publication is None:
+            publication = runner_records.describe_publication(
+                publication_events, step, deps.worker_owns_workspace(step_options))
+        if final_pr is None:
+            final_pr = state.get("pr") or {}
+        if final_head is None:
+            final_head = ((published or {}).get("head")
+                          or final_pr.get("head"))
+        delivery_pr = final_pr if (final_pr or {}).get("url") else published
+        if not (delivery_pr or {}).get("url"):
+            delivery_pr = initial_pr
+        text = runner_records.format_completion(
+            state.get("issue") or issue_ref, step, start=start_url,
+            repo=state.get("repo"), pr=delivery_pr or None, branch=action_branch,
+            base=action_base, initial_pr=initial_pr, initial_head=initial_head,
+            final_pr=final_pr, final_head=final_head, attempts=attempts,
+            publication=publication,
+            initial_evidence=runner_records.format_evidence(state, step),
+            final_evidence=runner_records.format_evidence(final_state or state, step),
+            correction_count=repair_attempts if is_repair else None,
+            stop=stop, last_release=last_release)
+        if extra:
+            text += "\n" + extra
+        _url, error = runner_records.post_required(
+            deps.run_cli, state.get("issue") or issue_ref, text,
+            f"{outcome} checkpoint", cwd=options.get("cwd"))
+        return error
+
+    def halt(failure):
+        _flush_entry(monitor, pending.get("entry"), state)
+        return result("halt", failure=failure)
+
+    def finish_continue(worker_ok=True, publication=None):
         try:
             observation = _observe_action(issue_ref, published, deps)
         except Exception as error:  # observation failure is not a step outcome
+            record_error = record_outcome("continue", final_pr=state.get("pr") or {},
+                                          publication=publication, final_state=state)
+            if record_error:
+                return halt(record_error)
+            _flush_entry(monitor, pending.get("entry"), state)
             return result("continue", observation_error=str(error), worker_ok=worker_ok)
+        final_pr = observation.get("pr") or {}
+        record_error = record_outcome("continue", final_pr=final_pr,
+                                      publication=publication,
+                                      final_state=observation)
+        if record_error:
+            return halt(record_error)
         _flush_entry(monitor, pending.get("entry"), observation)
         return result("continue", observation=observation, observed=True, worker_ok=worker_ok)
 
-    def finish_park(failure, pr_url=None):
-        _flush_entry(monitor, pending.get("entry"), state)
+    def finish_park(failure, pr_url=None, *, limit="unknown", evidence="unknown",
+                    next_action=None, publication=None, release_required=False):
         pr_url = pr_url or deps.parked_pr_url(state, published, cli_fn=deps.run_cli,
                                               cwd=options.get("cwd"))
+        stop = runner_records.stop_details(
+            failure, limit=limit, evidence=evidence,
+            next_action=next_action or ("Resolve the recorded cause, then record a "
+                                        "release comment naming this action and the "
+                                        "authorization before replacing the attention label."),
+            release_required=release_required)
+        final_pr = dict(initial_pr)
+        if pr_url:
+            final_pr["url"] = pr_url
+        record_error = record_outcome("park", final_pr=final_pr, stop=stop,
+                                      publication=publication)
+        if record_error:
+            return halt(record_error)
+        _flush_entry(monitor, pending.get("entry"), state)
         return result("park", failure=failure, pr_url=pr_url)
 
     def finish_stop(failure):
+        stop = runner_records.stop_details(
+            failure, limit="controller halt", evidence="worker unreachable",
+            next_action="Restore the worker environment, then resume the run.")
+        record_error = record_outcome("stop", stop=stop)
+        if record_error:
+            return halt(record_error)
         _flush_entry(monitor, pending.get("entry"), state)
         return result("stop", failure=failure)
+
+    if is_repair and repair_attempts > correction_limit:
+        return finish_park("Conflict repair did not settle within the correction limit.",
+                           pr_url=(state.get("pr") or {}).get("url"),
+                           limit=f"correction limit {correction_limit}",
+                           evidence=f"correction count {repair_attempts}",
+                           next_action=("Resolve the conflict manually, or record a "
+                                        "release comment that authorizes another "
+                                        "bounded repair."),
+                           publication="not attempted: correction limit reached before dispatch",
+                           release_required=True)
+
+    start_error = record_start()
+    if start_error:
+        return halt(f"Action start record failed before effects: {start_error}")
 
     if step == "submit-pr" and options.get("deterministic_pr", True):
         print(f"[{time.strftime('%X')}] Submitting PR for {issue_ref} deterministically...", flush=True)
         success, info = deps.execute_submit_pr(state, owner, project, notes_dir, step_options,
                                                cli_fn=deps.run_cli)
         print(f"[{time.strftime('%X')}] PR submission {'succeeded' if success else 'failed'}: {info}", flush=True)
-        checkpoint = f"**PR submitted** — `{step}` for {issue}."
-        if notebook.discussion and notebook.discussion.get("url"):
-            checkpoint += f" Run narrative: {notebook.discussion['url']}"
-        narrative.post_issue_checkpoint(deps.run_cli, issue, checkpoint, cwd=options.get("cwd"))
         note_session(notebook, step, issue, success, "deterministic", None, state, step_options, deps)
         if success:
             pr = state.setdefault("pr", {})
@@ -244,15 +352,24 @@ def run_action(state, step, *, issue_ref, options, deps, monitor, notebook, owne
                             "published": info if isinstance(info, dict) else None,
                             "worktree": deps.worktree_snapshot(issue, step_options,
                                                                cwd=options.get("cwd"))}
+        submission = ("submitted: PR `%s`" % (info.get("url") if isinstance(info, dict) else "unknown")
+                      if success else f"failed: {info}")
         if not success:
-            return finish_park(f"Deterministic PR submission failed: {info}")
+            return finish_park(f"Deterministic PR submission failed: {info}",
+                               pr_url=(state.get("pr") or {}).get("url"),
+                               limit="deterministic submission",
+                               evidence=submission, publication=submission)
         if (deadline_time - time.time()) / 60 < floor_minutes:
             pr_url = info.get("url") if isinstance(info, dict) else None
             pr_url = pr_url or (state.get("pr") or {}).get("url")
             print(f"[{time.strftime('%X')}] {issue_ref} is ready; stopping below the floor before the CI wait.", flush=True)
+            record_error = record_outcome("ready", final_pr=state.get("pr") or {},
+                                          publication=submission)
+            if record_error:
+                return halt(record_error)
             _flush_entry(monitor, pending.get("entry"), state)
             return result("ready", pr_url=pr_url)
-        return finish_continue(worker_ok=False)
+        return finish_continue(worker_ok=False, publication=submission)
 
     if step == "address-pr-review":
         existing = deps.worktree_snapshot(issue, step_options, cwd=options.get("cwd"))
@@ -273,10 +390,6 @@ def run_action(state, step, *, issue_ref, options, deps, monitor, notebook, owne
         base_name = worktree_base or pr_info.get("base") or "main"
         if deps.worker_owns_workspace(step_options):
             branch = pr_info.get("head_branch") or deps.issue_branch_name(issue, state.get("title"))
-            repair_attempts += 1
-            if repair_attempts > correction_limit:
-                return finish_park("Conflict repair did not settle within the correction limit.",
-                                   pr_url=pr_url)
             step_options["branch"] = branch
             step_options["extra_text"] = deps.remote_repair_conflict_directive(
                 issue, pr_url, branch, base_branch=base_name,
@@ -302,10 +415,6 @@ def run_action(state, step, *, issue_ref, options, deps, monitor, notebook, owne
             branch = deps.git_output(["rev-parse", "--abbrev-ref", "HEAD"], cwd=path) if path else None
             if not path or not branch:
                 return finish_park("The conflicting PR has no task worktree to repair.",
-                                   pr_url=pr_url)
-            repair_attempts += 1
-            if repair_attempts > correction_limit:
-                return finish_park("Conflict repair did not settle within the correction limit.",
                                    pr_url=pr_url)
             worktree = {"path": path, "branch": branch, "base": f"origin/{base_name}",
                         "setup": {"generated": generated_paths}}
@@ -437,12 +546,6 @@ def run_action(state, step, *, issue_ref, options, deps, monitor, notebook, owne
         branch = deps.issue_branch_name(issue, state.get("title"))
         step_options["branch"] = branch
         directive = deps.remote_implement_directive(issue, branch, worktree_base, stack_base)
-        checkpoint = (f"**Work started** — `{step}` for {issue}. "
-                      f"Branch `{branch}` in the worker's workspace.")
-        if notebook.discussion and notebook.discussion.get("url"):
-            checkpoint += f" Run narrative: {notebook.discussion['url']}"
-        narrative.post_issue_checkpoint(deps.run_cli, issue, checkpoint,
-                                        cwd=options.get("cwd"))
         step_options["extra_text"] = directive
     elif step == "implement-issue":
         worktree = deps.prepare_worktree(issue, state.get("title"), owner, project, step_options,
@@ -511,13 +614,6 @@ def run_action(state, step, *, issue_ref, options, deps, monitor, notebook, owne
                 sym_text = deps.format_symbol_index(sym_matches)
                 if sym_text:
                     directive += f"\n\n{sym_text}"
-        checkpoint = f"**Work started** — `{step}` for {issue}."
-        if worktree:
-            checkpoint += f" Branch `{worktree['branch']}` in `{worktree['path']}`."
-        if notebook.discussion and notebook.discussion.get("url"):
-            checkpoint += f" Run narrative: {notebook.discussion['url']}"
-        narrative.post_issue_checkpoint(deps.run_cli, issue, checkpoint,
-                                        cwd=options.get("cwd"))
         directive += verification_note
         directive += (
             " Commit a checkpoint as soon as the change is coherent and the focused tests pass, "
@@ -624,10 +720,9 @@ def run_action(state, step, *, issue_ref, options, deps, monitor, notebook, owne
             print(f"[{time.strftime('%X')}] Model unload failed: {unload.get('reason')}", flush=True)
         last_model = step_model
     print(f"[{time.strftime('%X')}] Starting {step} session for {issue_ref}...")
-    attempts = []
     success, info = deps.run_session(step, state["issue"], notes_dir, step_options,
                                      log_hook=lambda path: captured.update(log=path))
-    attempts.append({"step": step, "reason": info})
+    attempts.append({"step": step, "success": success, "reason": info})
     print(f"[{time.strftime('%X')}] Session finished (success={success}, id={info})")
     note_session(notebook, step, state["issue"], success, info, captured.get("log"), state,
                  step_options, deps)
@@ -637,6 +732,7 @@ def run_action(state, step, *, issue_ref, options, deps, monitor, notebook, owne
     before_head = ((published or {}).get("head")
                    or (state.get("pr") or {}).get("head"))
     published_attempt = publish_step_work()
+    publication_events.append(published_attempt)
     if isinstance(published_attempt, dict) and published_attempt.get("url"):
         published = published_attempt
     pending["entry"] = {"step": step, "success": success, "info": info,
@@ -645,11 +741,20 @@ def run_action(state, step, *, issue_ref, options, deps, monitor, notebook, owne
                                                            cwd=options.get("cwd"))}
     reason = park_if_remote_outcome_unknown(step, success)
     if reason:
-        return finish_park(reason)
+        return finish_park(reason,
+                           limit=("unknown remote publication" if "remote-outcome-unknown" in reason
+                                  else "unchanged head"),
+                           evidence=reason, release_required=True,
+                           publication=f"unknown: {reason}")
     reason = left_head_reason(step, success, before_head, published_attempt)
     if reason:
         print(f"[{time.strftime('%X')}] {reason}", flush=True)
-        return finish_park(reason)
+        return finish_park(reason,
+                           limit=("unknown remote publication" if "remote-outcome-unknown" in reason
+                                  else "unchanged head"),
+                           evidence=reason, release_required=True,
+                           publication=(f"failed: {reason}" if "failed to publish" in reason
+                                        else f"unchanged: {reason}"))
     if not success:
         lost_worker = deps.worker_unreachable_reason(info)
         if lost_worker:
@@ -665,10 +770,11 @@ def run_action(state, step, *, issue_ref, options, deps, monitor, notebook, owne
         captured = {}
         success, info = deps.run_session(step, state["issue"], notes_dir, step_options,
                                           log_hook=lambda path: captured.update(log=path))
-        attempts.append({"step": step, "reason": info})
+        attempts.append({"step": step, "success": success, "reason": info})
         note_session(notebook, step, state["issue"], success, info, captured.get("log"), state,
                      step_options, deps)
         published_attempt = publish_step_work()
+        publication_events.append(published_attempt)
         if isinstance(published_attempt, dict) and published_attempt.get("url"):
             published = published_attempt
         pending["entry"] = {"step": step, "success": success, "info": info,
@@ -677,14 +783,25 @@ def run_action(state, step, *, issue_ref, options, deps, monitor, notebook, owne
                                                                cwd=options.get("cwd"))}
         reason = park_if_remote_outcome_unknown(step, success)
         if reason:
-            return finish_park(reason)
+            return finish_park(reason,
+                               limit=("unknown remote publication" if "remote-outcome-unknown" in reason
+                                      else "unchanged head"),
+                               evidence=reason, release_required=True,
+                               publication=f"unknown: {reason}")
         reason = left_head_reason(step, success, before_head, published_attempt)
         if reason:
             print(f"[{time.strftime('%X')}] {reason}", flush=True)
-            return finish_park(reason)
+            return finish_park(reason,
+                               limit=("unknown remote publication" if "remote-outcome-unknown" in reason
+                                      else "unchanged head"),
+                               evidence=reason, release_required=True,
+                               publication=(f"failed: {reason}" if "failed to publish" in reason
+                                            else f"unchanged: {reason}"))
         if not success:
             lost_worker = deps.worker_unreachable_reason(info)
             if lost_worker:
                 return finish_stop(lost_worker)
-            return finish_park(deps.format_session_failure(step, attempts))
+            return finish_park(deps.format_session_failure(step, attempts),
+                               limit="two failed worker sessions",
+                               evidence=runner_records.describe_attempts(attempts))
     return finish_continue()

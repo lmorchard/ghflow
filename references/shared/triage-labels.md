@@ -84,3 +84,19 @@ An unattended delivery that cannot settle a question, that hits a blocker it can
 This use of `triage:needs-attention` is distinct from `triage:parked`, which means the issue needs more discussion or consideration and has been set aside for the user's own periodic review.
 
 The park comment names the next step. For a well-defined issue, suggest a retry with a different local model or a person. For a partial or missing preparation, suggest a preparation fix first. For a time park, resume with the local model. Do not suggest a cloud model.
+
+### Action records and releases
+
+The queue runner records each selected action as issue comments with visible headings and named fields: `## Action started` before its effects and `## Action completed` after them. A completion references its start comment and carries the delivery identity, initial and final PR state, internal session attempts, publication result, and any stop. These comments are the restart history: a resumed controller reads them before it selects work, so it keeps the same PR and branch and does not repeat a published action.
+
+An exhausted-action stop, such as a successful action that changed nothing, a conflict repair at `CORRECTION_LIMIT`, or an interrupted action whose outcome cannot be established, says `Release required: yes`. Only a person can release it. Resolve the recorded cause in a comment that references the stopped action and names the person or explicit instruction that authorizes resumption, for example:
+
+```markdown
+## Release
+
+- Stopped action: <link to the stop comment>
+- Authorization: <person or explicit user instruction>
+- Authorized next step: `repair-conflict`
+```
+
+Then replace `triage:needs-attention` with `triage:ready` through the existing resumption path. A restart, elapsed time, a changed head, or an incidental label removal does not release the stop. A release permits another bounded repair cycle when it authorizes one; it does not waive review, CI, merge, or scope requirements. Ordinary failure and time parks keep their existing resumption behavior and do not need a release record.
