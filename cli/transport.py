@@ -9,6 +9,7 @@ at definition time, so an omitted dependency uses the real transport.
 import json
 import os
 import shlex
+import stat
 import subprocess
 from pathlib import Path
 
@@ -118,7 +119,9 @@ def confirm_authenticated_login(identity, env):
     if not login:
         raise IdentityError("A selected GitHub login is required before a board write.")
     if not identity.get("ready"):
-        raise IdentityError("A selected login and usable token are required before a board write.")
+        message = identity.get("token_mode_error") or (
+            "A selected login and usable token are required before a board write.")
+        raise IdentityError(message)
     result = subprocess.run(["gh", "api", "user"], capture_output=True, text=True, env=env)
     if result.returncode != 0:
         raise IdentityError("Could not confirm the authenticated GitHub login before a board write.")
@@ -242,14 +245,30 @@ def resolve_identity(env=None, config_paths=None):
 
     token_path = None
     token_present = False
+    token_mode = None
+    token_mode_error = None
     if token_file:
         token_path = Path(token_file).expanduser()
         try:
             token_present = bool(token_path.read_text(encoding="utf-8").strip())
         except (OSError, UnicodeError):
             token_present = False
+        if os.name == "posix":
+            try:
+                mode = stat.S_IMODE(os.stat(token_path).st_mode)
+            except (OSError, ValueError):
+                mode = None
+            if mode is not None:
+                token_mode = format(mode, "o")
+                if mode & 0o077:
+                    token_mode_error = (
+                        f"token file mode {token_mode} allows group/other access; set it to 600"
+                    )
+        else:
+            token_mode = "unsupported"
     elif "GH_TOKEN" in env:
         token_present = bool(env["GH_TOKEN"].strip())
+        token_mode = "environment"
 
     environment_source = any(env.get(key) for key in (
         "GHFLOW_IDENTITY_LOGIN", "GHFLOW_LOGIN", "GHFLOW_IDENTITY_NAME", "GHFLOW_NAME",
@@ -263,8 +282,10 @@ def resolve_identity(env=None, config_paths=None):
         "email": email,
         "token_file": str(token_path) if token_path else None,
         "token_present": token_present,
+        "token_mode": token_mode,
+        "token_mode_error": token_mode_error,
         "configured": configured,
-        "ready": bool(login and token_present),
+        "ready": bool(login and token_present) and token_mode_error is None,
         "source": "environment" if environment_source else config_source,
     }
 
