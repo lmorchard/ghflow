@@ -3029,6 +3029,23 @@ def format_run_summary(records, park_failures, notes_dir, start_time, cwd=None, 
             cells = ["**Total**", str(run["sessions"])] + [
                 monitor_mod.format_token_count(run[name]) for name in monitor_mod.TOKEN_FIELDS]
             lines.append("| " + " | ".join(cells) + " |")
+        session_tails = snapshot.get("sessions") or []
+        if session_tails:
+            lines += ["", "## Session tails", "",
+                      "| Step | Issue | Turns | Mutating | Non-mutating | Write ratio | Since mutation | Last tool | Cap hit |",
+                      "| --- | --- | --- | --- | --- | --- | --- | --- | --- |"]
+            for record in session_tails:
+                lines.append("| " + " | ".join([
+                    str(record.get("step") or ""),
+                    str(record.get("issue") or ""),
+                    str(record.get("total_turns", 0)),
+                    str(record.get("mutating_calls", 0)),
+                    str(record.get("non_mutating_calls", 0)),
+                    str(record.get("write_ratio", 0)),
+                    str(record.get("turns_since_last_mutation", 0)),
+                    str(record.get("last_tool") or "-"),
+                    "yes" if record.get("cap_hit") else "no",
+                ]) + " |")
         lines.append("")
     if facts_refresh:
         lines += ["## Project facts refresh", ""]

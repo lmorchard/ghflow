@@ -982,6 +982,94 @@ class ProgressRuleAndLoopTests(unittest.TestCase):
             self.assertIn("exceeded turn limit", reason)
             mock_proc.terminate.assert_called()
 
+    def test_session_tail_counts_mutations_from_the_event_stream(self):
+        # Four turns: read (non-mutating), edit (last mutation), grep and shell.
+        mock_proc = MagicMock()
+        mock_proc.stdout = [
+            '{"type": "step_start", "sessionID": "ses_tail"}\n',
+            '{"type": "tool", "part": {"type": "tool", "tool": "read", "state": {"input": {"path": "a"}}}}\n',
+            '{"type": "step_start"}\n',
+            '{"type": "tool", "part": {"type": "tool", "tool": "edit", "state": {"input": {"path": "b"}}}}\n',
+            '{"type": "step_start"}\n',
+            '{"type": "tool", "part": {"type": "tool", "tool": "grep", "state": {"input": {"pattern": "x"}}}}\n',
+            '{"type": "step_start"}\n',
+            '{"type": "tool", "part": {"type": "tool", "tool": "shell", "state": {"input": {"command": "make check"}}}}\n',
+            '{"type": "step_finish", "part": {"tokens": {"input": 100, "cache": {"read": 900}, "output": 20}}}\n',
+        ]
+        mock_proc.returncode = 0
+        with tempfile.TemporaryDirectory() as tmp:
+            notes_dir = Path(tmp)
+            running = monitor.Monitor(tmp, write=False)
+            options = {"skill_dir": str(notes_dir), "monitor": running}
+            with patch("subprocess.Popen", return_value=mock_proc), \
+                 patch("subprocess.run"):
+                ok, _ = run_session("implement-issue", "https://github.com/o/r/issues/1",
+                                    notes_dir, options, cli_fn=lambda *a, **k: ({}, 0))
+            self.assertTrue(ok)
+            record = running.snapshot()["sessions"][0]
+            self.assertEqual(record["total_turns"], 4)
+            self.assertEqual(record["mutating_calls"], 1)
+            self.assertEqual(record["non_mutating_calls"], 3)
+            self.assertEqual(record["write_ratio"], 0.25)
+            self.assertEqual(record["turns_since_last_mutation"], 2)
+            self.assertEqual(record["last_tool"], "shell")
+            self.assertFalse(record["cap_hit"])
+            self.assertEqual(record["tokens"]["cache_read"], 900)
+            self.assertEqual(record["context_tokens"], 1000)
+            names = {entry["name"]: entry for entry in running.checks}
+            self.assertNotIn("session_tail_stall", names)
+
+    def test_session_tail_stall_flags_a_capped_read_only_tail(self):
+        # A mutation at turn 1, then the cap lands 20 turns later.
+        mock_proc = MagicMock()
+        mock_proc.stdout = [
+            '{"type": "step_start", "sessionID": "ses_tail"}\n',
+            '{"type": "tool", "part": {"type": "tool", "tool": "edit", "state": {"input": {"path": "a"}}}}\n',
+        ] + ['{"type": "step_start"}\n'] * 20
+        mock_proc.returncode = 0
+        with tempfile.TemporaryDirectory() as tmp:
+            notes_dir = Path(tmp)
+            running = monitor.Monitor(tmp, write=False)
+            options = {"skill_dir": str(notes_dir), "monitor": running, "max_turns": 20}
+            with patch("subprocess.Popen", return_value=mock_proc), \
+                 patch("subprocess.run"):
+                ok, reason = run_session("implement-issue", "https://github.com/o/r/issues/1",
+                                         notes_dir, options, cli_fn=lambda *a, **k: ({}, 0))
+            self.assertFalse(ok)
+            self.assertIn("exceeded turn limit", reason)
+            record = running.snapshot()["sessions"][0]
+            self.assertTrue(record["cap_hit"])
+            self.assertEqual(record["total_turns"], 21)
+            self.assertEqual(record["turns_since_last_mutation"], 20)
+            names = {entry["name"]: entry for entry in running.checks}
+            self.assertEqual(names["session_tail_stall"]["state"], monitor.FAIL)
+            self.assertTrue(names["session_tail_stall"]["evidence"]["cap_hit"])
+            self.assertIn("turn cap", names["session_tail_stall"]["message"])
+
+    def test_session_tail_stall_reports_an_uncapped_tail(self):
+        # 21 turns with the last mutation at turn 1, but the cap is out of reach.
+        mock_proc = MagicMock()
+        mock_proc.stdout = [
+            '{"type": "step_start", "sessionID": "ses_tail"}\n',
+            '{"type": "tool", "part": {"type": "tool", "tool": "write", "state": {"input": {"path": "a"}}}}\n',
+        ] + ['{"type": "step_start"}\n'] * 20
+        mock_proc.returncode = 0
+        with tempfile.TemporaryDirectory() as tmp:
+            notes_dir = Path(tmp)
+            running = monitor.Monitor(tmp, write=False)
+            options = {"skill_dir": str(notes_dir), "monitor": running}
+            with patch("subprocess.Popen", return_value=mock_proc), \
+                 patch("subprocess.run"):
+                ok, _ = run_session("implement-issue", "https://github.com/o/r/issues/1",
+                                    notes_dir, options, cli_fn=lambda *a, **k: ({}, 0))
+            self.assertTrue(ok)
+            record = running.snapshot()["sessions"][0]
+            self.assertFalse(record["cap_hit"])
+            self.assertEqual(record["turns_since_last_mutation"], 20)
+            names = {entry["name"]: entry for entry in running.checks}
+            self.assertEqual(names["session_tail_stall"]["state"], monitor.FAIL)
+            self.assertNotIn("turn cap", names["session_tail_stall"]["message"])
+
     def test_run_session_aborts_on_stalled_reasoning_loop(self):
         mock_proc = MagicMock()
         mock_proc.stdout = [
@@ -4771,6 +4859,23 @@ class TokenSummaryTests(unittest.TestCase):
         self.assertIn("issues/7", summary)
         self.assertIn("34,000", summary)
         self.assertIn("**Total**", summary)
+
+    def test_run_summary_renders_session_tails(self):
+        running = monitor.Monitor(".", write=False)
+        running.session_end("implement-issue", True, "", "ses_1", None,
+                            observation=monitor.session_observation(
+                                step="implement-issue",
+                                issue="https://github.com/o/r/issues/7", session="ses_1",
+                                total_turns=40, mutating_calls=10, non_mutating_calls=30,
+                                last_mutation_turn=20, last_tool="read", cap_hit=False,
+                                max_turns=150, context_tokens=1000,
+                                tokens={"input": 10}))
+        summary = run_queue.format_run_summary([], [], Path("."), 0,
+                                               session_monitor=running)
+        self.assertIn("## Session tails", summary)
+        self.assertIn("implement-issue", summary)
+        self.assertIn("0.25", summary)
+        self.assertIn("| no |", summary)
 
     def test_session_token_totals_sums_multi_turn_step_finish(self):
         parsed = {"turns": [

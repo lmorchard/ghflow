@@ -43,6 +43,9 @@ DEFAULT_CONTEXT_WARN_TOKENS = 200000
 DEFAULT_MAX_CONTEXT_TOKENS = 0
 SLOW_STEP_WARN_SECONDS = 120
 MAX_DEGENERATE_REASONING = 10000
+# Tool calls that change the worktree. A session's remaining turns after the
+# last one are verification or re-reading; the monitor measures that tail (#419).
+MUTATING_TOOLS = ("edit", "write")
 
 SESSION_HOOK = "prepare-commit-msg"
 SESSION_HOOK_SCRIPT = """#!/bin/sh
@@ -482,6 +485,10 @@ def run_session(step, issue_url, notes_dir, options, cli_fn=None, log_hook=None,
     background_jobs = []
     last_event_background_wait = False
     background_grace_used = False
+    # Event-stream tallies for the session tail (#419). Dict so process_line
+    # mutates it in place without another nonlocal binding.
+    tail = {"mutating": 0, "non_mutating": 0, "last_mutation_turn": None,
+            "last_tool": None, "cap_hit": False}
     monitor_interval = options.get("monitor_interval", monitor_mod.DEFAULT_INTERVAL_SECONDS)
     last_sample = start_ts
 
@@ -528,6 +535,7 @@ def run_session(step, issue_url, notes_dir, options, cli_fn=None, log_hook=None,
             step_num += 1
             if step_num > max_turns:
                 abort_reason = f"Session exceeded turn limit ({max_turns})"
+                tail["cap_hit"] = True
         elif ev_type == "background_wait":
             background_jobs = [job for job in (event.get("jobs") or []) if isinstance(job, dict)]
             last_event_background_wait = True
@@ -537,6 +545,12 @@ def run_session(step, issue_url, notes_dir, options, cli_fn=None, log_hook=None,
             tool_name = part.get("name") or part.get("tool") or event.get("name") or "tool"
             tool_in = (part.get("state") or {}).get("input") or {}
             cmd_summary = tool_in.get("command") or tool_in.get("filePath") or tool_in.get("path") or ""
+            tail["last_tool"] = tool_name
+            if tool_name in MUTATING_TOOLS:
+                tail["mutating"] += 1
+                tail["last_mutation_turn"] = step_num
+            else:
+                tail["non_mutating"] += 1
             if cmd_summary:
                 cmd_summary = f" {cmd_summary[:60]}"
             print(f"[{time.strftime('%X')}] [turn {step_num}] Tool: {tool_name}{cmd_summary}", flush=True)
@@ -699,7 +713,19 @@ def run_session(step, issue_url, notes_dir, options, cli_fn=None, log_hook=None,
     if session_monitor is not None:
         session_monitor.record_tokens(issue_url, session_tokens, step=step,
                                       session_id=session_id)
-        session_monitor.session_end(step, success, failure_reason or "", session_id, session_log)
+        observation = monitor_mod.session_observation(
+            step=step, issue=issue_url, session=session_id,
+            total_turns=step_num,
+            mutating_calls=tail["mutating"],
+            non_mutating_calls=tail["non_mutating"],
+            last_mutation_turn=tail["last_mutation_turn"],
+            last_tool=tail["last_tool"],
+            cap_hit=tail["cap_hit"],
+            max_turns=max_turns,
+            context_tokens=last_context_tokens,
+            tokens=session_tokens)
+        session_monitor.session_end(step, success, failure_reason or "", session_id,
+                                    session_log, observation=observation)
         session_monitor.write(force=True)
         print(session_monitor.status_line(), flush=True)
     if abort_reason:

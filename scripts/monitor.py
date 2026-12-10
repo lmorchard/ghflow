@@ -36,6 +36,42 @@ SKIP = "skip"
 # counts as zero so an older or partial runner still renders cleanly.
 TOKEN_FIELDS = ("input", "cache_read", "cache_write", "output", "reasoning")
 
+# A session that ends this many turns after its last mutating tool call is a
+# read-only tail: verification and re-reading, not output (#419). The threshold
+# is a reporting constant. It changes no turn cap, stop rule, or retry.
+TAIL_STALL_TURNS = 20
+
+
+def session_observation(step, issue, session, total_turns, mutating_calls,
+                        non_mutating_calls, last_mutation_turn, last_tool,
+                        cap_hit, max_turns, context_tokens, tokens):
+    """Build one session's tail record from the event-stream tallies."""
+    total = int(total_turns or 0)
+    mutating = int(mutating_calls or 0)
+    non_mutating = int(non_mutating_calls or 0)
+    calls = mutating + non_mutating
+    if last_mutation_turn is None:
+        turns_since = total
+    else:
+        turns_since = max(0, total - int(last_mutation_turn))
+    return {
+        "step": step,
+        "issue": issue,
+        "session": session,
+        "total_turns": total,
+        "mutating_calls": mutating,
+        "non_mutating_calls": non_mutating,
+        "tool_calls": calls,
+        "write_ratio": round(mutating / calls, 3) if calls else 0.0,
+        "turns_since_last_mutation": turns_since,
+        "last_mutation_turn": last_mutation_turn,
+        "last_tool": last_tool or None,
+        "cap_hit": bool(cap_hit),
+        "max_turns": max_turns,
+        "context_tokens": context_tokens,
+        "tokens": normalize_tokens(tokens),
+    }
+
 
 def _token_count(value):
     """Return a token count, treating a missing or unusable value as zero."""
@@ -177,6 +213,7 @@ class Monitor:
         self.counts = {}
         self.budget = {}
         self.tokens = {"run": empty_token_totals(), "issues": {}}
+        self.sessions = []
         self.risk_observations = []
         self._write_enabled = write
         self._last_write = 0.0
@@ -537,11 +574,45 @@ class Monitor:
                      f"The session age {age:.0f}s is within the limit {timeout}s.",
                      {**evidence, "timeout": timeout})
 
-    def session_end(self, step, success, reason, session_id, log_path):
-        """Record the result of one session."""
+    def session_end(self, step, success, reason, session_id, log_path, observation=None):
+        """Record the result of one session and its tail telemetry."""
         self.add("session_result", "step", ALERT, _state(bool(success)),
                  "The session completed." if success else f"The session failed: {reason}.",
                  {"step": step, "session": session_id, "log": str(log_path) if log_path else None})
+        if observation is None:
+            return
+        record = dict(observation)
+        record["success"] = bool(success)
+        record["reason"] = reason or ""
+        self.sessions.append(record)
+        since = record.get("turns_since_last_mutation")
+        evidence = {"step": step, "issue": record.get("issue"), "session": session_id,
+                    "turns_since_last_mutation": since,
+                    "last_tool": record.get("last_tool"),
+                    "cap_hit": record.get("cap_hit"),
+                    "total_turns": record.get("total_turns"),
+                    "threshold": TAIL_STALL_TURNS}
+        self.event("session_tail", step=step, issue=record.get("issue"),
+                   session=session_id,
+                   total_turns=record.get("total_turns"),
+                   mutating_calls=record.get("mutating_calls"),
+                   non_mutating_calls=record.get("non_mutating_calls"),
+                   write_ratio=record.get("write_ratio"),
+                   turns_since_last_mutation=since,
+                   last_tool=record.get("last_tool"),
+                   cap_hit=record.get("cap_hit"),
+                   context_tokens=record.get("context_tokens"))
+        if isinstance(since, (int, float)) and since >= TAIL_STALL_TURNS:
+            last_tool = record.get("last_tool") or "none"
+            cap = "; the turn cap was hit" if record.get("cap_hit") else ""
+            self.add("session_tail_stall", "step", ALERT, FAIL,
+                     f"The {step} session ended {since} turns after its last mutation "
+                     f"(threshold {TAIL_STALL_TURNS}); last tool {last_tool}{cap}.",
+                     evidence)
+        else:
+            self.add("session_tail", "step", ALERT, PASS,
+                     f"The {step} session tail is active: {since} turns since the last "
+                     f"mutation (threshold {TAIL_STALL_TURNS}).", evidence)
 
     # -- phases and issues ---------------------------------------------
 
@@ -794,6 +865,7 @@ class Monitor:
             "counts": self.counts,
             "budget": self.budget,
             "tokens": self.tokens_snapshot(),
+            "sessions": [dict(record) for record in self.sessions],
             "alerts": alerts,
             "checks": self.checks,
             "events": self.events,
@@ -860,6 +932,29 @@ class Monitor:
             cells = ["**Total**", str(run["sessions"])] + [format_token_count(run[name])
                                                            for name in TOKEN_FIELDS]
             lines += ["| " + " | ".join(cells) + " |", ""]
+        sessions = snapshot.get("sessions") or []
+        if sessions:
+            lines += ["## Session tails", "",
+                      "| Step | Issue | Turns | Mutating | Non-mutating | Write ratio | Since mutation | Last tool | Cap hit | Context | Input | Cached read | Output |",
+                      "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |"]
+            for record in sessions:
+                tokens = record.get("tokens") or {}
+                lines.append("| " + " | ".join([
+                    str(record.get("step") or ""),
+                    str(record.get("issue") or ""),
+                    str(record.get("total_turns", 0)),
+                    str(record.get("mutating_calls", 0)),
+                    str(record.get("non_mutating_calls", 0)),
+                    str(record.get("write_ratio", 0)),
+                    str(record.get("turns_since_last_mutation", 0)),
+                    str(record.get("last_tool") or "-"),
+                    "yes" if record.get("cap_hit") else "no",
+                    format_token_count(record.get("context_tokens")),
+                    format_token_count(tokens.get("input")),
+                    format_token_count(tokens.get("cache_read")),
+                    format_token_count(tokens.get("output")),
+                ]) + " |")
+            lines.append("")
         lines += ["## Checks", ""]
         phases = []
         for check in self.checks:
@@ -949,5 +1044,13 @@ def replay(observations):
                    toil=observations.get("toil"),
                    phase_throughput=observations.get("phase_throughput"),
                    budget=observations.get("budget"))
+    for record in observations.get("sessions") or []:
+        if not isinstance(record, dict):
+            continue
+        monitor.session_end(record.get("step") or "session",
+                            record.get("success", True),
+                            record.get("reason") or "",
+                            record.get("session"), None,
+                            observation=record)
     monitor.summary_coverage(observations.get("summary_rows"))
     return monitor.snapshot()
