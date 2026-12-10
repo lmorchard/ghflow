@@ -3155,7 +3155,7 @@ def resolve_interrupted_action(issue_ref, start_record, state, cli_fn=run_cli, c
                        "is_draft": found.get("isDraft"),
                        "state": "OPEN"}
     if not live_pr.get("url"):
-        return {"status": "unknown", "identity": identity,
+        return {"status": "unknown", "identity": identity, "pr": None,
                 "cause": ("Interrupted action outcome unknown: no open PR was found "
                           f"for branch `{identity.get('branch') or 'unknown'}`.")}
     live_head = live_pr.get("head")
@@ -3163,7 +3163,7 @@ def resolve_interrupted_action(issue_ref, start_record, state, cli_fn=run_cli, c
     moved = bool(initial_head and live_head and live_head != initial_head)
     if moved or not identity.get("pr"):
         return {"status": "published", "pr": live_pr, "identity": identity}
-    return {"status": "unknown", "identity": identity,
+    return {"status": "unknown", "identity": identity, "pr": live_pr,
             "cause": (f"Interrupted action outcome unknown: PR `{live_pr.get('url')}` "
                       f"is still at `{initial_head or 'unknown'}`; the action's effect "
                       "cannot be established.")}
@@ -3192,6 +3192,52 @@ def record_recovered_outcome(issue_ref, start_record, pr, cli_fn=run_cli, cwd=No
         publication=publication)
     _url, error = runner_records.post_required(
         cli_fn, issue, text, "recovered outcome checkpoint", cwd=cwd)
+    return error
+
+
+def record_unknown_outcome(issue_ref, start_record, resolution, state,
+                           cli_fn=run_cli, cwd=None):
+    """Record the attention stop for an interrupted action with an unknown effect.
+
+    The completion references the unmatched start and requires a person's
+    release, so a later restart neither repeats the action nor re-parks it
+    once the release is recorded. Returns the write error, if any.
+    """
+    identity = resolution.get("identity") or _start_identity(start_record)
+    fields = (start_record or {}).get("fields") or {}
+    step = (fields.get("step") or "").strip("`")
+    issue = (fields.get("issue") or "").strip() or state.get("issue") or issue_ref
+    live = resolution.get("pr") or state.get("pr") or {}
+    if live.get("url"):
+        pr, head = live, live.get("head")
+    elif identity.get("pr"):
+        pr, head = {"url": identity["pr"]}, identity.get("head")
+    else:
+        pr, head = None, None
+    cause = resolution.get("cause") or "Interrupted action outcome is unknown."
+    stop = runner_records.stop_details(
+        cause,
+        limit="interrupted action outcome could not be established",
+        evidence=(f"start `{(start_record or {}).get('url') or 'unknown'}`; live head "
+                  f"`{head or 'unknown'}`"),
+        next_action=("Inspect the live PR and the interrupted action. Record a release "
+                     "comment naming this action and the authorization before the "
+                     "attention label is replaced."),
+        release_required=True)
+    text = runner_records.format_completion(
+        issue, step, start=(start_record or {}).get("url"),
+        repo=identity.get("repo"), pr=pr,
+        branch=identity.get("branch"), base=identity.get("base"),
+        initial_pr={"head": identity.get("head")} if identity.get("head") else {},
+        initial_head=identity.get("head"), final_pr=pr, final_head=head,
+        initial_evidence=(fields.get("initial evidence") or "unknown"),
+        final_evidence=(f"live PR head `{head or 'unknown'}`; the action's effect "
+                        "cannot be established, so it is not repeated"),
+        attempts=[{"success": False, "reason": cause}],
+        publication="unknown: the interrupted action's effect could not be established",
+        stop=stop)
+    _url, error = runner_records.post_required(
+        cli_fn, issue, text, "unknown-outcome stop checkpoint", cwd=cwd)
     return error
 
 
@@ -4202,7 +4248,11 @@ def main(argv=None):
             print(f"[{time.strftime('%X')}] {issue_ref} has an exhausted-action stop at "
                   f"{(required_release.get('url') or 'an unknown comment')}; a person's "
                   "release is required before it is selected again.", flush=True)
-            break
+            if args.once or direct_issue:
+                break
+            # A release-required stop holds this issue only. A board or parent
+            # run must keep selecting other eligible issues.
+            continue
         # Issue reconciliation loop
         state = None
         state_source = None
@@ -4241,6 +4291,18 @@ def main(argv=None):
                           f"{resolution['pr'].get('head')}; the action is not repeated.",
                           flush=True)
                 else:
+                    error = record_unknown_outcome(
+                        issue_ref, interrupted, resolution, state,
+                        cli_fn=run_cli, cwd=options.get("cwd"))
+                    if error:
+                        session_monitor.add("record_write", "issue", monitor_mod.STOP,
+                                            monitor_mod.FAIL,
+                                            f"Unknown-outcome stop record failed: {error}",
+                                            {"issue": state.get("issue") or issue_ref})
+                        flush_monitor(state, "recovery", phase_end=True)
+                        print(f"[{time.strftime('%X')}] HALT: unknown-outcome stop "
+                              f"record failed: {error}", flush=True)
+                        return 1
                     pr_url = parked_pr_url(state, published_pr, cli_fn=run_cli,
                                            cwd=options.get("cwd"))
                     code = record_park(state["issue"], pr_url, resolution["cause"],

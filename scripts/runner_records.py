@@ -488,9 +488,12 @@ def recover(records):
                      == "repair-conflict"]
     stops = [record for record in boundary if _is_stop(record)]
     interrupted = None
-    unmatched = [record for record in records
+    # Only the current boundary can interrupt: a release clears every earlier
+    # start, so scanning all records would keep a released start unmatched and
+    # re-park the issue on every restart.
+    unmatched = [record for record in boundary
                  if record.get("kind") == "started"
-                 and _completion_for(records, record.get("url")) is None]
+                 and _completion_for(boundary, record.get("url")) is None]
     if unmatched:
         interrupted = unmatched[-1]
     published = None

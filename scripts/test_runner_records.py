@@ -171,6 +171,16 @@ class RecoveryTests(unittest.TestCase):
         after = runner_records.recover(runner_records.parse_records(records + [release]))
         self.assertFalse(after["needs_release"])
 
+    def test_a_valid_release_clears_an_unmatched_interrupted_start(self):
+        release = comment(RELEASE_URL, runner_records.format_release(
+            START_URL, "Les authorized one more attempt", "repair-conflict"))
+        recovery = runner_records.recover(runner_records.parse_records(
+            [self.start(), release]))
+        self.assertEqual(recovery["release"]["url"], RELEASE_URL)
+        self.assertIsNone(recovery["interrupted"],
+                          "a released start must not re-park on every restart")
+        self.assertFalse(recovery["needs_release"])
+
     def test_ordinary_failure_stop_does_not_require_release(self):
         stop = runner_records.stop_details(
             "implement-issue failed in 2 session(s)", limit="two failed worker sessions",
