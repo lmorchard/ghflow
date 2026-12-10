@@ -240,12 +240,72 @@ The same file holds the other deployment-state settings. Precedence is flag, the
 |---|---|---|
 | `local_model_providers` | `GHFLOW_LOCAL_MODEL_PROVIDERS` | Required: the runner stops at startup unless `--allow-remote-models` is passed. |
 | `worker_cmd` | `GHFLOW_WORKER_CMD` (deprecated alias: `GHFLOW_OPENCODE_CMD`) | Falls back to `opencode` on `PATH`. |
+| `worker` | `GHFLOW_WORKER_DESCRIPTOR` | The built-in OpenCode dialect with today's behavior. |
 | `worker_skill_dir` | `GHFLOW_WORKER_SKILL_DIR` | No-op: the worker runs in the controller's filesystem. |
 | `cli_path` | `GHFLOW_CLI` | Falls back to `cli/ghflow.py` beside the runner; a configured path that no longer exists is ignored. |
 | `runner_lock` | `GHFLOW_RUNNER_LOCK` | Defaults to `~/.local/state/ghflow/runner.lock`. |
 | `no_model_unload` | `GHFLOW_NO_MODEL_UNLOAD` | No-op: models unload normally. A JSON `true`, or any non-empty environment value, skips the unload. |
 
 A key that is required and unset stops the runner at startup, before any session. Optional keys never stop a run; they change one behavior or keep their fallback. Each key is one entry in the runner's `SETTINGS` registry plus one resolver call.
+
+### Worker adapters
+
+The worker executable is driven through one adapter interface. ghflow always
+runs:
+
+```text
+WORKER run --auto --format json [--model MODEL] [ISOLATION ARGS] PROMPT
+```
+
+The worker writes JSON events to stdout. ghflow reads assistant text from
+`{"type": "text", "part": {"type": "text", "text": ...}}` events and a session
+identifier from any event carrying a string `sessionID`. A native agent with a
+different command line belongs in an external adapter that translates its
+commands and events into this interface; ghflow does not add native
+integrations.
+
+Without a descriptor, ghflow uses the built-in OpenCode dialect. That dialect
+probes `--version`, passes `--standalone` only for OpenCode 2.x, defaults
+session cleanup to `session delete`, and declares the `models` and
+`session list` read-only checks. It also sets `OPENCODE_DISABLE_AUTOUPDATE=1`.
+This is the unchanged compatibility path.
+
+A `worker` object in the settings file selects another dialect or adjusts the
+default. The per-run `--worker-descriptor JSON` flag and the
+`GHFLOW_WORKER_DESCRIPTOR` environment variable override the file. The
+descriptor is resolved once and reused by startup checks, task sessions,
+notebook summaries, and merge-train conflict repair.
+
+```json
+{
+  "worker": {
+    "dialect": "generic",
+    "isolation_args": ["--isolated"],
+    "cleanup": {"command": ["myagent", "session", "rm", "{session_id}"], "timeout": 30},
+    "version_probe": false,
+    "env": {"MYAGENT_NO_TELEMETRY": "1"},
+    "commands": {"models": ["myagent", "models"]}
+  }
+}
+```
+
+| Key | Meaning |
+|---|---|
+| `dialect` | `opencode` (default) or `generic`. An unknown name is rejected at startup. |
+| `isolation_args` | Argument list for an isolated run. Generic default: empty. OpenCode ignores it and derives `--standalone` from its own version. |
+| `cleanup` | Optional `{command, timeout}` object. `{session_id}` is replaced by one argument. Generic default: no cleanup, even when a session id was reported. OpenCode defaults to `session delete`. |
+| `version_probe` | Run `--version` for diagnostics. Generic default: false. Only the OpenCode dialect parses or reports an OpenCode major. |
+| `env` | Extra environment variables. OpenCode adds `OPENCODE_DISABLE_AUTOUPDATE=1`; a generic adapter gets only what it declares. |
+| `commands.models` | Read-only model list command. When absent, the model check is unknown, not passed. |
+| `commands.session_list` | Read-only active-session command. When absent, the concurrency check is skipped, not treated as success. |
+
+Arguments are passed as separate argv elements; ghflow never shell-interpolates
+an isolation flag, a path, or a session identifier. Cleanup runs only when it is
+declared and a session id exists. A nonzero result, a timeout, or a spawn
+failure prints one bounded warning naming the worker and operation and does not
+replace the task result or discard a valid notebook summary. Diagnostics name
+the resolved worker and dialect; an unreadable version is reported as
+unreadable, never as a measured OpenCode major.
 Local models are the default for a reason: an unattended run should not bill a cloud API on its own. When a task needs a homelab gateway such as Otari, or a cloud provider on purpose, pass `--allow-remote-models`. The run then accepts any `provider/model` and prints a startup line naming the non-local models and noting that they may incur cost. Local stays the normal path; the flag marks the exception.
 The runner loads one model at a time. It loads `--model` for implementation, then loads `--review-model` for review. The swap takes time. If both flags name the same local model, the review is a fresh same-model session. Record the waiver in the run summary.
 The runner unloads the LM Studio models with `lms unload --all` before a step that uses a different local model. The unload costs a reload. Set the `no_model_unload` key to `true`, or set `GHFLOW_NO_MODEL_UNLOAD=1`, to skip the unload in tests or on a shared server.

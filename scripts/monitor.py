@@ -121,16 +121,18 @@ def _issue_number(value):
     return int(match.group(1)) if match else None
 
 
-def probe_model(model, opencode_cmd="opencode", timeout=20):
-    """Return whether ``opencode models`` lists the requested model.
+def probe_model(model, command=None, timeout=20):
+    """Return whether the worker's declared model command lists the model.
 
-    ``None`` means the check could not run: OpenCode is missing, the command
-    failed, or the output is unusable.
+    ``command`` is the resolved adapter argv, or ``None`` when the descriptor
+    declares no model-list operation.  ``None`` means the check could not run:
+    no command was declared, the executable is missing, the command failed, or
+    the output is unusable.  A skipped check is unknown, never a success.
     """
-    if not model:
+    if not model or not command:
         return None
     try:
-        proc = subprocess.run([opencode_cmd, "models"], stdin=subprocess.DEVNULL,
+        proc = subprocess.run(list(command), stdin=subprocess.DEVNULL,
                               capture_output=True, text=True, timeout=timeout)
     except (OSError, subprocess.SubprocessError):
         return None
@@ -272,7 +274,7 @@ class Monitor:
                          {"model": model})
             else:
                 self.add("model", "preflight", ALERT, FAIL,
-                         f"The requested model `{model}` is not listed by opencode.",
+                         f"The requested model `{model}` is not listed by the worker's model command.",
                          {"model": model})
         else:
             self.add("model", "preflight", ALERT, SKIP,
@@ -289,7 +291,7 @@ class Monitor:
                          {"review_model": review_model})
             else:
                 self.add("review_model", "preflight", ALERT, FAIL,
-                         f"The review model `{review_model}` is not listed by opencode.",
+                         f"The review model `{review_model}` is not listed by the worker's model command.",
                          {"review_model": review_model})
 
         if lock is None:

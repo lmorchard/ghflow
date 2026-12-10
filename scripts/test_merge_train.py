@@ -7,6 +7,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -26,7 +27,8 @@ class MergeTrainCoordinatorTests(unittest.TestCase):
             model="local/impl", review_model="local/rev", rounds=2, hours=2.0,
             floor=15, step_idle_timeout=1800, session_timeout=7200,
             context_warn_tokens=100000, skill_dir="/skill",
-            worker_cmd="/runner.py", worker_skill_dir="/workspace/ghflow",
+            worker_cmd="/runner.py", worker_descriptor=None,
+            worker_skill_dir="/workspace/ghflow",
             local_provider=["portia"], allow_remote_models=True, no_notebook=True,
         )
         base.update(overrides)
@@ -58,6 +60,37 @@ class MergeTrainCoordinatorTests(unittest.TestCase):
         # The repair must waive the needs-attention veto: the issue it is repairing
         # carries the label the train's own park applied for this very conflict.
         self.assertIn("--conflict-repair", cmd)
+
+    def test_repair_command_forwards_the_worker_descriptor(self):
+        cmd = merge_train.build_repair_command(
+            self._args(worker_descriptor='{"dialect": "generic"}'),
+            "https://github.com/o/r/issues/5")
+        self.assertIn("--worker-descriptor", cmd)
+        self.assertEqual(cmd[cmd.index("--worker-descriptor") + 1], '{"dialect": "generic"}')
+
+    def test_queue_bridge_keeps_the_executable_and_descriptor(self):
+        queue_args = SimpleNamespace(repo="o/r", authorization="User authorized",
+                                     pr=["10"], repair_conflicts=True)
+        captured = {}
+
+        def fake_coordinate(args, refs):
+            captured["args"] = args
+            captured["refs"] = refs
+            return 0
+
+        with patch.object(merge_train, "coordinate_merge_train", side_effect=fake_coordinate):
+            status = merge_train.run_from_queue_args(
+                queue_args, model="local/impl", review_model="local/rev",
+                owner="o", project=6, worker_cmd="/custom-worker",
+                worker_descriptor='{"dialect": "generic", "isolation_args": ["--isolated"]}')
+        self.assertEqual(status, 0)
+        args = captured["args"]
+        self.assertEqual(args.worker_cmd, "/custom-worker")
+        self.assertEqual(args.worker_descriptor,
+                         '{"dialect": "generic", "isolation_args": ["--isolated"]}')
+        cmd = merge_train.build_repair_command(args, "https://github.com/o/r/issues/5")
+        self.assertEqual(cmd[cmd.index("--worker-cmd") + 1], "/custom-worker")
+        self.assertIn("--worker-descriptor", cmd)
 
     def test_coordinate_merge_train_repairs_and_merges_conflicts_sequentially(self):
         events = []
