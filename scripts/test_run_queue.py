@@ -1201,7 +1201,7 @@ class ProgressRuleAndLoopTests(unittest.TestCase):
                 "pr": {"url": "https://github.com/o/r/pull/42", "number": 42, "head": "head123"},
             }
             options = {"cwd": "/repo"}
-            ok, out = run_queue.execute_submit_pr(state, "o", 12, notes_dir, options, cli_fn=fake_cli)
+            ok, out = runner_workspace.execute_submit_pr(state, "o", 12, notes_dir, options, cli_fn=fake_cli)
             self.assertTrue(ok)
             body_call = next(c for c in cli_calls if c[:2] == ("pr", "body"))
             self.assertIn("--summary", body_call)
