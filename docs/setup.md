@@ -203,6 +203,8 @@ python3 /PATH/TO/ghflow/scripts/run_queue.py --project OWNER/NUMBER --hours 8 \
 
 `--project OWNER/NUMBER` selects the project board. If omitted, the runner automatically discovers the single open project linked to the repository. `--hours` sets the time budget (default 8). `--once` drives the single next item to its desired state and exits.
 
+`--dry-run-scheduler` records read-only `ghflow next` advice beside the runner's own choice at every existing boundary: queue or parent selection, between-step reconciliation, merge checks, and deferred merge drains. For each boundary it reads one normalized snapshot, asks the decision core over that snapshot, and writes a comparison record under `scheduler-observer/` in the run notes directory. A record names the boundary, snapshot identity and schema version, policy and code identity, authorized scope, acquisition completeness and errors, the actual legacy choice, the proposed action or no-action, the full ranking, eligibility refusals, ranking reasons, and the rule that explains each difference. The same file holds the normalized snapshot for offline replay with `ghflow next --state FILE`, and a monitor event links the record. The legacy choice stays authoritative: the observer never starts a worker, merges, or changes a retry, wait, stop, or selection decision. Without the flag the runner performs no scheduler acquisition and writes no comparison records.
+
 To start a long run without shell glue, check the preconditions, launch it detached, and inspect it with one command each:
 
 ```sh

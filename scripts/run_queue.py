@@ -776,8 +776,12 @@ def auto_merge_pr(pr_url, head, repo, owner=None, project=None, authorization=No
 
 def drain_auto_merge_candidates(pending_prs, owner=None, project=None, authorization=None,
                                 observe_fn=None, merge_fn=None,
-                                cli_fn=run_cli, cwd=None):
-    """Attempt eager merges for previously deferred merge:auto PRs that are now DONE."""
+                                cli_fn=run_cli, cwd=None, observer=None):
+    """Attempt eager merges for previously deferred merge:auto PRs that are now DONE.
+
+    ``observer`` records the legacy merge decision beside read-only scheduler
+    advice. It never decides, merges, or changes the outcome.
+    """
     observe_fn = observe_fn or observe_issue
     merge_fn = merge_fn or auto_merge_pr
     remaining = []
@@ -788,16 +792,30 @@ def drain_auto_merge_candidates(pending_prs, owner=None, project=None, authoriza
         pr = state.get("pr") or {}
         if not pr or pr.get("state", "OPEN") != "OPEN":
             continue
-        if next_step(state) == "DONE" and auto_merge_eligible(state):
-            pr_url = pr.get("url") or entry.get("pr")
-            head = pr.get("head")
-            repo = repo_from_github_url(pr_url) or repo_from_github_url(state.get("issue") or issue_ref)
-            if pr_url and head and repo:
-                res = merge_fn(pr_url, head, repo, owner=owner, project=project,
-                               authorization=authorization, cli_fn=cli_fn, cwd=cwd)
-                outcomes.append({"issue": issue_ref, "pr": pr_url, **res})
-                if res.get("merged"):
-                    continue
+        step = next_step(state)
+        pr_url = pr.get("url") or entry.get("pr")
+        head = pr.get("head")
+        repo = repo_from_github_url(pr_url) or repo_from_github_url(state.get("issue") or issue_ref)
+        will_merge = bool(step == "DONE" and auto_merge_eligible(state)
+                          and pr_url and head and repo)
+        if observer is not None:
+            observer.observe(
+                boundary="deferred-drain",
+                legacy={"outcome": "merge-attempt" if will_merge else "merge-skipped",
+                        "issue": state.get("issue") or issue_ref, "step": "merge",
+                        "reason": None if will_merge else
+                        "the deferred candidate is not DONE or not merge:auto eligible "
+                        "with an identified PR head"},
+                scope={"issue": state.get("issue") or issue_ref},
+                context={"deferred": True, "active_issue": state.get("issue") or issue_ref,
+                         "head": head},
+            )
+        if will_merge:
+            res = merge_fn(pr_url, head, repo, owner=owner, project=project,
+                           authorization=authorization, cli_fn=cli_fn, cwd=cwd)
+            outcomes.append({"issue": issue_ref, "pr": pr_url, **res})
+            if res.get("merged"):
+                continue
         remaining.append(entry)
     pending_prs[:] = remaining
     return outcomes
@@ -835,6 +853,31 @@ def phase_boundary_park(state, step, remaining_minutes, floor):
         f"The pull request {pr['url']} is a draft with committed work at {head}. "
         f"Remaining steps: `{step}`, then `submit-pr`."
     )
+
+
+def build_scheduler_observer(notes_dir, **kwargs):
+    """Build the read-only scheduler observer only when the run asks for it."""
+    from scheduler_observer import make_observer
+    return make_observer(notes_dir, **kwargs)
+
+
+def item_identity(item):
+    """Return the issue URL or OWNER/REPO#N identity for one board/child item."""
+    if not isinstance(item, dict):
+        return None
+    ref = item.get("url") or item.get("issue")
+    if ref:
+        return ref
+    if item.get("number") is not None and item.get("repo"):
+        return f"{item['repo']}#{item['number']}"
+    return None
+
+
+def legacy_choice_record(item):
+    """Describe the actual legacy selection result for the observer."""
+    if not item:
+        return {"outcome": "no-action", "issue": None, "step": None}
+    return {"outcome": "selected", "issue": item_identity(item), "step": item.get("step")}
 
 
 def next_item(board, attempted=None, exclude=None):
@@ -3506,6 +3549,8 @@ def main(argv=None):
                         help="do not index subsystem symbols before implement-issue")
     parser.add_argument("--narrative-category", default=narrative.DEFAULT_CATEGORY, help="discussion category slug for the run notebook (default lab-notebook)")
     parser.add_argument("--no-notebook", action="store_true", help="do not publish the run narrative to GitHub Discussions")
+    parser.add_argument("--dry-run-scheduler", action="store_true",
+                        help="record read-only scheduler advice at controller boundaries; never executes it")
     parser.add_argument("--no-deterministic-pr", action="store_true",
                         help="dispatch an LLM worker session for submit-pr instead of submitting deterministically")
     parser.add_argument("--monitor-interval", type=int, default=monitor_mod.DEFAULT_INTERVAL_SECONDS,
@@ -3674,6 +3719,16 @@ def main(argv=None):
     session_monitor = monitor_mod.Monitor(notes_dir)
     options["monitor"] = session_monitor
     options["monitor_interval"] = args.monitor_interval
+    observer = None
+    if args.dry_run_scheduler:
+        observer = build_scheduler_observer(
+            notes_dir, monitor=session_monitor, owner=owner, project=project,
+            exclude=exclude, require_labels=require_labels,
+            exclude_labels=exclude_labels, auto_merge=args.auto_merge,
+            correction_limit=CORRECTION_LIMIT,
+            log=lambda line: print(f"[{time.strftime('%X')}] {line}", flush=True))
+        print(f"[{time.strftime('%X')}] Scheduler observer enabled (--dry-run-scheduler); "
+              "advice is recorded and never executed.", flush=True)
     # Bind the action's helper functions once per run. Binding inside main keeps
     # test patch targets on this module effective and passes one explicit
     # dependency object instead of a mutable service locator.
@@ -3863,6 +3918,16 @@ def main(argv=None):
                                         exclude=exclude, require_labels=require_labels,
                                         exclude_labels=exclude_labels, board_index=board_index)
             if item is None:
+                if observer is not None:
+                    observer.observe(
+                        boundary="parent-selection",
+                        legacy=legacy_choice_record(None),
+                        scope={"parents": [parent_ref]},
+                        context={"attempted": sorted(str(value) for value in attempted),
+                                 "active_issue": None,
+                                 "legacy_candidates": [ref for ref in
+                                                       (item_identity(child) for child in parent_children or [])
+                                                       if ref]})
                 print(f"[{time.strftime('%X')}] Parent {parent_ref} has no more actionable items.")
                 parent_index += 1
                 parent_children = None
@@ -3882,6 +3947,28 @@ def main(argv=None):
                 selection_recorded = True
             item = next_item(board, attempted, exclude=exclude)
 
+        if observer is not None and not direct_issue:
+            if parents:
+                candidates = [item_identity(child) for child in parent_children or []]
+                observer.observe(
+                    boundary="parent-selection",
+                    legacy=legacy_choice_record(item),
+                    scope={"parents": [parent_ref]},
+                    context={"attempted": sorted(str(value) for value in attempted),
+                             "active_issue": None,
+                             "legacy_candidates": [ref for ref in candidates if ref]})
+            else:
+                candidates = [item_identity(entry) for entry in
+                              (board.get("in_flight") or []) + (board.get("parked") or [])
+                              + (board.get("selection") or [])]
+                observer.observe(
+                    boundary="queue-selection",
+                    legacy=legacy_choice_record(item),
+                    scope={},
+                    context={"attempted": sorted(str(value) for value in attempted),
+                             "active_issue": None,
+                             "legacy_candidates": [ref for ref in candidates if ref]})
+
         def drain_pending():
             if not (args.auto_merge and pending_auto_merge):
                 return
@@ -3889,6 +3976,7 @@ def main(argv=None):
                 pending_auto_merge, owner=owner, project=project,
                 authorization=args.authorization, observe_fn=observe_issue,
                 merge_fn=auto_merge_pr, cli_fn=run_cli, cwd=options.get("cwd"),
+                observer=observer,
             ):
                 if outcome.get("merged"):
                     print(f"[{time.strftime('%X')}] Drained merge:auto PR {outcome['pr']} at {outcome.get('merge_commit')}", flush=True)
@@ -3936,15 +4024,28 @@ def main(argv=None):
         print(session_monitor.status_line(), flush=True)
         # Issue reconciliation loop
         state = None
+        state_source = None
         worktree = None
         while True:
             if state is None:
                 state = observe_issue(issue_ref)
+                state_source = "observe"
                 if not state.get("pr"):
                     seeded = published_pr_state(published_pr)
                     if seeded:
                         state["pr"] = seeded
             step = next_step(state, waive_needs_attention=args.conflict_repair)
+            if observer is not None:
+                observer.observe(
+                    boundary="issue-reconciliation",
+                    legacy={"outcome": "reconciliation",
+                            "issue": state.get("issue") or issue_ref, "step": step},
+                    scope={"issue": state.get("issue") or issue_ref},
+                    context={"attempted": sorted(str(value) for value in attempted),
+                             "active_issue": state.get("issue") or issue_ref,
+                             "head": (state.get("pr") or {}).get("head"),
+                             "waive_needs_attention": bool(args.conflict_repair),
+                             "state_source": state_source})
             remaining_minutes = (deadline_time - time.time()) / 60
             flush_monitor(state, step, phase_end=step in ("DONE", "PARKED", "WAITING"))
             if session_monitor.stopped:
@@ -3974,6 +4075,25 @@ def main(argv=None):
                 final_states.append(dict(state))
                 if step == "DONE":
                     mark_throughput()
+                    if observer is not None:
+                        pr = state.get("pr") or {}
+                        pr_url = pr.get("url")
+                        head = pr.get("head")
+                        repo = (repo_from_github_url(pr_url)
+                                or repo_from_github_url(state.get("issue") or issue_ref))
+                        will_merge = bool(args.auto_merge and auto_merge_eligible(state)
+                                          and pr_url and head and repo)
+                        observer.observe(
+                            boundary="merge-check",
+                            legacy={"outcome": "merge-attempt" if will_merge else "merge-skipped",
+                                    "issue": state.get("issue") or issue_ref, "step": "merge",
+                                    "reason": None if will_merge else
+                                    "the run has no merge authority or the issue is not "
+                                    "merge:auto eligible with an identified PR head"},
+                            scope={"issue": state.get("issue") or issue_ref},
+                            context={"deferred": False, "head": head,
+                                     "active_issue": state.get("issue") or issue_ref,
+                                     "attempted": sorted(str(value) for value in attempted)})
                     merged_now = False
                     if args.auto_merge and auto_merge_eligible(state):
                         pr = state.get("pr") or {}
@@ -4057,11 +4177,13 @@ def main(argv=None):
                 # Consume the action's post-action observation as the next
                 # reconciliation input; do not re-observe across this boundary.
                 state = action.observation
+                state_source = "action"
             if action.outcome == "continue":
                 if action.observation_error:
                     # A failed observation is not a step outcome. Preserve the
                     # previous behavior: the caller reads the state itself.
                     state = observe_issue(issue_ref)
+                    state_source = "observe"
                     if not state.get("pr"):
                         seeded = published_pr_state(published_pr)
                         if seeded:
@@ -4109,6 +4231,7 @@ def main(argv=None):
             pending_auto_merge, owner=owner, project=project,
             authorization=args.authorization, observe_fn=observe_issue,
             merge_fn=auto_merge_pr, cli_fn=run_cli, cwd=options.get("cwd"),
+            observer=observer,
         ):
             if outcome.get("merged"):
                 print(f"[{time.strftime('%X')}] Drained merge:auto PR {outcome['pr']} at {outcome.get('merge_commit')}", flush=True)
@@ -4135,6 +4258,8 @@ def main(argv=None):
     except Exception as e:
         print(f"[{time.strftime('%X')}] Toil audit skipped: {e}", flush=True)
 
+    if observer is not None:
+        observer.finish()
     budget = {"hours": args.hours, "floor_minutes": args.floor,
               "elapsed_hours": round((time.time() - start_time) / 3600, 2),
               "remaining_minutes": round((deadline_time - time.time()) / 60, 1)}
