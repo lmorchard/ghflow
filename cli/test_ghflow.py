@@ -1299,6 +1299,69 @@ class IdentityTests(unittest.TestCase):
         self.assertTrue(ident["ready"])
         self.assertTrue(ident["token_present"])
 
+    def write_token_file(self, directory, mode, content="secret-token\n"):
+        path = os.path.join(directory, "token")
+        with open(path, "w", encoding="utf-8") as token_file:
+            token_file.write(content)
+        os.chmod(path, mode)
+        return path
+
+    def test_selected_token_file_mode_600_is_ready(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            token_path = self.write_token_file(temp_dir, 0o600)
+
+            ident = resolve_identity(
+                env={"GHFLOW_IDENTITY_LOGIN": "BotUser", "GHFLOW_TOKEN_FILE": token_path}, config_paths=[])
+
+            self.assertTrue(ident["ready"])
+            self.assertEqual(ident["token_mode"], "600")
+            self.assertIsNone(ident["token_mode_error"])
+
+    def test_selected_token_file_group_or_other_bits_are_not_ready(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            for mode in (0o644, 0o640):
+                with self.subTest(mode=oct(mode)):
+                    token_path = self.write_token_file(temp_dir, mode)
+
+                    ident = resolve_identity(
+                        env={"GHFLOW_IDENTITY_LOGIN": "BotUser", "GHFLOW_TOKEN_FILE": token_path}, config_paths=[])
+
+                    self.assertFalse(ident["ready"])
+                    self.assertEqual(ident["token_mode"], format(mode, "o"))
+                    self.assertIn(format(mode, "o"), ident["token_mode_error"])
+                    self.assertIn("600", ident["token_mode_error"])
+                    self.assertNotIn("secret-token", json.dumps(ident))
+
+    def test_environment_token_reports_environment_mode(self):
+        ident = resolve_identity(env={"GHFLOW_IDENTITY_LOGIN": "BotUser", "GH_TOKEN": "fake-token"}, config_paths=[])
+
+        self.assertTrue(ident["ready"])
+        self.assertEqual(ident["token_mode"], "environment")
+        self.assertIsNone(ident["token_mode_error"])
+
+    def test_missing_token_file_has_no_mode(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            ident = resolve_identity(
+                env={"GHFLOW_IDENTITY_LOGIN": "BotUser",
+                     "GHFLOW_TOKEN_FILE": os.path.join(temp_dir, "missing-token")}, config_paths=[])
+
+            self.assertFalse(ident["ready"])
+            self.assertIsNone(ident["token_mode"])
+            self.assertIsNone(ident["token_mode_error"])
+
+    def test_insecure_token_file_mode_refuses_write_without_running_gh(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            token_path = self.write_token_file(temp_dir, 0o644)
+            with patch.dict(os.environ, {"GHFLOW_IDENTITY_LOGIN": "BotUser", "GHFLOW_TOKEN_FILE": token_path}), \
+                    patch("ghflow.transport.subprocess.run") as run:
+                with self.assertRaisesRegex(IdentityError, "644") as error:
+                    ghflow.transport.confirm_write_identity()
+
+            self.assertIn("600", str(error.exception))
+            self.assertNotIn("secret-token", str(error.exception))
+            self.assertFalse([call for call in run.call_args_list
+                              if call.args and call.args[0][:1] == ["gh"]])
+
     def test_inherited_github_token_is_not_selected_without_a_token_file(self):
         env = identity_env({"token_file": None}, base_env={"GITHUB_TOKEN": "other-token"})
         self.assertNotIn("GITHUB_TOKEN", env)
