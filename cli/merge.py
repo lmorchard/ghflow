@@ -79,6 +79,10 @@ def pr_merge(repo, number, method, expect_head, *, open_pr_guard,
         result["errors"].append({"part": "pr-state",
                                  "error": f"The PR state could not be read{': ' + detail if detail else ''}; nothing was written."})
         return result, 2
+    missing = [name for name in ("head", "ci", "base_behind_by") if name not in observed]
+    if missing:
+        result["errors"].append({"part": "pr-state", "error": f"The PR state is missing {', '.join(missing)}; nothing was written."})
+        return result, 2
     if observed.get("head") != head:
         result["errors"].append({"part": "head", "error": f"The observed head {observed.get('head')} is not the expected {head}; nothing was written."})
         return result, 3

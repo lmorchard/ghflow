@@ -2081,6 +2081,7 @@ class PrWriteCommandTests(unittest.TestCase):
             raises,
             lambda repo, number: (None, 2),
             lambda repo, number: ({"errors": [{"part": "reviews", "error": "boom"}]}, 2),
+            lambda repo, number: ({"head": "a" * 40, "ci": "green"}, 0),
         )
         for state_fn in cases:
             with self.subTest(state_fn=state_fn):
