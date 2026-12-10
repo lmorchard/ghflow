@@ -748,8 +748,13 @@ def check_active_runs(worker_cmd=None, process_checker=None, descriptor=None):
         if not shutil.which(cmd):
             return
         command = [cmd, "session", "list", "--format", "json"]
-    proc = subprocess.run(command, stdin=subprocess.DEVNULL,
-                          capture_output=True, text=True)
+    try:
+        proc = subprocess.run(command, stdin=subprocess.DEVNULL,
+                              capture_output=True, text=True)
+    except (OSError, subprocess.SubprocessError):
+        # A missing or unusable executable cannot name a live session; the
+        # worker launch itself will report the failure.
+        return
     if proc.returncode != 0:
         return
     try:
