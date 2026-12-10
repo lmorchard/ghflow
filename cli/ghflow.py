@@ -2007,13 +2007,13 @@ def write_handoff(operation, issue_url, out, decisions=None, review_plan=None, l
         lines.append(f"This handoff: {HANDOFF_SCOPE[operation]}")
     if operation == "review-changes" and verdict:
         lines.append(
-            "Verdict: Write the body to \"$GHFLOW_SESSION_DIR/verdict.md\" before you draft it; "
-            "that literal path is the only accepted input. "
+            "Verdict: Write the body to \"$GHFLOW_NOTES_DIR/verdict.md\", or to "
+            "\"$GHFLOW_SESSION_DIR/verdict.md\" when the runner sets a per-session directory, "
+            "before you draft it; both live under the notes tree the command accepts. "
             "Then publish it as a native PR review with `python3 "
             f"{skill_dir / 'cli' / 'ghflow.py'} review verdict PR_URL --verdict clean|findings|blocked "
-            "--body-file \"$GHFLOW_SESSION_DIR/verdict.md\" --model MODEL_ID`. "
-            "The run gives each session its own directory, and the tool refuses any body file "
-            "outside the session notes tree, so do not draft in /tmp or at a fixed path. "
+            "--body-file \"$GHFLOW_NOTES_DIR/verdict.md\" --model MODEL_ID`. "
+            "The command refuses any body file outside the notes tree, so do not draft in /tmp or at a fixed path. "
             "The tool writes a visible `## Verdict: ...` heading and records the reviewed head. "
             "Name only this PR in the body. "
             "List blocking findings under `## Blocking findings` and non-blocking notes under `## Notes`."
@@ -2566,9 +2566,30 @@ def _write_aborted(result, out_path, now=None):
     return result
 
 
+def gh_account_login(identity, run=subprocess.run):
+    """Return the login that ``gh api user`` reports under the resolved identity.
+
+    Raises ``GhError`` on a nonzero exit, unreadable output, or an empty login.
+    """
+    env = identity_env(identity)
+    proc = run(["gh", "api", "user"], capture_output=True, text=True, env=env, check=False)
+    if proc.returncode != 0:
+        message = (proc.stderr or proc.stdout or "").strip() or f"gh exited {proc.returncode}"
+        raise GhError(message)
+    try:
+        data = json.loads(proc.stdout)
+    except (TypeError, ValueError) as error:
+        raise GhError(f"gh api user returned unreadable output: {error}") from None
+    login = data.get("login") if isinstance(data, dict) else None
+    if not isinstance(login, str) or not login.strip():
+        raise GhError("gh api user returned no login")
+    return login.strip()
+
+
 def queue_preflight(owner, project, checkout, out, worker_cmd=None, fast_forward=False,
                     write_aborted=False, identity_fn=None, select_fn=None,
-                    run=subprocess.run, proc_root=None, skill_checkout=None, now=None):
+                    run=subprocess.run, proc_root=None, skill_checkout=None, now=None,
+                    account_fn=None):
     """Check the queue launch preconditions in one deterministic command.
 
     Returns structured JSON and exits 3 at the first failed precondition. With
@@ -2576,6 +2597,7 @@ def queue_preflight(owner, project, checkout, out, worker_cmd=None, fast_forward
     """
     identity_fn = identity_fn or resolve_identity
     select_fn = select_fn or queue_select
+    account_fn = account_fn or (lambda identity: gh_account_login(identity, run=run))
     out_path = Path(out)
     try:
         out_path.mkdir(parents=True, exist_ok=True)
@@ -2625,6 +2647,25 @@ def queue_preflight(owner, project, checkout, out, worker_cmd=None, fast_forward
         if not identity_ready:
             detail["error"] = "identity is not ready"
     if not record("identity", identity_ready, detail):
+        return finish()
+
+    try:
+        account = account_fn(identity)
+    except (GhError, OSError, ValueError, TypeError) as error:
+        account = None
+        account_detail = {"error": str(error)}
+    if account is None:
+        account_ok = False
+    else:
+        selected = identity.get("login") if isinstance(identity, dict) else None
+        account_ok = (isinstance(account, str) and isinstance(selected, str)
+                      and bool(selected.strip())
+                      and account.casefold() == selected.strip().casefold())
+        account_detail = {"login": account, "selected": selected}
+        if not account_ok:
+            account_detail["error"] = (
+                f"gh account {account!r} does not match the selected login {selected!r}")
+    if not record("identity_account", account_ok, account_detail):
         return finish()
 
     if worker_cmd:

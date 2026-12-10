@@ -71,6 +71,8 @@ A COMMENTED review qualifies when its text recommends approval or clearly report
 
 A favorable review does not by itself authorize merge. [merge-pr](../tasks/merge-pr.md) states when it counts.
 
+Batch and train merges require an APPROVED review or a current-head `ghflow-review` clean verdict; a COMMENTED human approval is affirmative for a single merge only.
+
 If a review covers an earlier commit, assess what changed since then and state the coverage limit. Do not describe it as a review of the current head.
 
 ## Human feedback

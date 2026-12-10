@@ -69,7 +69,7 @@ python3 /PATH/TO/ghflow/scripts/run_queue.py --project OWNER/NUMBER --detach \
 python3 "$GHFLOW_CLI" queue status --out /PATH/TO/RUN-STATE --tail 50
 ```
 
-`queue preflight` checks for a live pid file, a ready identity, the worker executable bit, a clean checkout on the default branch, and a non-empty `Ready` selection. It stops at the first failed check and exits 3. Add `--write-aborted` to record the failure as `aborted-YYYY-MM-DD.json` in `--out`. `--detach` spawns the runner in a new session and writes `run.pid`, a dated log, and `latest.json` in `--out`; it refuses to launch while a pid file in that directory is alive. `queue status` reads `latest.json`, reports whether the process is running or exited, returns the last `--tail` log lines, and adds `status_counts`, `ready`, and `parked` when you pass `--owner` and `--project`.
+`queue preflight` checks for a live pid file, a ready identity, that `gh api user` under that identity matches the selected login, the worker executable bit, a clean checkout on the default branch, and a non-empty `Ready` selection. It stops at the first failed check and exits 3. Add `--write-aborted` to record the failure as `aborted-YYYY-MM-DD.json` in `--out`. `--detach` spawns the runner in a new session and writes `run.pid`, a dated log, and `latest.json` in `--out`; it refuses to launch while a pid file in that directory is alive. `queue status` reads `latest.json`, reports whether the process is running or exited, returns the last `--tail` log lines, and adds `status_counts`, `ready`, and `parked` when you pass `--owner` and `--project`.
 
 For an interactive delivery:
 
