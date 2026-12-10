@@ -461,6 +461,20 @@ class ObserverRecordTests(unittest.TestCase):
             self.assertIn("network access denied", record["difference"]["reason"])
             self.assertIsNone(record["proposed"]["action"])
 
+    def test_an_unwritable_evidence_path_never_raises(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            observer = self.make_observer(Path(tmp), lambda **_: snapshot([issue_record(1)]))
+            with mock.patch.object(Path, "write_text", side_effect=OSError("read-only")):
+                record = observer.observe(
+                    boundary="queue-selection",
+                    legacy={"outcome": "selected",
+                            "issue": "https://github.com/o/r/issues/1"})
+                summary = observer.finish()
+        self.assertEqual(record["difference"]["class"], scheduler_observer.AGREEMENT)
+        self.assertIsNone(record["replay"]["path"])
+        self.assertIn("read-only", record["replay"]["error"])
+        self.assertIn("read-only", summary["error"])
+
     def test_decision_failure_records_unavailable_advice(self):
         def acquire(**kwargs):
             return snapshot([issue_record(1)])

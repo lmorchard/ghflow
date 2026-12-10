@@ -450,7 +450,10 @@ class SchedulerObserver:
         }
         record["ranking"] = list(decision.get("ranked") or [])
         record["refusals"] = list(decision.get("refusals") or [])
-        record["difference"] = compare(legacy, decision, normalized, context)
+        try:
+            record["difference"] = compare(legacy, decision, normalized, context)
+        except Exception as error:  # A comparison bug is evidence, not a crash.
+            record["difference"] = _difference(UNAVAILABLE, f"the comparison failed: {error}")
         evidence = {"snapshot": normalized, "decision": decision}
         return self._finish(record, boundary, evidence=evidence)
 
@@ -461,11 +464,18 @@ class SchedulerObserver:
             "path": str(path),
             "snapshot_sha256": (record.get("snapshot") or {}).get("identity"),
         }
-        self.evidence_dir.mkdir(parents=True, exist_ok=True)
         payload = {"schema": SCHEMA, "comparison": record}
         if evidence is not None:
             payload.update(evidence)
-        path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        try:
+            self.evidence_dir.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n",
+                            encoding="utf-8")
+        except OSError as error:
+            # Diagnostics must never break the legacy run, even when the notes
+            # directory is unwritable.
+            record["replay"]["path"] = None
+            record["replay"]["error"] = f"the evidence file could not be written: {error}"
 
         difference = record["difference"]
         self.records.append(record)
@@ -483,7 +493,7 @@ class SchedulerObserver:
                 proposed_issue=proposed_issue,
                 proposed_step=chosen.get("step"),
                 snapshot_sha256=record["replay"]["snapshot_sha256"],
-                record=str(path),
+                record=record["replay"]["path"],
             )
         if self.log:
             self.log(f"Scheduler observer [{boundary}] #{record['sequence']}: "
@@ -500,21 +510,27 @@ class SchedulerObserver:
             "schema": SCHEMA,
             "observations": len(self.records),
             "differences": counts,
-            "records": [record["replay"]["path"] for record in self.records],
+            "records": [record["replay"]["path"] for record in self.records
+                        if record["replay"].get("path")],
         }
-        self.evidence_dir.mkdir(parents=True, exist_ok=True)
-        self.summary_path.write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n",
-                                     encoding="utf-8")
+        summary_path = str(self.summary_path)
+        try:
+            self.evidence_dir.mkdir(parents=True, exist_ok=True)
+            self.summary_path.write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n",
+                                         encoding="utf-8")
+        except OSError as error:
+            summary["error"] = f"the summary file could not be written: {error}"
+            summary_path = None
         if self.monitor is not None:
             state = "unknown" if counts.get(UNAVAILABLE) else "pass"
             message = (f"{len(self.records)} boundary comparison(s): "
                        + ", ".join(f"{name} {count}" for name, count in counts.items() if count))
             self.monitor.add("scheduler_observer", "run", "info", state, message,
-                             {"counts": counts, "summary": str(self.summary_path)})
+                             {"counts": counts, "summary": summary_path})
         if self.log:
             self.log("Scheduler observer summary: "
                      + ", ".join(f"{name}={count}" for name, count in counts.items() if count)
-                     + f" ({self.summary_path})")
+                     + f" ({summary_path or 'summary write failed'})")
         return summary
 
 
