@@ -17,6 +17,7 @@ from unittest.mock import MagicMock, patch
 
 import monitor
 import runner_action
+import runner_prompts
 import runner_records
 import runner_session
 import runner_workspace
@@ -24,12 +25,24 @@ import run_queue
 
 os.environ.setdefault("GHFLOW_NO_MODEL_UNLOAD", "1")
 
+# Complete prompt strings captured from the pre-extraction runner. The focused
+# assertions elsewhere cannot see whitespace or argument drift, so this frozen
+# output is the parity guard for the move into runner_prompts.
+PROMPT_GOLDEN = json.loads(
+    (Path(__file__).parent / "fixtures" / "prompt_composition_golden.json")
+    .read_text(encoding="utf-8"))
+
+
+def golden(name, **values):
+    """Return a frozen prompt string with its placeholders filled in."""
+    return PROMPT_GOLDEN[name].format(**values)
+
 
 def session_deps():
     """Bind the runner's real helpers for a direct call to the session module."""
     return runner_session.SessionDeps(
         cli_fn=run_queue.run_cli,
-        compose_prompt=run_queue.compose_prompt,
+        compose_prompt=runner_prompts.compose_prompt,
         resolve_worker_cmd=run_queue.resolve_worker_cmd,
         worker_run_flags=run_queue.worker_run_flags,
         worker_major=run_queue.worker_major,
@@ -711,7 +724,7 @@ class ComposePromptTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             skill_dir = Path(tmp)
             (skill_dir / "SKILL.md").write_text("---\nname: ghflow\n---\n# ghflow\nSkill content.\n", encoding="utf-8")
-            prompt = run_queue.compose_prompt(skill_dir, "Follow the handoff.")
+            prompt = runner_prompts.compose_prompt(skill_dir, "Follow the handoff.")
             self.assertFalse(prompt.startswith("---"))
             self.assertIn("# ghflow\nSkill content.", prompt)
             self.assertIn(f"Base directory for this skill: {skill_dir}", prompt)
@@ -723,7 +736,7 @@ class ComposePromptTests(unittest.TestCase):
             tasks_dir = skill_dir / "references" / "tasks"
             tasks_dir.mkdir(parents=True)
             (tasks_dir / "implement-issue.md").write_text("# Implement", encoding="utf-8")
-            prompt = run_queue.compose_prompt(skill_dir, "Follow the handoff.", step="implement-issue")
+            prompt = runner_prompts.compose_prompt(skill_dir, "Follow the handoff.", step="implement-issue")
             self.assertIn("# ghflow-build-slim: implement-issue", prompt)
             self.assertIn("Local-model single session", prompt)
             self.assertIn("implement-issue.md", prompt)
@@ -738,7 +751,7 @@ class ComposePromptTests(unittest.TestCase):
             tasks_dir.mkdir(parents=True)
             (tasks_dir / "prepare-project-facts.md").write_text(
                 "# Prepare the project facts\nRefresh `.ghflow/project.md`.\n", encoding="utf-8")
-            prompt = run_queue.compose_prompt(skill_dir, "Follow the handoff.",
+            prompt = runner_prompts.compose_prompt(skill_dir, "Follow the handoff.",
                                               step="prepare-project-facts")
             self.assertIn("# Prepare the project facts", prompt)
             self.assertIn("Refresh `.ghflow/project.md`.", prompt)
@@ -753,11 +766,54 @@ class ComposePromptTests(unittest.TestCase):
             tasks_dir.mkdir(parents=True)
             (tasks_dir / "implement-issue.md").write_text("# Implement", encoding="utf-8")
             (slim_dir / "SKILL.md").write_text("---\nname: ghflow-build-slim\n---\n# Slim Builder\nDo work in ABSOLUTE_SKILL_DIRECTORY.\n", encoding="utf-8")
-            prompt = run_queue.compose_prompt(skill_dir, "Follow the handoff.", step="implement-issue")
+            prompt = runner_prompts.compose_prompt(skill_dir, "Follow the handoff.", step="implement-issue")
             self.assertIn("# Slim Builder", prompt)
             self.assertIn(f"Do work in {skill_dir}.", prompt)
             self.assertFalse(prompt.startswith("---"))
             self.assertIn("Operative rules are inlined above.", prompt)
+
+    def test_compose_prompt_matches_the_pre_extraction_output(self):
+        """Every composition branch keeps its complete pre-extraction string."""
+        with tempfile.TemporaryDirectory() as tmp:
+            skill_dir = Path(tmp)
+
+            def check(name, handoff="Follow the handoff.", **kwargs):
+                self.assertEqual(
+                    runner_prompts.compose_prompt(skill_dir, handoff, **kwargs),
+                    golden(name, SKILL_DIR=str(skill_dir)))
+
+            (skill_dir / "SKILL.md").write_text(
+                "---\nname: ghflow\ndescription: x\n---\n# ghflow\nSkill content.\n",
+                encoding="utf-8")
+            check("no_step")
+            check("unknown_step", step="define-issue")
+            check("implement_missing_slim", step="implement-issue")
+
+            tasks_dir = skill_dir / "references" / "tasks"
+            tasks_dir.mkdir(parents=True)
+            (tasks_dir / "implement-issue.md").write_text("# Implement\n", encoding="utf-8")
+            check("implement_task_only", step="implement-issue")
+
+            slim_dir = skill_dir / "skills" / "build-slim"
+            slim_dir.mkdir(parents=True)
+            (slim_dir / "SKILL.md").write_text(
+                "---\nname: ghflow-build-slim\n---\n# Slim Builder\n"
+                "Do work in ABSOLUTE_SKILL_DIRECTORY.\n", encoding="utf-8")
+            check("implement_slim", step="implement-issue")
+
+            (tasks_dir / "prepare-project-facts.md").write_text(
+                "# Prepare the project facts\nRefresh `.ghflow/project.md`.\n", encoding="utf-8")
+            check("facts", step="prepare-project-facts")
+
+            review_dir = skill_dir / "skills" / "review-slim"
+            review_dir.mkdir(parents=True)
+            (review_dir / "SKILL.md").write_text(
+                "---\nname: ghflow-review-slim\n---\n"
+                "## 1. Tool setup\nexport GHFLOW_CLI=\"ABSOLUTE_SKILL_DIRECTORY/cli/ghflow.py\"\n\n"
+                "## 3. What to examine\nCheck requirements.\n\n"
+                "## 4. Post the review verdict\nUse `review verdict`.\n", encoding="utf-8")
+            check("remote_review", handoff="Handoff", step="review-changes", remote=True)
+            check("remote_implement_compose", handoff="Handoff", step="implement-issue", remote=True)
 
 
 class ProgressRuleAndLoopTests(unittest.TestCase):
@@ -1911,15 +1967,25 @@ class ParentSubIssueTests(unittest.TestCase):
             actions = run_queue.recent_session_actions(log)
         self.assertEqual(len(actions), 2)
         self.assertIn("grep -n x", actions[-1])
-        text = run_queue.retry_directive("Base.", actions, step="implement-issue")
+        text = runner_prompts.retry_directive("Base.", actions, step="implement-issue")
         self.assertTrue(text.startswith("Base."))
         self.assertIn("grep -n x /w/a.py", text)
         self.assertIn("first edit", text)
-        review_text = run_queue.retry_directive("Base.", actions, step="review-changes")
+        review_text = runner_prompts.retry_directive("Base.", actions, step="review-changes")
         self.assertIn("grep -n x /w/a.py", review_text)
         self.assertNotIn("first edit", review_text)
         self.assertIn("Continue the assigned task", review_text)
-        self.assertEqual(run_queue.retry_directive("Base.", []), "Base.")
+        self.assertEqual(runner_prompts.retry_directive("Base.", []), "Base.")
+
+    def test_retry_directive_matches_the_pre_extraction_output(self):
+        """The retry note's complete text is unchanged by the module move."""
+        actions = ["read: /w/a.py", "shell: grep -n x /w/a.py"]
+        self.assertEqual(runner_prompts.retry_directive("Base.", actions, step="implement-issue"),
+                         golden("retry_impl"))
+        self.assertEqual(runner_prompts.retry_directive("Base.", actions, step="review-changes"),
+                         golden("retry_review"))
+        self.assertEqual(runner_prompts.retry_directive("", actions), golden("retry_empty_base"))
+        self.assertEqual(runner_prompts.retry_directive("Base.", []), golden("retry_none"))
 
     def test_slow_step_warning_helper(self):
         self.assertIsNone(runner_session.slow_step_warning(1120, 1000, 900, False))
@@ -5471,6 +5537,35 @@ class RemoteWorkerTests(unittest.TestCase):
         self.assertIn("issue-77-own-the-workspace", parks[-1])
         self.assertIn("remote-outcome-unknown", out.getvalue())
 
+    def test_remote_directives_match_the_pre_extraction_output(self):
+        """Every remote directive keeps its complete pre-extraction string."""
+        issue = "https://github.com/o/r/issues/7"
+        pr = "https://github.com/o/r/pull/8"
+        self.assertEqual(
+            runner_prompts.remote_implement_directive("https://github.com/o/r/issues/10", "issue-10-fix"),
+            golden("remote_impl_default"))
+        self.assertEqual(
+            runner_prompts.remote_implement_directive(
+                "https://github.com/o/r/issues/10", "issue-10-fix", base_branch="main"),
+            golden("remote_impl_base"))
+        self.assertEqual(
+            runner_prompts.remote_implement_directive(
+                "https://github.com/o/r/issues/10", "issue-10-fix", base_branch="main",
+                stack_base={"number": 9, "pr": 11, "branch": "issue-9-base"}),
+            golden("remote_impl_stack"))
+        self.assertEqual(
+            runner_prompts.remote_repair_conflict_directive(issue, pr, "issue-7-fix", base_branch="main"),
+            golden("remote_repair_full"))
+        self.assertEqual(
+            runner_prompts.remote_repair_conflict_directive(issue, None, "issue-7-fix"),
+            golden("remote_repair_no_pr"))
+        self.assertEqual(
+            runner_prompts.remote_address_pr_review_directive(issue, pr, "issue-7-fix", base_branch="main"),
+            golden("remote_address_full"))
+        self.assertEqual(
+            runner_prompts.remote_address_pr_review_directive(issue, None, "issue-7-fix"),
+            golden("remote_address_no_pr"))
+
     def test_environment_variable_enables_remote_mode(self):
         captured = {}
 
@@ -6770,7 +6865,7 @@ class AutoMergeTests(unittest.TestCase):
             self.assertIn("In review", board_moves)
 
     def test_compose_prompt_remote_repair_conflict(self):
-        prompt = run_queue.compose_prompt(
+        prompt = runner_prompts.compose_prompt(
             "/skill", "Resolve conflict in worktree", step="repair-conflict", remote=True,
         )
         self.assertIn("`repair-conflict`", prompt)
@@ -6778,7 +6873,7 @@ class AutoMergeTests(unittest.TestCase):
         self.assertIn("Resolve conflict in worktree", prompt)
 
     def test_remote_address_pr_review_directive_owns_the_workspace(self):
-        text = run_queue.remote_address_pr_review_directive(
+        text = runner_prompts.remote_address_pr_review_directive(
             "https://github.com/o/r/issues/7", "https://github.com/o/r/pull/8",
             "issue-7-fix", base_branch="main",
         )
@@ -6929,7 +7024,7 @@ class AutoMergeTests(unittest.TestCase):
                 "## 4. Post the review verdict\nUse `review verdict`.\n",
                 encoding="utf-8",
             )
-            prompt = run_queue.compose_prompt(skill_dir, "Handoff", step="review-changes", remote=True)
+            prompt = runner_prompts.compose_prompt(skill_dir, "Handoff", step="review-changes", remote=True)
         self.assertIn("on a worker that owns its workspace", prompt)
         self.assertIn("## 3. What to examine", prompt)
         self.assertIn("## 4. Post the review verdict", prompt)
@@ -7344,7 +7439,7 @@ class CheckoutRepoValidationTests(unittest.TestCase):
         session.assert_not_called()
 
     def test_remote_implement_directive_forbids_web_tools(self):
-        directive = run_queue.remote_implement_directive(
+        directive = runner_prompts.remote_implement_directive(
             "https://github.com/o/r/issues/10", "issue-10-fix",
         )
         self.assertNotIn("or web)", directive)
