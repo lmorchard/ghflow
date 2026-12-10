@@ -77,7 +77,13 @@ python3 "$GHFLOW_CLI" exec -- gh pr comment PR_URL --body-file BODY.md --attach 
 
 The command uploads each image and rewrites the relative references in the body to the uploaded asset. Name the view and state in the table, or add a line for each pair.
 
-Use a pull request description edit only when the handoff asks for the table in the description. Append to the existing body; do not replace it. When `--attach` is missing, fall back to the comment box in an authenticated browser session, and upload the files there. Without either route, report the gap and stop. Never paste image bytes, base64 data, or local file paths as evidence.
+Use a pull request description edit only when the handoff asks for the table in the description. Write the existing body plus the table to the body file; the command replaces the description.
+
+```sh
+python3 "$GHFLOW_CLI" exec -- gh pr edit PR_URL --body-file BODY.md --attach before-1.png --attach after-1.png
+```
+
+When `--attach` is missing, fall back to the comment box in an authenticated browser session, and upload the files there. Without either route, report the gap and stop. Never paste image bytes, base64 data, or local file paths as evidence.
 
 After the write, read the comment back and confirm that both images render. Read the comment and the current head with `pr-state`, and follow [GitHub writes](../shared/github-writes.md). Keep the images until the read-back succeeds, then remove the temporary directory.
 
