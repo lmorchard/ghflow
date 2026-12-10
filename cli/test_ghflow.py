@@ -20,7 +20,7 @@ from facts import (audit_issue, cited_paths, parse_facts_sources, parse_facts_wo
                    project_facts, read_runtime, read_skill_source, strip_jsonc)
 from observe import parse_review_verdicts, pr_state, review_summary, verify_commit, pr_changed_files
 from merge import pr_merge, pr_merge_batch, pr_merge_train, merge_block_reason, review_covers_head, merge_hold_reason
-from build import build_finish, build_publish, build_complete
+from build import build_finish, build_publish, build_complete, _status_paths
 import worktree
 from worktree import worktree_create, worktree_prepare, worktree_prune_merged, review_prepare, review_cleanup
 import triage
@@ -6656,6 +6656,51 @@ class BuildFinishTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("config", res["error"])
         self.assertEqual(self._head(), head)
+
+    def test_refuses_declared_copy_inside_untracked_directory(self):
+        (self.wt / "config").mkdir()
+        (self.wt / "config" / "local.json").write_text("{}\n")
+        head = self._head()
+        res, code = build_finish(message="feat: config", cwd=self.wt, gate_fn=self._passing_gate,
+                                 primary_checkout=worktree.primary_checkout,
+                                 read_copy_paths=lambda root: ["config/local.json"])
+        self.assertEqual(code, 1)
+        self.assertFalse(res["success"])
+        self.assertIn("Refusing to commit copied worktree file", res["error"])
+        self.assertIn("config/local.json", res["error"])
+        self.assertEqual(self._head(), head)
+
+    def test_refuses_renamed_declared_copy_source(self):
+        (self.wt / "secret.txt").write_text("SECRET=1\n")
+        git_env = dict(os.environ, GIT_AUTHOR_NAME="Test", GIT_AUTHOR_EMAIL="test@example.com",
+                       GIT_COMMITTER_NAME="Test", GIT_COMMITTER_EMAIL="test@example.com")
+        subprocess.run(["git", "add", "secret.txt"], cwd=self.wt, check=True)
+        subprocess.run(["git", "commit", "-m", "chore: add secret"], cwd=self.wt, env=git_env, check=True)
+        subprocess.run(["git", "mv", "secret.txt", "renamed.txt"], cwd=self.wt, check=True)
+        head = self._head()
+        res, code = build_finish(message="feat: rename", cwd=self.wt, gate_fn=self._passing_gate,
+                                 primary_checkout=worktree.primary_checkout,
+                                 read_copy_paths=lambda root: ["secret.txt"])
+        self.assertEqual(code, 1)
+        self.assertIn("Refusing to commit copied worktree file", res["error"])
+        self.assertIn("secret.txt", res["error"])
+        self.assertEqual(self._head(), head)
+
+    def test_refuses_untracked_filename_containing_arrow(self):
+        (self.wt / "file -> arrow.txt").write_text("data\n")
+        head = self._head()
+        res, code = build_finish(message="feat: arrow", cwd=self.wt, gate_fn=self._passing_gate,
+                                 primary_checkout=worktree.primary_checkout,
+                                 read_copy_paths=lambda root: ["file -> arrow.txt"])
+        self.assertEqual(code, 1)
+        self.assertIn("Refusing to commit copied worktree file", res["error"])
+        self.assertIn("file -> arrow.txt", res["error"])
+        self.assertEqual(self._head(), head)
+
+    def test_status_paths_keeps_rename_sides_and_arrow_filenames(self):
+        status = "R  old.txt -> new.txt\n?? file -> arrow.txt\n M src/app.py\n"
+        self.assertEqual(_status_paths(status),
+                         {"old.txt", "new.txt", "file -> arrow.txt", "src/app.py"})
 
     def test_gitignored_copy_passes_and_intended_file_commits(self):
         git_env = dict(os.environ, GIT_AUTHOR_NAME="Test", GIT_AUTHOR_EMAIL="test@example.com",
