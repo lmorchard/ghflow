@@ -104,4 +104,3 @@ class ComposePromptTests(unittest.TestCase):
                 "## 4. Post the review verdict\nUse `review verdict`.\n", encoding="utf-8")
             check("remote_review", handoff="Handoff", step="review-changes", remote=True)
             check("remote_implement_compose", handoff="Handoff", step="implement-issue", remote=True)
-

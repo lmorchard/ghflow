@@ -939,4 +939,3 @@ class DescriptorChecksTests(unittest.TestCase):
         with patch.object(monitor.subprocess, "run", return_value=proc) as run:
             self.assertTrue(monitor.probe_model("one", ["myagent", "models"]))
         self.assertEqual(run.call_args[0][0], ["myagent", "models"])
-

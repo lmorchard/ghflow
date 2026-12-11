@@ -264,5 +264,3 @@ def queue_summary(issues, owner, project, gh=run_gh, gh_paginated=run_gh_paginat
     result = {"rows": rows, "table": "\n".join(lines) + "\n", "errors": errors,
               "not_included": "Unattended decisions are not GitHub facts; add them from the workers' reports."}
     return result, (2 if errors else 0)
-
-

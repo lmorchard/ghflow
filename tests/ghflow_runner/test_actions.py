@@ -1116,4 +1116,3 @@ class StaleFactsDirectiveTests(unittest.TestCase):
         extra = captured.get("extra_text", "")
         self.assertIn("Makefile", extra)
         self.assertIn("do not rely on the stale facts sections", extra)
-

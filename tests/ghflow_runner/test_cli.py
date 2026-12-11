@@ -948,4 +948,3 @@ class ModelUnloadTests(unittest.TestCase):
                 "lmstudio/qwen", runner=runner, which=lambda name: "/bin/lms")
         self.assertEqual(result["status"], "failed")
         self.assertIn("timed out", result["reason"])
-

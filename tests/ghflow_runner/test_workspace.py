@@ -1129,4 +1129,3 @@ class CheckoutRepoValidationTests(unittest.TestCase):
         extra = captured[0][1]
         self.assertNotIn('--cmd "make test"', extra)
         self.assertIn(".ghflow/project.md", extra)
-
