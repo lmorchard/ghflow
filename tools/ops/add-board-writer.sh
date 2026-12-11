@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Add a user as a Write collaborator on a user-owned Projects v2 board,
 # then optionally read back write access as that user.
-# Usage: scripts/add-board-writer.sh OWNER PROJECT_NUMBER LOGIN
+# Usage: tools/ops/add-board-writer.sh OWNER PROJECT_NUMBER LOGIN
 set -euo pipefail
 owner=$1 number=$2 login=$3
 

@@ -36,7 +36,7 @@ From the source checkout, install personal symbolic links with:
 make install
 ```
 
-The target runs `python3 scripts/install-skill.py claude codex`.
+The target runs `python3 tools/install_skill.py claude codex`.
 Set `AGENTS` to select other agents, and `ARGS` to pass installer options:
 
 ```sh
@@ -57,7 +57,7 @@ ln -s ~/.agents/skills/ghflow ~/.claude/skills/ghflow
 
 Keep an existing link if it already points to the separate checkout.
 OpenCode also discovers these compatible directories. See the [root-package setup trial](research/trials/2026-10-07-ghflow-root-setup.md) for tested discovery and limits.
-If you use only OpenCode and the source checkout has no worktrees, run `python3 scripts/install-skill.py opencode` for its native personal directory.
+If you use only OpenCode and the source checkout has no worktrees, run `python3 tools/install_skill.py opencode` for its native personal directory.
 Do not add a native OpenCode link when compatible links already expose `ghflow`.
 If the source checkout has worktrees, use the separate OpenCode checkout below.
 
@@ -338,22 +338,22 @@ A commit outside a runner session has no trailer, and `--no-verify` skips the ho
 
 When the repository has Discussions and a `Lab Notebook` category (slug `lab-notebook`), the runner publishes a run notebook: it starts or reuses the day's `Run notebook YYYY-MM-DD` thread, appends one note for each session, and appends the run result. One short model call summarizes each session log; when that call fails, the note states the step and outcome. The runner also comments "Work started" on the issue when implementation begins. Use `--narrative-category SLUG` for another category, or `--no-notebook` to disable the thread and its model calls. When Discussions are disabled or the category is missing, the runner prints the reason once and continues with the local notes and the issue checkpoint.
 
-`make test-runner-integration` runs one real `opencode run` through `run_session` against `scripts/fake_model.py`, a scripted OpenAI-compatible server.
+`make test-runner-integration` runs one real `opencode run` through `run_session` against `tests/support/fake_model.py`, a scripted OpenAI-compatible server.
 It checks that the runner reads the session ID, counts a turn, writes the log, and deletes the session. It skips when `opencode` is absent or older than 2.x.
 It is not part of `make check`, because CI does not install OpenCode.
 In the morning, `gh pr list --author MACHINE_LOGIN` lists the delivered PRs, and the project's needs-attention view, or `gh issue list --label triage:needs-attention`, lists the parked issues with their questions as comments. The park comment names the next step: fix the preparation, or retry with a different local model or a person. Do not use a cloud model. When a step fails in both its session attempts, the park record names the observed cause (endpoint idle, background job wait, context limit, session time limit, or worker failure), the session IDs, and the last-event age.
 
 The runner runs one session at a time and deletes each OpenCode session after its step. It holds `~/.local/state/ghflow/runner.lock` for the run and refuses to start while another runner holds it. Set the `runner_lock` key, or `GHFLOW_RUNNER_LOCK`, to name a different lock file. The runner tests use it so that they never take a live runner's lock. It also refuses to start while an unattended OpenCode session was active in the last 30 minutes; pass `--allow-concurrent` only on purpose. It starts OpenCode with `OPENCODE_DISABLE_AUTOUPDATE=1`.
 
-To keep the transcripts, run `scripts/export-opencode-sessions.py "Queue runner"` from the project checkout after the run ends. It exports sessions with `opencode export` and writes `session-ID.json` files into `opencode-sessions/` or the `--out` directory.
-`scripts/trial_stats.py DIR` summarizes those exports for a trial record. It reports each session's times, output tokens, largest context, reference reads before the worktree, other reads, shell commands by kind, amends, and force pushes, and the coordinator's dispatch timeline. `--watch TEXT` counts mentions of a string, such as the configured default model, and `--json` prints the raw figures. It reads OpenCode 1.x and 2.x exports.
+To keep the transcripts, run `tools/research/export_opencode_sessions.py "Queue runner"` from the project checkout after the run ends. It exports sessions with `opencode export` and writes `session-ID.json` files into `opencode-sessions/` or the `--out` directory.
+`tools/research/trial_stats.py DIR` summarizes those exports for a trial record. It reports each session's times, output tokens, largest context, reference reads before the worktree, other reads, shell commands by kind, amends, and force pushes, and the coordinator's dispatch timeline. `--watch TEXT` counts mentions of a string, such as the configured default model, and `--json` prints the raw figures. It reads OpenCode 1.x and 2.x exports.
 
 ## Machine account access
 
 The repository owner grants access before an agent works in the repository or project board:
 
 - Add the machine user as a repository collaborator with Write access.
-- For a user-owned project board, add the machine user as a writer with `scripts/add-board-writer.sh OWNER PROJECT_NUMBER LOGIN`.
+- For a user-owned project board, add the machine user as a writer with `tools/ops/add-board-writer.sh OWNER PROJECT_NUMBER LOGIN`.
 
 Resolve the script from the source checkout containing the entry skill. Do not resolve it from the target project.
 Check the active identity with `python3 "$GHFLOW_CLI" identity` and `python3 "$GHFLOW_CLI" exec -- gh api user`. Expect `ready: true` and the configured login.

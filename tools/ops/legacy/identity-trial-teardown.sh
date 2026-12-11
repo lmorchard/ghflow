@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Remove the scratch repository and board from scripts/identity-trial-setup.sh.
+# Remove the scratch repository and board from tools/ops/legacy/identity-trial-setup.sh.
 # Deleting a repository needs the delete_repo scope: run
 # `gh auth refresh -s delete_repo` first.
 set -euo pipefail

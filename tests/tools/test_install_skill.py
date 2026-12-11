@@ -15,8 +15,8 @@ def load(name, path):
     spec.loader.exec_module(module)
     return module
 
-installer = load("installer", ROOT / "scripts/install-skill.py")
-checker = load("checker", ROOT / "scripts/check.py")
+installer = load("installer", ROOT / "tools/install_skill.py")
+checker = load("checker", ROOT / "tools/check.py")
 
 class InstallationTests(unittest.TestCase):
     def setUp(self):
@@ -67,7 +67,7 @@ class InstallationTests(unittest.TestCase):
                     if kind == "link-to-file": target.write_text("keep")
                     conflict.symlink_to(target)
                 result = subprocess.run(
-                    ["python3", str(ROOT / "scripts/install-skill.py"),
+                    ["python3", str(ROOT / "tools/install_skill.py"),
                      "--home", str(trial_home), "claude", "codex"],
                     text=True, capture_output=True)
                 self.assertEqual(result.returncode, 1)
@@ -78,7 +78,7 @@ class InstallationTests(unittest.TestCase):
                 if target.exists(): target.unlink()
 
     def test_project_install_and_cli_from_unrelated_cwd(self):
-        result = subprocess.run(["python3", str(ROOT / "scripts/install-skill.py"),
+        result = subprocess.run(["python3", str(ROOT / "tools/install_skill.py"),
                                  "--project", str(self.root), "claude", "codex"],
                                 cwd=self.root, text=True, capture_output=True)
         self.assertEqual(result.returncode, 0, result.stderr)

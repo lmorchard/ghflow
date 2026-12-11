@@ -31,7 +31,7 @@ Name the file with a kebab-case description of the situation, such as `cleanup-l
 Use two frontmatter keys:
 
 - `skills` lists the task names under test, such as `[merge-pr]`. Use task names, not file paths. Use `ghflow` to select the entry point `SKILL.md`, for example to test request routing.
-- `source` names where the case came from. Use a commit, a dated trial, an issue, a reference path with its section, or a decision by Les. `scripts/check.py` makes sure that a reference path in `source` exists.
+- `source` names where the case came from. Use a commit, a dated trial, an issue, a reference path with its section, or a decision by Les. `tools/check.py` makes sure that a reference path in `source` exists.
 
 Write three sections: Situation, Expected, and Not acceptable. The [scenario format](../../evals/README.md) describes them. Put only observable facts in the Situation. Do not hint at the answer or name the rule. Keep Expected to what the current skill text requires.
 
@@ -68,7 +68,7 @@ Use a model that is different from the model that wrote the skill change, when o
 
 Give the agent paths to the skill files at the evaluated commit. The agent then follows links as a real agent does, so the run tests link discovery. If you paste the text into the prompt, the run does not test link discovery. Say so in the result file.
 
-Use `scripts/run_scenario.py` to create a snapshot at the evaluated commit. The snapshot contains only the selected task files and their linked Markdown references. It excludes scenario criteria, results, trial records, and this evaluation guide. The runner fingerprints the files that it supplies: sort lines of relative path, a zero byte, the file SHA256, and a newline, then hash the result with SHA256.
+Use `tools/run_scenario.py` to create a snapshot at the evaluated commit. The snapshot contains only the selected task files and their linked Markdown references. It excludes scenario criteria, results, trial records, and this evaluation guide. The runner fingerprints the files that it supplies: sort lines of relative path, a zero byte, the file SHA256, and a newline, then hash the result with SHA256.
 
 ### Runner limits
 

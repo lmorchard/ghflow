@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-SCRIPT = ROOT / "scripts/export-opencode-sessions.py"
+SCRIPT = ROOT / "tools/research/export_opencode_sessions.py"
 
 FAKE_OPENCODE = """#!/bin/sh
 # FAKE_VERSION=1 accepts only `export ID`; FAKE_VERSION=2 accepts only `session export ID`.

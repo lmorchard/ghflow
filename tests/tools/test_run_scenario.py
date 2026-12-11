@@ -33,7 +33,7 @@ class ScenarioRunnerTests(unittest.TestCase):
         (self.repo / "docs/research/trials").mkdir(parents=True)
         (self.repo / "docs/dev").mkdir(parents=True)
         (self.repo / "scripts/run_scenario.py").write_bytes(
-            (ROOT / "scripts/run_scenario.py").read_bytes(),
+            (ROOT / "tools/run_scenario.py").read_bytes(),
         )
         (self.repo / "SKILL.md").write_text(
             "Route reviews to [review-changes](references/tasks/review-changes.md).\n",

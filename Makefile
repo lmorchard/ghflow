@@ -7,21 +7,21 @@ EMPTY_TREE := $(shell git hash-object -t tree /dev/null)
 AGENTS ?= claude codex
 
 install:
-	python3 scripts/install-skill.py $(AGENTS) $(ARGS)
+	python3 tools/install_skill.py $(AGENTS) $(ARGS)
 
 check: test
-	python3 scripts/check.py
-	python3 scripts/scenario_index.py --check
+	python3 tools/check.py
+	python3 tools/scenario_index.py --check
 	git -c core.whitespace=blank-at-eol,blank-at-eof,space-before-tab diff --check $(EMPTY_TREE)
 
 test:
 	python3 -m unittest discover -s tests -t .
 
 run-scenario:
-	python3 scripts/run_scenario.py $(ARGS)
+	python3 tools/run_scenario.py $(ARGS)
 
 scenario-index:
-	python3 scripts/scenario_index.py
+	python3 tools/scenario_index.py
 
 run-queue:
 	python3 scripts/run_queue.py $(ARGS)

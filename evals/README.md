@@ -16,7 +16,7 @@ Write the situation as facts that the agent observes. Do not hint at the answer 
 
 ## Run a scenario
 
-Use `scripts/run_scenario.py` to build and run a prompt from one committed scenario. The runner reads only the Situation section and resolves `skills` task names to paths in a snapshot of the selected commit. The name `ghflow` selects the entry point `SKILL.md`. The snapshot contains the selected task files and their recursively linked Markdown references. It excludes scenario criteria, prior results, trial records, and this evaluation guide. The runner records its source fingerprint, prompt hash, raw answers, and run details. On failure, it also records bounded, redacted stderr diagnostics in the answer and provenance files. It does not grade answers.
+Use `tools/run_scenario.py` to build and run a prompt from one committed scenario. The runner reads only the Situation section and resolves `skills` task names to paths in a snapshot of the selected commit. The name `ghflow` selects the entry point `SKILL.md`. The snapshot contains the selected task files and their recursively linked Markdown references. It excludes scenario criteria, prior results, trial records, and this evaluation guide. The runner records its source fingerprint, prompt hash, raw answers, and run details. On failure, it also records bounded, redacted stderr diagnostics in the answer and provenance files. It does not grade answers.
 
 Preview a prompt without launching a model session:
 
@@ -39,7 +39,7 @@ The runner starts each session with no prior conversation. It applies runner-spe
 Use `--runner opencode` with an already running OpenAI-compatible server. Supply the exact model ID advertised by its `/v1/models` endpoint. This example uses the current local Qwen server:
 
 ```sh
-python3 scripts/run_scenario.py SCENARIO --runner opencode \
+python3 tools/run_scenario.py SCENARIO --runner opencode \
   --endpoint http://127.0.0.1:9931/v1 \
   --model ggml-org/Qwen3.8-27B-GGUF:Q4_K_M \
   --context-window 65536 --output-tokens 16384 --timeout 1800 --repeat 1 --output-dir /tmp/local-scenario-run
@@ -63,7 +63,7 @@ One run is a sample, not proof. When a scenario fails, run it again before you c
 
 The [coverage index](INDEX.md) shows the latest recorded evidence for each current scenario.
 After editing scenarios or records, use `make scenario-index` to update `evals/INDEX.md`.
-Use `python3 scripts/scenario_index.py --check` to make sure that the file is current.
+Use `python3 tools/scenario_index.py --check` to make sure that the file is current.
 `make check` includes this command. Invalid records, missing blocks, and unknown scenario names cause failure.
 
 ### Write a coverage record

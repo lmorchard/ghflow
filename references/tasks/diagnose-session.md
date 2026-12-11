@@ -8,7 +8,7 @@ For a whole run that needs its outcomes classified across sessions, use [analyze
 
 Require the export directory or session identifier, the reported symptom, and the question to answer. Accept a clear question without another interview. Ask only when missing scope prevents a useful investigation.
 
-If the user supplies a session identifier, reuse `scripts/export-opencode-sessions.py` to create the tree. Treat the exported files as immutable evidence. Keep the report outside the export directory.
+If the user supplies a session identifier, reuse `tools/research/export_opencode_sessions.py` to create the tree. Treat the exported files as immutable evidence. Keep the report outside the export directory.
 
 ## Measure first
 
