@@ -21,9 +21,9 @@ for entry in (ROOT / "cli", ROOT / "scripts", ROOT / "tests" / "support"):
     if str(entry) not in sys.path:
         sys.path.insert(0, str(entry))
 
-import run_queue  # noqa: E402
-import runner_prompts  # noqa: E402
-import runner_session  # noqa: E402
+from ghflow_runner import loop as run_queue  # noqa: E402
+from ghflow_runner import prompts as runner_prompts  # noqa: E402
+from ghflow_runner import session as runner_session  # noqa: E402
 from fake_model import FakeModel, FakeModelServer  # noqa: E402
 from ghflow_core.session_log import parse_session_log  # noqa: E402
 

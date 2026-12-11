@@ -1,0 +1,942 @@
+"""Controller session unit tests (split from test_run_queue.py)."""
+
+from tests.ghflow_runner import support as _support
+from tests.ghflow_runner.support import *  # noqa: F401,F403
+
+setUpModule = _support.setUpModule
+tearDownModule = _support.tearDownModule
+
+
+class RealStreamReaderTests(unittest.TestCase):
+    """Run sessions against a real worker process and a real stdout pipe."""
+
+    def _setup(self, tmp):
+        notes = Path(tmp)
+        skill = notes / "skill"
+        skill.mkdir()
+        (skill / "SKILL.md").write_text("# skill\n", encoding="utf-8")
+        return notes, skill
+
+    def _write_worker(self, notes, body):
+        worker = notes / "worker.py"
+        worker.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json\n"
+            "import sys\n"
+            "import time\n"
+            "if len(sys.argv) > 1 and sys.argv[1] == 'session':\n"
+            "    sys.exit(0)\n"
+            + textwrap.dedent(body),
+            encoding="utf-8")
+        worker.chmod(0o755)
+        return str(worker)
+
+    def _run(self, notes, skill, worker, **settings):
+        options = {"skill_dir": str(skill), "worker_cmd": worker,
+                   "model": None, "standalone": False}
+        options.update(settings)
+
+        def fake_cli(*args, cwd=None):
+            return {"dispatch_prompt": "do it"}, 0
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            result = run_session(
+                "implement-issue", "https://github.com/o/r/issues/1", notes,
+                options, cli_fn=fake_cli)
+        return result, out.getvalue()
+
+    def test_burst_of_lines_with_live_process_delivers_every_event(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            notes, skill = self._setup(tmp)
+            worker = self._write_worker(notes, """
+                lines = [json.dumps({"type": "step_start", "n": i}) + "\\n"
+                         for i in range(50)]
+                sys.stdout.write("".join(lines))
+                sys.stdout.flush()
+                time.sleep(2.5)
+                """)
+
+            (_, reason), _ = self._run(notes, skill, worker, step_idle_timeout=1)
+
+            self.assertIn("idle timeout", reason)
+            log_text = next(notes.glob("session-*.log")).read_text(encoding="utf-8")
+            self.assertEqual(log_text.count('"type": "step_start"'), 50)
+
+    def test_idle_watchdog_still_aborts_a_silent_session(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            notes, skill = self._setup(tmp)
+            worker = self._write_worker(notes, """
+                time.sleep(30)
+                """)
+
+            (ok, reason), _ = self._run(notes, skill, worker,
+                                        step_idle_timeout=0.3, session_timeout=30)
+
+            self.assertFalse(ok)
+            self.assertIn("idle timeout", reason)
+            self.assertIn("without stream events", reason)
+            log_text = next(notes.glob("session-*.log")).read_text(encoding="utf-8")
+            self.assertIn('"type": "runner_abort"', log_text)
+            self.assertIn("without stream events", log_text)
+
+    def test_quiet_gaps_under_the_idle_timeout_do_not_abort(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            notes, skill = self._setup(tmp)
+            worker = self._write_worker(notes, """
+                for i in range(4):
+                    print(json.dumps({"type": "step_start", "n": i}), flush=True)
+                    time.sleep(0.3)
+                """)
+
+            (ok, _), _ = self._run(notes, skill, worker, step_idle_timeout=1)
+
+            self.assertTrue(ok)
+            log_text = next(notes.glob("session-*.log")).read_text(encoding="utf-8")
+            self.assertEqual(log_text.count('"type": "step_start"'), 4)
+            self.assertNotIn('"type": "runner_abort"', log_text)
+
+    def test_background_wait_gets_one_extra_idle_window(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            notes, skill = self._setup(tmp)
+            worker = self._write_worker(notes, """
+                print(json.dumps({"type": "background_wait",
+                                  "jobs": [{"id": "job_1", "kind": "shell",
+                                            "title": "make run"}]}), flush=True)
+                time.sleep(1.4)
+                """)
+
+            (ok, reason), out = self._run(notes, skill, worker,
+                                          step_idle_timeout=1, session_timeout=30)
+
+            self.assertTrue(ok, reason)
+            self.assertIn("busy on background job(s): make run (shell)", out)
+
+    def test_background_wait_abort_names_the_job_and_session(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            notes, skill = self._setup(tmp)
+            worker = self._write_worker(notes, """
+                print(json.dumps({"type": "step_start", "sessionID": "ses_bg"}), flush=True)
+                print(json.dumps({"type": "background_wait",
+                                  "jobs": [{"id": "job_1", "kind": "shell",
+                                            "title": "make run"}]}), flush=True)
+                time.sleep(30)
+                """)
+
+            (ok, reason), _ = self._run(notes, skill, worker,
+                                        step_idle_timeout=0.5, session_timeout=30)
+
+            self.assertFalse(ok)
+            self.assertIn("idle timeout", reason)
+            self.assertIn("background job(s) still listed: make run (shell)", reason)
+            self.assertIn("session ses_bg", reason)
+            log_text = next(notes.glob("session-*.log")).read_text(encoding="utf-8")
+            self.assertIn('"type": "runner_abort"', log_text)
+            self.assertIn("make run (shell)", log_text)
+
+    def test_step_finish_tokens_accumulate_per_issue_and_run(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            notes, skill = self._setup(tmp)
+            worker = self._write_worker(notes, """
+                print(json.dumps({"type": "step_start", "sessionID": "ses_tok"}),
+                      flush=True)
+                print(json.dumps({"type": "step_finish",
+                                  "part": {"tokens": {"input": 1000, "output": 10,
+                                                      "reasoning": 2,
+                                                      "cache": {"read": 4000,
+                                                                "write": 300}}}}),
+                      flush=True)
+                print(json.dumps({"type": "step_start", "sessionID": "ses_tok"}),
+                      flush=True)
+                print(json.dumps({"type": "step_finish",
+                                  "part": {"tokens": {"input": 500, "output": 5}}}),
+                      flush=True)
+                """)
+            running = monitor.Monitor(notes, write=False)
+
+            (ok, reason), _ = self._run(notes, skill, worker, monitor=running)
+
+            self.assertTrue(ok, reason)
+            totals = running.snapshot()["tokens"]
+            issue = "https://github.com/o/r/issues/1"
+            self.assertEqual(totals["issues"][issue]["input"], 1500)
+            self.assertEqual(totals["issues"][issue]["cache_read"], 4000)
+            self.assertEqual(totals["issues"][issue]["cache_write"], 300)
+            self.assertEqual(totals["issues"][issue]["output"], 15)
+            self.assertEqual(totals["issues"][issue]["reasoning"], 2)
+            self.assertEqual(totals["issues"][issue]["sessions"], 1)
+            self.assertEqual(totals["run"]["input"], 1500)
+            self.assertEqual(totals["run"]["cache_read"], 4000)
+
+    def test_missing_or_null_output_tokens_do_not_abort(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            notes, skill = self._setup(tmp)
+            worker = self._write_worker(notes, """
+                print(json.dumps({"type": "step_start", "sessionID": "ses_missing"}),
+                      flush=True)
+                print(json.dumps({"type": "step_finish",
+                                  "part": {"tokens": {"input": 100}}}), flush=True)
+                print(json.dumps({"type": "step_finish",
+                                  "part": {"tokens": {"input": 100, "output": None,
+                                                      "reasoning": 50}}}), flush=True)
+                """)
+
+            (ok, _), _ = self._run(notes, skill, worker)
+
+            self.assertTrue(ok)
+            log_text = next(notes.glob("session-*.log")).read_text(encoding="utf-8")
+            self.assertEqual(log_text.count("runner_warning"), 2)
+            self.assertNotIn('"type": "runner_abort"', log_text)
+            self.assertNotIn("stalled in reasoning loop", log_text)
+
+    def test_numeric_degenerate_reasoning_still_aborts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            notes, skill = self._setup(tmp)
+            worker = self._write_worker(notes, """
+                print(json.dumps({"type": "step_start", "sessionID": "ses_loop"}),
+                      flush=True)
+                print(json.dumps({"type": "step_finish",
+                                  "part": {"tokens": {"input": 50000, "output": 0,
+                                                      "reasoning": 32000}},
+                                  "reason": "length"}), flush=True)
+                time.sleep(30)
+                """)
+
+            (ok, reason), _ = self._run(notes, skill, worker)
+
+            self.assertFalse(ok)
+            self.assertIn("stalled in reasoning loop", reason)
+            log_text = next(notes.glob("session-*.log")).read_text(encoding="utf-8")
+            self.assertIn('"type": "runner_abort"', log_text)
+            self.assertIn("reasoning=32000", log_text)
+
+
+class WorkerReapingTests(unittest.TestCase):
+    """A stopped runner must not orphan the worker it started.
+
+    The worker runs in its own process group (start_new_session), so a plain
+    proc.terminate() reaches only the direct child: `opencode run`'s own
+    children survive and keep spending tokens with nobody reading the output.
+    Observed on 2026-12-07 when a burndown was stopped and an `opencode run`
+    kept working afterward.
+    """
+
+    def test_terminate_worker_tree_signals_the_whole_group(self):
+        proc = MagicMock()
+        proc.pid = 4242
+        proc.poll.return_value = None
+        proc.wait.return_value = 0
+        with patch("os.killpg") as killpg:
+            runner_session.terminate_worker_tree(proc)
+        killpg.assert_called_once()
+        self.assertEqual(killpg.call_args[0][0], 4242)
+        self.assertEqual(killpg.call_args[0][1], signal.SIGTERM)
+
+    def test_terminate_worker_tree_escalates_to_sigkill(self):
+        proc = MagicMock()
+        proc.pid = 4242
+        proc.poll.return_value = None
+        proc.wait.side_effect = [subprocess.TimeoutExpired("w", 10), 0]
+        with patch("os.killpg") as killpg:
+            runner_session.terminate_worker_tree(proc, grace_seconds=1)
+        self.assertEqual([c[0][1] for c in killpg.call_args_list],
+                         [signal.SIGTERM, signal.SIGKILL])
+
+    def test_terminate_worker_tree_treats_mock_poll_as_alive(self):
+        """A non-int poll() must not read as "already exited".
+
+        Test doubles return a MagicMock from poll(); treating that as truthy
+        caused every aborting session to skip terminate().
+        """
+        proc = MagicMock()
+        proc.pid = 4242
+        proc.wait.return_value = 0
+        with patch("os.killpg") as killpg:
+            runner_session.terminate_worker_tree(proc)
+        killpg.assert_called_once()
+
+    def test_terminate_worker_tree_noop_when_already_exited(self):
+        proc = MagicMock()
+        proc.pid = 4242
+        proc.poll.return_value = 0
+        with patch("os.killpg") as killpg:
+            runner_session.terminate_worker_tree(proc)
+        killpg.assert_not_called()
+        proc.terminate.assert_not_called()
+
+    def test_terminate_worker_tree_never_signals_a_bogus_group(self):
+        """A non-int or low pid must fall back to proc.terminate().
+
+        os.killpg(0, ...) targets the caller's own process group and
+        os.killpg(1, ...) targets init's, so a MagicMock pid (which coerces to
+        1 via __index__) killed the test run with SIGTERM before this guard.
+        """
+        for bad_pid in (MagicMock(), 0, 1, -1, "4242"):
+            proc = MagicMock()
+            proc.pid = bad_pid
+            proc.poll.return_value = None
+            with patch("os.killpg") as killpg:
+                runner_session.terminate_worker_tree(proc, grace_seconds=1)
+            killpg.assert_not_called()
+            proc.terminate.assert_called_once()
+
+    def test_main_does_not_install_signal_handlers(self):
+        """main() must stay signal-free; only the CLI entry point installs the reaper.
+
+        Installing them inside main() makes every test that drives main()
+        re-raise a SIGTERM against the test runner, which killed the scripts
+        suite the first time this was wired.
+        """
+        with patch("ghflow_runner.session.install_termination_handlers") as install, \
+             patch("ghflow_runner.loop.discover_project"), \
+             patch("ghflow_runner.loop.acquire_run_lock"), \
+             patch("ghflow_runner.loop.check_active_runs"), \
+             contextlib.redirect_stdout(io.StringIO()):
+            try:
+                runner_cli.main(["--model", "lmstudio/qwen", "--review-model", "lmstudio/flint"])
+            except SystemExit:
+                pass
+            except Exception:
+                pass
+        install.assert_not_called()
+
+    def test_importing_the_session_module_installs_no_handlers(self):
+        """The session module is a library import, not a CLI entry point."""
+        import importlib
+        with patch("ghflow_runner.session.signal.signal") as install:
+            importlib.reload(runner_session)
+        install.assert_not_called()
+
+    def test_reap_live_workers_drains_the_registry(self):
+        first, second = MagicMock(), MagicMock()
+        for proc in (first, second):
+            proc.pid = 1
+            proc.poll.return_value = None
+            proc.wait.return_value = 0
+        runner_session._live_workers[:] = [first, second]
+        try:
+            with patch("os.killpg"):
+                runner_session.reap_live_workers()
+            self.assertEqual(runner_session._live_workers, [])
+        finally:
+            runner_session._live_workers.clear()
+
+
+class SessionTrailerTests(unittest.TestCase):
+    """A runner session commit carries a trailer that names its session log."""
+
+    def make_repo(self, tmp):
+        repo = Path(tmp) / "repo"
+        repo.mkdir()
+        run = lambda *args: subprocess.run(["git", *args], cwd=repo, check=True,
+                                           capture_output=True, text=True)
+        run("init", "-q", "-b", "main")
+        run("config", "user.email", "t@example.com")
+        run("config", "user.name", "Test")
+        (repo / "file.txt").write_text("one\n", encoding="utf-8")
+        run("add", "file.txt")
+        run("commit", "-q", "-m", "one")
+        hooks = repo / ".git" / "hooks"
+        hooks.mkdir(exist_ok=True)
+        prepare = hooks / "prepare-commit-msg"
+        prepare.write_text("#!/bin/sh\necho 'Original: yes' >> \"$1\"\n", encoding="utf-8")
+        prepare.chmod(0o755)
+        pre_commit = hooks / "pre-commit"
+        pre_commit.write_text("#!/bin/sh\ntouch \"$(dirname \"$0\")/../pre-commit-ran\"\n",
+                              encoding="utf-8")
+        pre_commit.chmod(0o755)
+        return repo, run
+
+    def test_reference_is_relative_to_the_notes_root(self):
+        self.assertEqual(
+            runner_session.session_reference(Path("/n/runner-x"), Path("/n/runner-x/session-a.log")),
+            "runner-x/session-a")
+
+    def test_hook_adds_trailer_and_keeps_repository_hooks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, run = self.make_repo(tmp)
+            notes = Path(tmp) / "notes" / "runner-20261122-101500"
+            notes.mkdir(parents=True)
+            log = notes / "session-implement-issue-20261122-101733.log"
+            log.write_text("log\n", encoding="utf-8")
+            env = dict(os.environ)
+            env.update(runner_session.session_git_environment(notes, log, repo))
+            subprocess.run(["git", "commit", "--allow-empty", "-m", "trailer test"],
+                           cwd=repo, env=env, check=True, capture_output=True, text=True)
+            message = run("log", "-1", "--format=%B").stdout
+            self.assertIn("Original: yes", message)
+            reference = "runner-20261122-101500/session-implement-issue-20261122-101733"
+            self.assertIn(f"Ghflow-Session: {reference}", message)
+            self.assertTrue((repo / ".git" / "pre-commit-ran").exists())
+            trailer = run("log", "-1", "--format=%(trailers:key=Ghflow-Session)").stdout.strip()
+            self.assertIn(reference, trailer)
+            self.assertTrue((notes.parent / f"{reference}.log").is_file())
+
+            subprocess.run(["git", "commit", "--allow-empty", "-m", "plain"],
+                           cwd=repo, check=True, capture_output=True, text=True)
+            plain = run("log", "-1", "--format=%B").stdout
+            self.assertIn("Original: yes", plain)
+            self.assertNotIn("Ghflow-Session", plain)
+
+
+class LocalModelTests(unittest.TestCase):
+    """The local models select implementation and review."""
+
+    # A test declares its own local providers: the runner has no built-in
+    # default, so a test that expects a model accepted as local must say which
+    # prefixes it treats as local, exactly as a deployment does.
+    PROVIDERS = frozenset(("lmstudio", "ollama", "mlx", "rec", "llama.cpp"))
+
+    def test_local_model_steps_get_the_longer_idle_tier(self):
+        self.assertEqual(run_queue.DEFAULT_LOCAL_STEP_IDLE_TIMEOUT, 1800)
+        self.assertEqual(run_queue.resolve_step_idle_timeout(
+            "lmstudio/qwen", 900, 1800, self.PROVIDERS), 1800)
+        self.assertEqual(run_queue.resolve_step_idle_timeout(
+            "lmstudio/qwen", 3600, 1800, self.PROVIDERS), 3600)
+        self.assertEqual(run_queue.resolve_step_idle_timeout(
+            "otari/qwen", 900, 1800, self.PROVIDERS), 900)
+
+    def test_accepts_local_providers(self):
+        for model in ("lmstudio/qwen3.8-27b-mlx@4bit", "ollama/qwen3.8:27b",
+                      "mlx/mlx-community/Qwen3.8-27B-4bit", "rec/flint", "llama.cpp/llama"):
+            with self.subTest(model=model):
+                models, error = run_queue.select_models(model, model, local_providers=self.PROVIDERS)
+                self.assertIsNone(error)
+                self.assertEqual(models, {"implementation": model, "review": model})
+
+    def test_no_local_providers_by_default(self):
+        """With no providers declared, even an ordinary local id is refused."""
+        with patch.dict(os.environ, {run_queue.LOCAL_MODEL_PROVIDERS_ENV: ""}, clear=False):
+            models, error = run_queue.select_models("lmstudio/qwen", "lmstudio/flint")
+        self.assertIsNone(models)
+        self.assertIn("is not local", error)
+        self.assertIn(run_queue.LOCAL_MODEL_PROVIDERS_ENV, error)
+        self.assertIn("--local-provider", error)
+
+    def test_declares_the_configured_providers_in_the_error(self):
+        models, error = run_queue.select_models("otari/x", "otari/y",
+                                                local_providers=frozenset(("lmstudio",)))
+        self.assertIsNone(models)
+        self.assertIn("Declared local providers: lmstudio", error)
+
+    def test_reads_providers_from_the_environment(self):
+        with patch.dict(os.environ,
+                        {run_queue.LOCAL_MODEL_PROVIDERS_ENV: "lmstudio, portia-llamacpp"}, clear=False):
+            models, error = run_queue.select_models("portia-llamacpp/qwen4-35b-a3b-256k",
+                                                    "lmstudio/flint")
+        self.assertIsNone(error)
+        self.assertEqual(models["implementation"], "portia-llamacpp/qwen4-35b-a3b-256k")
+
+    def test_local_provider_argument_adds_to_the_environment(self):
+        with patch.dict(os.environ, {run_queue.LOCAL_MODEL_PROVIDERS_ENV: "lmstudio"}, clear=False):
+            providers = run_queue.local_model_providers(["portia-llamacpp"])
+        self.assertEqual(providers, frozenset(("lmstudio", "portia-llamacpp")))
+
+    def test_reads_providers_from_the_config_file(self):
+        """With no env declared, the settings file supplies the local fleet."""
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "ghflow.json"
+            config.write_text(json.dumps({"local_model_providers": ["portia-llamacpp", "lmstudio"]}))
+            with patch.dict(os.environ, {run_queue.LOCAL_MODEL_PROVIDERS_ENV: ""}, clear=False), \
+                 patch.object(run_queue, "GHFLOW_CONFIG_PATH", config):
+                providers = run_queue.local_model_providers()
+        self.assertEqual(providers, frozenset(("portia-llamacpp", "lmstudio")))
+
+    def test_config_file_accepts_a_comma_separated_string(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "ghflow.json"
+            config.write_text(json.dumps({"local_model_providers": "portia-llamacpp, lmstudio"}))
+            with patch.dict(os.environ, {run_queue.LOCAL_MODEL_PROVIDERS_ENV: ""}, clear=False), \
+                 patch.object(run_queue, "GHFLOW_CONFIG_PATH", config):
+                providers = run_queue.local_model_providers()
+        self.assertEqual(providers, frozenset(("portia-llamacpp", "lmstudio")))
+
+    def test_environment_overrides_the_config_file(self):
+        """Env stays authoritative so a schedule or container can override the machine default."""
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "ghflow.json"
+            config.write_text(json.dumps({"local_model_providers": ["from-file"]}))
+            with patch.dict(os.environ, {run_queue.LOCAL_MODEL_PROVIDERS_ENV: "from-env"}, clear=False), \
+                 patch.object(run_queue, "GHFLOW_CONFIG_PATH", config):
+                providers = run_queue.local_model_providers()
+        self.assertEqual(providers, frozenset(("from-env",)))
+
+    def test_absent_config_file_is_not_an_error(self):
+        """An unconfigured machine is normal — no file yields an empty set, no warning."""
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch.dict(os.environ, {run_queue.LOCAL_MODEL_PROVIDERS_ENV: ""}, clear=False), \
+             patch.object(run_queue, "GHFLOW_CONFIG_PATH", Path(tmp) / "absent.json"):
+            providers = run_queue.local_model_providers()
+        self.assertEqual(providers, frozenset())
+
+    def test_malformed_config_file_warns_and_is_ignored(self):
+        """A broken config file is reported to stderr, not raised mid-run."""
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "ghflow.json"
+            config.write_text("{not valid json")
+            err = io.StringIO()
+            with patch.dict(os.environ, {run_queue.LOCAL_MODEL_PROVIDERS_ENV: ""}, clear=False), \
+                 patch.object(run_queue, "GHFLOW_CONFIG_PATH", config), \
+                 contextlib.redirect_stderr(err):
+                providers = run_queue.local_model_providers()
+        self.assertEqual(providers, frozenset())
+        self.assertIn("not valid JSON", err.getvalue())
+
+    def test_config_file_must_hold_an_object(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "ghflow.json"
+            config.write_text("[1, 2, 3]")
+            err = io.StringIO()
+            with patch.dict(os.environ, {run_queue.LOCAL_MODEL_PROVIDERS_ENV: ""}, clear=False), \
+                 patch.object(run_queue, "GHFLOW_CONFIG_PATH", config), \
+                 contextlib.redirect_stderr(err):
+                providers = run_queue.local_model_providers()
+        self.assertEqual(providers, frozenset())
+        self.assertIn("must contain a JSON object", err.getvalue())
+
+    def test_rejects_cloud_providers(self):
+        for model in ("otari/qwen3.8-27b", "google-vertex/gemini-3.5-flash",
+                      "opencode/flint-40b-free", "anthropic/claude-sonnet-5.5"):
+            with self.subTest(model=model):
+                models, error = run_queue.select_models(model, "lmstudio/review",
+                                                        local_providers=self.PROVIDERS)
+                self.assertIsNone(models)
+                self.assertIn("is not local", error)
+                self.assertIn("--allow-remote-models", error)
+
+    def test_allow_remote_admits_cloud_and_gateway_providers(self):
+        for model in ("otari/deepseek-v4.1-flash-1017", "anthropic/claude-sonnet-5.5",
+                      "google-vertex/gemini-3.5-flash"):
+            with self.subTest(model=model):
+                models, error = run_queue.select_models(model, model, allow_remote=True)
+                self.assertIsNone(error)
+                self.assertEqual(models, {"implementation": model, "review": model})
+
+    def test_allow_remote_still_normalizes_the_provider_prefix(self):
+        models, error = run_queue.select_models("deepseek-v4.1-flash-1017", "review-model",
+                                                provider="otari", allow_remote=True)
+        self.assertIsNone(error)
+        self.assertEqual(models["implementation"], "otari/deepseek-v4.1-flash-1017")
+
+    def test_notice_is_silent_for_local_models(self):
+        models, _ = run_queue.select_models("lmstudio/qwen", "lmstudio/flint",
+                                            local_providers=self.PROVIDERS)
+        self.assertIsNone(run_queue.remote_model_notice(models, self.PROVIDERS))
+
+    def test_notice_names_only_the_remote_models(self):
+        models, _ = run_queue.select_models("otari/deepseek", "lmstudio/flint", allow_remote=True)
+        notice = run_queue.remote_model_notice(models, self.PROVIDERS)
+        self.assertIn("otari/deepseek", notice)
+        self.assertNotIn("lmstudio/flint", notice)
+        self.assertIn("may incur cost", notice)
+
+    def test_applies_the_provider_to_both_models(self):
+        models, error = run_queue.select_models("qwen", "flint", provider="lmstudio",
+                                                local_providers=self.PROVIDERS)
+        self.assertIsNone(error)
+        self.assertEqual(models, {"implementation": "lmstudio/qwen",
+                                  "review": "lmstudio/flint"})
+
+    def test_summary_names_both_models(self):
+        records = [{"issue": "https://github.com/o/r/issues/7", "pr": "none", "endpoint": "DONE",
+                    "models": {"implementation": "lmstudio/impl", "review": "lmstudio/review"}}]
+        summary = run_queue.format_run_summary(
+            records, [], Path("."), 0, cwd="/nonexistent",
+            model_note="implementation `lmstudio/impl`, review `lmstudio/review`")
+        self.assertIn("lmstudio/impl / lmstudio/review", summary)
+        self.assertIn("Model: implementation", summary)
+
+
+class TokenSummaryTests(unittest.TestCase):
+    def test_run_summary_renders_per_issue_and_run_token_spend(self):
+        running = monitor.Monitor(".", write=False)
+        running.record_tokens("https://github.com/o/r/issues/7",
+                              {"input": 1200, "cache_read": 34000, "cache_write": 40,
+                               "output": 90, "reasoning": 7})
+        summary = run_queue.format_run_summary([], [], Path("."), 0,
+                                               session_monitor=running)
+        self.assertIn("## Token spend", summary)
+        self.assertIn("issues/7", summary)
+        self.assertIn("34,000", summary)
+        self.assertIn("**Total**", summary)
+
+    def test_run_summary_renders_session_tails(self):
+        running = monitor.Monitor(".", write=False)
+        running.session_end("implement-issue", True, "", "ses_1", None,
+                            observation=monitor.session_observation(
+                                step="implement-issue",
+                                issue="https://github.com/o/r/issues/7", session="ses_1",
+                                total_turns=40, mutating_calls=10, non_mutating_calls=30,
+                                last_mutation_turn=20, last_tool="read", cap_hit=False,
+                                max_turns=150, context_tokens=1000,
+                                tokens={"input": 10}))
+        summary = run_queue.format_run_summary([], [], Path("."), 0,
+                                               session_monitor=running)
+        self.assertIn("## Session tails", summary)
+        self.assertIn("implement-issue", summary)
+        self.assertIn("0.25", summary)
+        self.assertIn("| no |", summary)
+
+    def test_session_token_totals_sums_multi_turn_step_finish(self):
+        parsed = {"turns": [
+            {"tokens": {"input": 100, "cache_read": 900, "cache_write": 20,
+                        "output": 10, "reasoning": 3}},
+            {"tokens": {"input": 50, "output": 5}},
+        ]}
+        self.assertEqual(runner_session.session_token_totals(parsed),
+                         {"input": 150, "cache_read": 900, "cache_write": 20,
+                          "output": 15, "reasoning": 3})
+
+
+class WorkerFlagTests(unittest.TestCase):
+    """``--standalone`` is an OpenCode 2.x flag; 1.x rejects it and prints help."""
+
+    def setUp(self):
+        run_queue._WORKER_MAJOR_CACHE.clear()
+
+    def tearDown(self):
+        run_queue._WORKER_MAJOR_CACHE.clear()
+
+    def test_parses_the_major_version(self):
+        for version, expected in (("1.19.6", 1), ("2.0.29", 2), ("10.4.0", 10),
+                                  ("opencode v3.1", 3), ("garbage", 1), ("", 1), (None, 1)):
+            with self.subTest(version=version):
+                self.assertEqual(run_queue.parse_worker_major(version), expected)
+
+    def test_probe_reads_the_worker_version_and_caches_it(self):
+        proc = SimpleNamespace(returncode=0, stdout="1.19.6\n", stderr="")
+        with patch("ghflow_runner.loop.subprocess.run", return_value=proc) as run:
+            self.assertEqual(run_queue.worker_major("opencode"), 1)
+            self.assertEqual(run_queue.worker_major("opencode"), 1)
+        run.assert_called_once()
+
+    def test_unreadable_worker_falls_back_to_one(self):
+        with patch("ghflow_runner.loop.subprocess.run", side_effect=OSError("no such file")):
+            self.assertEqual(run_queue.worker_major("missing-opencode"), 1)
+
+    def test_no_standalone_flag_for_opencode_1x(self):
+        with patch("ghflow_runner.loop.worker_major", return_value=1):
+            self.assertEqual(run_queue.worker_run_flags("opencode"), [])
+
+    def test_standalone_flag_for_opencode_2x(self):
+        with patch("ghflow_runner.loop.worker_major", return_value=2):
+            self.assertEqual(run_queue.worker_run_flags("opencode"), ["--standalone"])
+
+    def test_run_session_omits_standalone_for_opencode_1x(self):
+        """A 1.x worker must not receive --standalone, which it rejects."""
+        captured = {}
+
+        class FakeStdout:
+            def fileno(self):
+                return 0
+
+            def __iter__(self):
+                return iter(())
+
+            def readline(self):
+                return ""
+
+            def close(self):
+                pass
+
+        def fake_popen(cmd, **kwargs):
+            captured["cmd"] = cmd
+            return SimpleNamespace(stdout=FakeStdout(), poll=MagicMock(return_value=0),
+                                   wait=MagicMock(return_value=0), returncode=0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            notes = Path(tmp)
+            skill = notes / "skill"
+            skill.mkdir()
+            (skill / "SKILL.md").write_text("# skill\n", encoding="utf-8")
+            options = {"cwd": str(notes), "session_cwd": str(notes), "skill_dir": str(skill),
+                       "model": None, "standalone": True}
+
+            def fake_cli(*args, cwd=None):
+                return {"dispatch_prompt": "do it"}, 0
+
+            with patch("ghflow_runner.loop.worker_major", return_value=1), \
+                 patch("ghflow_runner.session.git_output", side_effect=["", "", "", ""]), \
+                 patch("ghflow_runner.session.subprocess.Popen", side_effect=fake_popen), \
+                 patch("ghflow_runner.session.subprocess.run"):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    run_session("implement-issue", "https://github.com/o/r/issues/1",
+                                          notes, options, cli_fn=fake_cli)
+        self.assertIn("cmd", captured)
+        self.assertNotIn("--standalone", captured["cmd"])
+
+    def test_run_session_passes_standalone_for_opencode_2x(self):
+        captured = {}
+
+        class FakeStdout:
+            def fileno(self):
+                return 0
+
+            def __iter__(self):
+                return iter(())
+
+            def readline(self):
+                return ""
+
+            def close(self):
+                pass
+
+        def fake_popen(cmd, **kwargs):
+            captured["cmd"] = cmd
+            return SimpleNamespace(stdout=FakeStdout(), poll=MagicMock(return_value=0),
+                                   wait=MagicMock(return_value=0), returncode=0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            notes = Path(tmp)
+            skill = notes / "skill"
+            skill.mkdir()
+            (skill / "SKILL.md").write_text("# skill\n", encoding="utf-8")
+            options = {"cwd": str(notes), "session_cwd": str(notes), "skill_dir": str(skill),
+                       "model": None, "standalone": True}
+
+            def fake_cli(*args, cwd=None):
+                return {"dispatch_prompt": "do it"}, 0
+
+            with patch("ghflow_runner.loop.worker_major", return_value=2), \
+                 patch("ghflow_runner.session.git_output", side_effect=["", "", "", ""]), \
+                 patch("ghflow_runner.session.subprocess.Popen", side_effect=fake_popen), \
+                 patch("ghflow_runner.session.subprocess.run"):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    run_session("implement-issue", "https://github.com/o/r/issues/1",
+                                          notes, options, cli_fn=fake_cli)
+        self.assertIn("--standalone", captured["cmd"])
+
+
+class _StopAtValidation(Exception):
+    """Sentinel that ends main() at model validation, before any worker exists."""
+
+
+class WorkerDescriptorTests(unittest.TestCase):
+    """The descriptor is resolved once and drives every consumer."""
+
+    def setUp(self):
+        run_queue._WORKER_MAJOR_CACHE.clear()
+        self.addCleanup(run_queue._WORKER_MAJOR_CACHE.clear)
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.config = Path(self._tmp.name) / "ghflow.json"
+        patcher = patch.object(run_queue, "GHFLOW_CONFIG_PATH", self.config)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def resolve(self, descriptor, worker_cmd="myagent"):
+        return run_queue.resolve_worker_descriptor(
+            {"worker_cmd": worker_cmd, "worker_descriptor": descriptor})
+
+    def test_generic_defaults_are_empty_and_never_probe(self):
+        with patch.object(run_queue.subprocess, "run") as run:
+            descriptor = self.resolve({"dialect": "generic"})
+        run.assert_not_called()
+        self.assertEqual(descriptor.dialect, "generic")
+        self.assertEqual(descriptor.isolation_args, ())
+        self.assertIsNone(descriptor.cleanup)
+        self.assertEqual(descriptor.env, {})
+        self.assertIsNone(descriptor.command("models"))
+        self.assertIsNone(descriptor.command("session_list"))
+        self.assertFalse(descriptor.version_probe)
+
+    def test_opencode_defaults_keep_todays_policy(self):
+        with patch("ghflow_runner.loop.worker_major", return_value=2), \
+             patch("ghflow_runner.loop.worker_version_text", return_value="2.0.29"):
+            descriptor = self.resolve(None, worker_cmd="opencode")
+        self.assertEqual(descriptor.dialect, "opencode")
+        self.assertEqual(descriptor.isolation_args, ("--standalone",))
+        self.assertEqual(descriptor.cleanup_command("ses_1"),
+                         ["opencode", "session", "delete", "ses_1"])
+        self.assertEqual(descriptor.env, {"OPENCODE_DISABLE_AUTOUPDATE": "1"})
+        self.assertEqual(descriptor.command("models"), ["opencode", "models"])
+        self.assertEqual(descriptor.command("session_list"),
+                         ["opencode", "session", "list", "--format", "json"])
+        self.assertIn("OpenCode 2.x", descriptor.diagnostic())
+
+    def test_unrelated_version_never_selects_standalone_or_opencode(self):
+        proc = SimpleNamespace(returncode=0, stdout="myagent 9.0.0\n", stderr="")
+        with patch.object(run_queue.subprocess, "run", return_value=proc):
+            descriptor = self.resolve({"dialect": "generic", "version_probe": True})
+        self.assertEqual(descriptor.dialect, "generic")
+        self.assertEqual(descriptor.isolation_args, ())
+        self.assertEqual(descriptor.version_text, "myagent 9.0.0\n")
+        self.assertNotIn("OpenCode", descriptor.diagnostic())
+        self.assertNotIn("--standalone", descriptor.diagnostic())
+
+    def test_cli_descriptor_wins_over_environment_and_file(self):
+        self.config.write_text(json.dumps({"worker": {"dialect": "opencode"}}), encoding="utf-8")
+        with patch.dict(os.environ, {"GHFLOW_WORKER_DESCRIPTOR": '{"dialect": "opencode"}'}):
+            descriptor = self.resolve({"dialect": "generic"})
+        self.assertEqual(descriptor.dialect, "generic")
+
+    def test_invalid_dialect_is_rejected(self):
+        with self.assertRaises(worker.WorkerConfigError):
+            self.resolve({"dialect": "mystery"})
+
+    def test_isolation_arguments_are_separate_and_exact(self):
+        descriptor = self.resolve({"dialect": "generic",
+                                   "isolation_args": ["--isolated", "--flag=a b", "/tmp/x"]})
+        self.assertEqual(descriptor.isolation_args, ("--isolated", "--flag=a b", "/tmp/x"))
+
+    def test_resolved_descriptor_round_trips_for_a_nested_run(self):
+        descriptor = self.resolve({"dialect": "generic",
+                                   "isolation_args": ["--isolated"],
+                                   "cleanup": {"command": ["myagent", "rm", "{session_id}"],
+                                               "timeout": 5},
+                                   "env": {"MYAGENT_NO_TELEMETRY": "1"},
+                                   "commands": {"models": ["myagent", "models"]}})
+        forwarded = descriptor.as_config()
+        rebuilt = worker.build_descriptor("myagent", forwarded)
+        self.assertEqual(rebuilt.dialect, "generic")
+        self.assertEqual(rebuilt.isolation_args, ("--isolated",))
+        self.assertEqual(rebuilt.cleanup_command("ses_2"), ["myagent", "rm", "ses_2"])
+        self.assertEqual(rebuilt.env, {"MYAGENT_NO_TELEMETRY": "1"})
+        self.assertEqual(rebuilt.command("models"), ["myagent", "models"])
+        self.assertIsNone(rebuilt.command("session_list"))
+
+    def test_unobserved_opencode_version_is_not_reported_as_a_major(self):
+        with patch("ghflow_runner.loop.worker_major", return_value=1), \
+             patch("ghflow_runner.loop.worker_version_text", return_value=""):
+            descriptor = self.resolve(None, worker_cmd="opencode")
+        self.assertIn("version unreadable", descriptor.diagnostic())
+        self.assertNotIn("OpenCode 1.x", descriptor.diagnostic())
+
+
+class GenericWorkerSessionTests(unittest.TestCase):
+    """A stub adapter completes a step without OpenCode commands."""
+
+    class FakeStdout(list):
+        def fileno(self):
+            return 0
+
+        def close(self):
+            pass
+
+    def _run(self, descriptor, tmp, stdout_lines=None, cleanup_run=None):
+        notes = Path(tmp)
+        skill = notes / "skill"
+        skill.mkdir()
+        (skill / "SKILL.md").write_text("# skill\n", encoding="utf-8")
+        captured = {}
+        lines = stdout_lines if stdout_lines is not None else [
+            '{"type": "step_start", "sessionID": "ses_generic"}\n',
+            '{"type": "step_finish"}\n']
+
+        def fake_popen(cmd, **kwargs):
+            captured["cmd"] = cmd
+            captured["env"] = kwargs.get("env")
+            return SimpleNamespace(stdout=self.FakeStdout(lines),
+                                   poll=MagicMock(return_value=0),
+                                   wait=MagicMock(return_value=0), returncode=0)
+
+        options = {"cwd": str(notes), "session_cwd": str(notes), "skill_dir": str(skill),
+                   "model": None, "standalone": True, "worker_descriptor": descriptor}
+        calls = []
+
+        def fake_run(cmd, **kwargs):
+            calls.append((cmd, kwargs))
+            if cleanup_run is not None:
+                return cleanup_run(cmd, **kwargs)
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        def fake_cli(*args, cwd=None):
+            return {"dispatch_prompt": "do it"}, 0
+
+        with patch("ghflow_runner.session.subprocess.Popen", side_effect=fake_popen), \
+             patch("ghflow_runner.session.subprocess.run", side_effect=fake_run), \
+             patch("ghflow_runner.session.git_output", side_effect=["", "", "", ""]):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                result = run_session("implement-issue", "https://github.com/o/r/issues/1",
+                                     notes, options, cli_fn=fake_cli)
+        return result, captured, calls, out.getvalue()
+
+    def _generic(self, **extra):
+        raw = {"dialect": "generic", **extra}
+        return run_queue.resolve_worker_descriptor(
+            {"worker_cmd": "myagent", "worker_descriptor": raw})
+
+    def test_generic_session_has_no_version_model_or_session_commands(self):
+        descriptor = self._generic(isolation_args=["--isolated"],
+                                   env={"MYAGENT_NO_TELEMETRY": "1"})
+        with tempfile.TemporaryDirectory() as tmp:
+            result, captured, calls, output = self._run(descriptor, tmp)
+        self.assertEqual(result, (True, "ses_generic"))
+        cmd = captured["cmd"]
+        if cmd[:2] == ["caffeinate", "-i"]:
+            cmd = cmd[2:]
+        self.assertEqual(cmd[:3], ["myagent", "run", "--auto"])
+        self.assertEqual(cmd.count("--isolated"), 1)
+        self.assertIn("--format", cmd)
+        self.assertNotIn("--standalone", cmd)
+        env = captured["env"]
+        self.assertNotIn("OPENCODE_DISABLE_AUTOUPDATE", env)
+        self.assertEqual(env["MYAGENT_NO_TELEMETRY"], "1")
+        # No declared cleanup: the reported session id is left alone.
+        self.assertEqual(calls, [])
+        self.assertNotIn("session delete", output)
+
+    def test_declared_cleanup_receives_the_session_id(self):
+        descriptor = self._generic(cleanup={"command": ["myagent", "session", "rm",
+                                                        "{session_id}"]})
+        with tempfile.TemporaryDirectory() as tmp:
+            result, _captured, calls, _output = self._run(descriptor, tmp)
+        self.assertEqual(result[0], True)
+        self.assertIn(["myagent", "session", "rm", "ses_generic"], [call[0] for call in calls])
+
+    def test_cleanup_failure_warns_and_preserves_the_result(self):
+        def failing(cmd, **kwargs):
+            return SimpleNamespace(returncode=7, stdout="", stderr="no such session")
+
+        descriptor = self._generic(cleanup={"command": ["myagent", "cleanup",
+                                                        "{session_id}"], "timeout": 5})
+        with tempfile.TemporaryDirectory() as tmp:
+            result, _captured, _calls, output = self._run(descriptor, tmp, cleanup_run=failing)
+        self.assertEqual(result, (True, "ses_generic"))
+        self.assertIn("myagent", output)
+        self.assertIn("exited 7", output)
+        self.assertIn("no such session", output)
+
+    def test_cleanup_spawn_error_and_timeout_warn_without_aborting(self):
+        descriptor = self._generic(cleanup={"command": ["myagent", "cleanup",
+                                                        "{session_id}"]})
+        for error, needle in ((OSError("missing"), "failed to start"),
+                              (subprocess.TimeoutExpired(cmd="myagent", timeout=1), "timed out")):
+            with self.subTest(error=type(error).__name__):
+                def failing(cmd, **kwargs):
+                    raise error
+
+                with tempfile.TemporaryDirectory() as tmp:
+                    result, _captured, _calls, output = self._run(
+                        descriptor, tmp, cleanup_run=failing)
+                self.assertEqual(result, (True, "ses_generic"))
+                self.assertIn(needle, output)
+
+
+class DescriptorChecksTests(unittest.TestCase):
+    def setUp(self):
+        # tearDownModule's preflight fixture patches probe_model module-wide;
+        # these cases exercise the real capability-aware probe.
+        _support._PROBE_PATCH.stop()
+        self.addCleanup(_support._PROBE_PATCH.start)
+
+    def test_session_list_check_is_skipped_for_a_generic_adapter(self):
+        descriptor = run_queue.resolve_worker_descriptor(
+            {"worker_cmd": "myagent", "worker_descriptor": {"dialect": "generic"}})
+        with patch.object(run_queue.subprocess, "run") as run:
+            run_queue.check_active_runs(descriptor=descriptor)
+        run.assert_not_called()
+
+    def test_undeclared_model_check_is_unknown_not_success(self):
+        self.assertIsNone(monitor.probe_model("lor/one", None))
+        with patch.object(monitor.subprocess, "run") as run:
+            self.assertIsNone(monitor.probe_model("lor/one", None))
+        run.assert_not_called()
+
+    def test_declared_model_command_is_used(self):
+        proc = SimpleNamespace(returncode=0, stdout="lor/one\nother/model\n", stderr="")
+        with patch.object(monitor.subprocess, "run", return_value=proc) as run:
+            self.assertTrue(monitor.probe_model("one", ["myagent", "models"]))
+        self.assertEqual(run.call_args[0][0], ["myagent", "models"])
+

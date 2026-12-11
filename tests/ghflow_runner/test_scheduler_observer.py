@@ -6,9 +6,13 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-import run_queue
-import scheduler_observer
+from ghflow_runner import loop as run_queue
+from ghflow_runner import observer as scheduler_observer
 from ghflow_core.scheduling import next_action, scheduler
+from tests.ghflow_runner import support as _support
+from tests.ghflow_runner.support import *  # noqa: F401,F403
+setUpModule = _support.setUpModule
+tearDownModule = _support.tearDownModule
 
 
 def pr_record(number=10, *, head="c1", draft=True, ci=None, mergeable="MERGEABLE",
@@ -495,3 +499,178 @@ class ObserverRecordTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SchedulerObserverRunnerTests(unittest.TestCase):
+    """The observer is an isolated diagnostic; the legacy controller is unchanged."""
+
+    def run_flow(self, notes_dir, observer_enabled, mode="queue", build_mock=None):
+        states = [
+            {"issue": "https://github.com/o/r/issues/1", "number": 1,
+             "labels": ["triage:ready"], "pr": None},
+            {"issue": "https://github.com/o/r/issues/1", "number": 1,
+             "labels": ["triage:ready"],
+             "pr": {"url": "https://github.com/o/r/pull/1", "head": "c1", "is_draft": True},
+             "review_verdicts": []},
+            {"issue": "https://github.com/o/r/issues/1", "number": 1,
+             "labels": ["triage:ready"],
+             "pr": {"url": "https://github.com/o/r/pull/1", "head": "c1", "is_draft": True},
+             "review_verdicts": [{"head": "c1", "verdict": "clean"}]},
+            {"issue": "https://github.com/o/r/issues/1", "number": 1,
+             "labels": ["triage:ready"],
+             "pr": {"url": "https://github.com/o/r/pull/1", "head": "c1", "is_draft": False},
+             "ci": "green", "pending_review_requests": [],
+             "review_verdicts": [{"head": "c1", "verdict": "clean"}]},
+        ]
+        step_calls = []
+
+        def fake_observe(issue_ref, cli_fn=None, cwd=None):
+            return dict(states[min(len(step_calls), len(states) - 1)])
+
+        def fake_run_session(step, issue_url, notes_dir, options, cli_fn=None, log_hook=None, **kwargs):
+            step_calls.append(step)
+            return True, "ses_id"
+
+        issue_url = "https://github.com/o/r/issues/1"
+        board = {"in_flight": [], "parked": [],
+                 "selection": [{"number": 1, "issue": issue_url}]}
+        child = {"number": 1, "url": issue_url, "state": "OPEN", "title": "issue 1"}
+        argv = ["--model", "lmstudio/test", "--review-model", "lmstudio/review",
+                "--once", "--no-notebook", "--no-deterministic-pr",
+                "--notes-dir", str(notes_dir)]
+        if mode == "parent":
+            argv += ["--parent", issue_url]
+        elif mode == "issue":
+            argv += ["--issue", issue_url]
+        if observer_enabled:
+            argv.append("--dry-run-scheduler")
+        mock_cli = MagicMock(return_value=({}, 0))
+        patches = [
+            patch("ghflow_runner.loop.discover_project", return_value=("o", 12)),
+            patch("ghflow_runner.loop.check_active_runs"),
+            patch("ghflow_runner.loop.observe_issue", side_effect=fake_observe),
+            patch("ghflow_runner.session.run_session", side_effect=fake_run_session),
+            patch("ghflow_runner.loop.run_cli", mock_cli),
+        ]
+        if mode == "queue":
+            patches.append(patch("ghflow_runner.loop.observe_board", return_value=board))
+        elif mode == "parent":
+            patches.append(patch("ghflow_runner.loop.observe_parent",
+                                 return_value={"parent": {"number": 1}, "children": [child]}))
+            patches.append(patch("ghflow_runner.loop.load_board_index", return_value={}))
+        if observer_enabled:
+            def conflicting_advice(**kwargs):
+                kind = "issue" if kwargs.get("issue") else (
+                    "parent" if kwargs.get("parents") else "queue")
+                return {
+                    "schema_version": 1,
+                    "captured_at": "2026-12-09T00:00:00+00:00",
+                    "scope": {"kind": kind, "owner": "o", "project": 12,
+                              "issue": kwargs.get("issue"),
+                              "parents": list(kwargs.get("parents") or []),
+                              "exclude": [], "require_labels": [], "exclude_labels": []},
+                    "policy": {"auto_merge": bool(kwargs.get("auto_merge")),
+                               "correction_limit": 2},
+                    "sources": {"project": {"owner": "o", "number": 12,
+                                            "pages": 1, "complete": True}},
+                    "complete": True,
+                    "errors": [],
+                    "issues": [
+                        {"repo": "o/r", "number": 1,
+                         "url": "https://github.com/o/r/issues/1", "title": "legacy",
+                         "state": "OPEN", "labels": [], "status": "in progress",
+                         "priority": "P1", "size": "S", "pr": None,
+                         "blocked_by": [], "blocking": [],
+                         "evidence_complete": True, "errors": []},
+                        {"repo": "o/r", "number": 2,
+                         "url": "https://github.com/o/r/issues/2", "title": "fresh P0",
+                         "state": "OPEN", "labels": [], "status": "ready",
+                         "priority": "P0", "size": "S", "pr": None,
+                         "blocked_by": [], "blocking": [],
+                         "evidence_complete": True, "errors": []},
+                    ],
+                }
+            patches.append(patch("ghflow_runner.observer._live_acquire",
+                                 side_effect=conflicting_advice))
+        if build_mock is not None:
+            patches.append(patch("ghflow_runner.loop.build_scheduler_observer", build_mock))
+        for active in patches:
+            active.start()
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                ret = runner_cli.main(argv)
+            calls = [(call.args, call.kwargs) for call in mock_cli.call_args_list]
+        finally:
+            for active in reversed(patches):
+                active.stop()
+        return ret, step_calls, calls
+
+    def test_observer_off_adds_no_observer_and_no_scheduler_reads(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            build = MagicMock()
+            ret, step_calls, _ = self.run_flow(Path(tmp), False, build_mock=build)
+            self.assertEqual(ret, 0)
+            build.assert_not_called()
+            self.assertFalse((Path(tmp) / "scheduler-observer").exists())
+
+    @staticmethod
+    def normalize_calls(calls):
+        """Replace random temporary names so side-effect signatures compare."""
+
+        def clean(value):
+            if isinstance(value, str):
+                return re.sub(r"ghflow-(?:checkpoint|action-record)-[A-Za-z0-9_]+",
+                              "ghflow-record-X", value)
+            if isinstance(value, (list, tuple)):
+                return tuple(clean(item) for item in value)
+            if isinstance(value, dict):
+                return {key: clean(item) for key, item in value.items()}
+            return value
+
+        return [(clean(args), clean(kwargs)) for args, kwargs in calls]
+
+    def assert_observer_is_isolated(self, mode, boundary):
+        with tempfile.TemporaryDirectory() as off_tmp, \
+             tempfile.TemporaryDirectory() as on_tmp:
+            off_ret, off_steps, off_calls = self.run_flow(Path(off_tmp), False, mode=mode)
+            on_ret, on_steps, on_calls = self.run_flow(Path(on_tmp), True, mode=mode)
+            self.assertEqual(off_ret, on_ret)
+            self.assertEqual(off_steps, on_steps)
+            self.assertEqual(self.normalize_calls(off_calls),
+                             self.normalize_calls(on_calls))
+            evidence = Path(on_tmp) / "scheduler-observer"
+            self.assertTrue((evidence / "summary.json").is_file())
+            records = sorted(path for path in evidence.glob("*.json")
+                             if path.name != "summary.json")
+            self.assertGreaterEqual(len(records), 2)
+            kinds = set()
+            classes = set()
+            for path in records:
+                payload = json.loads(path.read_text(encoding="utf-8"))
+                comparison = payload["comparison"]
+                kinds.add(comparison["boundary"]["kind"])
+                classes.add(comparison["difference"]["class"])
+                self.assertNotEqual(comparison["difference"]["class"],
+                                    "unavailable comparison")
+            self.assertIn(boundary, kinds)
+            self.assertIn("intentional policy difference", classes)
+
+    def test_observer_on_preserves_the_legacy_sequence_for_board_scope(self):
+        self.assert_observer_is_isolated("queue", "queue-selection")
+
+    def test_observer_on_preserves_the_legacy_sequence_for_parent_scope(self):
+        self.assert_observer_is_isolated("parent", "parent-selection")
+
+    def test_observer_on_preserves_the_legacy_sequence_for_direct_issue_scope(self):
+        self.assert_observer_is_isolated("issue", "issue-selection")
+
+    def test_dry_run_scheduler_refuses_merge_train_instead_of_silently_ignoring(self):
+        with contextlib.redirect_stderr(io.StringIO()) as error:
+            with self.assertRaises(SystemExit) as caught:
+                runner_cli.main([
+                    "--merge-train", "--authorization", "go",
+                    "--model", "lmstudio/test", "--review-model", "lmstudio/review",
+                    "--dry-run-scheduler",
+                ])
+        self.assertEqual(caught.exception.code, 2)
+        self.assertIn("not supported with --merge-train", error.getvalue())

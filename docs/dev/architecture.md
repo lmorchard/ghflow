@@ -82,11 +82,6 @@ Do not widen an allowlist to admit a new violation.
 
 `ghflow/__main__.py` calls `ghflow.cli.main()` directly, and `cli/ghflow.py`
 stays only as a thin compatibility wrapper for its absolute path.
-The controller CLI still delegates:
-
-- `ghflow_runner/__main__.py` loads `scripts/run_queue.py` from its file path
-  under the private module name `_ghflow_legacy_runner` and calls its `main`.
-
-The private name prevents the loaded script from shadowing the package of the
-same name.
-#448 removes the runner delegation.
+`ghflow_runner/__main__.py` calls `ghflow_runner.cli.main()` directly;
+`scripts/run_queue.py` stays only as a compatibility wrapper for schedules
+that name its absolute path. No runner module starts the operations CLI.

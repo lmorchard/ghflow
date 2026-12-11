@@ -1,0 +1,1119 @@
+"""Controller actions unit tests (split from test_run_queue.py)."""
+
+from tests.ghflow_runner import support as _support
+from tests.ghflow_runner.support import *  # noqa: F401,F403
+
+setUpModule = _support.setUpModule
+tearDownModule = _support.tearDownModule
+
+
+class RunnerActionTests(unittest.TestCase):
+    """The action executor owns one complete step and returns before the next."""
+
+    issue = "https://github.com/o/r/issues/1"
+    pr = "https://github.com/o/r/pull/9"
+
+    def state(self, **overrides):
+        state = {"issue": self.issue, "number": 1, "title": "Fix it", "body": "",
+                 "repo": "o/r", "labels": ["triage:ready"], "pr": None,
+                 "review_verdicts": [], "reviews": []}
+        state.update(overrides)
+        return state
+
+    def worktree(self):
+        return {"path": "/tmp/wt", "branch": "issue-1-fix", "base": "origin/main",
+                "created": True}
+
+    def deps(self, **overrides):
+        defaults = dict(
+            worker_owns_workspace=lambda options=None: False,
+            issue_branch_name=lambda issue, title: "issue-1-fix",
+            find_base_pr=lambda *a, **k: None,
+            repo_from_github_url=lambda url: "o/r",
+            prepare_worktree=lambda *a, **k: self.worktree(),
+            sync_worktree_with_base=lambda *a, **k: None,
+            run_precomputed_gate=lambda *a, **k: None,
+            git_output=lambda *a, **k: None,
+            prepare_conflict_merge=lambda *a, **k: {"ok": True, "files": []},
+            worktree_snapshot=lambda *a, **k: {"path": "/tmp/wt", "dirty": 0},
+            remote_implement_directive=lambda *a, **k: "remote implement",
+            remote_repair_conflict_directive=lambda *a, **k: "remote repair",
+            remote_address_pr_review_directive=lambda *a, **k: "remote address",
+            extract_candidate_symbols=lambda *a, **k: [],
+            find_subsystem_symbols=lambda *a, **k: [],
+            format_symbol_index=lambda *a, **k: "",
+            verification_lines=lambda *a, **k: [],
+            is_verdict_blocking=lambda verdict: False,
+            resolve_step_idle_timeout=lambda model, base, local, providers: base,
+            issue_turn_limit=lambda explicit=None: explicit or 150,
+            unload_local_models=lambda *a, **k: {"status": "skipped"},
+            run_session=lambda *a, **k: (True, "ses_1"),
+            session_reference=lambda *a, **k: "runner/session",
+            recent_session_actions=lambda *a, **k: [],
+            retry_directive=lambda text, actions, step=None: text,
+            publish_committed=lambda *a, **k: None,
+            remote_worker_publish=lambda *a, **k: None,
+            remote_outcome_unknown=lambda step, branch: f"remote-outcome-unknown: {step} {branch}",
+            find_open_pr=lambda *a, **k: None,
+            parked_pr_url=lambda *a, **k: "https://github.com/o/r/pull/5",
+            format_session_failure=lambda step, attempts: f"{step} failed in {len(attempts)} session(s)",
+            worker_unreachable_reason=lambda info: None,
+            execute_submit_pr=lambda *a, **k: (True, {"url": self.pr}),
+            guard_touching_paths=lambda *a, **k: [],
+            published_pr_state=lambda published: None,
+            session_token_totals=lambda parsed: {"input": 0, "cache_read": 0,
+                                                 "cache_write": 0, "output": 0,
+                                                 "reasoning": 0},
+            observe_issue=lambda ref: dict(self.state()),
+            run_cli=lambda *a, **k: ({}, 0),
+        )
+        defaults.update(overrides)
+        return SimpleNamespace(**defaults)
+
+    def options(self, **overrides):
+        options = {"cwd": "/repo", "step_idle_timeout": 900,
+                   "local_step_idle_timeout": 1800, "deterministic_pr": True,
+                   "no_symbol_indexing": True, "no_precompute_gates": True}
+        options.update(overrides)
+        return options
+
+    def notebook(self, notes=None):
+        notes = notes if notes is not None else []
+
+        def step(step_name, issue_url, summary, pr_url=None, head=None, telemetry=None):
+            notes.append({"step": step_name, "issue": issue_url, "summary": summary,
+                          "head": head, "telemetry": telemetry})
+            return {}
+
+        return SimpleNamespace(available=True, discussion=None, step=step)
+
+    def run_step(self, deps, monitor, step="implement-issue", **kwargs):
+        fields = dict(issue_ref=self.issue, options=self.options(), deps=deps,
+                      monitor=monitor, notebook=kwargs.pop("notebook", self.notebook()),
+                      owner="o", project=12, notes_dir=Path("/tmp"),
+                      max_turns=150, selected_models={"implementation": "lmstudio/test",
+                                                      "review": "lmstudio/review"},
+                      local_providers=["lmstudio"], remaining_minutes=480,
+                      correction_limit=2, deadline_time=time.time() + 3600,
+                      floor_minutes=30)
+        fields.update(kwargs)
+        state = fields.pop("state", None) or self.state()
+        return runner_action.run_action(state, step, **fields)
+
+    def test_successful_action_runs_one_step_and_flushes_its_entry(self):
+        events = []
+        observation = self.state(pr={"url": self.pr, "head": "new1", "is_draft": True})
+
+        def prepare(*args, **kwargs):
+            events.append("prepare")
+            return self.worktree()
+
+        def session(step, issue, notes, options, log_hook=None, cli_fn=None):
+            events.append("session")
+            return True, "ses_1"
+
+        def publish(*args, **kwargs):
+            events.append("publish")
+            return {"url": self.pr, "head": "new1"}
+
+        def observe(ref):
+            events.append("observe")
+            return dict(observation)
+
+        deps = self.deps(prepare_worktree=prepare, run_session=session,
+                         publish_committed=publish, observe_issue=observe)
+        with tempfile.TemporaryDirectory() as tmp:
+            mon = monitor.Monitor(Path(tmp), write=False)
+            result = self.run_step(deps, mon)
+
+        self.assertEqual(result.outcome, "continue")
+        self.assertTrue(result.observed)
+        self.assertEqual(result.observation["pr"]["url"], self.pr)
+        self.assertEqual(result.published["url"], self.pr)
+        self.assertEqual(events, ["prepare", "session", "publish", "observe"],
+                         "the action returns after observing; it starts no second step")
+        post_step = [check for check in mon.checks if check["phase"] == "post-step"]
+        self.assertTrue(post_step)
+        published = next(check for check in post_step if check["name"] == "published")
+        self.assertEqual(published["evidence"]["issue"], self.issue)
+        self.assertEqual(published["evidence"]["step"], "implement-issue")
+        self.assertEqual(published["evidence"]["head"], "new1")
+
+    def test_failed_attempt_publishes_before_the_retry(self):
+        events, captured = [], []
+        runs = [(False, "boom"), (False, "boom2")]
+
+        def session(step, issue, notes, options, log_hook=None, cli_fn=None):
+            events.append("session")
+            captured.append(dict(options))
+            return runs.pop(0)
+
+        def publish(*args, **kwargs):
+            events.append("publish")
+            return {"url": self.pr, "head": "pushed1"}
+
+        deps = self.deps(
+            run_session=session, publish_committed=publish,
+            recent_session_actions=lambda log: [{"action": "edit"}],
+            retry_directive=lambda text, actions, step=None: "RETRY",
+            format_session_failure=lambda step, attempts: "named: failed twice",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            mon = monitor.Monitor(Path(tmp), write=False)
+            result = self.run_step(deps, mon)
+
+        self.assertEqual(result.outcome, "park")
+        self.assertEqual(result.failure, "named: failed twice")
+        self.assertEqual(result.pr_url, "https://github.com/o/r/pull/5")
+        self.assertEqual(events, ["session", "publish", "session", "publish"])
+        self.assertEqual(captured[1]["extra_text"], "RETRY")
+
+    def test_unreadable_remote_publish_is_named_and_not_observed(self):
+        observed = []
+
+        def observe(ref):
+            observed.append(ref)
+            return self.state()
+
+        deps = self.deps(worker_owns_workspace=lambda options=None: True,
+                         remote_worker_publish=lambda *a, **k: None,
+                         observe_issue=observe,
+                         remote_outcome_unknown=lambda step, branch:
+                             f"remote-outcome-unknown: {step} {branch}")
+        with tempfile.TemporaryDirectory() as tmp:
+            mon = monitor.Monitor(Path(tmp), write=False)
+            result = self.run_step(deps, mon)
+
+        self.assertEqual(result.outcome, "park")
+        self.assertIn("remote-outcome-unknown", result.failure)
+        self.assertIn("implement-issue issue-1-fix", result.failure)
+        self.assertEqual(observed, [], "a parked action does not take a post-action observation")
+
+    def test_unchanged_head_parks_and_attributes_the_entry_to_its_step(self):
+        state = self.state(pr={"url": self.pr, "head": "abc1234def",
+                               "head_branch": "issue-1-fix", "state": "OPEN"})
+        deps = self.deps(
+            publish_committed=lambda *a, **k: {"outcome": "failed", "reason": "push failed"},
+            find_open_pr=lambda *a, **k: {"headRefOid": "abc1234def"},
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            mon = monitor.Monitor(Path(tmp), write=False)
+            result = self.run_step(deps, mon, step="address-pr-review", state=state)
+
+        self.assertEqual(result.outcome, "park")
+        self.assertIn("address-pr-review failed to publish (push failed)", result.failure)
+        post_step = [check for check in mon.checks if check["phase"] == "post-step"]
+        self.assertTrue(post_step)
+        for check in post_step:
+            self.assertEqual(check["evidence"]["step"], "address-pr-review")
+            self.assertEqual(check["evidence"]["issue"], self.issue)
+
+    def test_deterministic_submission_below_the_floor_returns_ready_without_observing(self):
+        observed = []
+
+        def observe(ref):
+            observed.append(ref)
+            return self.state()
+
+        deps = self.deps(execute_submit_pr=lambda *a, **k: (True, {"url": self.pr}),
+                         observe_issue=observe)
+        with tempfile.TemporaryDirectory() as tmp:
+            mon = monitor.Monitor(Path(tmp), write=False)
+            result = self.run_step(
+                deps, mon, step="submit-pr",
+                state=self.state(pr={"url": self.pr, "head": "c1", "is_draft": True}),
+                deadline_time=time.time() - 60, floor_minutes=30)
+
+        self.assertEqual(result.outcome, "ready")
+        self.assertFalse(result.observed)
+        self.assertEqual(result.pr_url, self.pr)
+        self.assertEqual(observed, [])
+
+    def test_deterministic_submission_above_the_floor_observes_once(self):
+        observed = []
+        observation = self.state(pr={"url": self.pr, "head": "c1", "is_draft": False})
+
+        def observe(ref):
+            observed.append(ref)
+            return dict(observation)
+
+        deps = self.deps(execute_submit_pr=lambda *a, **k: (True, {"url": self.pr}),
+                         observe_issue=observe)
+        with tempfile.TemporaryDirectory() as tmp:
+            mon = monitor.Monitor(Path(tmp), write=False)
+            result = self.run_step(
+                deps, mon, step="submit-pr",
+                state=self.state(pr={"url": self.pr, "head": "c1", "is_draft": True}))
+
+        self.assertEqual(result.outcome, "continue")
+        self.assertTrue(result.observed)
+        self.assertEqual(result.observation["pr"]["url"], self.pr)
+        self.assertEqual(len(observed), 1)
+
+    def test_repair_correction_limit_parks_without_running_a_session(self):
+        sessions = []
+        state = self.state(pr={"url": self.pr, "head": "old", "head_branch": "issue-1-fix",
+                               "state": "OPEN", "mergeable": "CONFLICTING"})
+        deps = self.deps(worker_owns_workspace=lambda options=None: True,
+                         run_session=lambda *a, **k: sessions.append(a) or (True, "ses"))
+        with tempfile.TemporaryDirectory() as tmp:
+            mon = monitor.Monitor(Path(tmp), write=False)
+            result = self.run_step(deps, mon, step="repair-conflict", state=state,
+                              repair_attempts=2)
+
+        self.assertEqual(result.outcome, "park")
+        self.assertEqual(result.repair_attempts, 3)
+        self.assertIn("correction limit", result.failure)
+        self.assertEqual(sessions, [])
+
+    def test_notebook_notes_keep_both_failed_and_successful_attempts(self):
+        notes = []
+        runs = [(False, "boom"), (True, "ses_1")]
+
+        def session(step, issue, notes_dir, options, log_hook=None, cli_fn=None):
+            log = Path(notes_dir) / "session-implement-issue.log"
+            log.write_text(
+                '{"type": "step_start"}\n'
+                '{"type": "step_finish", "part": {"tokens": {"input": 11, "output": 3, '
+                '"reasoning": 1, "cache": {"read": 2, "write": 0}}}}\n',
+                encoding="utf-8")
+            if log_hook:
+                log_hook(str(log))
+            return runs.pop(0)
+
+        deps = self.deps(run_session=session,
+                         session_token_totals=runner_session.session_token_totals)
+        with tempfile.TemporaryDirectory() as tmp:
+            mon = monitor.Monitor(Path(tmp), write=False)
+            with patch("ghflow_runner.actions.narrative.summarize_session",
+                       return_value=("Summary bullet.", "model")):
+                result = self.run_step(deps, mon, notes_dir=Path(tmp), notebook=self.notebook(notes))
+
+        self.assertEqual(result.outcome, "continue")
+        self.assertEqual([note["summary"] for note in notes],
+                         ["Summary bullet.", "Summary bullet."])
+        self.assertIn("11 in", notes[1]["telemetry"])
+        self.assertIn("3 out", notes[1]["telemetry"])
+        self.assertIn("1 reasoning", notes[1]["telemetry"])
+
+
+class NotebookPublishingTests(unittest.TestCase):
+    issue_url = "https://github.com/o/r/issues/1"
+    pr_url = "https://github.com/o/r/pull/1"
+
+    def run_once(self, discussion_result, session_results=None):
+        calls, bodies, comments = [], [], []
+        session_results = list(session_results or [(True, "ses_1")])
+        done = {"issue": self.issue_url, "number": 1, "labels": ["triage:ready"],
+                "pr": {"url": self.pr_url, "head": "c1", "is_draft": False},
+                "ci": "green", "pending_review_requests": [],
+                "review_verdicts": [{"head": "c1", "verdict": "clean"}]}
+        states = [{"issue": self.issue_url, "number": 1, "labels": ["triage:ready"],
+                   "title": "Narrate runs", "pr": None}, dict(done)]
+
+        def fake_observe(issue_ref, cli_fn=None, cwd=None):
+            return dict(states.pop(0)) if states else dict(done)
+
+        def fake_cli(*args, cwd=None):
+            calls.append(args)
+            if args[:2] == ("discussion", "post"):
+                bodies.append(Path(args[args.index("--body-file") + 1]).read_text(encoding="utf-8"))
+                return discussion_out, discussion_code
+            if args[:2] == ("issue", "comment"):
+                comments.append(Path(args[args.index("--text") + 1]).read_text(encoding="utf-8"))
+            return {}, 0
+
+        discussion_out = {"discussion": {"url": "https://github.com/o/r/discussions/3"}}
+        discussion_code = 0
+        if discussion_result:
+            discussion_code = discussion_result.get("_code", 0)
+            discussion_out = {k: v for k, v in discussion_result.items() if k != "_code"}
+
+        def fake_session(step, issue_url, notes_dir, options, cli_fn=None, log_hook=None, **kwargs):
+            log = Path(notes_dir) / f"session-{step}.log"
+            log.write_text('{"type": "step_start"}\n', encoding="utf-8")
+            if log_hook:
+                log_hook(log)
+            return session_results.pop(0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch("ghflow_runner.loop.discover_project", return_value=("o", 12)), \
+                 patch("ghflow_runner.loop.check_active_runs"), \
+                 patch("ghflow_runner.loop.observe_board", return_value={
+                     "in_flight": [], "parked": [],
+                     "selection": [{"number": 1, "issue": self.issue_url}]}), \
+                 patch("ghflow_runner.loop.observe_issue", side_effect=fake_observe), \
+                 patch("ghflow_runner.loop.prepare_worktree", return_value={
+                     "branch": "issue-1-narrate-runs", "path": "/tmp/wt", "created": True}), \
+                 patch("ghflow_runner.session.run_session", side_effect=fake_session), \
+                 patch("ghflow_runner.loop.publish_committed", return_value=None), \
+                 patch("ghflow_runner.loop.narrative.summarize_session",
+                       return_value=("- Model bullet.", "model")) as summarize, \
+                 patch("ghflow_runner.loop.run_cli", side_effect=fake_cli):
+                status = runner_cli.main(["--model", "lmstudio/test", "--review-model", "lmstudio/review", "--once", "--notes-dir", tmp])
+        self.assertEqual(status, 0)
+        return calls, bodies, comments, summarize, discussion_code
+
+    def test_run_publishes_notes_and_an_issue_checkpoint(self):
+        calls, bodies, comments, summarize, _ = self.run_once(None)
+        self.assertEqual(summarize.call_count, 1)
+        self.assertTrue(any(args[:2] == ("discussion", "post") for args in calls))
+        self.assertEqual(len(bodies), 3)  # start, step, finish
+        self.assertIn("Run start", bodies[0])
+        self.assertIn("- Model bullet.", bodies[1])
+        self.assertIn("Run end", bodies[2])
+        self.assertEqual(len(comments), 2)
+        self.assertIn("Action started", comments[0])
+        self.assertIn("issue-1-narrate-runs", comments[0])
+        self.assertIn("Action completed", comments[1])
+
+    def test_retry_posts_a_note_for_the_successful_attempt(self):
+        calls, bodies, comments, summarize, _ = self.run_once(
+            None, session_results=[(False, "timed out"), (True, "ses_1")])
+        self.assertEqual(summarize.call_count, 2)
+        self.assertFalse(summarize.call_args_list[0].args[2])
+        self.assertTrue(summarize.call_args_list[1].args[2])
+        self.assertEqual(len(bodies), 4)  # start, failed attempt, successful retry, finish
+        self.assertEqual(len([b for b in bodies if "implement-issue" in b]), 2)
+        self.assertEqual(sum("Action started" in c for c in comments), 1,
+                         "one action start covers both internal sessions")
+        self.assertEqual(sum("Action completed" in c for c in comments), 1)
+
+    def test_unavailable_notebook_keeps_the_run_going(self):
+        calls, bodies, comments, summarize, code = self.run_once(
+            {"available": False, "reason": "Discussions are disabled.", "_code": 3})
+        self.assertEqual(code, 3)
+        self.assertEqual(summarize.call_count, 0)
+        self.assertEqual(len(bodies), 1)  # the start attempt only
+        self.assertEqual(len(comments), 2)
+
+
+class NotebookMergeTests(unittest.TestCase):
+    """Successful runner merges must appear in the run notebook discussion.
+
+    Merges are scheduler actions now, so these drive ``main`` through the merge
+    action boundary: a queue-scope run that merges two items in order, and a
+    ``--once`` run whose merge entry precedes the run-end entry.
+    """
+
+    issue = "https://github.com/o/r/issues/1"
+    pr = "https://github.com/o/r/pull/10"
+
+    def make_state(self, issue=None, number=1, pr_url=None, labels=("triage:ready", "merge:auto"),
+                   ci="green", head="prhead-1", pending=(), pr_state="OPEN"):
+        state = {"issue": issue or self.issue, "number": number, "title": "Merge notes",
+                 "labels": list(labels), "ci": ci,
+                 "pending_review_requests": list(pending),
+                 "review_verdicts": [{"head": head, "verdict": "clean"}]}
+        if pr_url:
+            state["pr"] = {"url": pr_url, "head": head, "is_draft": False,
+                           "state": pr_state, "mergeable": "MERGEABLE",
+                           "base_behind_by": 0}
+        state.setdefault("review_summary", {"state": "none"})
+        return state
+
+    def run_main(self, board, observe, merge_train, extra_args=(), discussion_code=0,
+                 discussion_unavailable=False):
+        calls, bodies, comments, board_moves = [], [], [], []
+
+        def fake_cli(*args, cwd=None):
+            calls.append(args)
+            if args and args[0] == "facts":
+                return {"base_ci": {"commit": "a", "summary": "green",
+                                    "checks": [{"name": "check", "state": "passed"}]},
+                        "project_facts": {"present": True,
+                                          "origin": {"present": True, "stale_sources": []}}}, 0
+            if args and args[0] == "identity":
+                return {"login": "MokaGnome", "ready": True}, 0
+            if args and args[0] == "exec":
+                return {"login": "MokaGnome"}, 0
+            if args[:2] == ("discussion", "post"):
+                body = Path(args[args.index("--body-file") + 1]).read_text(encoding="utf-8")
+                bodies.append(body)
+                if discussion_unavailable:
+                    return {"available": False, "reason": "Discussions are disabled."}, 3
+                if discussion_code and "— merged —" in body:
+                    return {"errors": [{"part": "write", "error": "boom"}]}, discussion_code
+                return {"discussion": {"url": "https://github.com/o/r/discussions/3"}}, 0
+            if args[:2] == ("issue", "comment"):
+                comments.append(Path(args[args.index("--text") + 1]).read_text(encoding="utf-8"))
+                return {"url": "https://github.com/o/r/issues/1#comment"}, 0
+            if args[:2] == ("pr", "merge-train"):
+                return merge_train()
+            if args and args[0] == "queue":
+                return {"rows": []}, 0
+            return {}, 0
+
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch("ghflow_runner.loop.discover_project", return_value=("o", 12)), \
+             patch("ghflow_runner.loop.acquire_run_lock"), \
+             patch("ghflow_runner.loop.check_active_runs"), \
+             patch("ghflow_runner.loop.observe_board", return_value=board), \
+             patch("ghflow_runner.loop.observe_issue", side_effect=observe), \
+             patch("ghflow_runner.loop.set_board_status",
+                   side_effect=lambda *a, **k: board_moves.append(a[1])), \
+             patch("ghflow_runner.loop.run_cli", side_effect=fake_cli):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                ret = runner_cli.main([
+                    "--model", "lmstudio/test", "--review-model", "lmstudio/review",
+                    "--no-symbol-indexing", "--auto-merge",
+                    "--authorization", "Les authorized merge:auto",
+                    "--notes-dir", tmp, *extra_args,
+                ])
+        return ret, calls, bodies, comments, board_moves, out.getvalue()
+
+    @staticmethod
+    def merged_body(bodies):
+        found = [body for body in bodies if "— merged —" in body]
+        return found
+
+    def test_eager_after_done_posts_one_entry_with_the_merge_commit(self):
+        state = self.make_state(pr_url=self.pr)
+        board = {"in_flight": [], "parked": [],
+                 "selection": [{"number": 1, "issue": self.issue}]}
+        ret, calls, bodies, comments, moves, out = self.run_main(
+            board, lambda ref, **k: dict(state),
+            lambda: ({"merged": [{"pr": "o/r#10", "merge_commit": "mergecommit-eager"}]}, 0),
+            extra_args=("--once",))
+
+        self.assertEqual(ret, 0)
+        merged = self.merged_body(bodies)
+        self.assertEqual(len(merged), 1)
+        self.assertIn("mergecommit-eager", merged[0])
+        self.assertIn(self.pr, merged[0])
+        self.assertIn(self.issue, merged[0])
+        self.assertNotIn("prhead-1", merged[0])
+        self.assertIn("Run start", bodies[0])
+        self.assertIn("Run end", bodies[-1])
+        self.assertNotEqual(bodies[-1], merged[0])
+        self.assertIn("Auto-merged", out)
+        self.assertEqual(len([c for c in calls if c[:2] == ("pr", "merge-train")]), 1)
+        self.assertTrue(any("Auto-merged" in comment for comment in comments))
+        self.assertNotIn("In review", moves)
+
+    def test_a_merge_entry_is_posted_before_the_next_item_action(self):
+        first = self.make_state(pr_url=self.pr, head="h1")
+        first_merged = {**first, "pr": {**first["pr"], "state": "MERGED"}}
+        second_issue = "https://github.com/o/r/issues/2"
+        second = self.make_state(issue=second_issue, number=2,
+                                 pr_url="https://github.com/o/r/pull/11", head="h2")
+        second_merged = {**second, "pr": {**second["pr"], "state": "MERGED"}}
+        observed = {self.issue: [first, first_merged],
+                    second_issue: [second, second, second_merged]}
+
+        def observe(ref, **k):
+            queue = observed[ref]
+            return dict(queue.pop(0) if len(queue) > 1 else queue[0])
+
+        board = {"in_flight": [], "parked": [],
+                 "selection": [{"number": 1, "issue": self.issue},
+                               {"number": 2, "issue": second_issue}]}
+        ret, calls, bodies, comments, moves, out = self.run_main(
+            board, observe,
+            lambda: ({"merged": [{"pr": "o/r#10", "merge_commit": "mergecommit-deferred"}]}, 0))
+
+        self.assertEqual(ret, 0)
+        merged = self.merged_body(bodies)
+        self.assertEqual(len(merged), 2)
+        self.assertIn("mergecommit-deferred", merged[0])
+        self.assertIn(self.issue, merged[0])
+        self.assertIn(second_issue, merged[1])
+        self.assertLess(bodies.index(merged[0]), bodies.index(merged[1]))
+        self.assertIn("Run end", bodies[-1])
+        self.assertNotEqual(bodies[-1], merged[-1])
+
+    def test_run_end_follows_the_merge_entry(self):
+        state = self.make_state(pr_url=self.pr)
+        board = {"in_flight": [], "parked": [],
+                 "selection": [{"number": 1, "issue": self.issue}]}
+        ret, calls, bodies, comments, moves, out = self.run_main(
+            board, lambda ref, **k: dict(state),
+            lambda: ({"merged": [{"pr": "o/r#10", "merge_commit": "mergecommit-final"}]}, 0),
+            extra_args=("--once",))
+
+        self.assertEqual(ret, 0)
+        merged = self.merged_body(bodies)
+        self.assertEqual(len(merged), 1)
+        self.assertIn("mergecommit-final", merged[0])
+        self.assertIn(self.pr, merged[0])
+        self.assertIn("Run end", bodies[-1])
+        self.assertEqual(bodies[-1].startswith("## Run end"), True)
+        self.assertLess(bodies.index(merged[0]), len(bodies) - 1)
+
+    def test_closed_candidate_posts_no_merged_entry(self):
+        waiting = self.make_state(pr_url=self.pr, pending=["reviewer"])
+        closed = self.make_state(pr_url=self.pr, pr_state="CLOSED")
+        queue = [waiting, closed]
+        board = {"in_flight": [], "parked": [],
+                 "selection": [{"number": 1, "issue": self.issue}]}
+        ret, calls, bodies, comments, moves, out = self.run_main(
+            board, lambda ref, **k: dict(queue.pop(0)),
+            lambda: ({"merged": [{"pr": "o/r#10", "merge_commit": "must-not-post"}]}, 0),
+            extra_args=("--once",))
+
+        self.assertEqual(ret, 0)
+        self.assertEqual(self.merged_body(bodies), [])
+        self.assertEqual([c for c in calls if c[:2] == ("pr", "merge-train")], [])
+
+    def test_waiting_candidate_posts_no_merged_entry(self):
+        waiting = self.make_state(pr_url=self.pr, pending=["reviewer"])
+        still_waiting = self.make_state(pr_url=self.pr, pending=["reviewer"], ci="pending")
+        queue = [waiting, still_waiting]
+        board = {"in_flight": [], "parked": [],
+                 "selection": [{"number": 1, "issue": self.issue}]}
+        ret, calls, bodies, comments, moves, out = self.run_main(
+            board, lambda ref, **k: dict(queue.pop(0)),
+            lambda: ({"merged": [{"pr": "o/r#10", "merge_commit": "must-not-post"}]}, 0),
+            extra_args=("--once",))
+
+        self.assertEqual(ret, 0)
+        self.assertEqual(self.merged_body(bodies), [])
+        self.assertEqual([c for c in calls if c[:2] == ("pr", "merge-train")], [])
+
+    def test_refused_eager_merge_posts_no_merged_entry(self):
+        state = self.make_state(pr_url=self.pr)
+        board = {"in_flight": [], "parked": [],
+                 "selection": [{"number": 1, "issue": self.issue}]}
+        ret, calls, bodies, comments, moves, out = self.run_main(
+            board, lambda ref, **k: dict(state),
+            lambda: ({"merged": [], "items": [{"reason": "The PR conflicts with its base."}]}, 3),
+            extra_args=("--once",))
+
+        self.assertEqual(ret, 0)
+        self.assertEqual(self.merged_body(bodies), [])
+        self.assertIn("In review", moves)
+        self.assertIn("Auto-merge skipped", out)
+
+    def test_failed_merge_post_keeps_the_merge_and_continues(self):
+        state = self.make_state(pr_url=self.pr)
+        board = {"in_flight": [], "parked": [],
+                 "selection": [{"number": 1, "issue": self.issue}]}
+        ret, calls, bodies, comments, moves, out = self.run_main(
+            board, lambda ref, **k: dict(state),
+            lambda: ({"merged": [{"pr": "o/r#10", "merge_commit": "mergecommit-eager"}]}, 0),
+            extra_args=("--once",), discussion_code=1)
+
+        self.assertEqual(ret, 0)
+        self.assertIn("Auto-merged", out)
+        self.assertNotIn("In review", moves)
+        self.assertEqual(len([c for c in calls if c[:2] == ("pr", "merge-train")]), 1)
+        self.assertTrue(any("Auto-merged" in comment for comment in comments))
+        self.assertIn("Run end", bodies[-1])
+
+    def test_no_notebook_skips_the_merge_entry_and_keeps_delivery(self):
+        state = self.make_state(pr_url=self.pr)
+        board = {"in_flight": [], "parked": [],
+                 "selection": [{"number": 1, "issue": self.issue}]}
+        ret, calls, bodies, comments, moves, out = self.run_main(
+            board, lambda ref, **k: dict(state),
+            lambda: ({"merged": [{"pr": "o/r#10", "merge_commit": "mergecommit-eager"}]}, 0),
+            extra_args=("--once", "--no-notebook"))
+
+        self.assertEqual(ret, 0)
+        self.assertEqual(bodies, [])
+        self.assertEqual([c for c in calls if c[:2] == ("discussion", "post")], [])
+        self.assertIn("Auto-merged", out)
+        self.assertTrue(any("Auto-merged" in comment for comment in comments))
+
+    def test_unavailable_notebook_keeps_the_merge_and_completes(self):
+        state = self.make_state(pr_url=self.pr)
+        board = {"in_flight": [], "parked": [],
+                 "selection": [{"number": 1, "issue": self.issue}]}
+        ret, calls, bodies, comments, moves, out = self.run_main(
+            board, lambda ref, **k: dict(state),
+            lambda: ({"merged": [{"pr": "o/r#10", "merge_commit": "mergecommit-eager"}]}, 0),
+            extra_args=("--once",), discussion_unavailable=True)
+
+        self.assertEqual(ret, 0)
+        self.assertIn("Auto-merged", out)
+        self.assertNotIn("In review", moves)
+        self.assertEqual(len([c for c in calls if c[:2] == ("discussion", "post")]), 1)
+
+
+class PublishingStepHeadGuardTests(unittest.TestCase):
+    def _state(self, head="abc1234def5678"):
+        return {"issue": "https://github.com/o/r/issues/102", "number": 102,
+                "title": "Child 2", "body": "", "labels": ["triage:ready"], "repo": "o/r",
+                "pr": {"url": "https://github.com/o/r/pull/52", "number": 52, "head": head,
+                       "head_branch": "issue-102-feat", "state": "OPEN", "is_draft": False},
+                "ci": "green", "pending_review_requests": [], "review_verdicts": []}
+
+    def _run_local(self, head_after, published=None):
+        state = self._state()
+        sessions, parks = [], []
+
+        def fake_run_session(step, issue_url, notes_dir, options, cli_fn=None, log_hook=None, **kwargs):
+            sessions.append(step)
+            return True, "ses_id"
+
+        def fake_cli(*args, cwd=None):
+            if args[:3] == ("exec", "--", "gh") and "pr" in args and "list" in args:
+                return [{"url": "https://github.com/o/r/pull/52", "number": 52,
+                         "headRefOid": head_after, "isDraft": False, "baseRefName": "main"}], 0
+            if args and args[0] == "park":
+                parks.append(args)
+            return {}, 0
+
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch("ghflow_runner.loop.acquire_run_lock"), \
+             patch("ghflow_runner.loop.check_active_runs"), \
+             patch("ghflow_runner.loop.observe_issue", return_value=state), \
+             patch("ghflow_runner.loop.scheduler.decide", new=decision_script("address-pr-review", "DONE")), \
+             patch("ghflow_runner.session.run_session", side_effect=fake_run_session), \
+             patch("ghflow_runner.loop.publish_committed", return_value=published), \
+             patch("ghflow_runner.loop.run_cli", side_effect=fake_cli):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                ret = runner_cli.main(["--issue", state["issue"], "--owner", "o", "--project", "6",
+                                      "--model", "lmstudio/test", "--review-model", "lmstudio/review",
+                                      "--no-notebook", "--no-symbol-indexing", "--notes-dir", tmp])
+            texts = []
+            for args in parks:
+                texts.append(Path(args[args.index("--text") + 1]).read_text(encoding="utf-8"))
+        return ret, sessions, texts
+
+    def test_local_publish_that_moves_nothing_parks_with_the_cause(self):
+        ret, sessions, texts = self._run_local("abc1234def5678")
+        self.assertEqual(ret, 0)
+        self.assertEqual(sessions, ["address-pr-review"])
+        self.assertTrue(texts, "an unchanged PR head must park the issue")
+        self.assertIn("address-pr-review produced no commit; PR head still abc1234", texts[0])
+        self.assertNotIn("No progress made in session", texts[0])
+
+    def test_local_publish_failure_parks_with_the_publish_reason(self):
+        ret, sessions, texts = self._run_local(
+            "abc1234def5678", {"outcome": "failed", "reason": "push failed"})
+        self.assertEqual(ret, 0)
+        self.assertEqual(sessions, ["address-pr-review"])
+        self.assertTrue(texts, "a failed publish must park the issue")
+        self.assertIn("address-pr-review failed to publish (push failed); PR head still abc1234",
+                      texts[0])
+        self.assertNotIn("produced no commit", texts[0])
+
+    def test_local_noop_publish_keeps_the_no_commit_reason(self):
+        ret, sessions, texts = self._run_local("abc1234def5678", {"outcome": "nothing"})
+        self.assertEqual(ret, 0)
+        self.assertEqual(sessions, ["address-pr-review"])
+        self.assertTrue(texts)
+        self.assertIn("address-pr-review produced no commit; PR head still abc1234", texts[0])
+
+    def test_local_publish_that_moves_the_head_continues(self):
+        ret, sessions, texts = self._run_local("newhead99")
+        self.assertEqual(ret, 0)
+        self.assertEqual(sessions, ["address-pr-review"])
+        self.assertFalse(texts, "a moved PR head must not park")
+
+    def test_pushed_failed_attempt_then_noop_retry_does_not_park(self):
+        state = self._state()
+        sessions, parks, publishes = [], [], []
+        published = [{"url": "https://github.com/o/r/pull/52", "number": 52,
+                      "head": "pushed5678"}, None]
+
+        def fake_run_session(step, issue_url, notes_dir, options, cli_fn=None, log_hook=None, **kwargs):
+            sessions.append(step)
+            return (False, "ses_fail") if len(sessions) == 1 else (True, "ses_ok")
+
+        def fake_publish(*args, **kwargs):
+            publishes.append(args)
+            return published.pop(0)
+
+        def fake_cli(*args, cwd=None):
+            if args[:3] == ("exec", "--", "gh") and "pr" in args and "list" in args:
+                return [{"url": "https://github.com/o/r/pull/52", "number": 52,
+                         "headRefOid": "pushed5678", "isDraft": False, "baseRefName": "main"}], 0
+            if args and args[0] == "park":
+                parks.append(args)
+            return {}, 0
+
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch("ghflow_runner.loop.acquire_run_lock"), \
+             patch("ghflow_runner.loop.check_active_runs"), \
+             patch("ghflow_runner.loop.observe_issue", return_value=state), \
+             patch("ghflow_runner.loop.scheduler.decide", new=decision_script("address-pr-review", "DONE")), \
+             patch("ghflow_runner.session.run_session", side_effect=fake_run_session), \
+             patch("ghflow_runner.loop.publish_committed", side_effect=fake_publish), \
+             patch("ghflow_runner.loop.run_cli", side_effect=fake_cli):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                ret = runner_cli.main(["--issue", state["issue"], "--owner", "o", "--project", "6",
+                                      "--model", "lmstudio/test", "--review-model", "lmstudio/review",
+                                      "--no-notebook", "--no-symbol-indexing", "--notes-dir", tmp])
+            texts = []
+            for args in parks:
+                texts.append(Path(args[args.index("--text") + 1]).read_text(encoding="utf-8"))
+        self.assertEqual(ret, 0)
+        self.assertEqual(sessions, ["address-pr-review", "address-pr-review"])
+        self.assertEqual(len(publishes), 2)
+        self.assertFalse(texts, "a no-op retry after a pushing first attempt must not park")
+        self.assertNotIn("produced no commit", out.getvalue())
+
+    def test_remote_publish_that_reports_the_same_head_parks_with_the_cause(self):
+        state = self._state("oldsha1")
+        state["pr"]["mergeable"] = "CONFLICTING"
+        sessions, parks = [], []
+
+        def fake_run_session(step, issue_url, notes_dir, options, **kwargs):
+            sessions.append(step)
+            return True, "ses_repair"
+
+        def fake_cli(*args, cwd=None):
+            if args[:3] == ("exec", "--", "gh") and "pr" in args and "list" in args:
+                return [{"url": "https://github.com/o/r/pull/52", "number": 52,
+                         "headRefOid": "oldsha1", "isDraft": False, "baseRefName": "main"}], 0
+            if args and args[0] == "park":
+                parks.append(args)
+            return {}, 0
+
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch("ghflow_runner.loop.discover_project", return_value=("o", 6)), \
+             patch("ghflow_runner.loop.acquire_run_lock"), \
+             patch("ghflow_runner.loop.check_active_runs"), \
+             patch("ghflow_runner.loop.observe_issue", return_value=state), \
+             patch("ghflow_runner.loop.scheduler.decide", new=decision_script(repeat_last="repair-conflict")), \
+             patch("ghflow_runner.session.run_session", side_effect=fake_run_session), \
+             patch("ghflow_runner.loop.set_board_status"), \
+             patch("ghflow_runner.loop.run_cli", side_effect=fake_cli):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                ret = runner_cli.main(["--issue", state["issue"], "--model", "lmstudio/test",
+                                      "--review-model", "lmstudio/review",
+                                      "--worker-skill-dir", "/workspace/ghflow",
+                                      "--once", "--no-notebook", "--no-symbol-indexing",
+                                      "--notes-dir", tmp])
+            texts = [Path(args[args.index("--text") + 1]).read_text(encoding="utf-8")
+                     for args in parks]
+        self.assertEqual(ret, 0)
+        self.assertEqual(sessions, ["repair-conflict"])
+        self.assertTrue(texts, "a remote publish of the same head must park the issue")
+        self.assertIn("repair-conflict produced no commit; PR head still oldsha1", texts[0])
+
+    def test_local_repair_ensures_the_pr_head_branch_and_does_not_park(self):
+        state = self._state()
+        state["pr"]["mergeable"] = "CONFLICTING"
+        sessions, parks, cli_calls = [], [], []
+        probes = []
+
+        def fake_snapshot(issue_ref, options, cwd=None):
+            probes.append(1)
+            return {"path": None, "dirty": None} if len(probes) == 1 else {"path": "/tmp/wt", "dirty": 0}
+
+        def fake_run_session(step, issue_url, notes_dir, options, cli_fn=None, log_hook=None, **kwargs):
+            sessions.append(step)
+            return True, "ses_id"
+
+        def fake_cli(*args, cwd=None):
+            cli_calls.append(args)
+            if args and args[0] == "park":
+                parks.append(args)
+            return {}, 0
+
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch("ghflow_runner.loop.acquire_run_lock"), \
+             patch("ghflow_runner.loop.check_active_runs"), \
+             patch("ghflow_runner.loop.observe_issue", return_value=state), \
+             patch("ghflow_runner.loop.scheduler.decide", new=decision_script("repair-conflict", "DONE")), \
+             patch("ghflow_runner.loop.worktree_snapshot", side_effect=fake_snapshot), \
+             patch("ghflow_runner.loop.git_output", return_value="issue-102-feat"), \
+             patch("ghflow_runner.loop.prepare_conflict_merge", return_value={"ok": True, "files": []}), \
+             patch("ghflow_runner.session.run_session", side_effect=fake_run_session), \
+             patch("ghflow_runner.loop.run_cli", side_effect=fake_cli):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                runner_cli.main(["--issue", state["issue"], "--owner", "o", "--project", "6",
+                                "--model", "lmstudio/test", "--review-model", "lmstudio/review",
+                                "--no-notebook", "--no-symbol-indexing", "--notes-dir", tmp])
+        ensure_calls = [c for c in cli_calls if c[:2] == ("worktree", "ensure")]
+        self.assertTrue(ensure_calls, "an absent worktree must trigger `worktree ensure`")
+        ensure = ensure_calls[0]
+        self.assertIn("--branch", ensure)
+        self.assertEqual(ensure[ensure.index("--branch") + 1], "issue-102-feat")
+        self.assertEqual(parks, [], "a repairable conflict must not park for want of a worktree")
+        self.assertEqual(sessions, ["repair-conflict"])
+
+
+class PrecomputedGateTests(unittest.TestCase):
+    """The runner executes local test gates deterministically before review sessions."""
+
+    def test_nonexistent_or_no_makefile_returns_none(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertIsNone(run_queue.run_precomputed_gate(tmp))
+            self.assertIsNone(run_queue.run_precomputed_gate("/nonexistent/path"))
+
+    def test_makefile_without_check_target_returns_none(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "Makefile").write_text("all:\n\techo all\n")
+            self.assertIsNone(run_queue.run_precomputed_gate(tmp))
+
+    def test_passing_make_check_returns_success_summary(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "Makefile").write_text("check:\n\techo ok\n")
+            mock_proc = MagicMock(returncode=0, stdout="Ran 10 tests\n5772 passed, 2 skipped\nOK\n")
+            with patch("subprocess.run", return_value=mock_proc):
+                res = run_queue.run_precomputed_gate(tmp)
+            self.assertIsNotNone(res)
+            self.assertTrue(res["success"])
+            self.assertEqual(res["exit_code"], 0)
+            self.assertIn("5772 passed, 2 skipped", res["summary"])
+            self.assertIn("Pre-computed gate status at head: `make check` passed", res["text"])
+
+    def test_failing_make_check_returns_failure_summary(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "Makefile").write_text("check:\n\techo fail\n")
+            mock_proc = MagicMock(returncode=1, stdout="SyntaxError: invalid syntax\nmake: *** [check] Error 1\n")
+            with patch("subprocess.run", return_value=mock_proc):
+                res = run_queue.run_precomputed_gate(tmp)
+            self.assertIsNotNone(res)
+            self.assertFalse(res["success"])
+            self.assertEqual(res["exit_code"], 1)
+            self.assertIn("FAILED (exit 1)", res["text"])
+            self.assertIn("SyntaxError", res["text"])
+
+
+class SymbolIndexTests(unittest.TestCase):
+    """The runner extracts symbols from issues and indexes their locations."""
+
+    def test_extract_candidate_symbols(self):
+        title = "[2.6] Clear `_failed_model_info` negative cache on reload"
+        body = "Calls `#flushSave()` in `wiki-editor.js` and `_parse_dict`."
+        symbols = run_queue.extract_candidate_symbols(title, body)
+        self.assertIn("_failed_model_info", symbols)
+        self.assertIn("flushSave", symbols)
+        self.assertIn("_parse_dict", symbols)
+
+    def test_extract_candidate_symbols_filters_common_keywords(self):
+        title = "Fix python tests for make check"
+        body = "return None if self.data is True"
+        symbols = run_queue.extract_candidate_symbols(title, body)
+        self.assertEqual(symbols, [])
+
+    def test_format_symbol_index(self):
+        results = [{
+            "symbol": "_failed_model_info",
+            "matches": [("src/llm/model_info.py:42", "_failed_model_info: set = set()")],
+        }]
+        formatted = run_queue.format_symbol_index(results)
+        self.assertIn("Target symbol locations in repository:", formatted)
+        self.assertIn("`_failed_model_info` at `src/llm/model_info.py:42`: `_failed_model_info: set = set()`", formatted)
+
+    def test_find_subsystem_symbols(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            mock_proc = MagicMock(returncode=0, stdout="src/a.py:10:def _foo(): pass\n")
+            with patch("subprocess.run", return_value=mock_proc):
+                res = run_queue.find_subsystem_symbols(["_foo"], cwd=tmp)
+            self.assertEqual(len(res), 1)
+            self.assertEqual(res[0]["symbol"], "_foo")
+            self.assertEqual(res[0]["matches"][0], ("src/a.py:10", "def _foo(): pass"))
+    def test_find_subsystem_symbols_prefers_tags(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_tag_res = {
+                "matches": [{
+                    "name": "_foo", "path": "src/a.py", "line": 42,
+                    "kind": "function", "scope": None, "pattern": "def _foo(): pass"
+                }]
+            }
+            with patch("ghflow_core.tags.find_tags", return_value=(fake_tag_res, 0)):
+                res = run_queue.find_subsystem_symbols(["_foo"], cwd=tmp)
+            self.assertEqual(len(res), 1)
+            self.assertEqual(res[0]["symbol"], "_foo")
+            self.assertEqual(res[0]["matches"][0], ("src/a.py:42", "def _foo(): pass"))
+
+
+class ParkSuggestionTests(unittest.TestCase):
+    """A park comment names the local next step."""
+
+    def park_text(self, kind):
+        with tempfile.TemporaryDirectory() as tmp:
+            calls = []
+
+            def fake_cli(*args, cwd=None):
+                calls.append(args)
+                return {}, 0
+
+            run_queue.park_issue("https://github.com/o/r/issues/7", None, kind,
+                                 "Session failed repeatedly.", Path(tmp), cli_fn=fake_cli)
+            text_path = Path(calls[0][calls[0].index("--text") + 1])
+            return text_path.read_text(encoding="utf-8")
+
+    def test_blocker_names_a_local_retry(self):
+        text = self.park_text("blocker")
+        self.assertIn("different local model or a person", text)
+        self.assertIn("fix the preparation", text)
+        self.assertIn("Do not use a cloud model", text)
+
+    def test_time_park_resumes_with_the_local_model(self):
+        text = self.park_text("time")
+        self.assertIn("Resume with the local model", text)
+
+    def test_failure_summary_names_cause_sessions_and_age(self):
+        text = run_queue.format_session_failure("implement-issue", [
+            {"step": "implement-issue",
+             "reason": "Session idle timeout (900s without stream events; last event 900s ago; session ses_one)"},
+            {"step": "implement-issue",
+             "reason": "Session context reached 200000 tokens (cap 200000); session ses_two)"},
+        ])
+        self.assertIn("failed in 2 fresh session(s)", text)
+        self.assertIn("endpoint idle", text)
+        self.assertIn("context limit", text)
+        self.assertIn("ses_one", text)
+        self.assertIn("last event 900s ago", text)
+        self.assertIn("ses_two", text)
+
+    def test_failure_summary_names_a_background_job(self):
+        text = run_queue.format_session_failure("review-changes", [
+            {"step": "review-changes",
+             "reason": "Session idle timeout (1800s without stream events; last event 1800s ago; "
+                       "background job(s) still listed: make run (shell); session ses_bg)"},
+        ])
+        self.assertIn("background job wait", text)
+        self.assertIn("make run", text)
+        self.assertIn("ses_bg", text)
+
+    def test_failure_summary_names_a_worker_exit(self):
+        text = run_queue.format_session_failure("implement-issue", [
+            {"step": "implement-issue",
+             "reason": "Worker exited with status 1 (session ses_exit)"},
+        ])
+        self.assertIn("worker failure", text)
+        self.assertIn("ses_exit", text)
+
+    def test_failure_summary_names_a_cancelled_web_request(self):
+        text = run_queue.format_session_failure("review-changes", [
+            {"step": "review-changes",
+             "reason": "Worker exited with status 1 (session ses_web); last error: "
+                       "Cancelled a request for input this run cannot answer: Web Search"},
+        ])
+        self.assertIn("unsupported tool", text)
+        self.assertIn("Web Search", text)
+        self.assertIn("ses_web", text)
+
+    def test_worker_unreachable_detects_a_missing_container(self):
+        self.assertEqual(
+            run_queue.worker_unreachable_reason(
+                "Worker exited with status 125; no container with name or ID "
+                "\"scavenger-env-ghflow-worker\" found"),
+            "no container with name or ID")
+
+    def test_worker_unreachable_detects_an_unreachable_host(self):
+        self.assertEqual(
+            run_queue.worker_unreachable_reason("ssh: connect to host underberg port 22: No route to host"),
+            "no route to host")
+
+    def test_worker_unreachable_is_none_for_an_ordinary_task_failure(self):
+        """A nonzero exit from a hard issue must not be misread as infrastructure."""
+        self.assertIsNone(run_queue.worker_unreachable_reason(
+            "Worker exited with status 1 (session ses_exit)"))
+        self.assertIsNone(run_queue.worker_unreachable_reason(""))
+        self.assertIsNone(run_queue.worker_unreachable_reason(None))
+
+    def test_worker_unreachable_halt_message_is_explicit(self):
+        """The halt text must say no issues were parked, so the operator re-runs."""
+        text = run_queue.format_worker_unreachable_halt(
+            2, 2, "no container with name or ID", ["https://github.com/o/r/issues/1"])
+        self.assertIn("Worker unreachable", text)
+        self.assertIn("no container with name or ID", text)
+        self.assertIn("no issues were parked", text)
+        self.assertIn("issues/1", text)
+
+
+class RestoreGeneratedPathsTests(unittest.TestCase):
+    """Gate-generated tracked files are restored after the gate."""
+
+    def _git(self, tmp, *args):
+        return subprocess.run(["git", *args], cwd=tmp, check=True,
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+
+    def test_restores_modified_tracked_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self._git(tmp, "init", "-q")
+            self._git(tmp, "config", "user.email", "test@example.com")
+            self._git(tmp, "config", "user.name", "Test")
+            target = Path(tmp) / "openapi.json"
+            target.write_text("original\n")
+            self._git(tmp, "add", "openapi.json")
+            self._git(tmp, "commit", "-qm", "base")
+            target.write_text("gate drift\n")
+
+            restored = run_queue.restore_generated_paths(tmp, ["openapi.json"])
+
+            self.assertEqual(restored, ["openapi.json"])
+            self.assertEqual(target.read_text(), "original\n")
+
+    def test_empty_paths_is_a_noop(self):
+        self.assertEqual(run_queue.restore_generated_paths("/tmp", []), [])
+        self.assertEqual(run_queue.restore_generated_paths(None, ["openapi.json"]), [])
+
+    def test_gate_call_restores_generated_paths(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "Makefile").write_text("check:\n\techo ok\n")
+            target = Path(tmp) / "openapi.json"
+            target.write_text("original\n")
+            self._git(tmp, "init", "-q")
+            self._git(tmp, "config", "user.email", "test@example.com")
+            self._git(tmp, "config", "user.name", "Test")
+            self._git(tmp, "add", "openapi.json")
+            self._git(tmp, "commit", "-qm", "base")
+            target.write_text("gate drift\n")
+
+            real_run = subprocess.run
+
+            def fake_run(cmd, **kwargs):
+                if cmd[:2] == ["make", "check"]:
+                    return MagicMock(returncode=0, stdout="ok\n")
+                return real_run(cmd, **kwargs)
+
+            with patch("subprocess.run", side_effect=fake_run):
+                res = run_queue.run_precomputed_gate(tmp, generated_paths=["openapi.json"])
+
+            self.assertTrue(res["success"])
+            self.assertEqual(target.read_text(), "original\n")
+
+
+class StaleFactsDirectiveTests(unittest.TestCase):
+    """Stale project-facts sources are named in the session directive."""
+
+    def test_stale_sources_are_named_in_the_implement_directive(self):
+        captured = {}
+
+        def fake_run_session(step, issue_url, notes_dir, options, cli_fn=None, log_hook=None, **kwargs):
+            captured.update(options)
+            return True, "ses_id"
+
+        state = {"issue": "https://github.com/o/r/issues/7", "number": 7, "title": "Fix it",
+                 "labels": ["triage:ready"], "pr": None}
+        done = {**state,
+                "pr": {"url": "https://github.com/o/r/pull/8", "number": 8,
+                       "head": "abc1234", "head_branch": "issue-7-fix-it",
+                       "state": "OPEN", "is_draft": False},
+                "ci": "green", "pending_review_requests": [],
+                "review_verdicts": [{"head": "abc1234", "verdict": "clean"}]}
+        observes = {"n": 0}
+        facts = {"project_facts": {"origin": {"stale_sources": [{"path": "Makefile"}]}}}
+
+        def fake_observe(issue_ref, cli_fn=None, cwd=None):
+            observes["n"] += 1
+            return dict(state) if observes["n"] == 1 else dict(done)
+
+        def fake_cli(*args, cwd=None):
+            if args and args[0] == "facts":
+                return facts, 0
+            if args and args[0] == "worktree" and args[1] == "create":
+                return {"path": "/repo/.claude/worktrees/issue-7-fix-it", "action": "exists"}, 3
+            return {}, 0
+
+        board = {"in_flight": [], "parked": [], "selection": [{"number": 7, "issue": state["issue"]}]}
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch("ghflow_runner.loop.discover_project", return_value=("o", 12)), \
+             patch("ghflow_runner.loop.check_active_runs"), \
+             patch("ghflow_runner.loop.acquire_run_lock"), \
+             patch("ghflow_runner.loop.observe_board", return_value=board), \
+             patch("ghflow_runner.loop.observe_issue", side_effect=fake_observe), \
+             patch("ghflow_runner.loop.publish_committed", return_value=None), \
+             patch("ghflow_runner.session.run_session", side_effect=fake_run_session), \
+             patch("ghflow_runner.loop.run_cli", side_effect=fake_cli):
+            runner_cli.main(["--model", "lmstudio/test", "--review-model", "lmstudio/review", "--once", "--no-notebook", "--no-symbol-indexing", "--notes-dir", tmp])
+
+        extra = captured.get("extra_text", "")
+        self.assertIn("Makefile", extra)
+        self.assertIn("do not rely on the stale facts sections", extra)
+

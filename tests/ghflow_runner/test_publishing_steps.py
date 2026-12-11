@@ -1,14 +1,11 @@
 import os
-import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
-
-import runner_action
-import runner_prompts
+from ghflow_runner import actions as runner_action
+from ghflow_runner import prompts as runner_prompts
 
 
 class PublishingStepsTests(unittest.TestCase):

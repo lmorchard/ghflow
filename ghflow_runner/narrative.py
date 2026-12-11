@@ -17,7 +17,7 @@ import tempfile
 import time
 from pathlib import Path
 
-import worker
+from .providers import worker
 
 DEFAULT_CATEGORY = "lab-notebook"
 EXCERPT_CHARS = 12000
