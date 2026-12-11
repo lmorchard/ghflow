@@ -124,7 +124,7 @@ class ImportBoundaryTests(unittest.TestCase):
         for path in runner_modules():
             text = path.read_text(encoding="utf-8")
             self.assertNotIn('"run_queue.py"', text, path)
-            self.assertNotIn("cli/ghflow.py", text, path)
+            self.assertNotRegex(text, r"bin/ghflow(?!-)", path)
 
     def test_no_runner_module_executes_the_operations_cli(self):
         for path in runner_modules():

@@ -14,6 +14,7 @@ import shutil
 import subprocess
 from datetime import datetime
 from pathlib import Path
+from urllib.parse import quote
 
 from ghflow_core import facts
 from ghflow_core import transport
@@ -549,3 +550,206 @@ def review_cleanup(number, cwd=None, path=None, git=facts.run_git):
     git(["worktree", "remove", str(target)], root)
     result["action"] = "removed"
     return result, 0
+
+
+# --- Merged branch cleanup -------------------------------------------------
+
+SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
+
+
+class EvidenceError(Exception):
+    """GitHub returned unread or invalid evidence."""
+
+
+def _gh_json(args, label):
+    try:
+        result = subprocess.run(["gh", "api", *args], text=True,
+                                capture_output=True, check=False)
+    except OSError as error:
+        raise EvidenceError(f"could not run gh for {label}: {error}") from error
+    if result.returncode:
+        detail = result.stderr.strip() or f"gh exited with status {result.returncode}"
+        raise EvidenceError(f"could not read {label}: {detail}")
+    try:
+        return json.loads(result.stdout)
+    except json.JSONDecodeError as error:
+        raise EvidenceError(f"invalid JSON for {label}: {error}") from error
+
+
+def _paginated_json(endpoint, label):
+    pages = _gh_json(["--paginate", "--slurp", endpoint], label)
+    if not isinstance(pages, list) or any(not isinstance(page, list) for page in pages):
+        raise EvidenceError(f"invalid {label}: expected a list of paginated lists")
+    return [item for page in pages for item in page]
+
+
+def _require_sha(value, label):
+    if not isinstance(value, str) or not SHA_RE.fullmatch(value):
+        raise EvidenceError(f"invalid {label}: expected a full commit SHA")
+    return value.lower()
+
+
+def _validate_repo(data):
+    if not isinstance(data, dict):
+        raise EvidenceError("invalid repository response: expected an object")
+    name = data.get("full_name")
+    default = data.get("default_branch")
+    if not isinstance(name, str) or not name or not isinstance(default, str) or not default:
+        raise EvidenceError("invalid repository response: missing full_name or default_branch")
+    return name, default
+
+
+def _validate_branches(items):
+    branches = {}
+    for item in items:
+        if not isinstance(item, dict):
+            raise EvidenceError("invalid branch response: expected an object")
+        name = item.get("name")
+        commit = item.get("commit")
+        if not isinstance(name, str) or not name or not isinstance(commit, dict):
+            raise EvidenceError("invalid branch response: missing name or commit")
+        sha = _require_sha(commit.get("sha"), f"branch {name} tip")
+        if name in branches:
+            raise EvidenceError(f"invalid branch response: duplicate branch {name}")
+        branches[name] = sha
+    return branches
+
+
+def _validate_pulls(items):
+    pulls = []
+    for item in items:
+        if not isinstance(item, dict):
+            raise EvidenceError("invalid pull request response: expected an object")
+        number = item.get("number")
+        state = item.get("state")
+        merged_at = item.get("merged_at")
+        head = item.get("head")
+        if (type(number) is not int or number < 1 or state not in ("open", "closed")
+                or "merged_at" not in item
+                or (merged_at is not None and not isinstance(merged_at, str))
+                or not isinstance(head, dict)):
+            raise EvidenceError("invalid pull request response: missing number, state, merge time, or head")
+        if (state == "open" and merged_at is not None) or (merged_at == ""):
+            raise EvidenceError(f"invalid pull request #{number}: inconsistent merge state")
+        ref = head.get("ref")
+        sha = head.get("sha")
+        source = head.get("repo")
+        if "repo" not in head or not isinstance(ref, str) or not ref or not isinstance(sha, str):
+            raise EvidenceError(f"invalid pull request #{number}: missing head ref or SHA")
+        _require_sha(sha, f"pull request #{number} head")
+        if source is not None and (not isinstance(source, dict)
+                                   or not isinstance(source.get("full_name"), str)
+                                   or not source.get("full_name")):
+            raise EvidenceError(f"invalid pull request #{number}: invalid source repository")
+        if state == "open" and source is None:
+            raise EvidenceError(f"invalid pull request #{number}: open head source repository is unread")
+        pulls.append({
+            "number": number,
+            "state": state,
+            "merged": merged_at is not None,
+            "ref": ref,
+            "sha": sha.lower(),
+            "source": source.get("full_name") if source else None,
+        })
+    return pulls
+
+
+def _open_pull_sources(repo):
+    pulls = _validate_pulls(_paginated_json(
+        f"repos/{repo}/pulls?state=open&per_page=100", "open pull request inventory"))
+    if any(pull["state"] != "open" or pull["merged"] for pull in pulls):
+        raise EvidenceError("invalid open pull request inventory: response contained a closed pull request")
+    return {(pull["source"], pull["ref"]) for pull in pulls}
+
+
+def _current_branch(repo, name):
+    escaped = quote(name, safe="")
+    data = _gh_json([f"repos/{repo}/branches/{escaped}"], f"branch {name} tip")
+    if not isinstance(data, dict) or data.get("name") != name or not isinstance(data.get("commit"), dict):
+        raise EvidenceError(f"invalid branch {name} tip response")
+    return _require_sha(data["commit"].get("sha"), f"branch {name} tip")
+
+
+def _delete_branch(repo, name):
+    ref = quote(f"heads/{name}", safe="/")
+    try:
+        result = subprocess.run(["gh", "api", "-X", "DELETE", f"repos/{repo}/git/refs/{ref}"],
+                                text=True, capture_output=True, check=False)
+    except OSError as error:
+        return False, str(error)
+    if result.returncode:
+        return False, result.stderr.strip() or f"gh exited with status {result.returncode}"
+    return True, ""
+
+
+def delete_merged_branches(repo_arg, apply=False):
+    """List or delete remote branches whose tip still matches a merged PR head.
+
+    Dry-run unless ``apply``. Fails closed on unread or changed evidence. The
+    result collects the human-readable lines each stream receives; the caller
+    prints them and uses the exit status.
+    """
+    result = {"stdout": [], "stderr": [], "deleted": 0, "failures": 0}
+    if repo_arg.count("/") != 1 or any(not part or part in (".", "..") for part in repo_arg.split("/")):
+        result["stderr"].append("OWNER/REPO must name one repository")
+        return result, 2
+
+    try:
+        repo, default = _validate_repo(_gh_json([f"repos/{repo_arg}"], "repository"))
+        if repo.lower() != repo_arg.lower():
+            raise EvidenceError(f"repository response did not match requested repository {repo_arg}")
+        branches = _validate_branches(_paginated_json(
+            f"repos/{repo}/branches?per_page=100", "branch inventory"))
+        if default not in branches:
+            raise EvidenceError(f"branch inventory did not contain default branch {default}")
+        pulls = _validate_pulls(_paginated_json(
+            f"repos/{repo}/pulls?state=all&per_page=100", "pull request inventory"))
+    except EvidenceError as error:
+        result["stderr"].append(f"error: {error}")
+        return result, 1
+
+    merged_by_head = {}
+    for pull in pulls:
+        if pull["state"] == "closed" and pull["merged"] and pull["source"] == repo:
+            key = (pull["ref"], pull["sha"])
+            merged_by_head.setdefault(key, []).append(pull["number"])
+
+    count = failures = 0
+    for name, listed_sha in branches.items():
+        if name == default:
+            continue
+        numbers = merged_by_head.get((name, listed_sha))
+        if not numbers:
+            continue
+        pr = max(numbers)
+        try:
+            if (repo, name) in _open_pull_sources(repo):
+                result["stdout"].append(f"skipped {name}: an open pull request uses this branch")
+                continue
+            tip = _current_branch(repo, name)
+        except EvidenceError as error:
+            result["stderr"].append(f"failed to verify {name}: {error}")
+            failures += 1
+            continue
+        if tip != listed_sha:
+            result["stdout"].append(f"skipped {name}: tip changed since the branch inventory")
+            continue
+        if not apply:
+            result["stdout"].append(f"would delete {name} (PR #{pr}, {tip[:7]})")
+            count += 1
+            continue
+        deleted, detail = _delete_branch(repo, name)
+        if deleted:
+            result["stdout"].append(f"deleted {name} (PR #{pr}, {tip[:7]})")
+            count += 1
+        else:
+            result["stderr"].append(f"failed to delete {name} (PR #{pr}): {detail}")
+            failures += 1
+
+    if apply:
+        result["stdout"].append(f"{count} branches deleted; {failures} failures.")
+    else:
+        result["stdout"].append(f"{count} branches match. Run again with --yes to delete them.")
+    result["deleted"] = count
+    result["failures"] = failures
+    return result, 1 if failures else 0

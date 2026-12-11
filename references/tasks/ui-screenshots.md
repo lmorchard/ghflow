@@ -52,7 +52,7 @@ Capture static screenshots only. Video and screencast capture are out of scope.
 Check that the installed GitHub CLI supports attachments by reading its help:
 
 ```sh
-python3 "$GHFLOW_CLI" exec -- gh pr comment --help | grep -q -- '--attach'
+"$GHFLOW_CLI" exec -- gh pr comment --help | grep -q -- '--attach'
 ```
 
 `--attach` is available in `gh` 2.99.0 and later. Run every GitHub write under the machine identity, following [Agent identity](../shared/identity.md).
@@ -72,7 +72,7 @@ Replace each cell text with a Markdown image whose source is that PNG's path rel
 Post the comment with both attachments:
 
 ```sh
-python3 "$GHFLOW_CLI" exec -- gh pr comment PR_URL --body-file BODY.md --attach before-1.png --attach after-1.png
+"$GHFLOW_CLI" exec -- gh pr comment PR_URL --body-file BODY.md --attach before-1.png --attach after-1.png
 ```
 
 The command uploads each image and rewrites the relative references in the body to the uploaded asset. Name the view and state in the table, or add a line for each pair.
@@ -80,7 +80,7 @@ The command uploads each image and rewrites the relative references in the body 
 Use a pull request description edit only when the handoff asks for the table in the description. Write the existing body plus the table to the body file; the command replaces the description.
 
 ```sh
-python3 "$GHFLOW_CLI" exec -- gh pr edit PR_URL --body-file BODY.md --attach before-1.png --attach after-1.png
+"$GHFLOW_CLI" exec -- gh pr edit PR_URL --body-file BODY.md --attach before-1.png --attach after-1.png
 ```
 
 When `--attach` is missing, fall back to the comment box in an authenticated browser session, and upload the files there. Without either route, report the gap and stop. Never paste image bytes, base64 data, or local file paths as evidence.

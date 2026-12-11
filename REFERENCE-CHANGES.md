@@ -15,10 +15,10 @@ The preamble command has been replaced with a warning output. Previously, the la
 
 ```sh
 PREAMBLE=""
-if [ -f "$SKILL_DIR/cli/ghflow.py" ]; then
-  PREAMBLE=$(python3 "$SKILL_DIR/cli/ghflow.py" preamble 2>/dev/null || true)
+if [ -f "$SKILL_DIR/bin/ghflow" ]; then
+  PREAMBLE=$("$SKILL_DIR/bin/ghflow" preamble 2>/dev/null || true)
   if [ -z "$PREAMBLE" ]; then
-    PREAMBLE_ERR=$(python3 "$SKILL_DIR/cli/ghflow.py" preamble 2>&1 1>/dev/null || true)
+    PREAMBLE_ERR=$("$SKILL_DIR/bin/ghflow" preamble 2>&1 1>/dev/null || true)
     if echo "$PREAMBLE_ERR" | grep -q -e "cannot be read" -e "does not exist" -e "ModuleNotFoundError" -e "invalid choice"; then
       echo "warning: the installed ghflow lacks the preamble command; startup and first-dispatch will be slower" >&2
     fi

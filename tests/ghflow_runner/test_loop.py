@@ -437,7 +437,7 @@ class ProgressRuleAndLoopTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             notes_dir = Path(tmp)
             skill_dir = notes_dir / "skill"
-            (skill_dir / "cli").mkdir(parents=True)
+            (skill_dir / "bin").mkdir(parents=True)
             (skill_dir / "SKILL.md").write_text("# Skill", encoding="utf-8")
             options = {"skill_dir": str(skill_dir), "opencode_cmd": "fake_opencode",
                        "session_cwd": "/tmp/task-worktree"}
@@ -449,7 +449,7 @@ class ProgressRuleAndLoopTests(unittest.TestCase):
             kwargs = popen.call_args.kwargs
             self.assertEqual(kwargs["cwd"], "/tmp/task-worktree")
             self.assertEqual(kwargs["env"]["GHFLOW_CLI"],
-                             str((skill_dir / "cli" / "ghflow.py").resolve()))
+                             str((skill_dir / "bin" / "ghflow").resolve()))
 
     def test_run_session_aborts_on_turn_limit(self):
         mock_proc = MagicMock()
@@ -3311,7 +3311,7 @@ class AutoMergeTests(unittest.TestCase):
             slim_dir.mkdir(parents=True)
             (slim_dir / "SKILL.md").write_text(
                 "---\nname: ghflow-review-slim\n---\n"
-                "## 1. Tool setup\nexport GHFLOW_CLI=\"ABSOLUTE_SKILL_DIRECTORY/cli/ghflow.py\"\n\n"
+                "## 1. Tool setup\nexport GHFLOW_CLI=\"ABSOLUTE_SKILL_DIRECTORY/bin/ghflow\"\n\n"
                 "## 3. What to examine\nCheck requirements.\n\n"
                 "## 4. Post the review verdict\nUse `review verdict`.\n",
                 encoding="utf-8",

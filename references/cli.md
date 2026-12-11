@@ -12,7 +12,7 @@ These commands refuse a PR URL with: ``That is a PR URL. Give the issue URL, or 
 
 ## Reading PR state
 
-Read a PR's state with `python3 "$GHFLOW_CLI" pr-state PR_URL`, run from the target project directory. It reports the current head, each check's state with required checks from rulesets, review requests from the timeline, and reviews with their commits. It matches a Copilot request to reviews authored by `copilot-pull-request-reviewer[bot]`.
+Read a PR's state with `"$GHFLOW_CLI" pr-state PR_URL`, run from the target project directory. It reports the current head, each check's state with required checks from rulesets, review requests from the timeline, and reviews with their commits. It matches a Copilot request to reviews authored by `copilot-pull-request-reviewer[bot]`.
 
 `author` is the PR author's login. `commit_authors` is the sorted unique login among every commit in the PR, read from all pages of the commit list. A commit that GitHub attributes to no account, or a failed page read, leaves `commit_authors` `null` with an entry in `errors`; the tool never reports a partial author set as complete. Compare both fields with the configured login to see whether a delivery used the machine account.
 
@@ -47,7 +47,7 @@ A valid local result establishes local existence only; it does not establish pub
 
 ## Verifying a published commit
 
-For a published commit, current PR head, or merge claim, run `python3 "$GHFLOW_CLI" verify-commit SHA --repo OWNER/NAME` from the target project directory.
+For a published commit, current PR head, or merge claim, run `"$GHFLOW_CLI" verify-commit SHA --repo OWNER/NAME` from the target project directory.
 Add the facts that you expect: `--subject` with the first line of the commit message, `--on BRANCH` for the branch that should contain it, and `--pr-head PR_URL` when it should be the PR's current head.
 Add `--author LOGIN` or `--committer LOGIN` when the commit should belong to that GitHub account. Login comparison ignores case.
 Use the full SHA that the tool reports.
@@ -60,7 +60,7 @@ An invalid primary commit response also exits 1. An invalid expectation response
 
 ## Marking a PR ready
 
-When a draft PR meets the readiness conditions, run `python3 "$GHFLOW_CLI" pr ready PR_URL --body-file FILE --expect-head REVIEWED_SHA --issue ISSUE_URL --owner OWNER --project NUMBER` from the target project directory. One command does the ready submission's writes in order, each with its own read-back. It updates the description from the file and reads the body back. It marks the draft ready and reads back the ready state and head. It moves the issue to the Status option, `In review` by default, with the same procedure as `board set-status`. It ends with a `pr-state` read of the current head. It confirms the write identity before the first write.
+When a draft PR meets the readiness conditions, run `"$GHFLOW_CLI" pr ready PR_URL --body-file FILE --expect-head REVIEWED_SHA --issue ISSUE_URL --owner OWNER --project NUMBER` from the target project directory. One command does the ready submission's writes in order, each with its own read-back. It updates the description from the file and reads the body back. It marks the draft ready and reads back the ready state and head. It moves the issue to the Status option, `In review` by default, with the same procedure as `board set-status`. It ends with a `pr-state` read of the current head. It confirms the write identity before the first write.
 Omit `--body-file` to keep the current description, and omit the three board options when no board move is wanted.
 
 It writes nothing and exits 3 when the PR is not open or when the current head is not the commit in `--expect-head`.
@@ -73,7 +73,7 @@ A head that moves during the command is reported under `errors` with the part `h
 
 ## Posting a review or comment
 
-Run `python3 "$GHFLOW_CLI" pr review-post PR_URL --state comment --body-file FILE` to post one review with the verdict `comment`, `approve`, or `request-changes`. Run `python3 "$GHFLOW_CLI" pr comment PR_URL --body-file FILE` to post a top-level comment on the PR. Both commands read the PR first, confirm the write identity, submit from the file, and read the result back: the review's or comment's author, state, and body. The body comparison tolerates line-ending and trailing-whitespace differences, which `gh` introduces. The commands write nothing and exit 3 when the PR is not open. They exit 1 on a write error and 2 when the read-back does not match. Report the read-back values, not just the exit status.
+Run `"$GHFLOW_CLI" pr review-post PR_URL --state comment --body-file FILE` to post one review with the verdict `comment`, `approve`, or `request-changes`. Run `"$GHFLOW_CLI" pr comment PR_URL --body-file FILE` to post a top-level comment on the PR. Both commands read the PR first, confirm the write identity, submit from the file, and read the result back: the review's or comment's author, state, and body. The body comparison tolerates line-ending and trailing-whitespace differences, which `gh` introduces. The commands write nothing and exit 3 when the PR is not open. They exit 1 on a write error and 2 when the read-back does not match. Report the read-back values, not just the exit status.
 
 ## Publishing a run narrative
 
@@ -93,11 +93,11 @@ The queue runner uses both. It starts or reuses the day's `Run notebook YYYY-MM-
 
 ## Merging a PR
 
-Run `python3 "$GHFLOW_CLI" pr merge PR_URL --method squash --expect-head SHA` with the method the project uses: `merge`, `squash`, or `rebase`. The command reads the PR first and writes nothing, with exit 3, when the PR is not open, is a draft, is not mergeable, or the current head is not the commit in `--expect-head`. It confirms the write identity, merges with the head match, and reads the merged state back. It reports `merge_commit`, and exits 2 when the read-back does not show a merged PR. Report the merge commit and time from the output.
+Run `"$GHFLOW_CLI" pr merge PR_URL --method squash --expect-head SHA` with the method the project uses: `merge`, `squash`, or `rebase`. The command reads the PR first and writes nothing, with exit 3, when the PR is not open, is a draft, is not mergeable, or the current head is not the commit in `--expect-head`. It confirms the write identity, merges with the head match, and reads the merged state back. It reports `merge_commit`, and exits 2 when the read-back does not show a merged PR. Report the merge commit and time from the output.
 
 ## Merging an authorized batch
 
-Run `python3 "$GHFLOW_CLI" pr merge-batch --repo OWNER/NAME --method METHOD --authorization TEXT --item PR=HEAD [--item PR=HEAD ...] [--owner OWNER --project NUMBER]` after the user authorizes several merges at once. `TEXT` records that authorization; the command does not infer a new one. Each `--item` gives a PR URL or bare number and its reviewed head, in merge order.
+Run `"$GHFLOW_CLI" pr merge-batch --repo OWNER/NAME --method METHOD --authorization TEXT --item PR=HEAD [--item PR=HEAD ...] [--owner OWNER --project NUMBER]` after the user authorizes several merges at once. `TEXT` records that authorization; the command does not infer a new one. Each `--item` gives a PR URL or bare number and its reviewed head, in merge order.
 Every item is parsed before the first write. Each PR must be open, not a draft, mergeable, at the expected head, green on required checks, 0 commits behind its base, and covered by an APPROVED review or a current-head `ghflow-review` comment with `verdict=clean`.
 A `findings` verdict whose `## Blocking findings` section is empty also counts as non-blocking. A pending, failing, missing, or incomplete check stops the batch, as does a moved head or a review that does not cover it.
 The command merges in order and stops at the first failure. It reports each `merge_commit`, `stopped_at`, and `remaining`. With the board options it moves each issue a merged PR closes to Done and reports each board result; a board failure does not fail the batch.
@@ -105,7 +105,7 @@ The command does not compare `author` or `commit_authors`; check attribution bef
 
 ## Merging a train
 
-Run `python3 "$GHFLOW_CLI" pr merge-train --repo OWNER/NAME --method METHOD --authorization TEXT --item PR=HEAD [--item PR=HEAD ...] [--owner OWNER --project NUMBER]` when several green,
+Run `"$GHFLOW_CLI" pr merge-train --repo OWNER/NAME --method METHOD --authorization TEXT --item PR=HEAD [--item PR=HEAD ...] [--owner OWNER --project NUMBER]` when several green,
 self-reviewed PRs are ready and each may need to be brought up to date with the
 new base before merging. The train checks the reviewed head, a clean review or
 `ghflow-review` verdict, and the linked issues' `merge:hold` veto. A `findings`
@@ -125,11 +125,11 @@ train.
 
 ## Pruning merged worktrees
 
-Run `python3 "$GHFLOW_CLI" worktree prune-merged` to list clean worktrees under `.claude/worktrees/` whose branch has a merged PR. Add `--apply` to remove them and delete their local branches. Dirty worktrees, branches without a merged PR, and unreadable PR state are skipped and reported, so the command is safe to run at close-out.
+Run `"$GHFLOW_CLI" worktree prune-merged` to list clean worktrees under `.claude/worktrees/` whose branch has a merged PR. Add `--apply` to remove them and delete their local branches. Dirty worktrees, branches without a merged PR, and unreadable PR state are skipped and reported, so the command is safe to run at close-out.
 
 ## Reading project facts
 
-Run `python3 "$GHFLOW_CLI" facts` from the subject checkout to read the live facts that a handoff would otherwise restate. It reports the checkout root, branch, head, dirty state, and worktrees; the remote, default branch, how far the local default branch is behind `origin`, recent commit subjects, and the age of the last fetch; the tracked instruction files, Makefile targets, `conftest.py` paths, CI workflows, PR template, environment example, and lockfiles; the identity's login and readiness without secrets; and the required checks for the default branch. Add `--issue` with an issue URL or a bare number from the checkout to include the issue's title, state, labels, board items with their status, and the branches, worktrees, and PRs that name its number.
+Run `"$GHFLOW_CLI" facts` from the subject checkout to read the live facts that a handoff would otherwise restate. It reports the checkout root, branch, head, dirty state, and worktrees; the remote, default branch, how far the local default branch is behind `origin`, recent commit subjects, and the age of the last fetch; the tracked instruction files, Makefile targets, `conftest.py` paths, CI workflows, PR template, environment example, and lockfiles; the identity's login and readiness without secrets; and the required checks for the default branch. Add `--issue` with an issue URL or a bare number from the checkout to include the issue's title, state, labels, board items with their status, and the branches, worktrees, and PRs that name its number.
 
 `project_facts` reports whether `.ghflow/project.md` exists. When it does, `written` and `sources` come from its frontmatter, and `stale_sources` lists each recorded source whose current blob hash differs or that no longer exists. An empty list means every source is unchanged. Those values describe the working copy. `worktree` gives the frontmatter `worktree:` declaration's `copy` and `setup` lists, and `worktree_errors` names each malformed line. `project_facts.origin` repeats the check on the remote default branch, as of the last fetch, with the facts file and sources that a worker branching from it will see; use it when the working copy may lag. [prepare-project-facts](tasks/prepare-project-facts.md) writes and refreshes the file.
 
@@ -143,7 +143,7 @@ The command reads only. A part it could not read is `null` with an entry in `err
 
 ## Generating a session preamble
 
-Run `python3 "$GHFLOW_CLI" preamble` from the subject checkout to print a compact session-start block from the same reads as `facts`. Add the issue URL, or a bare number from the checkout, for the task block: its number, title, state, board status, open PRs, and the branches and worktrees that name its number. `--operation`, `--limits`, `--review-plan`, `--notes`, and `--first` add the dispatch fields that a handoff otherwise carries. Paste the block at the start of a local-model session, so the model does not spend turns rediscovering these facts.
+Run `"$GHFLOW_CLI" preamble` from the subject checkout to print a compact session-start block from the same reads as `facts`. Add the issue URL, or a bare number from the checkout, for the task block: its number, title, state, board status, open PRs, and the branches and worktrees that name its number. `--operation`, `--limits`, `--review-plan`, `--notes`, and `--first` add the dispatch fields that a handoff otherwise carries. Paste the block at the start of a local-model session, so the model does not spend turns rediscovering these facts.
 
 The header line names the generation time and the revision the facts describe. The block states the project facts file's path and whether it is current or stale. It does not copy the file's content, the issue body, or a task reference. A part that `facts` could not read prints as `unknown`, and the block still prints.
 
@@ -209,7 +209,7 @@ Each selection entry carries `issue`, `number`, `title`, `url`, `repo`, and `sta
 
 ## Reading next-action advice
 
-`ghflow-runner next --owner OWNER --project NUMBER [--issue ISSUE | --parent ISSUE ...] [--exclude N,N] [--require-label LABEL] [--exclude-label LABEL] [--auto-merge] [--correction-limit N] [--top N] [--json] [--state FILE]` recommends one permitted `(issue, step)` and never executes it. `scripts/run_queue.py` uses the same acquisition and decision core to execute one action per controller boundary; this command remains read-only advice.
+`ghflow-runner next --owner OWNER --project NUMBER [--issue ISSUE | --parent ISSUE ...] [--exclude N,N] [--require-label LABEL] [--exclude-label LABEL] [--auto-merge] [--correction-limit N] [--top N] [--json] [--state FILE]` recommends one permitted `(issue, step)` and never executes it. `bin/ghflow-runner` uses the same acquisition and decision core to execute one action per controller boundary; this command remains read-only advice.
 
 Live mode reads the project board once and every issue's native relationships, labels, linked PR state, head, base, CI, and review evidence. It reads no Git state and writes nothing. Queue scope is Ready, In progress, and In review; Backlog and Done are not authorized. `--issue` observes one issue. `--parent` observes the parent's native children. `--exclude` names issue numbers to skip. `--require-label` and `--exclude-label` apply to every candidate. `--auto-merge` records merge authority for advice only; a merge action also needs `merge:auto`, no `merge:hold`, an open non-draft mergeable PR, a green current head, a base at its tip, and an approved or clean-review verdict at that head.
 

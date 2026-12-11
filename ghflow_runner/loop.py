@@ -758,7 +758,7 @@ def checkout_repo_mismatch(checkout_repo, target_refs):
     return (
         f"Target repository mismatch: current checkout is `{checkout_norm}`, "
         f"but target issue(s) belong to {targets}. "
-        "Run scripts/run_queue.py from a checkout of the target repository."
+        "Run bin/ghflow-runner from a checkout of the target repository."
     )
 
 
@@ -4072,7 +4072,7 @@ def run(args, raw_argv, exclude, parser):
     toil_report = None
     toil_res = None
     try:
-        from audit_toil import audit_toil, format_markdown_report
+        from ghflow_core.audit import audit_toil, format_markdown_report
         toil_res, _ = audit_toil(dirs=[str(notes_dir)], min_strikes=3)
         patterns = toil_res.get("patterns") or []
         if patterns:

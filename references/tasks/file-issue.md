@@ -14,7 +14,7 @@ If a missing decision changes what the issue means, return the question to the p
 
 ## Inspect GitHub before writing
 
-Run `python3 "$GHFLOW_CLI" identity`. Do not print credentials. Before the first write, confirm that `python3 "$GHFLOW_CLI" exec -- gh api user` returns the configured login. If authentication fails, report the required action.
+Run `"$GHFLOW_CLI" identity`. Do not print credentials. Before the first write, confirm that `"$GHFLOW_CLI" exec -- gh api user` returns the configured login. If authentication fails, report the required action.
 
 Check the installed help for the operations you need. Some `gh` versions support parent links and project field names directly, without manual identifier lookups.
 
@@ -28,9 +28,9 @@ Write the body to a UTF-8 file, separate from the title, and pass it with `--bod
 
 Before the first write, note the operations you intend. A short session note is enough.
 
-Create the issue with `python3 "$GHFLOW_CLI" exec -- gh issue create ...` in the explicit target repository. Include parent or project flags when their targets are unambiguous. Record the returned URL immediately.
+Create the issue with `"$GHFLOW_CLI" exec -- gh issue create ...` in the explicit target repository. Include parent or project flags when their targets are unambiguous. Record the returned URL immediately.
 
-Read the saved issue back. Make sure the title and body match the prepared content and the requested relationships exist. Add any missing metadata with `python3 "$GHFLOW_CLI" exec -- gh issue edit ...`. Set a requested project status only after project membership exists, with `python3 "$GHFLOW_CLI" board set-status ...` following [Board status](../shared/board-status.md).
+Read the saved issue back. Make sure the title and body match the prepared content and the requested relationships exist. Add any missing metadata with `"$GHFLOW_CLI" exec -- gh issue edit ...`. Set a requested project status only after project membership exists, with `"$GHFLOW_CLI" board set-status ...` following [Board status](../shared/board-status.md).
 
 Read back project membership even when no project was requested. A project's auto-add workflow can add the issue on creation. Report membership that nobody requested, and return the choice to remove it to the parent or user.
 

@@ -482,7 +482,7 @@ def run_action(state, step, *, issue_ref, options, deps, monitor, notebook, owne
     verification_note = (
         " Issue verification: " + " ".join(verification) +
         " Run these focused tests during iteration; before finishing, run the project gates once with "
-        "`python3 \"$GHFLOW_CLI\" gate --summary --cmd ...` using the gate commands declared in "
+        "`\"$GHFLOW_CLI\" gate --summary --cmd ...` using the gate commands declared in "
         "`.ghflow/project.md` (for example `make check` and `make check-tests` when browser suites are excluded)."
         if verification else ""
     )
@@ -714,7 +714,7 @@ def run_action(state, step, *, issue_ref, options, deps, monitor, notebook, owne
                     f"{', '.join(files)}. Resolve every conflict marker. Preserve both intents; do not "
                     "drop either side to make the merge quiet. Keep the issue scope. Run the focused "
                     "tests and the project gate once. Commit the merge and push to the same branch "
-                    "with `python3 \"$GHFLOW_CLI\" exec -- git ...`."
+                    "with `\"$GHFLOW_CLI\" exec -- git ...`."
                 )
             else:
                 step_options["extra_text"] = (
@@ -794,7 +794,7 @@ def run_action(state, step, *, issue_ref, options, deps, monitor, notebook, owne
         target_pr = pr_url or "PR_URL"
         verdict_note = (
             f" Post your verdict atomically as a native PR review using: "
-            f"`python3 \"$GHFLOW_CLI\" review verdict {target_pr} --verdict clean|findings|blocked "
+            f"`\"$GHFLOW_CLI\" review verdict {target_pr} --verdict clean|findings|blocked "
             f"--body-file \"$GHFLOW_SESSION_DIR/verdict.md\"{model_flag}`. "
             "Do NOT post the verdict with `pr comment` (`ghflow` only reads native PR reviews from `review verdict`). "
             "Include `## Summary`, `## Blocking findings` (`None` when clean), and `## Notes` sections."
@@ -840,11 +840,11 @@ def run_action(state, step, *, issue_ref, options, deps, monitor, notebook, owne
             "so prefix each shell command with `cd <worktree>` or use absolute paths. "
             "Do not edit the primary checkout, and do not survey the code with `git show origin/...` or "
             "`git grep origin/...` instead of the worktree: those reads publish nothing. "
-            "`GHFLOW_CLI` is already set in the environment; use `python3 \"$GHFLOW_CLI\"` and do not re-export it. "
-            "For symbol lookups, run `python3 \"$GHFLOW_CLI\" tags brief SYMBOL...` before `grep` or a full read. Use `tags outline FILE` to choose line ranges. "
+            "`GHFLOW_CLI` is already set in the environment; use `\"$GHFLOW_CLI\"` and do not re-export it. "
+            "For symbol lookups, run `\"$GHFLOW_CLI\" tags brief SYMBOL...` before `grep` or a full read. Use `tags outline FILE` to choose line ranges. "
             "The task worktree is already prepared; do not run `worktree prepare`. "
             "Focus solely on editing files in the worktree and passing the project gates. "
-            "Run the gate sequence declared in `.ghflow/project.md` once with `python3 \"$GHFLOW_CLI\" gate --summary --cmd ...` "
+            "Run the gate sequence declared in `.ghflow/project.md` once with `\"$GHFLOW_CLI\" gate --summary --cmd ...` "
             "(for example `--cmd \"make check\" --cmd \"make check-tests\"` when browser suites are excluded); "
             "do not repeat a command the helper already ran. "
             "Do not push to remote or create pull requests; the runner publishes all worktree progress and handles PR creation automatically."

@@ -11,18 +11,18 @@ Before starting, apply [Execution mode](../../references/shared/coordination.md#
 
 ## Locate the source and tools
 
-Set `GHFLOW_CLI` to the absolute path of `cli/ghflow.py` in the source checkout root:
+Set `GHFLOW_CLI` to the absolute path of `bin/ghflow` in the source checkout root:
 
 ```sh
-export GHFLOW_CLI="ABSOLUTE_SKILL_DIRECTORY/cli/ghflow.py"
-python3 "$GHFLOW_CLI" --help
+export GHFLOW_CLI="ABSOLUTE_SKILL_DIRECTORY/bin/ghflow"
+"$GHFLOW_CLI" --help
 ```
 
 Use `facts` to inspect live repository facts, existing issues, and board state:
 
 ```sh
-python3 "$GHFLOW_CLI" facts
-python3 "$GHFLOW_CLI" facts --issue ISSUE_URL
+"$GHFLOW_CLI" facts
+"$GHFLOW_CLI" facts --issue ISSUE_URL
 ```
 
 Open shared references when their conditions apply: [Interview issue](../../references/tasks/interview-issue.md) to settle user intent; [Decisions](../../references/shared/decisions.md) to separate intent from implementation choices; [Writing rules](../../docs/writing.md) for simplified English.

@@ -402,9 +402,9 @@ def run_session(step, issue_url, notes_dir, options, cli_fn=None, log_hook=None,
     if remote_worker and options.get("worker_skill_dir"):
         # This path must not be resolved on the controller: it names the skill
         # copy inside the worker's filesystem, which the controller cannot see.
-        env["GHFLOW_CLI"] = str(Path(options["worker_skill_dir"]) / "cli" / "ghflow.py")
+        env["GHFLOW_CLI"] = str(Path(options["worker_skill_dir"]) / "bin" / "ghflow")
     elif options.get("skill_dir"):
-        env["GHFLOW_CLI"] = str((Path(options["skill_dir"]) / "cli" / "ghflow.py").resolve())
+        env["GHFLOW_CLI"] = str((Path(options["skill_dir"]) / "bin" / "ghflow").resolve())
     # Hand the session its artifact directory. The path names the filesystem
     # the ghflow CLI runs in: for a remote worker that is the container, which
     # the controller cannot see, so it is built from the worker-visible skill

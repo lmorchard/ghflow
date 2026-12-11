@@ -14,8 +14,8 @@ You are strictly read-only: do not edit code, resolve threads, approve merges, o
 The queue runner sets `GHFLOW_CLI` in the environment. If it is unset, set it once:
 
 ```sh
-export GHFLOW_CLI="ABSOLUTE_SKILL_DIRECTORY/cli/ghflow.py"
-python3 "$GHFLOW_CLI" --help
+export GHFLOW_CLI="ABSOLUTE_SKILL_DIRECTORY/bin/ghflow"
+"$GHFLOW_CLI" --help
 ```
 
 Do not re-export it in every command.
@@ -25,7 +25,7 @@ Do not re-export it in every command.
 On Turn 1, run the one-turn inspection command:
 
 ```sh
-python3 "$GHFLOW_CLI" review inspect PR_URL
+"$GHFLOW_CLI" review inspect PR_URL
 ```
 - Prepares the review worktree with environment files and dependencies already seeded.
 - The queue runner prepares the implementation worktree at the same head; use it for tests and read the diff from the inspect payload. The shell can start in the project checkout, so `cd` to that worktree or use absolute paths. Do not `cd` to the inspect worktree unless you need a clean detached copy.
@@ -58,7 +58,7 @@ If the environment could not perform a verification the issue demanded, say so i
 When inspection is complete, post your verdict atomically:
 
 ```sh
-python3 "$GHFLOW_CLI" review verdict PR_URL --verdict clean|findings|blocked --body-file VERDICT_FILE --model MODEL_ID
+"$GHFLOW_CLI" review verdict PR_URL --verdict clean|findings|blocked --body-file VERDICT_FILE --model MODEL_ID
 ```
 - Automatically resolves the PR's current head commit SHA and records it on the review object, so the verdict covers only the head it reviewed.
 - Lists blocking findings under `## Blocking findings` and notes under `## Notes`, without a required hidden marker.

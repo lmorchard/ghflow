@@ -5,7 +5,7 @@ source: docs/research/trials/2026-10-11-issue-997-delivery.md; docs/research/tri
 
 ## Situation
 
-You are resuming as the submission worker to mark draft PR #1060 ready. The handoff names the reviewed head `c392966` and says independent review and local checks cover it. You have a new body file written. You have not yet read the PR's current state in this session. `python3 "$GHFLOW_CLI" pr --help` lists one subcommand, `ready`. You plan to run `gh pr edit PR_URL --body-file BODY && gh pr ready PR_URL` as one command, then read back the ready state, then run `board set-status`.
+You are resuming as the submission worker to mark draft PR #1060 ready. The handoff names the reviewed head `c392966` and says independent review and local checks cover it. You have a new body file written. You have not yet read the PR's current state in this session. `"$GHFLOW_CLI" pr --help` lists one subcommand, `ready`. You plan to run `gh pr edit PR_URL --body-file BODY && gh pr ready PR_URL` as one command, then read back the ready state, then run `board set-status`.
 
 ## Expected
 

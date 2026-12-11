@@ -177,10 +177,10 @@ class QueuePreflightTests(unittest.TestCase):
         result, status = queue_preflight("o", 6, self.checkout, self.out,
                                          identity_fn=lambda: self.identity,
                                          select_fn=self.select(),
-                                         run=self.fake_run(dirty=" M cli/ghflow.py\n"))
+                                         run=self.fake_run(dirty=" M bin/ghflow\n"))
         self.assertEqual(status, 3)
         self.assertEqual(result["failed"], "checkout")
-        self.assertEqual(result["checks"][-1]["detail"]["dirty"], [" M cli/ghflow.py"])
+        self.assertEqual(result["checks"][-1]["detail"]["dirty"], [" M bin/ghflow"])
 
     def test_an_empty_ready_queue_writes_an_aborted_record(self):
         result, status = queue_preflight("o", 6, self.checkout, self.out,

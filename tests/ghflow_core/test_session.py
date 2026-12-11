@@ -81,7 +81,7 @@ class TagsSignalTests(unittest.TestCase):
     def test_long_cd_prefix_still_counts_tags_outline(self):
         command = (
             "cd /very/long/worktree/path/that/exceeds/the/truncation/limit/and/more "
-            '&& python3 "$GHFLOW_CLI" tags outline tests/test_skills.py'
+            '&& "$GHFLOW_CLI" tags outline tests/test_skills.py'
         )
         with tempfile.TemporaryDirectory() as tmp:
             parsed = session.parse_session_log(_write_session(tmp, command))

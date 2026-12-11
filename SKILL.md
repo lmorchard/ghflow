@@ -16,18 +16,20 @@ Before choosing how to execute an operation, apply [Execution mode](references/s
 
 ## Locate the source and tools
 
-Set `GHFLOW_CLI` to the absolute path of `cli/ghflow.py` in the source checkout root:
+Set `GHFLOW_CLI` to the absolute path of `bin/ghflow` in the source checkout root:
 
 ```sh
-export GHFLOW_CLI="ABSOLUTE_SKILL_DIRECTORY/cli/ghflow.py"
-python3 "$GHFLOW_CLI" --help
+export GHFLOW_CLI="ABSOLUTE_SKILL_DIRECTORY/bin/ghflow"
+"$GHFLOW_CLI" --help
 ```
+
+`bin/ghflow` is an executable. Installed skill directories are symlinks to this checkout, so refresh them (`make install`) after a pull to pick up the current entry points.
 
 For symbol discovery and code navigation, use `tags brief` for compact definitions and file outlines, `tags find --refs` for references, and `tags outline` for file structure:
 ```sh
-python3 "$GHFLOW_CLI" tags brief <symbol>...
-python3 "$GHFLOW_CLI" tags find <symbol> --refs
-python3 "$GHFLOW_CLI" tags outline <file>
+"$GHFLOW_CLI" tags brief <symbol>...
+"$GHFLOW_CLI" tags find <symbol> --refs
+"$GHFLOW_CLI" tags outline <file>
 ```
 
 Open shared references when their conditions apply: [Authorization](references/shared/authorization.md) when permission or scope boundaries arise; [Evidence](references/shared/evidence.md) before reporting results; [Decisions](references/shared/decisions.md) when a choice is missing; [Agent identity](references/shared/identity.md) before Git or GitHub writes; [GitHub writes](references/shared/github-writes.md) before mutating records.

@@ -288,7 +288,7 @@ def write_handoff(operation, issue_url, out, decisions=None, review_plan=None, l
     task_ref = skill_dir / 'references' / 'tasks' / (operation + '.md')
     read_inst = f"Read {task_ref}; " if runner else f"Read {skill_dir / 'SKILL.md'} and {task_ref}; "
     lines = [
-        f"Operation: {operation}. {read_inst}use CLI {skill_dir / 'cli' / 'ghflow.py'}.",
+        f"Operation: {operation}. {read_inst}use CLI {skill_dir / 'bin' / 'ghflow'}.",
         f"Source: {skill_dir} at {skill.get('head', 'unknown')}.",
         f"Subject: {subject}{' (' + issue.get('title', '') + ')' if issue_url else ''} in {checkout.get('primary_root', checkout.get('root', ''))}; "
         f"project instructions: {', '.join((info.get('project_files') or {}).get('instructions') or []) or 'none found'}.",
@@ -296,10 +296,10 @@ def write_handoff(operation, issue_url, out, decisions=None, review_plan=None, l
         f"Base: origin/{repository.get('default_branch', '')} at {repository.get('origin_default_head', 'unknown')}.",
     ]
     if operation in HANDOFF_WRITE_OPERATIONS:
-        cli_path = skill_dir / "cli" / "ghflow.py"
+        cli_path = skill_dir / "bin" / "ghflow"
         lines.append(
             f"Identity: {identity.get('login')} is ready. Run every Git and GitHub write through "
-            f"`python3 {cli_path} exec -- ...` or a ghflow command. Before the first write, "
+            f"`{cli_path} exec -- ...` or a ghflow command. Before the first write, "
             f"`exec -- gh api user` must return {identity.get('login')}."
         )
     if issue_url:

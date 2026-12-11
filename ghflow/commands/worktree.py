@@ -1,5 +1,7 @@
 """``worktree`` commands."""
 
+import sys
+
 from ghflow_core import worktree
 from ghflow_core.board import board_set_status
 from ghflow_core.transport import checkout_repo, parse_issue
@@ -38,6 +40,11 @@ def add_arguments(commands):
         "prune-merged",
         help="Remove clean worktrees under .claude/worktrees whose branch has a merged PR; dry-run unless --apply.")
     wt_prune.add_argument("--apply", action="store_true", help="remove the worktrees and delete their branches")
+    wt_delete_merged = wt_commands.add_parser(
+        "delete-merged-branches",
+        help="List or delete remote branches whose tip still matches a merged PR head; dry-run unless --yes.")
+    wt_delete_merged.add_argument("repo", metavar="OWNER/REPO", help="repository whose merged branches to inspect")
+    wt_delete_merged.add_argument("--yes", action="store_true", help="delete the matching branches instead of listing them")
 
 def run(args, parser):
     # prune-merged declares neither --owner nor --project; only the
@@ -47,6 +54,13 @@ def run(args, parser):
     board = (owner, project) if owner and project is not None else None
     if (owner or project is not None) and board is None:
         parser.error("--owner and --project are required together for a board move.")
+    if args.worktree_command == "delete-merged-branches":
+        result, status = worktree.delete_merged_branches(args.repo, apply=args.yes)
+        for line in result["stdout"]:
+            print(line)
+        for line in result["stderr"]:
+            print(line, file=sys.stderr)
+        return status
     if args.worktree_command == "prune-merged":
         result, status = worktree.worktree_prune_merged(apply=args.apply, checkout_repo=checkout_repo)
     elif args.worktree_command in ("prepare", "ensure"):

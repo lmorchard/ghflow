@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Audit runner session logs for repeated procedural toil (Three Strikes and You Automate).
 
 Scans session logs, extracts tool invocations and shell commands, normalizes
@@ -6,10 +5,8 @@ variable parameters (SHAs, URLs, paths, temp files), and identifies operation
 sequences that repeat across distinct sessions.
 """
 
-import argparse
 import json
 import re
-import sys
 from collections import defaultdict
 from pathlib import Path
 
@@ -225,26 +222,3 @@ def audit_toil(dirs=None, last=30, min_strikes=3, min_length=2) -> tuple[dict, i
         "patterns": patterns,
     }
     return result, 0
-
-
-def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--dir", action="append", default=[], help="directory to scan for session logs")
-    parser.add_argument("--last", type=int, default=30, help="maximum session logs to analyze (default: 30)")
-    parser.add_argument("--min-strikes", type=int, default=3, help="minimum distinct sessions required (default: 3)")
-    parser.add_argument("--min-length", type=int, default=2, help="minimum sequence length (default: 2)")
-    parser.add_argument("--json", action="store_true", help="output structured JSON instead of Markdown")
-    args = parser.parse_args(argv)
-
-    result, status = audit_toil(dirs=args.dir, last=args.last, min_strikes=args.min_strikes, min_length=args.min_length)
-    if args.json:
-        json.dump(result, sys.stdout, indent=2)
-        sys.stdout.write("\n")
-    else:
-        report = format_markdown_report(result.get("patterns") or [], result.get("scanned", 0))
-        sys.stdout.write(report + "\n")
-    return status
-
-
-if __name__ == "__main__":
-    sys.exit(main())

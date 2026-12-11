@@ -11,11 +11,11 @@ Before starting, apply [Execution mode](../../references/shared/coordination.md#
 
 ## Locate the source and tools
 
-Set `GHFLOW_CLI` to the absolute path of `cli/ghflow.py` in the source checkout root:
+Set `GHFLOW_CLI` to the absolute path of `bin/ghflow` in the source checkout root:
 
 ```sh
-export GHFLOW_CLI="ABSOLUTE_SKILL_DIRECTORY/cli/ghflow.py"
-python3 "$GHFLOW_CLI" --help
+export GHFLOW_CLI="ABSOLUTE_SKILL_DIRECTORY/bin/ghflow"
+"$GHFLOW_CLI" --help
 ```
 
 Open shared references when their conditions apply: [Evidence](../../references/shared/evidence.md) when reporting results; [Review](../../references/shared/review.md) for review preparation and criteria.
@@ -32,7 +32,7 @@ Inspect the commit diff (`git diff <base>..<head>`). Verify existing project tes
 Post the verdict as a native PR review:
 
 ```sh
-python3 "$GHFLOW_CLI" review verdict PR_URL --verdict clean|findings|blocked --body-file VERDICT_FILE --model MODEL_ID
+"$GHFLOW_CLI" review verdict PR_URL --verdict clean|findings|blocked --body-file VERDICT_FILE --model MODEL_ID
 ```
 
 Verdict rules:

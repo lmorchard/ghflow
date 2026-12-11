@@ -2,8 +2,7 @@
 
 The operations CLI (``ghflow``) and the controller CLI (``ghflow_runner``) must
 stay independent of each other, and the shared library (``ghflow_core``) must
-not depend on either. The legacy ``cli/`` and ``scripts/`` edges remain allowed
-until #447 and #448 finish the extraction.
+not depend on either.
 """
 
 import ast

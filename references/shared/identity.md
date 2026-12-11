@@ -57,7 +57,7 @@ It reports `ready` when a login and non-empty token are available.
 Inspect the active identity configuration with:
 
 ```sh
-python3 "$GHFLOW_CLI" identity
+"$GHFLOW_CLI" identity
 ```
 
 ## Running commands under the identity
@@ -65,9 +65,9 @@ python3 "$GHFLOW_CLI" identity
 Use `ghflow exec` to run Git or `gh` commands with the identity environment:
 
 ```sh
-python3 "$GHFLOW_CLI" exec -- gh pr create ...
-python3 "$GHFLOW_CLI" exec -- git commit -m "..."
-python3 "$GHFLOW_CLI" exec -- git push origin BRANCH
+"$GHFLOW_CLI" exec -- gh pr create ...
+"$GHFLOW_CLI" exec -- git commit -m "..."
+"$GHFLOW_CLI" exec -- git push origin BRANCH
 ```
 
 `ghflow exec` sets:
@@ -98,7 +98,7 @@ The `ghflow` commands `pr-state`, `verify-commit`, and `board set-status` apply 
 Alternatively, export the environment into the current shell:
 
 ```sh
-eval "$(python3 "$GHFLOW_CLI" identity --export)"
+eval "$("$GHFLOW_CLI" identity --export)"
 ```
 
 `identity --export` writes POSIX shell statements. You can evaluate them in a

@@ -99,7 +99,7 @@ class ComposePromptTests(unittest.TestCase):
             review_dir.mkdir(parents=True)
             (review_dir / "SKILL.md").write_text(
                 "---\nname: ghflow-review-slim\n---\n"
-                "## 1. Tool setup\nexport GHFLOW_CLI=\"ABSOLUTE_SKILL_DIRECTORY/cli/ghflow.py\"\n\n"
+                "## 1. Tool setup\nexport GHFLOW_CLI=\"ABSOLUTE_SKILL_DIRECTORY/bin/ghflow\"\n\n"
                 "## 3. What to examine\nCheck requirements.\n\n"
                 "## 4. Post the review verdict\nUse `review verdict`.\n", encoding="utf-8")
             check("remote_review", handoff="Handoff", step="review-changes", remote=True)

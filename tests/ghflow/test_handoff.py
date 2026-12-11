@@ -89,7 +89,7 @@ class HandoffTests(unittest.TestCase):
         self.assertEqual(status, 0)
         text = (tmp / "handoff.md").read_text()
         self.assertIn("Identity: MokaGnome is ready.", text)
-        self.assertIn("`python3 /skills/ghflow/cli/ghflow.py exec -- ...`", text)
+        self.assertIn("`/skills/ghflow/bin/ghflow exec -- ...`", text)
         self.assertIn("`exec -- gh api user` must return MokaGnome.", text)
 
     def test_read_only_handoff_does_not_require_or_name_the_identity(self):

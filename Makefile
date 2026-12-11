@@ -24,7 +24,7 @@ scenario-index:
 	python3 tools/scenario_index.py
 
 run-queue:
-	python3 scripts/run_queue.py $(ARGS)
+	bin/ghflow-runner $(ARGS)
 
 test-runner-integration:
 	python3 tests/integration/runner_integration.py -v

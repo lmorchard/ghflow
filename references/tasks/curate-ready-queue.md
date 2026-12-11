@@ -6,7 +6,7 @@ Apply [Authorization](../shared/authorization.md), [Evidence](../shared/evidence
 
 ## Audit current board WIP
 
-Read the whole board with `python3 /PATH/TO/ghflow/bin/ghflow-runner queue select --owner OWNER --project NUMBER`, as [Audit the Ready queue](burndown-ready-queue.md#audit-the-ready-queue) describes, and use the output of a failed read for nothing. `status_counts` gives the column counts. Run it again with `--status Backlog` for the candidates. From that inventory:
+Read the whole board with `/PATH/TO/ghflow/bin/ghflow-runner queue select --owner OWNER --project NUMBER`, as [Audit the Ready queue](burndown-ready-queue.md#audit-the-ready-queue) describes, and use the output of a failed read for nothing. `status_counts` gives the column counts. Run it again with `--status Backlog` for the candidates. From that inventory:
 
 - Count items currently in `Ready`, `In progress`, and `In review`.
 - For each item already in `Ready`, recommend that it stay or move back to `Backlog`, with a one-line reason, against the same criteria you use for candidates.
@@ -57,7 +57,7 @@ Highlight sequencing logic (e.g., test guards before new feature tests). Confirm
 Make no board write, including Status, Priority, or Size, until the user approves the proposed table in this conversation. Your own recommendation is not approval, and a moved item cannot be taken back without a backward move. Once approved, dispatch a subagent to make the board changes under the machine identity. Move each selected issue from `Backlog` to `Ready`:
 
 ```bash
-python3 "$GHFLOW_CLI" board set-status ISSUE_URL --owner OWNER --project NUMBER --status "Ready"
+"$GHFLOW_CLI" board set-status ISSUE_URL --owner OWNER --project NUMBER --status "Ready"
 ```
 
 A swap of a `Ready` item back to `Backlog` is a backward move. Pass `--allow-backward` with the user's decision as the reason, as [Board status](../shared/board-status.md#limits) requires. Propose a `Size` for each pick from your estimate, because the burndown runs smaller issues first within a priority. When the user decides a Size, set it with `board set-field` under [Other single-select fields](../shared/board-status.md#other-single-select-fields). Do not change Priority here. Confirm each read-back.

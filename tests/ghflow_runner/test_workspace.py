@@ -723,7 +723,7 @@ class RemoteWorkerTests(unittest.TestCase):
                 "model": None, "standalone": False,
             })
         self.assertEqual(captured["kwargs"]["env"]["GHFLOW_CLI"],
-                         "/worker/skill/cli/ghflow.py")
+                         "/worker/skill/bin/ghflow")
         # A remote worker owns its workspace: never hand it a controller path as
         # its working directory. The wrapper chooses the container-side cwd.
         self.assertIsNone(captured["kwargs"]["cwd"])
@@ -739,7 +739,7 @@ class RemoteWorkerTests(unittest.TestCase):
                     "worker_skill_dir": "/worker/skill",
                     "extra_text": "",
                     "model": None, "standalone": False,
-                }, dispatch_prompt=f"Read {controller_path}/{step}.md; use CLI /home/lmorchard/.decafclaw/cli/ghflow.py.",
+                }, dispatch_prompt=f"Read {controller_path}/{step}.md; use CLI /home/lmorchard/.decafclaw/bin/ghflow.",
                    step=step)
                 prompt = captured["cmd"][-1]
                 self.assertIn(f"`{step}`", prompt)
@@ -756,7 +756,7 @@ class RemoteWorkerTests(unittest.TestCase):
                 "model": None, "standalone": False,
             })
         self.assertEqual(captured["kwargs"]["env"]["GHFLOW_CLI"],
-                         str((controller_skill / "cli" / "ghflow.py").resolve()))
+                         str((controller_skill / "bin" / "ghflow").resolve()))
 
     def test_remote_worker_exports_session_dirs_without_resolving_worker_path(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -869,7 +869,7 @@ class RemoteWorkerTests(unittest.TestCase):
             record = json.loads(worker.with_suffix(".record").read_text(encoding="utf-8"))
 
         self.assertEqual(ret, 0)
-        self.assertEqual(record["ghflow_cli"], "/worker/skill/cli/ghflow.py")
+        self.assertEqual(record["ghflow_cli"], "/worker/skill/bin/ghflow")
         prompt = record["argv"][-1]
         self.assertIn("ghflow worktree ensure", prompt)
         self.assertIn(state["issue"], prompt)

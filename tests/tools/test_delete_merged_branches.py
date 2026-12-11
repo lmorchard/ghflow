@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-SCRIPT = ROOT / "scripts/delete-merged-branches.sh"
+CLI = ROOT / "bin/ghflow"
 REPO = "o/r"
 MAIN = "a" * 40
 MERGED = "b" * 40
@@ -110,7 +110,8 @@ print(json.dumps(value))
         env["PATH"] = str(self.bin) + os.pathsep + env["PATH"]
         env["FAKE_GH_STATE"] = str(self.state)
         env["FAKE_GH_CALLS"] = str(self.calls)
-        return subprocess.run([str(SCRIPT), REPO, *args], cwd=ROOT, env=env,
+        return subprocess.run([str(CLI), "worktree", "delete-merged-branches", REPO, *args],
+                              cwd=ROOT, env=env,
                               text=True, capture_output=True)
 
     def calls_made(self):

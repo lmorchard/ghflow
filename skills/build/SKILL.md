@@ -11,18 +11,18 @@ Before starting, apply [Execution mode](../../references/shared/coordination.md#
 
 ## Locate the source and tools
 
-Set `GHFLOW_CLI` to the absolute path of `cli/ghflow.py` in the source checkout root:
+Set `GHFLOW_CLI` to the absolute path of `bin/ghflow` in the source checkout root:
 
 ```sh
-export GHFLOW_CLI="ABSOLUTE_SKILL_DIRECTORY/cli/ghflow.py"
-python3 "$GHFLOW_CLI" --help
+export GHFLOW_CLI="ABSOLUTE_SKILL_DIRECTORY/bin/ghflow"
+"$GHFLOW_CLI" --help
 ```
 
 For symbol discovery and code navigation, use `tags brief` and `tags outline` for instant definition lookups across git-tracked source files:
 
 ```sh
-python3 "$GHFLOW_CLI" tags brief <symbol>...
-python3 "$GHFLOW_CLI" tags outline <file>
+"$GHFLOW_CLI" tags brief <symbol>...
+"$GHFLOW_CLI" tags outline <file>
 ```
 
 Open shared references when their conditions apply: [Agent identity](../../references/shared/identity.md) before Git or GitHub writes; [Evidence](../../references/shared/evidence.md) when recording check results; [Decisions](../../references/shared/decisions.md) when a routine technical choice is missing.

@@ -47,7 +47,7 @@ def next_step(state, correction_limit=CORRECTION_LIMIT, machine_login="MokaGnome
               waive_needs_attention=False):
     """Pure function returning the next operation for an observed issue state.
 
-    This is the extracted oracle from ``scripts/run_queue.py``. Its transition
+    This is the extracted oracle from ``bin/ghflow-runner``. Its transition
     and safety rules are unchanged.
 
     ``triage:needs-attention`` normally parks an issue: a human flagged it, so the

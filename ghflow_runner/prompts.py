@@ -59,12 +59,12 @@ def compose_prompt(skill_dir, handoff_prompt, step=None, remote=False):
                 "that owns its workspace.\n"
                 "Execution mode: Local-model single session. Stay in this session; do not spawn subagents.\n\n"
                 "Tools:\n"
-                'GHFLOW_CLI is set in the environment; use `python3 "$GHFLOW_CLI"` and do not re-export it.\n'
-                'python3 "$GHFLOW_CLI" --help'
+                'GHFLOW_CLI is set in the environment; use `"$GHFLOW_CLI"` and do not re-export it.\n'
+                '"$GHFLOW_CLI" --help'
                 f"{remote_rules}\n\n"
                 f"{handoff_prompt}"
             )
-        cli_py = Path(skill_dir) / "cli" / "ghflow.py"
+        cli_py = Path(skill_dir) / "bin" / "ghflow"
         task_ref = Path(skill_dir) / "references" / "tasks" / f"{step}.md"
         slim_file = Path(skill_dir) / role_skill
 
@@ -90,9 +90,9 @@ def compose_prompt(skill_dir, handoff_prompt, step=None, remote=False):
             "Execution mode: Local-model single session. Stay in this session; do not spawn subagents.\n\n"
             "Tools:\n"
             f'GHFLOW_CLI is set in the environment; if it is unset, export GHFLOW_CLI="{cli_py}".\n'
-            'python3 "$GHFLOW_CLI" --help\n\n'
+            '"$GHFLOW_CLI" --help\n\n'
             "Code exploration:\n"
-            'Use `python3 "$GHFLOW_CLI" tags brief <symbol>...` for compact definitions and file outlines, `tags find <symbol> --refs` for references, and `tags outline <file>` for file structure.'
+            'Use `"$GHFLOW_CLI" tags brief <symbol>...` for compact definitions and file outlines, `tags find <symbol> --refs` for references, and `tags outline <file>` for file structure.'
         )
         return (
             f"{body}\n\n"
@@ -135,7 +135,7 @@ def remote_implement_directive(issue_url, branch, base_branch=None, stack_base=N
     operations, so the model cannot substitute one of them for a bookend.
     """
     base_note = f"`{base_branch}`" if base_branch else "the repository default branch"
-    ensure = f'python3 "$GHFLOW_CLI" worktree ensure {issue_url} --branch {branch}'
+    ensure = f'"$GHFLOW_CLI" worktree ensure {issue_url} --branch {branch}'
     if base_branch:
         ensure += f" --base {base_branch}"
     text = (
@@ -150,15 +150,15 @@ def remote_implement_directive(issue_url, branch, base_branch=None, stack_base=N
         "Web tools (Web Search and webfetch) are unavailable in this run; do not call them. "
         "Edit files in the worktree, and iterate until the issue's focused "
         "verification tests pass. While you iterate, run only those focused tests. "
-        "`GHFLOW_CLI` is already set in the environment; use `python3 \"$GHFLOW_CLI\"` and "
+        "`GHFLOW_CLI` is already set in the environment; use `\"$GHFLOW_CLI\"` and "
         "do not re-export it. For symbol lookups, run "
-        "`python3 \"$GHFLOW_CLI\" tags brief SYMBOL...` before `grep` or a full read. "
+        "`\"$GHFLOW_CLI\" tags brief SYMBOL...` before `grep` or a full read. "
         "When the focused tests pass, author a clean Conventional Commit message describing what "
         "was changed and why (this will also be used as the pull request title), and write a "
         "concise PR description (2-4 bullet points) to summary.md. "
         "The PR description must explicitly include 'Closes #...' matching the issue number. "
         "Then run the ghflow build complete command as your final action: "
-        "`python3 \"$GHFLOW_CLI\" build complete --message \"...\" --body-file summary.md`. "
+        "`\"$GHFLOW_CLI\" build complete --message \"...\" --body-file summary.md`. "
         "It runs the full project checks, commits with your message (omitting summary.md from git history), "
         "pushes, and opens or updates the pull request with your title and description in one step. "
         "That push publishes your work; the runner does not push this branch for you. "
@@ -180,7 +180,7 @@ def remote_repair_conflict_directive(issue_url, pr_url, branch, base_branch=None
     pr_note = f" ({pr_url})" if pr_url else ""
     return (
         "Workspace: you own your workspace in this run. Your first action MUST be "
-        f'`python3 "$GHFLOW_CLI" worktree ensure {issue_url} --branch {branch} --base {base_name}`. '
+        f'`"$GHFLOW_CLI" worktree ensure {issue_url} --branch {branch} --base {base_name}`. '
         "It checks out or reuses the PR branch worktree and prints `cd_command`; change to that "
         "directory before reading or editing files, and never edit the primary checkout. "
         f"Next, fetch and merge `origin/{base_name}`: "
@@ -189,9 +189,9 @@ def remote_repair_conflict_directive(issue_url, pr_url, branch, base_branch=None
         "and resolve every conflict marker while preserving both intents; do not drop either side "
         "to make the merge quiet. "
         "Run the focused verification tests for the conflicting paths and run the project gate once "
-        'with `python3 "$GHFLOW_CLI" gate --summary --cmd "make check"`. '
-        'Commit the merge resolution (`git add -A && python3 "$GHFLOW_CLI" exec -- git commit --no-edit`) '
-        f'and push to the PR branch (`python3 "$GHFLOW_CLI" exec -- git push origin HEAD:{branch}`). '
+        'with `"$GHFLOW_CLI" gate --summary --cmd "make check"`. '
+        'Commit the merge resolution (`git add -A && "$GHFLOW_CLI" exec -- git commit --no-edit`) '
+        f'and push to the PR branch (`"$GHFLOW_CLI" exec -- git push origin HEAD:{branch}`). '
         "Your push publishes this branch; the runner does not push it for you. "
         "Do not merge; a fresh review must cover the repaired head."
     )
@@ -203,16 +203,16 @@ def remote_address_pr_review_directive(issue_url, pr_url, branch, base_branch=No
     pr_note = f" ({pr_url})" if pr_url else ""
     return (
         "Workspace: you own your workspace in this run. Your first action MUST be "
-        f'`python3 "$GHFLOW_CLI" worktree ensure {issue_url} --branch {branch} --base {base_name}`. '
+        f'`"$GHFLOW_CLI" worktree ensure {issue_url} --branch {branch} --base {base_name}`. '
         "It checks out or reuses the PR branch worktree and prints `cd_command`; change to that "
         "directory before reading or editing files, and never edit the primary checkout. "
         f"Read the review feedback on the pull request{pr_note} with "
-        '`python3 "$GHFLOW_CLI" pr-state PR_URL`, including reviews, inline comments, and CI state. '
+        '`"$GHFLOW_CLI" pr-state PR_URL`, including reviews, inline comments, and CI state. '
         "Fix each actionable finding within the issue scope, update the tests, and explain a "
         "disputed suggestion with evidence in a reply comment. Run the focused tests and the project "
-        'gate once with `python3 "$GHFLOW_CLI" gate --summary --cmd "make check"`. '
-        'Commit the corrections (`git add -A && python3 "$GHFLOW_CLI" exec -- git commit -m "..."`) '
-        f'and push to the PR branch (`python3 "$GHFLOW_CLI" exec -- git push origin HEAD:{branch}`). '
+        'gate once with `"$GHFLOW_CLI" gate --summary --cmd "make check"`. '
+        'Commit the corrections (`git add -A && "$GHFLOW_CLI" exec -- git commit -m "..."`) '
+        f'and push to the PR branch (`"$GHFLOW_CLI" exec -- git push origin HEAD:{branch}`). '
         "Your push publishes the commit; the runner does not push this branch for you. "
         "Do not merge."
     )

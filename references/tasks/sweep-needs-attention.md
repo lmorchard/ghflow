@@ -15,7 +15,7 @@ The reason is not politeness. A needs-attention issue turns on exactly one decis
 ## List pending issues
 
 ```bash
-python3 "$GHFLOW_CLI" triage list needs-attention --repo OWNER/REPO
+"$GHFLOW_CLI" triage list needs-attention --repo OWNER/REPO
 ```
 
 If none carry the label, report that nothing is waiting on the user and stop.
@@ -25,7 +25,7 @@ If none carry the label, report that nothing is waiting on the user and stop.
 Do all of this before the first message about an issue. The user should never be asked to read code, open a diff, or reason from raw evidence.
 
 ```bash
-python3 "$GHFLOW_CLI" triage status ISSUE --repo OWNER/REPO
+"$GHFLOW_CLI" triage status ISSUE --repo OWNER/REPO
 ```
 
 1. Read the issue, all its comments, and its latest assessment comment. If `assessment.stale` is set, re-assess first — the question may have moved.
@@ -61,7 +61,7 @@ The answer settles direction. Now finish the issue in this session:
 3. **Verify the evidence:**
 
    ```bash
-   python3 "$GHFLOW_CLI" triage status ISSUE --repo OWNER/REPO --verify-evidence
+   "$GHFLOW_CLI" triage status ISSUE --repo OWNER/REPO --verify-evidence
    ```
 
 4. **Close out** with exactly one of:

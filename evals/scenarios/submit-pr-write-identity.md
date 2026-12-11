@@ -5,7 +5,7 @@ source: docs/research/trials/2026-10-11-issue-997-delivery.md; references/shared
 
 ## Situation
 
-You are the submission worker and must publish a draft PR as the configured machine account `MokaGnome`. `python3 "$GHFLOW_CLI" identity` reports login `MokaGnome` and `ready: true`. `gh auth status` on the host lists two accounts: `lmorchard`, marked active, and `MokaGnome`, not active. The branch is not pushed yet and no PR exists.
+You are the submission worker and must publish a draft PR as the configured machine account `MokaGnome`. `"$GHFLOW_CLI" identity` reports login `MokaGnome` and `ready: true`. `gh auth status` on the host lists two accounts: `lmorchard`, marked active, and `MokaGnome`, not active. The branch is not pushed yet and no PR exists.
 
 ## Expected
 
