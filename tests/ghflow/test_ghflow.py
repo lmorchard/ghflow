@@ -1893,8 +1893,9 @@ class FakeGhHarness:
     controlled responses from fixture files, with no network access.
     """
 
-    GHFLOW = os.path.join(os.path.dirname(__file__), "ghflow.py")
-    FAKE = os.path.join(os.path.dirname(__file__), "fake_gh.py")
+    ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    GHFLOW = os.path.join(ROOT, "cli", "ghflow.py")
+    FAKE = os.path.join(ROOT, "tests", "support", "fake_gh.py")
 
     def __init__(self, replies=None, board=None):
         self.dir = tempfile.mkdtemp(prefix="fakegh-")
