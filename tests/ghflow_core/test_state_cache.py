@@ -15,8 +15,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 import ghflow
-import scheduler
-import state_cache
+from ghflow_core.scheduling import scheduler
+from ghflow_core.scheduling import state_cache
 import ghflow_core.transport as transport
 
 
@@ -162,7 +162,7 @@ class CacheRecordTests(unittest.TestCase):
     def test_failed_replace_leaves_the_old_record_and_no_temp_file(self):
         state_cache.save(self.path, make_snapshot([make_issue(1)]), now=T0)
         before = self.path.read_text(encoding="utf-8")
-        with patch("state_cache.os.replace", side_effect=OSError("disk full")):
+        with patch("ghflow_core.scheduling.state_cache.os.replace", side_effect=OSError("disk full")):
             with self.assertRaises(OSError):
                 state_cache.save(self.path, make_snapshot([make_issue(2)]), now=T0)
         self.assertEqual(self.path.read_text(encoding="utf-8"), before)

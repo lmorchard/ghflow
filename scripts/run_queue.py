@@ -41,8 +41,8 @@ from runner_workspace import (
     worktree_snapshot,
     worktree_status,
 )
-from cli import scheduler, state_cache
-from cli.scheduler import auto_merge_eligible, is_verdict_blocking, next_step
+from ghflow_core.scheduling import scheduler, state_cache
+from ghflow_core.scheduling.scheduler import auto_merge_eligible, is_verdict_blocking, next_step
 
 DEFAULT_FLOOR_MINUTES = 30
 CORRECTION_LIMIT = 2
@@ -2217,7 +2217,7 @@ def refresh_tags(cwd=None):
     if not cwd or not Path(cwd).is_dir():
         return None
     try:
-        from cli import tags as tags_mod
+        from ghflow_core import tags as tags_mod
     except ImportError:
         print(f"[{time.strftime('%X')}] Symbol index: ctags module unavailable; using git grep", flush=True)
         return None
@@ -2285,12 +2285,9 @@ def find_subsystem_symbols(symbols, cwd=None, limit_per_symbol=3):
     global _SYMBOL_SOURCE_WARNED
     tags_mod = None
     try:
-        from cli import tags as tags_mod
+        from ghflow_core import tags as tags_mod
     except ImportError:
-        try:
-            import tags as tags_mod
-        except ImportError:
-            pass
+        pass
     if tags_mod is None and not _SYMBOL_SOURCE_WARNED:
         print(f"[{time.strftime('%X')}] Symbol index: ctags module unavailable; using git grep", flush=True)
         _SYMBOL_SOURCE_WARNED = True
@@ -3115,7 +3112,7 @@ def format_run_summary(records, park_failures, notes_dir, start_time, cwd=None, 
         if text:
             lines += ["", "## Follow-ups", "", text]
     try:
-        from cli.session import format_tokens, parse_session_log
+        from ghflow_core.session_log import format_tokens, parse_session_log
         logs = sorted(Path(notes_dir).glob("session-*.log"))
         totals = [parse_session_log(log) for log in logs]
         turns = sum(p.get("total_turns", 0) for p in totals)

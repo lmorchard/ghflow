@@ -8,7 +8,7 @@ from unittest import mock
 
 import run_queue
 import scheduler_observer
-from cli import next_action, scheduler
+from ghflow_core.scheduling import next_action, scheduler
 
 
 def pr_record(number=10, *, head="c1", draft=True, ci=None, mergeable="MERGEABLE",

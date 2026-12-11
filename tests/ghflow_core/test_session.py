@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-import session
+from ghflow_core import session_log as session
 
 
 def _write_session(directory, command):

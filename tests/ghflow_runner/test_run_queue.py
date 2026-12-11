@@ -4402,7 +4402,7 @@ class SymbolIndexTests(unittest.TestCase):
                     "kind": "function", "scope": None, "pattern": "def _foo(): pass"
                 }]
             }
-            with patch("cli.tags.find_tags", return_value=(fake_tag_res, 0)):
+            with patch("ghflow_core.tags.find_tags", return_value=(fake_tag_res, 0)):
                 res = run_queue.find_subsystem_symbols(["_foo"], cwd=tmp)
             self.assertEqual(len(res), 1)
             self.assertEqual(res[0]["symbol"], "_foo")

@@ -38,10 +38,7 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-try:
-    import scheduler
-except ImportError:
-    from cli import scheduler
+from ghflow_core.scheduling import scheduler
 
 
 CACHE_VERSION = 1
@@ -704,11 +701,16 @@ def make_server(*, cache_path, secret, host="127.0.0.1", port=0,
 
 
 def serve(*, cache_path, secret, host="127.0.0.1", port=0,
-          max_age=DEFAULT_MAX_AGE):
-    """Run the signed event receiver until interrupted."""
+          max_age=DEFAULT_MAX_AGE, announce=None):
+    """Run the signed event receiver until interrupted.
+
+    ``announce`` is called with ``(host, port)`` once the socket is bound, so the
+    frontend can report the bound port without this module printing.
+    """
     server = make_server(cache_path=cache_path, secret=secret, host=host,
                          port=port, max_age=max_age)
-    print(f"listening on {host}:{server.server_port}", flush=True)
+    if announce is not None:
+        announce(host, server.server_port)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

@@ -8,6 +8,7 @@ at definition time, so an omitted dependency uses the real transport.
 
 import json
 import os
+import re
 import shlex
 import stat
 import subprocess
@@ -335,3 +336,132 @@ def identity_env(identity, base_env=None):
         env["GIT_CONFIG_PARAMETERS"] = " ".join(kept_parameters)
 
     return env
+
+
+# Git command guards, reference parsers, and the checkout repository reader.
+
+GIT_WRITE_SUBCOMMANDS = frozenset(
+    {
+        "add",
+        "am",
+        "apply",
+        "checkout",
+        "cherry-pick",
+        "clean",
+        "commit",
+        "merge",
+        "mv",
+        "pull",
+        "rebase",
+        "reset",
+        "restore",
+        "revert",
+        "rm",
+        "stash",
+        "switch",
+    }
+)
+
+
+def git_subcommand(command):
+    """Return the Git subcommand of a direct invocation, or None.
+
+    Skips Git's global options and their values (``-C path``, ``-c key=value``,
+    ``--git-dir``, …) so ``git -C work commit`` is recognized as ``commit``.
+    """
+    if not command or os.path.basename(command[0]) not in {"git", "git.exe"}:
+        return None
+    index = 1
+    takes_value = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env"}
+    while index < len(command):
+        token = command[index]
+        if token == "--":
+            index += 1
+            break
+        if token in takes_value:
+            index += 2
+            continue
+        if token.startswith("-"):
+            index += 1
+            continue
+        return token
+    return command[index] if index < len(command) else None
+
+
+def is_git_commit_command(command):
+    """Recognize a direct Git commit invocation without inspecting scripts."""
+    return git_subcommand(command) == "commit"
+
+
+def is_git_write_command(command):
+    """Recognize a direct Git write (commit, add, reset, merge, …)."""
+    return git_subcommand(command) in GIT_WRITE_SUBCOMMANDS
+
+
+def guard_primary_checkout(command, *, allow_primary=False, cwd=None, git=None):
+    """Refuse a Git write in the primary checkout on the default branch.
+
+    Returns an error message, or None when the command may run. A linked
+    worktree, a non-default branch, an unrecognized command, or a repository
+    with no resolvable origin default branch is left to the caller.
+    """
+    from ghflow_core import facts, worktree
+
+    if allow_primary or not is_git_write_command(command):
+        return None
+    git = git or facts.run_git
+    start = Path.cwd() if cwd is None else Path(cwd)
+    try:
+        top = Path(git(["rev-parse", "--show-toplevel"], start).strip()).resolve()
+        primary = worktree.primary_checkout(start, git).resolve()
+        branch = git(["rev-parse", "--abbrev-ref", "HEAD"], start).strip()
+        base = facts.default_branch(primary, git)
+    except (GhError, OSError, ValueError):
+        return None
+    if top == primary and branch == base:
+        return (
+            f"Refusing to run `git {git_subcommand(command)}` in the primary checkout on '{base}'. "
+            "Create an issue worktree with `ghflow worktree ensure ISSUE` and run the command there, "
+            "or pass --allow-primary for a deliberate primary-checkout change."
+        )
+    return None
+
+
+PR_URL_PATTERN = r"https://github\.com/([^/]+/[^/]+)/pull/(\d+)"
+ISSUE_URL_PATTERN = r"https://github\.com/([^/]+/[^/]+)/issues/(\d+)"
+PR_URL_ERROR = "That is a PR URL. Give the issue URL, or use `pr-state` for the PR."
+ISSUE_URL_ERROR = "Give an issue URL, or an issue number with --repo OWNER/NAME."
+
+
+def checkout_repo(cwd=None, git=None):
+    """Return OWNER/NAME from the checkout that contains cwd, or None outside a checkout."""
+    from ghflow_core import facts
+
+    git = git or facts.run_git
+    try:
+        root = git(["rev-parse", "--show-toplevel"], Path.cwd() if cwd is None else cwd).strip()
+        url = git(["remote", "get-url", "origin"], root).strip()
+    except (GhError, OSError):
+        return None
+    return facts.parse_remote(url)
+
+
+def parse_issue(ref, repo, cwd=None, git=None):
+    """Resolve an issue URL, or a bare number through --repo or the current checkout.
+
+    A PR URL is refused, because a PR can close no issue or several issues; the caller
+    uses the PR operations instead.
+    """
+    match = re.match(ISSUE_URL_PATTERN, ref)
+    if match:
+        return match.group(1), int(match.group(2))
+    shorthand = re.match(r"^([^/#\s]+/[^/#\s]+)#([0-9]+)$", ref)
+    if shorthand:
+        return shorthand.group(1), int(shorthand.group(2))
+    if re.match(PR_URL_PATTERN, ref):
+        raise SystemExit(PR_URL_ERROR)
+    if ref.isdigit():
+        repo = repo or checkout_repo(cwd, git)
+        if repo:
+            return repo, int(ref)
+    raise SystemExit(ISSUE_URL_ERROR)

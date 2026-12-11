@@ -8,7 +8,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import run_queue
-from cli import state_cache
+from ghflow_core.scheduling import state_cache
 
 
 T0 = datetime(2026, 6, 1, 12, 0, tzinfo=timezone.utc)

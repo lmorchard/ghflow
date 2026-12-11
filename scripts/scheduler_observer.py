@@ -15,15 +15,16 @@ boundary plus a monitor event that links it.
 
 import hashlib
 import json
+import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
 
 try:
-    from cli import next_action, scheduler
+    from ghflow_core.scheduling import next_action, scheduler
 except ImportError:
-    import next_action
-    import scheduler
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+    from ghflow_core.scheduling import next_action, scheduler
 
 
 SCHEMA = "ghflow-scheduler-observer/1"
@@ -365,7 +366,7 @@ def _policy_identity(auto_merge, correction_limit):
 
 
 def _live_acquire(**kwargs):
-    from cli.ghflow import board_items, field_name
+    from ghflow_core.board import board_items, field_name
     return next_action.acquire_state(board_reader=board_items, field_name=field_name, **kwargs)
 
 

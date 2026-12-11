@@ -12,20 +12,11 @@ import json
 import re
 import shutil
 import subprocess
-import sys
 from datetime import datetime
 from pathlib import Path
 
-try:
-    import facts
-except ImportError:
-    from cli import facts
-
-try:
-    from ghflow_core import transport
-except ImportError:
-    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-    from ghflow_core import transport
+from ghflow_core import facts
+from ghflow_core import transport
 
 GhError = transport.GhError
 response_type = transport.response_type
@@ -311,7 +302,7 @@ def worktree_prepare(issue_url, branch=None, cwd=None, path=None, copy=(), setup
     # Extract target symbols via tags if available
     target_symbols = []
     try:
-        from cli import tags as tags_mod
+        from ghflow_core import tags as tags_mod
         cands = re.findall(r"`([^`\n]+)`", f"{title}\n{body}")
         clean_cands = [re.sub(r"\(\s*\)$", "", c).strip().lstrip("#") for c in cands]
         valid_cands = [c for c in clean_cands if len(c) >= 3 and not c.startswith("make")]

@@ -1,12 +1,10 @@
 """Test suite for the ghflow skill repository.
 
-The suite still imports production modules by their flat names (`import ghflow`,
-`import facts`, `import run_queue`), and mocks their attributes by the same names
-(`patch("facts.x")`). Prepend the checkout root and the production directories so
-those imports resolve from the new `tests/` location without per-test changes.
-
-This bootstrap is transitional: the package layout work in #447/#448 removes the
-need to add production directories to `sys.path`.
+Shared production modules are imported from their packages (`from ghflow_core
+import facts`, `patch("ghflow_core.facts.x")`). The transitional entrypoints in
+`cli/` and `scripts/` are still imported by their flat names (`import ghflow`,
+`import run_queue`), so the checkout root and those directories are on the
+import path. This bootstrap goes away when #447 and #448 finish the extraction.
 """
 
 import sys

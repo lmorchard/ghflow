@@ -5,7 +5,7 @@ import unittest
 from datetime import datetime
 from pathlib import Path
 
-from facts import refresh_facts_sources
+from ghflow_core.facts import refresh_facts_sources
 
 
 def g(*args, cwd):

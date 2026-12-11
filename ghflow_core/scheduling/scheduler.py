@@ -18,10 +18,7 @@ The ranking is the fixed lexicographic order settled in issue #363:
 
 import re
 
-try:
-    import merge as _merge
-except ImportError:
-    from cli import merge as _merge
+from ghflow_core import merge as _merge
 
 
 SCHEMA_VERSION = 1
