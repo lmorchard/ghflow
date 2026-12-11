@@ -2563,11 +2563,28 @@ class OneActionDispatchTests(unittest.TestCase):
         self.assertIn("reselection would repeat the same action", parks[0])
         self.assertIn(("https://github.com/o/r/issues/2", "implement-issue"), steps)
 
+    def capture_monitor(self, created):
+        real_monitor = monitor.Monitor
+
+        def factory(*args, **kwargs):
+            instance = real_monitor(*args, **kwargs)
+            created["monitor"] = instance
+            return instance
+
+        return patch("ghflow_runner.loop.monitor_mod.Monitor", side_effect=factory)
+
+    def assert_single_selection(self, session_monitor):
+        names = [check["name"] for check in session_monitor.checks]
+        self.assertEqual(names.count("selection"), 1,
+                         "the boundary records exactly one selection, even across retries")
+
     def test_a_transient_incomplete_observation_is_retried_and_dispatched(self):
         broken = self.snapshot([], complete=False,
                                errors=[{"part": "board", "error": "timeout"}])
         recovered = self.snapshot([self.issue(1)])
-        with patch("ghflow_runner.loop.OBSERVATION_RETRY_DELAY_SECONDS", 0), \
+        created = {}
+        with self.capture_monitor(created), \
+             patch("ghflow_runner.loop.OBSERVATION_RETRY_DELAY_SECONDS", 0), \
              patch("ghflow_runner.loop.time.sleep") as sleep:
             ret, output, steps, merged, calls = self.run_main(
                 [broken, recovered, self.snapshot([])])
@@ -2577,11 +2594,14 @@ class OneActionDispatchTests(unittest.TestCase):
         self.assertEqual(len(calls), 3, "one retry, then the next boundary")
         self.assertIn("Observation recovered on retry 1/3", output)
         sleep.assert_called_once_with(0)
+        self.assert_single_selection(created["monitor"])
 
     def test_a_persistent_incomplete_observation_fails_the_run(self):
         broken = self.snapshot([], complete=False,
                                errors=[{"part": "board", "error": "read failed"}])
-        with patch("ghflow_runner.loop.OBSERVATION_RETRIES", 3), \
+        created = {}
+        with self.capture_monitor(created), \
+             patch("ghflow_runner.loop.OBSERVATION_RETRIES", 3), \
              patch("ghflow_runner.loop.OBSERVATION_RETRY_DELAY_SECONDS", 0), \
              patch("ghflow_runner.loop.time.sleep"):
             ret, output, steps, _, calls = self.run_main([broken] * 4)
@@ -2593,6 +2613,11 @@ class OneActionDispatchTests(unittest.TestCase):
         self.assertIn("scheduler_acquisition (boundary)", output)
         self.assertIn("Stopped: observation failed", output)
         self.assertNotIn("scope exhausted", output)
+        names = [check["name"] for check in created["monitor"].checks]
+        self.assertEqual(names.count("scheduler_acquisition"), 1,
+                         "one alert for the persistent failure, not one per retry")
+        self.assertEqual(names.count("selection"), 0,
+                         "an incomplete observation records no selection")
 
     def test_observation_retries_are_bounded_by_the_configured_count(self):
         broken = self.snapshot([], complete=False,

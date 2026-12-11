@@ -3676,12 +3676,6 @@ def run(args, raw_argv, exclude, parser):
         prefetched = {}
         final_snapshot = snapshot
         note_scope(snapshot)
-        if kind == "queue" and not selection_recorded:
-            record_selection(snapshot)
-            selection_recorded = True
-        if kind == "parent" and parent_ref not in recorded_parents:
-            record_selection(snapshot)
-            recorded_parents.add(parent_ref)
 
         decision = scheduler.decide(snapshot)
         if not decision.get("complete"):
@@ -3706,8 +3700,6 @@ def run(args, raw_argv, exclude, parser):
                 snapshot = observe_scope({})
                 final_snapshot = snapshot
                 note_scope(snapshot)
-                if kind == "queue" or parent_ref is not None:
-                    record_selection(snapshot)
                 decision = scheduler.decide(snapshot)
                 if decision.get("complete"):
                     print(f"[{time.strftime('%X')}] Observation recovered on retry "
@@ -3728,6 +3720,16 @@ def run(args, raw_argv, exclude, parser):
                 session_monitor.write(force=True)
                 run_stop_reason = run_stop_reason or "observation failed"
                 break
+
+        # Selection is recorded once per boundary, and only for a complete
+        # observation: a failed read must not publish a selection it could not
+        # verify, and retries must not duplicate the record.
+        if kind == "queue" and not selection_recorded:
+            record_selection(snapshot)
+            selection_recorded = True
+        if kind == "parent" and parent_ref not in recorded_parents:
+            record_selection(snapshot)
+            recorded_parents.add(parent_ref)
 
         chosen = decision.get("chosen")
         if observer is not None:
