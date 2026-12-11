@@ -2,7 +2,7 @@
 
 The deterministic runner selects, reconciles, retries, waits, merges, and stops
 on its own. This module observes those existing boundaries. For each one it
-acquires exactly one snapshot through the ``ghflow next`` adapter, asks the
+acquires exactly one snapshot through the ``ghflow-runner next`` adapter, asks the
 pure scheduler for advice over that snapshot, and records the legacy choice and
 the proposed action side by side.
 

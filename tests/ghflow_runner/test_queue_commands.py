@@ -1,0 +1,279 @@
+"""Controller queue command tests: preflight and detached-run status."""
+
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+import unittest
+from datetime import datetime
+from pathlib import Path
+from unittest.mock import patch
+
+from ghflow_runner.queue_commands import queue_preflight, queue_status
+
+
+class QueuePreflightTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.out = Path(self.tmp) / "out"
+        self.checkout = Path(self.tmp) / "checkout"
+        self.checkout.mkdir()
+        self.identity = {"ready": True, "login": "FakeBot", "configured": True,
+                         "token_present": True, "source": "test"}
+
+    def fake_run(self, dirty="", account='{"login": "FakeBot"}'):
+        def run(args, **kwargs):
+            if args[:2] == ["ps", "-p"]:
+                return subprocess.CompletedProcess(args, 1, "", "")
+            if args[:2] == ["gh", "api"]:
+                return subprocess.CompletedProcess(args, 0, account, "")
+            if args[:3] == ["git", "-C", str(self.checkout)]:
+                rest = args[3:]
+                if rest[:3] == ["rev-parse", "--abbrev-ref", "HEAD"]:
+                    return subprocess.CompletedProcess(args, 0, "main\n", "")
+                if rest[:3] == ["symbolic-ref", "--short", "refs/remotes/origin/HEAD"]:
+                    return subprocess.CompletedProcess(args, 0, "origin/main\n", "")
+                if rest[:2] == ["status", "--short"]:
+                    return subprocess.CompletedProcess(args, 0, dirty, "")
+            return subprocess.CompletedProcess(args, 1, "", "")
+        return run
+
+    def select(self, ready=1, parked=0):
+        selection = [{"number": index + 1} for index in range(ready)]
+        return lambda owner, project: ({"status_counts": {"Ready": ready},
+                                        "selection": selection, "parked": [{}] * parked}, 0)
+
+    def test_detects_a_live_pid_from_proc_and_stops(self):
+        self.out.mkdir()
+        (self.out / "run.pid").write_text("4242\n", encoding="utf-8")
+        proc = Path(self.tmp) / "proc"
+        (proc / "4242").mkdir(parents=True)
+        result, status = queue_preflight("o", 6, self.checkout, self.out,
+                                         identity_fn=lambda: self.identity,
+                                         select_fn=self.select(), run=self.fake_run(),
+                                         proc_root=proc)
+        self.assertEqual(status, 3)
+        self.assertEqual(result["failed"], "active_pid")
+        self.assertEqual(result["checks"][0]["detail"]["live"][0]["pid"], 4242)
+        self.assertEqual(len(result["checks"]), 1)
+
+    def test_rejects_an_unready_identity(self):
+        result, status = queue_preflight("o", 6, self.checkout, self.out,
+                                         identity_fn=lambda: {"ready": False, "login": None},
+                                         select_fn=self.select(), run=self.fake_run())
+        self.assertEqual(status, 3)
+        self.assertEqual(result["failed"], "identity")
+        self.assertEqual([check["name"] for check in result["checks"]], ["active_pid", "identity"])
+
+    def test_accepts_a_matching_account_case_insensitively(self):
+        result, status = queue_preflight("o", 6, self.checkout, self.out,
+                                         identity_fn=lambda: self.identity,
+                                         account_fn=lambda identity: "fakebot",
+                                         select_fn=self.select(), run=self.fake_run())
+        self.assertEqual(status, 0)
+        self.assertTrue(result["ok"])
+        check = next(check for check in result["checks"]
+                     if check["name"] == "identity_account")
+        self.assertTrue(check["ok"])
+        self.assertEqual(check["detail"]["login"], "fakebot")
+        self.assertEqual(check["detail"]["selected"], "FakeBot")
+
+    def test_rejects_a_mismatched_account_without_writing(self):
+        result, status = queue_preflight("o", 6, self.checkout, self.out,
+                                         identity_fn=lambda: self.identity,
+                                         account_fn=lambda identity: "OtherBot",
+                                         select_fn=self.select(), run=self.fake_run())
+        self.assertEqual(status, 3)
+        self.assertEqual(result["failed"], "identity_account")
+        self.assertIn("OtherBot", result["checks"][-1]["detail"]["error"])
+        self.assertEqual(list(self.out.glob("aborted-*.json")), [])
+
+    def test_rejects_an_unreadable_account(self):
+        cases = [
+            ("", 1, "fake gh failure"),
+            ("not json", 0, "unreadable"),
+            ('{"login": ""}', 0, "no login"),
+        ]
+        for stdout, exit_code, expected in cases:
+            def run(args, _stdout=stdout, _exit=exit_code, **kwargs):
+                if args[:2] == ["gh", "api"]:
+                    stderr = "fake gh failure" if _exit else ""
+                    return subprocess.CompletedProcess(args, _exit, _stdout, stderr)
+                return self.fake_run()(args, **kwargs)
+            result, status = queue_preflight("o", 6, self.checkout, self.out,
+                                             identity_fn=lambda: self.identity,
+                                             select_fn=self.select(), run=run)
+            self.assertEqual(status, 3)
+            self.assertEqual(result["failed"], "identity_account")
+            self.assertIn(expected, result["checks"][-1]["detail"]["error"])
+
+    def test_rejects_a_worker_command_without_the_executable_bit(self):
+        worker = Path(self.tmp) / "worker"
+        worker.write_text("#!/bin/sh\n", encoding="utf-8")
+        worker.chmod(0o600)
+        result, status = queue_preflight("o", 6, self.checkout, self.out, worker_cmd=str(worker),
+                                         identity_fn=lambda: self.identity,
+                                         select_fn=self.select(), run=self.fake_run())
+        self.assertEqual(status, 3)
+        self.assertEqual(result["failed"], "worker_cmd")
+        self.assertFalse(result["checks"][-1]["detail"]["executable"])
+
+    def test_resolves_a_bare_worker_command_through_path(self):
+        bindir = Path(self.tmp) / "bin"
+        bindir.mkdir()
+        worker = bindir / "fake-worker"
+        worker.write_text("#!/bin/sh\n", encoding="utf-8")
+        worker.chmod(0o700)
+        with patch.dict(os.environ, {"PATH": str(bindir)}, clear=False):
+            result, status = queue_preflight("o", 6, self.checkout, self.out,
+                                             worker_cmd="fake-worker",
+                                             identity_fn=lambda: self.identity,
+                                             select_fn=self.select(), run=self.fake_run())
+        self.assertEqual(status, 0)
+        detail = [check for check in result["checks"]
+                  if check["name"] == "worker_cmd"][0]["detail"]
+        self.assertEqual(detail["path"], str(worker))
+        self.assertTrue(detail["executable"])
+
+    def ff_run(self, pull_status=0):
+        base = self.fake_run()
+
+        def run(args, **kwargs):
+            if args[:4] == ["git", "-C", str(self.checkout), "pull"]:
+                stdout = "Updating abc..def\n" if pull_status == 0 else ""
+                stderr = "" if pull_status == 0 else "fatal: not a fast-forward\n"
+                return subprocess.CompletedProcess(args, pull_status, stdout, stderr)
+            return base(args, **kwargs)
+        return run
+
+    def test_fast_forward_pulls_the_checkout(self):
+        skill = Path(self.tmp) / "skill"
+        skill.mkdir()
+        result, status = queue_preflight("o", 6, self.checkout, self.out, fast_forward=True,
+                                         identity_fn=lambda: self.identity,
+                                         select_fn=self.select(), run=self.ff_run(),
+                                         skill_checkout=skill)
+        self.assertEqual(status, 0)
+        self.assertTrue(result["ok"])
+        detail = [check for check in result["checks"]
+                  if check["name"] == "fast_forward"][0]["detail"]
+        self.assertEqual([pull["path"] for pull in detail["pulls"]], [str(self.checkout)])
+        self.assertEqual(detail["pulls"][0]["exit"], 0)
+
+    def test_a_failed_fast_forward_stops_the_preflight(self):
+        skill = Path(self.tmp) / "skill"
+        skill.mkdir()
+        result, status = queue_preflight("o", 6, self.checkout, self.out, fast_forward=True,
+                                         identity_fn=lambda: self.identity,
+                                         select_fn=self.select(), run=self.ff_run(1),
+                                         skill_checkout=skill)
+        self.assertEqual(status, 3)
+        self.assertEqual(result["failed"], "fast_forward")
+        self.assertEqual([check["name"] for check in result["checks"]][-1], "fast_forward")
+
+    def test_rejects_a_dirty_checkout(self):
+        result, status = queue_preflight("o", 6, self.checkout, self.out,
+                                         identity_fn=lambda: self.identity,
+                                         select_fn=self.select(),
+                                         run=self.fake_run(dirty=" M cli/ghflow.py\n"))
+        self.assertEqual(status, 3)
+        self.assertEqual(result["failed"], "checkout")
+        self.assertEqual(result["checks"][-1]["detail"]["dirty"], [" M cli/ghflow.py"])
+
+    def test_an_empty_ready_queue_writes_an_aborted_record(self):
+        result, status = queue_preflight("o", 6, self.checkout, self.out,
+                                         identity_fn=lambda: self.identity,
+                                         select_fn=self.select(ready=0),
+                                         run=self.fake_run(), write_aborted=True,
+                                         now=datetime(2026, 12, 8, 11, 0))
+        self.assertEqual(status, 3)
+        self.assertEqual(result["failed"], "queue_select")
+        aborted = self.out / "aborted-2026-12-08.json"
+        self.assertTrue(aborted.is_file())
+        self.assertEqual(json.loads(aborted.read_text(encoding="utf-8"))["failed"], "queue_select")
+
+    def test_a_clean_state_passes_every_check(self):
+        result, status = queue_preflight("o", 6, self.checkout, self.out,
+                                         identity_fn=lambda: self.identity,
+                                         select_fn=self.select(), run=self.fake_run())
+        self.assertEqual(status, 0)
+        self.assertTrue(result["ok"])
+        self.assertEqual([check["name"] for check in result["checks"]],
+                         ["active_pid", "identity", "identity_account", "worker_cmd", "checkout",
+                          "queue_select"])
+        self.assertEqual(result["checks"][-1]["detail"]["ready"], 1)
+
+
+class QueueStatusTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.out = Path(self.tmp)
+        self.log = self.out / "run.log"
+        self.log.write_text("one\ntwo\nthree\nfour\n", encoding="utf-8")
+
+    def write_latest(self, **overrides):
+        data = {"pid": 4242, "log_path": str(self.log),
+                "start_time": "2026-12-08T10:00:00+0000",
+                "stop_time": None, "exit_code": None}
+        data.update(overrides)
+        (self.out / "latest.json").write_text(json.dumps(data), encoding="utf-8")
+
+    def test_reports_a_running_process_and_a_bounded_tail(self):
+        self.write_latest()
+        proc = self.out / "proc"
+        (proc / "4242").mkdir(parents=True)
+        result, status = queue_status(self.out, tail=2, run=self.fake_run(), proc_root=proc)
+        self.assertEqual(status, 0)
+        self.assertTrue(result["running"])
+        self.assertEqual(result["state"], "running")
+        self.assertEqual(result["tail"], ["three", "four"])
+
+    def test_reports_an_exited_process_outcome(self):
+        self.write_latest(stop_time="2026-12-08T12:00:00+0000", exit_code=0)
+        empty = self.out / "emptyproc"
+        empty.mkdir()
+        result, status = queue_status(self.out, tail=3, run=self.fake_run(), proc_root=empty)
+        self.assertEqual(status, 0)
+        self.assertFalse(result["running"])
+        self.assertEqual(result["state"], "exited")
+        self.assertEqual(result["outcome"], "completed")
+        self.assertEqual(result["tail"], ["two", "three", "four"])
+
+    def test_an_exit_without_a_code_is_unknown(self):
+        self.write_latest()
+        empty = self.out / "emptyproc"
+        empty.mkdir()
+        result, _ = queue_status(self.out, tail=0, run=self.fake_run(), proc_root=empty)
+        self.assertEqual(result["outcome"], "unknown")
+        self.assertEqual(result["tail"], [])
+
+    def test_joins_queue_counts_when_the_board_is_given(self):
+        self.write_latest()
+        empty = self.out / "emptyproc"
+        empty.mkdir()
+        result, status = queue_status(
+            self.out, tail=0, owner="o", project=6,
+            select_fn=lambda owner, project: ({"status_counts": {"Ready": 2},
+                                               "selection": [{}, {}], "parked": []}, 0),
+            run=self.fake_run(), proc_root=empty)
+        self.assertEqual(status, 0)
+        self.assertEqual(result["queue"]["ready"], 2)
+        self.assertEqual(result["queue"]["status_counts"], {"Ready": 2})
+
+    def test_missing_latest_json_is_an_error(self):
+        result, status = queue_status(self.out, tail=1, run=self.fake_run())
+        self.assertEqual(status, 1)
+        self.assertEqual(result["errors"][0]["part"], "latest")
+
+    @staticmethod
+    def fake_run():
+        def run(args, **kwargs):
+            return subprocess.CompletedProcess(args, 1, "", "")
+        return run
+
+
+if __name__ == "__main__":
+    unittest.main()
