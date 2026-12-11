@@ -25,7 +25,7 @@ import run_queue  # noqa: E402
 import runner_prompts  # noqa: E402
 import runner_session  # noqa: E402
 from fake_model import FakeModel, FakeModelServer  # noqa: E402
-from session import parse_session_log  # noqa: E402
+from ghflow_core.session_log import parse_session_log  # noqa: E402
 
 OPENCODE = shutil.which("opencode")
 

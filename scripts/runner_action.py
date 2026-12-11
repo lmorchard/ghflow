@@ -109,7 +109,7 @@ def note_session(notebook, step, issue_url, success, info, log_path, state, opti
     telemetry_str = None
     if log_path:
         try:
-            from cli.session import parse_session_log, format_tokens
+            from ghflow_core.session_log import parse_session_log, format_tokens
             p = parse_session_log(log_path)
             if p.get("total_turns"):
                 totals = deps.session_token_totals(p)

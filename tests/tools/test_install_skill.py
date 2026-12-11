@@ -124,8 +124,8 @@ class InstallationTests(unittest.TestCase):
         # from elsewhere and the installed path is a source link.
         result = subprocess.run(
             ["python3", "-c",
-             "import sys; sys.path.insert(0, sys.argv[1]); import facts; print(facts.SKILL_ROOT)",
-             str(installed / "cli")],
+             "import sys; sys.path.insert(0, sys.argv[1]); from ghflow_core import facts; print(facts.SKILL_ROOT)",
+             str(installed)],
             cwd=self.root, text=True, capture_output=True)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(Path(result.stdout.strip()), ROOT)

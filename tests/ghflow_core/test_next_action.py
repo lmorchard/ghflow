@@ -9,8 +9,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 import ghflow
-import next_action
-import scheduler
+from ghflow_core.scheduling import next_action
+from ghflow_core.scheduling import scheduler
 import ghflow_core.transport as transport
 
 

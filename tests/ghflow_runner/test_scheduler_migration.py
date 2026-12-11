@@ -3,7 +3,7 @@
 import unittest
 
 import run_queue
-from cli import scheduler
+from ghflow_core.scheduling import scheduler
 
 
 class OracleMigrationTests(unittest.TestCase):

@@ -38,10 +38,7 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-try:
-    import scheduler
-except ImportError:
-    from cli import scheduler
+from ghflow_core.scheduling import scheduler
 
 
 CACHE_VERSION = 1

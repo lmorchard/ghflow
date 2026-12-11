@@ -12,20 +12,11 @@ import json
 import os
 import re
 import subprocess
-import sys
 import tempfile
 from pathlib import Path
 
-try:
-    import facts
-except ImportError:
-    from cli import facts
-
-try:
-    from ghflow_core import transport
-except ImportError:
-    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-    from ghflow_core import transport
+from ghflow_core import facts
+from ghflow_core import transport
 
 GhError = transport.GhError
 IdentityError = transport.IdentityError

@@ -49,22 +49,6 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 try:
-    import tags
-except ImportError:
-    try:
-        from cli import tags
-    except ImportError:
-        sys.path.insert(0, str(Path(__file__).resolve().parent))
-        import tags
-try:
-    import session as session_mod
-except ImportError:
-    try:
-        from cli import session as session_mod
-    except ImportError:
-        session_mod = None
-
-try:
     from audit_toil import audit_toil, format_markdown_report
 except ImportError:
     try:
@@ -74,10 +58,14 @@ except ImportError:
         from audit_toil import audit_toil, format_markdown_report
 
 try:
-    from ghflow_core import transport
+    from ghflow_core import build, facts, merge, observe, tags, transport, worktree
+    from ghflow_core import session_log as session_mod
+    from ghflow_core.scheduling import next_action, scheduler, state_cache, triage
 except ImportError:
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-    from ghflow_core import transport
+    from ghflow_core import build, facts, merge, observe, tags, transport, worktree
+    from ghflow_core import session_log as session_mod
+    from ghflow_core.scheduling import next_action, scheduler, state_cache, triage
 
 GhError = transport.GhError
 IdentityError = transport.IdentityError
@@ -93,87 +81,6 @@ bare_gh_login = transport.bare_gh_login
 identity_mismatch = transport.identity_mismatch
 resolve_identity = transport.resolve_identity
 identity_env = transport.identity_env
-
-try:
-    import observe
-except ImportError:
-    try:
-        from cli import observe
-    except ImportError:
-        sys.path.insert(0, str(Path(__file__).resolve().parent))
-        import observe
-
-try:
-    import merge
-except ImportError:
-    try:
-        from cli import merge
-    except ImportError:
-        sys.path.insert(0, str(Path(__file__).resolve().parent))
-        import merge
-
-try:
-    import facts
-except ImportError:
-    try:
-        from cli import facts
-    except ImportError:
-        sys.path.insert(0, str(Path(__file__).resolve().parent))
-        import facts
-
-try:
-    import build
-except ImportError:
-    try:
-        from cli import build
-    except ImportError:
-        sys.path.insert(0, str(Path(__file__).resolve().parent))
-        import build
-
-try:
-    import worktree
-except ImportError:
-    try:
-        from cli import worktree
-    except ImportError:
-        sys.path.insert(0, str(Path(__file__).resolve().parent))
-        import worktree
-
-try:
-    import triage
-except ImportError:
-    try:
-        from cli import triage
-    except ImportError:
-        sys.path.insert(0, str(Path(__file__).resolve().parent))
-        import triage
-
-try:
-    import scheduler
-except ImportError:
-    try:
-        from cli import scheduler
-    except ImportError:
-        sys.path.insert(0, str(Path(__file__).resolve().parent))
-        import scheduler
-
-try:
-    import next_action
-except ImportError:
-    try:
-        from cli import next_action
-    except ImportError:
-        sys.path.insert(0, str(Path(__file__).resolve().parent))
-        import next_action
-
-try:
-    import state_cache
-except ImportError:
-    try:
-        from cli import state_cache
-    except ImportError:
-        sys.path.insert(0, str(Path(__file__).resolve().parent))
-        import state_cache
 
 GIT_WRITE_SUBCOMMANDS = frozenset(
     {

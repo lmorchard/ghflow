@@ -14,17 +14,17 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import ghflow
-import facts
+from ghflow_core import facts
 from ghflow import discussion_post, discussion_read, format_discussion_read, issue_comment, GhError, guard_primary_checkout, git_subcommand, is_git_write_command, board_set_status_guarded, budget, estimate_tokens, preamble_text, queue_items, queue_select, queue_summary, queue_preflight, queue_status, park_delivery, review_inspect, review_verdict, run_gate, pr_body, pr_review_post, pr_comment, pr_create, write_handoff, board_set_field, board_set_status, identity_env, IdentityError, main, parse_issue, pr_ready, PREAMBLE_TOKEN_BUDGET, resolve_identity, run_gh
-from facts import (audit_issue, cited_paths, parse_facts_sources, parse_facts_worktree, parse_remote,
+from ghflow_core.facts import (audit_issue, cited_paths, parse_facts_sources, parse_facts_worktree, parse_remote,
                    project_facts, read_runtime, read_skill_source, strip_jsonc)
-from observe import parse_review_verdicts, pr_state, review_summary, verify_commit, pr_changed_files
-from merge import pr_merge, pr_merge_batch, pr_merge_train, merge_block_reason, review_covers_head, merge_hold_reason
-from build import build_finish, build_publish, build_complete, _status_paths
-import worktree
-from worktree import worktree_create, worktree_prepare, worktree_prune_merged, review_prepare, review_cleanup
-import triage
-from triage import (triage_bucket, triage_citations, triage_edit_edge, triage_list, triage_open_children,
+from ghflow_core.observe import parse_review_verdicts, pr_state, review_summary, verify_commit, pr_changed_files
+from ghflow_core.merge import pr_merge, pr_merge_batch, pr_merge_train, merge_block_reason, review_covers_head, merge_hold_reason
+from ghflow_core.build import build_finish, build_publish, build_complete, _status_paths
+from ghflow_core import worktree
+from ghflow_core.worktree import worktree_create, worktree_prepare, worktree_prune_merged, review_prepare, review_cleanup
+from ghflow_core.scheduling import triage
+from ghflow_core.scheduling.triage import (triage_bucket, triage_citations, triage_edit_edge, triage_list, triage_open_children,
                     triage_status, triage_verify_citations)
 
 # The triage module takes the entrypoint's shared board read and field reader as
@@ -2283,7 +2283,7 @@ class PrMergeBatchTests(unittest.TestCase):
         self.assertEqual(result["items"][0]["board"]["items"][0]["status"], "failed")
 
     def test_cli_parses_items_in_order(self):
-        with patch("ghflow.merge.pr_merge_batch", return_value=({"merged": []}, 0)) as batch, \
+        with patch("ghflow_core.merge.pr_merge_batch", return_value=({"merged": []}, 0)) as batch, \
              patch("sys.stdout", new=io.StringIO()):
             status = main(["pr", "merge-batch", "--repo", "o/r", "--method", "merge",
                            "--authorization", self.AUTHORIZATION,
@@ -3705,7 +3705,7 @@ class ProjectFactsTests(unittest.TestCase):
             captured["issue"] = issue
             return {"ok": True}, 0
 
-        with patch("facts.project_facts", fake_facts), patch("sys.stdout", new=io.StringIO()) as out:
+        with patch("ghflow_core.facts.project_facts", fake_facts), patch("sys.stdout", new=io.StringIO()) as out:
             status = main(["facts", "--issue", "https://github.com/o/r/issues/5"])
         self.assertEqual(status, 0)
         self.assertEqual(captured["issue"], ("o/r", 5))
@@ -3734,7 +3734,7 @@ class IssueInputTests(unittest.TestCase):
             return {"ok": True}, 0
 
         self.enter(self.checkout)
-        with patch("facts.project_facts", fake_facts), patch("sys.stdout", new=io.StringIO()):
+        with patch("ghflow_core.facts.project_facts", fake_facts), patch("sys.stdout", new=io.StringIO()):
             status = main(["facts", "--issue", "1155"])
         self.assertEqual(status, 0)
         self.assertEqual(captured["issue"], ("lmorchard/decafclaw", 1155))
@@ -4335,7 +4335,7 @@ class PreambleTests(unittest.TestCase):
             preamble_text({"checkout": None})
 
     def test_main_prints_the_preamble_and_warns_over_the_budget(self):
-        with patch("facts.project_facts", return_value=(self.facts(), 0)), \
+        with patch("ghflow_core.facts.project_facts", return_value=(self.facts(), 0)), \
              patch("sys.stdout", new=io.StringIO()) as out, \
              patch("sys.stderr", new=io.StringIO()) as err:
             status = main(["preamble", "https://github.com/o/r/issues/5"])
@@ -4343,7 +4343,7 @@ class PreambleTests(unittest.TestCase):
         self.assertIn("ghflow preamble", out.getvalue())
         self.assertIn("task #5 Fix it", out.getvalue())
         self.assertEqual(err.getvalue(), "")
-        with patch("facts.project_facts", return_value=(self.facts(), 0)), \
+        with patch("ghflow_core.facts.project_facts", return_value=(self.facts(), 0)), \
              patch("sys.stdout", new=io.StringIO()), \
              patch("sys.stderr", new=io.StringIO()) as err:
             status = main(["preamble", "https://github.com/o/r/issues/5", "--limits", "x" * 3000])
@@ -4353,7 +4353,7 @@ class PreambleTests(unittest.TestCase):
     def test_main_exits_1_without_a_checkout(self):
         info = self.facts()
         info["checkout"] = None
-        with patch("facts.project_facts", return_value=(info, 1)), \
+        with patch("ghflow_core.facts.project_facts", return_value=(info, 1)), \
              patch("sys.stdout", new=io.StringIO()), \
              patch("sys.stderr", new=io.StringIO()) as err:
             status = main(["preamble"])
@@ -5381,7 +5381,7 @@ class QueueItemsTests(unittest.TestCase):
 
 class TagsReferenceTests(unittest.TestCase):
     def test_filters_docs_and_caps(self):
-        import tags
+        from ghflow_core import tags
         with tempfile.TemporaryDirectory() as tmp:
             fake = MagicMock(returncode=0, stdout="src/a.py:3:foo()\ndocs/a.md:1:foo\nsrc/b.py:5:foo\n", stderr="")
             with patch("subprocess.run", return_value=fake):
@@ -5389,7 +5389,7 @@ class TagsReferenceTests(unittest.TestCase):
             self.assertEqual(refs, [{"path": "src/a.py", "line": 3, "text": "foo()"}])
 
     def test_no_match_returns_empty(self):
-        import tags
+        from ghflow_core import tags
         with tempfile.TemporaryDirectory() as tmp:
             fake = MagicMock(returncode=1, stdout="", stderr="")
             with patch("subprocess.run", return_value=fake):
@@ -5406,8 +5406,8 @@ class ReviewInspectTests(unittest.TestCase):
                         "review_summary": {}, "review_verdicts": [], "pending_review_requests": [],
                         "state": "OPEN", "is_draft": False, "base_behind_by": 0, "errors": []}, 0
 
-            with patch("ghflow.worktree.review_prepare", return_value=(prep, 0)), \
-                 patch("ghflow.observe.pr_state", side_effect=fake_state), \
+            with patch("ghflow_core.worktree.review_prepare", return_value=(prep, 0)), \
+                 patch("ghflow_core.observe.pr_state", side_effect=fake_state), \
                  patch("ghflow.run_gate") as gate:
                 result, status = review_inspect("o/r", 7, no_gate=True, git=lambda args, cwd=None: "")
         self.assertEqual(status, 0)
@@ -6504,7 +6504,7 @@ class TagsTests(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.tmp)
 
     def test_parse_tag_line_function(self):
-        import tags
+        from ghflow_core import tags
         line = "my_func\tsrc/foo.py\t/^def my_func(x):$/;\"\tkind:function\tline:10"
         parsed = tags.parse_tag_line(line)
         self.assertIsNotNone(parsed)
@@ -6514,7 +6514,7 @@ class TagsTests(unittest.TestCase):
         self.assertEqual(parsed["kind"], "function")
 
     def test_parse_tag_line_method_with_class_scope(self):
-        import tags
+        from ghflow_core import tags
         line = "flushSave\tsrc/editor.js\t/^  flushSave() {$/;\"\tkind:m\tclass:Editor\tline:42"
         parsed = tags.parse_tag_line(line)
         self.assertIsNotNone(parsed)
@@ -6524,7 +6524,7 @@ class TagsTests(unittest.TestCase):
         self.assertEqual(parsed["line"], 42)
 
     def test_generate_tags_fallback_and_find(self):
-        import tags
+        from ghflow_core import tags
         src_dir = self.tmp / "src"
         src_dir.mkdir()
         py_file = src_dir / "service.py"
@@ -6532,7 +6532,7 @@ class TagsTests(unittest.TestCase):
 
         out_tags = self.tmp / "tags"
         # Force python AST generator fallback by mocking find_ctags -> None
-        with patch("tags.find_ctags", return_value=None):
+        with patch("ghflow_core.tags.find_ctags", return_value=None):
             res, code = tags.generate_tags(repo_root=self.tmp, out_path=out_tags)
         self.assertEqual(code, 0)
         self.assertTrue(out_tags.is_file())
@@ -6594,7 +6594,7 @@ class TagsTests(unittest.TestCase):
         self.assertIn("my_fn:12-29:function", lines)
 
     def test_outline_includes_python_member_and_go_func(self):
-        import tags
+        from ghflow_core import tags
         out_tags = self.tmp / "tags"
         out_tags.write_text(
             "Foo\tsrc/a.py\t1;\"\tkind:class\tline:1\n"
@@ -6613,7 +6613,7 @@ class TagsTests(unittest.TestCase):
         self.assertIn("bar:3:member", tags.format_brief_text(brief_result).splitlines())
 
     def test_outline_kinds_filter(self):
-        import tags
+        from ghflow_core import tags
         out_tags = self.tmp / "tags"
         out_tags.write_text(
             "val\tsrc/a.py\t1;\"\tkind:variable\tline:1\n"
@@ -6627,7 +6627,7 @@ class TagsTests(unittest.TestCase):
                       tags.format_outline_text(result, tags.parse_kinds("variable")).splitlines())
 
     def test_compact_formatters_report_errors_and_missing_definitions(self):
-        import tags
+        from ghflow_core import tags
         self.assertEqual(tags.format_find_text({"symbol": "x", "error": "ctags unavailable"}),
                          "error: ctags unavailable")
         self.assertEqual(tags.format_find_text({
@@ -6643,13 +6643,13 @@ class TagsTests(unittest.TestCase):
         }).splitlines())
 
     def test_brief_returns_error_status(self):
-        import tags
-        with patch("tags.find_tags", return_value=({"error": "boom", "matches": []}, 1)):
+        from ghflow_core import tags
+        with patch("ghflow_core.tags.find_tags", return_value=({"error": "boom", "matches": []}, 1)):
             _, status = tags.brief(["x"], repo_root=self.tmp)
         self.assertEqual(status, 1)
 
     def test_brief_includes_requested_variable(self):
-        import tags
+        from ghflow_core import tags
         out_tags = self.tmp / "tags"
         out_tags.write_text("val\tsrc/a.py\t1;\"\tkind:variable\tline:1\n")
         result, status = tags.brief(["val"], repo_root=self.tmp, tags_file=out_tags)
@@ -6690,8 +6690,8 @@ class BuildFinishTests(unittest.TestCase):
     def test_commits_when_gate_passes(self):
         (self.wt / "foo.txt").write_text("edit")
         fake_gate = lambda command, cwd, timeout: ({"success": True, "summary": "make check passed (exit 0)"}, 0)
-        with patch("build.resolve_identity", return_value={"name": "MokaGnome", "email": "moka@example.com"}), \
-             patch("build.identity_env", return_value={}):
+        with patch("ghflow_core.build.resolve_identity", return_value={"name": "MokaGnome", "email": "moka@example.com"}), \
+             patch("ghflow_core.build.identity_env", return_value={}):
             res, code = build_finish(message="feat: add foo", cwd=self.wt, gate_fn=fake_gate, primary_checkout=worktree.primary_checkout)
         self.assertEqual(code, 0)
         self.assertTrue(res["success"])
@@ -6711,8 +6711,8 @@ class BuildFinishTests(unittest.TestCase):
             (Path(cwd) / "openapi.json").write_text('{"version": 2}')
             return ({"success": True, "summary": "make check passed (exit 0)"}, 0)
 
-        with patch("build.resolve_identity", return_value={"name": "MokaGnome", "email": "moka@example.com"}), \
-             patch("build.identity_env", return_value={}):
+        with patch("ghflow_core.build.resolve_identity", return_value={"name": "MokaGnome", "email": "moka@example.com"}), \
+             patch("ghflow_core.build.identity_env", return_value={}):
             res, code = build_finish(message="test: add foo", cwd=self.wt, gate_fn=dirtying_gate, primary_checkout=worktree.primary_checkout)
 
         self.assertEqual(code, 0)
@@ -6742,7 +6742,7 @@ class BuildFinishTests(unittest.TestCase):
         (self.wt / ".env").write_text("SECRET=1\n")
         (self.wt / "foo.txt").write_text("edit")
         head = self._head()
-        with patch("build.resolve_identity",
+        with patch("ghflow_core.build.resolve_identity",
                    side_effect=AssertionError("identity resolved before copy refusal")):
             res, code = build_finish(message="feat: foo", cwd=self.wt, gate_fn=self._passing_gate,
                                      primary_checkout=worktree.primary_checkout,
@@ -6821,8 +6821,8 @@ class BuildFinishTests(unittest.TestCase):
         subprocess.run(["git", "commit", "-m", "chore: ignore env"], cwd=self.wt, env=git_env, check=True)
         (self.wt / ".env").write_text("SECRET=1\n")
         (self.wt / "foo.txt").write_text("edit")
-        with patch("build.resolve_identity", return_value={"name": "MokaGnome", "email": "moka@example.com"}), \
-             patch("build.identity_env", return_value={}):
+        with patch("ghflow_core.build.resolve_identity", return_value={"name": "MokaGnome", "email": "moka@example.com"}), \
+             patch("ghflow_core.build.identity_env", return_value={}):
             res, code = build_finish(message="feat: foo", cwd=self.wt, gate_fn=self._passing_gate,
                                      primary_checkout=worktree.primary_checkout,
                                      read_copy_paths=lambda root: [".env"])
@@ -6834,8 +6834,8 @@ class BuildFinishTests(unittest.TestCase):
 
     def test_absent_declared_copy_does_not_fail(self):
         (self.wt / "foo.txt").write_text("edit")
-        with patch("build.resolve_identity", return_value={"name": "MokaGnome", "email": "moka@example.com"}), \
-             patch("build.identity_env", return_value={}):
+        with patch("ghflow_core.build.resolve_identity", return_value={"name": "MokaGnome", "email": "moka@example.com"}), \
+             patch("ghflow_core.build.identity_env", return_value={}):
             res, code = build_finish(message="feat: foo", cwd=self.wt, gate_fn=self._passing_gate,
                                      primary_checkout=worktree.primary_checkout,
                                      read_copy_paths=lambda root: [".env"])
@@ -6858,8 +6858,8 @@ class BuildFinishTests(unittest.TestCase):
 
     def test_no_declared_copy_commits_ordinary_file(self):
         (self.wt / "foo.txt").write_text("edit")
-        with patch("build.resolve_identity", return_value={"name": "MokaGnome", "email": "moka@example.com"}), \
-             patch("build.identity_env", return_value={}):
+        with patch("ghflow_core.build.resolve_identity", return_value={"name": "MokaGnome", "email": "moka@example.com"}), \
+             patch("ghflow_core.build.identity_env", return_value={}):
             res, code = build_finish(message="feat: foo", cwd=self.wt, gate_fn=self._passing_gate,
                                      primary_checkout=worktree.primary_checkout,
                                      read_copy_paths=lambda root: [])
@@ -7074,8 +7074,8 @@ class BuildCompleteTests(unittest.TestCase):
         return gh, gh_text, state
 
     def _run(self, gh, gh_text, gate=None, **kwargs):
-        with patch("build.resolve_identity", return_value={"name": "MokaGnome", "email": "moka@example.com"}), \
-             patch("build.identity_env", return_value={}), \
+        with patch("ghflow_core.build.resolve_identity", return_value={"name": "MokaGnome", "email": "moka@example.com"}), \
+             patch("ghflow_core.build.identity_env", return_value={}), \
              patch("ghflow.transport.confirm_write_identity", return_value=None), \
              patch("ghflow.transport.confirm_authenticated_login", return_value=None):
             return build_complete(cwd=self.wt, gate_fn=gate or self._gate_ok,
@@ -7318,7 +7318,7 @@ class ReviewVerdictTests(unittest.TestCase):
             calls.append((repo, number, state, Path(path).read_text()))
             return self._review_result(path)
 
-        with patch("ghflow.observe.pr_state", return_value=({"head": "abcd123"}, 0)), \
+        with patch("ghflow_core.observe.pr_state", return_value=({"head": "abcd123"}, 0)), \
              patch("ghflow.pr_review_post", side_effect=fake_review):
             res, code = review_verdict("o/r", 5, "clean", body="## Blocking findings\n\nNone.\n")
         self.assertEqual(code, 0)
@@ -7337,7 +7337,7 @@ class ReviewVerdictTests(unittest.TestCase):
         `commit_id` carries the head binding instead.
         """
         states = []
-        with patch("ghflow.observe.pr_state", return_value=({"head": "abcd123"}, 0)), \
+        with patch("ghflow_core.observe.pr_state", return_value=({"head": "abcd123"}, 0)), \
              patch("ghflow.pr_review_post",
                    side_effect=lambda repo, number, state, path, identity=None: (
                        states.append(state) or self._review_result(path))):
@@ -7356,7 +7356,7 @@ class ReviewVerdictTests(unittest.TestCase):
 
         body = ("## Verdict: clean\nmodel=m/x\n\n"
                 "## Blocking findings\n\nNone.\n")
-        with patch("ghflow.observe.pr_state", return_value=({"head": "abcd123"}, 0)), \
+        with patch("ghflow_core.observe.pr_state", return_value=({"head": "abcd123"}, 0)), \
              patch("ghflow.pr_review_post", side_effect=fake_review):
             res, code = review_verdict("o/r", 5, "clean", body=body)
         self.assertEqual(code, 0)
@@ -7372,7 +7372,7 @@ class ReviewVerdictTests(unittest.TestCase):
             seen["body"] = Path(path).read_text()
             return self._review_result(path)
 
-        with patch("ghflow.observe.pr_state", return_value=({"head": "abcd123"}, 0)), \
+        with patch("ghflow_core.observe.pr_state", return_value=({"head": "abcd123"}, 0)), \
              patch("ghflow.pr_review_post", side_effect=fake_review):
             res, code = review_verdict("o/r", 5, "clean",
                                        body="## Blocking findings\n\nNone.\n", model="m/x")
@@ -7387,7 +7387,7 @@ class ReviewVerdictTests(unittest.TestCase):
             seen["body"] = Path(path).read_text()
             return self._review_result(path)
 
-        with patch("ghflow.observe.pr_state", return_value=({"head": "abcd123"}, 0)), \
+        with patch("ghflow_core.observe.pr_state", return_value=({"head": "abcd123"}, 0)), \
              patch("ghflow.pr_review_post", side_effect=fake_review):
             res, code = review_verdict("o/r", 5, "findings",
                                        body="## Blocking findings\n\nNone.\n\n## Notes\n\n1. Minor note.")
@@ -7397,7 +7397,7 @@ class ReviewVerdictTests(unittest.TestCase):
         self.assertIn("## Verdict: clean", seen["body"])
 
     def test_a_failing_review_post_is_reported(self):
-        with patch("ghflow.observe.pr_state", return_value=({"head": "abcd123"}, 0)), \
+        with patch("ghflow_core.observe.pr_state", return_value=({"head": "abcd123"}, 0)), \
              patch("ghflow.pr_review_post",
                    return_value=({"errors": [{"part": "write", "error": "boom"}]}, 2)):
             res, code = review_verdict("o/r", 5, "clean", body="LGTM")
@@ -7414,7 +7414,7 @@ class ReviewVerdictTests(unittest.TestCase):
         )
         for body in bodies:
             with self.subTest(body=body):
-                with patch("ghflow.observe.pr_state", return_value=({"head": "abcd123"}, 0)), \
+                with patch("ghflow_core.observe.pr_state", return_value=({"head": "abcd123"}, 0)), \
                      patch("ghflow.pr_review_post") as post:
                     res, code = review_verdict("o/r", 5, "clean", body=body)
                 self.assertEqual(code, 1)
@@ -7432,7 +7432,7 @@ class ReviewVerdictTests(unittest.TestCase):
             seen["body"] = Path(path).read_text()
             return self._review_result(path)
 
-        with patch("ghflow.observe.pr_state", return_value=({"head": "abcd123"}, 0)), \
+        with patch("ghflow_core.observe.pr_state", return_value=({"head": "abcd123"}, 0)), \
              patch("ghflow.pr_review_post", side_effect=fake_review):
             res, code = review_verdict("o/r", 5, "clean", body=body)
         self.assertEqual(code, 0)
@@ -7445,7 +7445,7 @@ class ReviewVerdictTests(unittest.TestCase):
         def fake_review(repo, number, state, path, identity=None):
             return self._review_result(path)
 
-        with patch("ghflow.observe.pr_state", return_value=({"head": "abcd123"}, 0)), \
+        with patch("ghflow_core.observe.pr_state", return_value=({"head": "abcd123"}, 0)), \
              patch("ghflow.pr_review_post", side_effect=fake_review):
             res, code = review_verdict("o/r", 5, "clean", body=body)
         self.assertEqual(code, 0)
@@ -7453,7 +7453,7 @@ class ReviewVerdictTests(unittest.TestCase):
     def test_refuses_a_body_heading_that_disagrees_with_the_flag(self):
         """Header/body contradiction is refused, not silently resolved (#320)."""
         body = "## Verdict: findings\n\n## Blocking findings\n- real bug"
-        with patch("ghflow.observe.pr_state", return_value=({"head": "abcd123"}, 0)), \
+        with patch("ghflow_core.observe.pr_state", return_value=({"head": "abcd123"}, 0)), \
              patch("ghflow.pr_review_post") as post:
             res, code = review_verdict("o/r", 5, "clean", body=body)
         self.assertEqual(code, 1)
@@ -7469,7 +7469,7 @@ class ReviewVerdictTests(unittest.TestCase):
         def fake_review(repo, number, state, path, identity=None):
             return self._review_result(path)
 
-        with patch("ghflow.observe.pr_state", return_value=({"head": "abcd123"}, 0)), \
+        with patch("ghflow_core.observe.pr_state", return_value=({"head": "abcd123"}, 0)), \
              patch("ghflow.pr_review_post", side_effect=fake_review):
             res, code = review_verdict("o/r", 5, "clean", body=body)
         self.assertEqual(code, 0)
@@ -7482,7 +7482,7 @@ class ReviewVerdictTests(unittest.TestCase):
             seen["body"] = Path(path).read_text()
             return self._review_result(path)
 
-        with patch("ghflow.observe.pr_state", return_value=({"head": "feed123"}, 0)), \
+        with patch("ghflow_core.observe.pr_state", return_value=({"head": "feed123"}, 0)), \
              patch("ghflow.pr_review_post", side_effect=fake_review):
             code = main(["review", "verdict", "https://github.com/o/r/pull/5", "--verdict", "clean",
                          "--body", "LGTM", "--model", "m/x"])
@@ -7560,7 +7560,7 @@ class AgentInputPathTests(unittest.TestCase):
             outside = Path(root).parent / "verdict.md"
             outside.write_text("## Verdict: clean\n\nLooks fine.", encoding="utf-8")
             with patch.dict(os.environ, {"GHFLOW_NOTES_DIR": root}), \
-                 patch("ghflow.observe.pr_state", return_value=({"head": "abcd123"}, 0)), \
+                 patch("ghflow_core.observe.pr_state", return_value=({"head": "abcd123"}, 0)), \
                  patch("ghflow.pr_review_post") as post:
                 res, code = review_verdict("o/r", 5, "clean", body_file=str(outside))
             self.assertEqual(code, 1)
@@ -7579,7 +7579,7 @@ class AgentInputPathTests(unittest.TestCase):
                         "readback": {"author": True, "state": True, "body": True}}, 0
 
             with patch.dict(os.environ, {"GHFLOW_NOTES_DIR": root}), \
-                 patch("ghflow.observe.pr_state", return_value=({"head": "abcd123"}, 0)), \
+                 patch("ghflow_core.observe.pr_state", return_value=({"head": "abcd123"}, 0)), \
                  patch("ghflow.pr_review_post", side_effect=fake_review):
                 res, code = review_verdict("o/r", 5, "clean", body_file=str(body))
             self.assertEqual(code, 0)
@@ -7609,7 +7609,7 @@ class AgentInputPathTests(unittest.TestCase):
                 return {"pr": "o/r#5", "state": state, "writes": ["review"]}, 0
 
             with patch.dict(os.environ, {"GHFLOW_NOTES_DIR": root}), \
-                 patch("ghflow.observe.pr_state", return_value=({"head": "abcd123"}, 0)), \
+                 patch("ghflow_core.observe.pr_state", return_value=({"head": "abcd123"}, 0)), \
                  patch("ghflow.pr_review_post", side_effect=fake_post):
                 res, code = review_verdict("o/r", 5, "clean", body_file=str(body))
             self.assertEqual(code, 0, res.get("errors"))
@@ -7637,7 +7637,7 @@ class SessionCommandTests(unittest.TestCase):
         ]
 
     def test_parse_session_log_valid(self):
-        import session as session_mod
+        from ghflow_core import session_log as session_mod
         log_path = self.tmp / "session-test.log"
         log_path.write_text("\n".join(self._sample_log_lines()) + "\n")
 
@@ -7653,7 +7653,7 @@ class SessionCommandTests(unittest.TestCase):
         self.assertEqual(res["turns"][1]["tools"][0]["tool"], "shell")
 
     def test_parse_session_log_reads_reason_as_stop(self):
-        import session as session_mod
+        from ghflow_core import session_log as session_mod
         log_path = self.tmp / "session-reason.log"
         log_path.write_text("\n".join([
             json.dumps({"type": "step_start", "sessionID": "ses_reason", "part": {"type": "step-start"}}),
@@ -7665,7 +7665,7 @@ class SessionCommandTests(unittest.TestCase):
         self.assertEqual(res["status"], "completed")
 
     def test_parse_session_log_reads_runner_abort(self):
-        import session as session_mod
+        from ghflow_core import session_log as session_mod
         log_path = self.tmp / "session-abort.log"
         log_path.write_text("\n".join([
             json.dumps({"type": "step_start", "sessionID": "ses_abort", "part": {"type": "step-start"}}),
@@ -7676,7 +7676,7 @@ class SessionCommandTests(unittest.TestCase):
         self.assertIn("turn limit", res["status"])
 
     def test_parse_session_log_counts_tool_signals(self):
-        import session as session_mod
+        from ghflow_core import session_log as session_mod
         log_path = self.tmp / "session-tools.log"
         tool = lambda name, input: {"type": "tool_use", "sessionID": "ses_tools",
                                      "part": {"type": "tool", "tool": name, "state": {"input": input}}}
@@ -7699,7 +7699,7 @@ class SessionCommandTests(unittest.TestCase):
         self.assertEqual(res["tool_signals"]["make_test"], 1)
 
     def test_session_tail_and_summary(self):
-        import session as session_mod
+        from ghflow_core import session_log as session_mod
         log_path = self.tmp / "session-test.log"
         log_path.write_text("\n".join(self._sample_log_lines()) + "\n")
 
@@ -7714,7 +7714,7 @@ class SessionCommandTests(unittest.TestCase):
         self.assertIn("completed", summary_res["rendered"])
 
     def test_session_debrief(self):
-        import session as session_mod
+        from ghflow_core import session_log as session_mod
         (self.tmp / "session-1.log").write_text("\n".join(self._sample_log_lines()) + "\n")
         (self.tmp / "session-2.log").write_text("\n".join(self._sample_log_lines()) + "\n")
 
@@ -7807,7 +7807,7 @@ class PrimaryCheckoutGuardTests(unittest.TestCase):
         run.assert_not_called()
 
     def test_worktree_ensure_alias(self):
-        with patch("ghflow.worktree.worktree_prepare", return_value=({"ready": True}, 0)) as prepare, \
+        with patch("ghflow_core.worktree.worktree_prepare", return_value=({"ready": True}, 0)) as prepare, \
                 patch("sys.stdout", new_callable=io.StringIO):
             status = main(["worktree", "ensure", "https://github.com/o/r/issues/5"])
         self.assertEqual(status, 0)
@@ -7873,7 +7873,7 @@ class AuditIssueTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             out = Path(temp) / "audit.json"
             with patch(
-                "facts.audit_issue",
+                "ghflow_core.facts.audit_issue",
                 return_value={"issue": {"url": "https://github.com/o/r/issues/1"}, "cited_paths": []},
             ), patch("sys.stdout", new_callable=io.StringIO):
                 status = main(["audit-issue", "https://github.com/o/r/issues/1", "--out", str(out)])
