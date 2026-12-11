@@ -48,8 +48,8 @@ class BareGhWriteLintTests(unittest.TestCase):
     def test_accepts_exec_wrapped_and_cli_commands(self):
         errors = self.lint({
             "references/tasks/a.md": "Run `ghflow exec -- gh pr merge 7`.\n",
-            "references/tasks/b.md": 'Run `python3 "$GHFLOW_CLI" pr merge 7`.\n',
-            "references/tasks/c.md": 'Create with `python3 "$GHFLOW_CLI" exec -- gh issue create`.\n',
+            "references/tasks/b.md": 'Run `"$GHFLOW_CLI" pr merge 7`.\n',
+            "references/tasks/c.md": 'Create with `"$GHFLOW_CLI" exec -- gh issue create`.\n',
         })
         self.assertEqual(errors, [])
 
@@ -69,7 +69,7 @@ class BareGhWriteLintTests(unittest.TestCase):
 
     def test_flags_a_bare_write_next_to_a_wrapped_write(self):
         errors = self.lint({
-            "references/tasks/f.md": 'Run `python3 "$GHFLOW_CLI" exec -- gh api user` and `gh pr merge 7`.\n',
+            "references/tasks/f.md": 'Run `"$GHFLOW_CLI" exec -- gh api user` and `gh pr merge 7`.\n',
         })
         self.assertEqual(len(errors), 1)
         self.assertIn("references/tasks/f.md:1", errors[0])
@@ -175,7 +175,7 @@ class BareGitWriteLintTests(unittest.TestCase):
 
     def test_accepts_wrapped_commands(self):
         errors = self.lint({
-            "references/tasks/a.md": 'Run `python3 "$GHFLOW_CLI" exec -- git push origin main`.\n',
+            "references/tasks/a.md": 'Run `"$GHFLOW_CLI" exec -- git push origin main`.\n',
             "references/tasks/b.md": 'Run `ghflow exec -- git commit -m "x"`.\n',
         })
         self.assertEqual(errors, [])

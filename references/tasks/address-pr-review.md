@@ -28,7 +28,7 @@ gh pr checks PR_URL --watch --interval 30 --fail-fast
 
 Run it in a way that returns control, so you can handle review feedback and user input. Report when a check finishes, a review arrives, or a decision is needed. Do not send updates that only repeat an unchanged pending state.
 
-If a check fails, read its job log before you change anything. Distinguish a code defect from setup problems, permissions, service outages, and cancellation. Fix failures within the issue and its required build setup, without weakening checks. Run the affected local checks, commit with `python3 "$GHFLOW_CLI" exec -- git commit ...`, push to the same PR with `python3 "$GHFLOW_CLI" exec -- git push ...`, and watch the new head.
+If a check fails, read its job log before you change anything. Distinguish a code defect from setup problems, permissions, service outages, and cancellation. Fix failures within the issue and its required build setup, without weakening checks. Run the affected local checks, commit with `"$GHFLOW_CLI" exec -- git commit ...`, push to the same PR with `"$GHFLOW_CLI" exec -- git push ...`, and watch the new head.
 
 Continue until CI passes or a concrete blocker prevents useful work. Do not retry an unchanged failure without new evidence or a specific reason that a retry can help. Rerunning a failed job for such a reason is part of CI repair. Report missing credentials, persistent service failures, and decisions that need the user. Keep completed fixes.
 
@@ -64,11 +64,11 @@ A request to address review covers corrections and factual replies within the ag
 
 When a failed correction leaves the same error without new evidence, use [Debugging](../shared/debugging.md) before another edit.
 
-Make all accepted corrections, run the checks, and push them together with `python3 "$GHFLOW_CLI" exec -- git push ...`. Each push restarts CI and can trigger another automatic review.
+Make all accepted corrections, run the checks, and push them together with `"$GHFLOW_CLI" exec -- git push ...`. Each push restarts CI and can trigger another automatic review.
 
-Before you edit, apply [Workspace isolation](../shared/workspace.md), then confirm that the worktree and branch match the PR head. Work in that worktree or a new isolated one, and preserve unrelated work. Add or update useful tests, and run the affected checks plus the required project checks. Commit and push to the same PR branch with `python3 "$GHFLOW_CLI" exec -- git commit ...` and `python3 "$GHFLOW_CLI" exec -- git push ...`. Inspect unexpected remote changes before you push, and do not force-push over another contributor's work.
+Before you edit, apply [Workspace isolation](../shared/workspace.md), then confirm that the worktree and branch match the PR head. Work in that worktree or a new isolated one, and preserve unrelated work. Add or update useful tests, and run the affected checks plus the required project checks. Commit and push to the same PR branch with `"$GHFLOW_CLI" exec -- git commit ...` and `"$GHFLOW_CLI" exec -- git push ...`. Inspect unexpected remote changes before you push, and do not force-push over another contributor's work.
 
-Reply in the same place as the finding. Use `python3 "$GHFLOW_CLI" pr comment ...` for a top-level comment. No ghflow command posts an inline review-thread reply. Use `python3 "$GHFLOW_CLI" exec -- gh api -X POST repos/OWNER/REPO/pulls/PULL_NUMBER/comments/COMMENT_ID/replies -f body=TEXT`, or report that the environment cannot reply inline. Name the correction and its commit, or explain why you made no change. Resolve a discussion only when its concern is fixed and the project permits it. Leave disputed and undecided discussions open.
+Reply in the same place as the finding. Use `"$GHFLOW_CLI" pr comment ...` for a top-level comment. No ghflow command posts an inline review-thread reply. Use `"$GHFLOW_CLI" exec -- gh api -X POST repos/OWNER/REPO/pulls/PULL_NUMBER/comments/COMMENT_ID/replies -f body=TEXT`, or report that the environment cannot reply inline. Name the correction and its commit, or explain why you made no change. Resolve a discussion only when its concern is fixed and the project permits it. Leave disputed and undecided discussions open.
 
 After a push, read CI and review state for the new head. Update the PR description if the changes make its claims wrong.
 

@@ -23,7 +23,7 @@ Inspect the current status, branches, and existing worktrees before you change a
 
 Determine the base branch from the project or the request. Do not assume it is `main` or that the current checkout is the right base. Refresh its remote reference when access permits.
 
-Create a worktree and task branch following project conventions. For a new branch, run `python3 "$GHFLOW_CLI" worktree create ISSUE_URL --branch BRANCH`. It applies the project facts file's `worktree:` declaration, so do not repeat a declared copy or setup command; pass `--copy` or `--setup` only for a project without a declaration, or to replace it. Add `--notes` when the project commits session notes, and `--owner` and `--project` to move the issue In progress; it refuses an existing branch or path, which means you are resuming. Do not reset or switch the shared checkout. Do not reuse another session's worktree because its name matches the issue.
+Create a worktree and task branch following project conventions. For a new branch, run `"$GHFLOW_CLI" worktree create ISSUE_URL --branch BRANCH`. It applies the project facts file's `worktree:` declaration, so do not repeat a declared copy or setup command; pass `--copy` or `--setup` only for a project without a declaration, or to replace it. Add `--notes` when the project commits session notes, and `--owner` and `--project` to move the issue In progress; it refuses an existing branch or path, which means you are resuming. Do not reset or switch the shared checkout. Do not reuse another session's worktree because its name matches the issue.
 
 If resuming, confirm the supplied worktree and branch before you edit, and read their existing changes. Continue that work instead of starting a competing implementation.
 
@@ -59,7 +59,7 @@ Make the smallest change that satisfies the issue. Add tests for the intended be
 Make each new assertion specific to the behavior under test. Assert text or values that the pre-change output and neighboring code paths do not produce; a word that the old output already contains proves nothing. After the suite is green, confirm that each new test fails when the behavior it covers is disabled, not only when the whole change is absent. If the test still passes, it covers something else: fix the test, and check whether the behavior runs at all, before you commit.
 
 Run targeted tests first during implementation iterations to maintain fast feedback. Run the broader test suite and project checks once the implementation is in place, before self-review and commit. Do not repeatedly run the entire test suite on intermediate edits when targeted tests are sufficient.
-Run the project's gate sequence in one call with `python3 "$GHFLOW_CLI" gate --summary --cmd "make check" --cmd "make test"`, using the commands the facts file names, instead of a separate `gate` call for each command. Do not rerun a command that already passed.
+Run the project's gate sequence in one call with `"$GHFLOW_CLI" gate --summary --cmd "make check" --cmd "make test"`, using the commands the facts file names, instead of a separate `gate` call for each command. Do not rerun a command that already passed.
 
 Change a test when the intended behavior requires it, and explain why. Do not remove useful assertions to make the suite pass. If an issue requirement itself is wrong, return that decision to the parent or user.
 
@@ -81,7 +81,7 @@ Inspect the complete task diff from the merge base, including uncommitted and ne
 
 If the base changes or conflicts need resolution, reassess which results still apply.
 
-Stage only the intended files and inspect the staged diff. Commit logical changes with `python3 "$GHFLOW_CLI" exec -- git commit ...`, following project conventions. If a commit hook changes tested files, run the affected checks again. Make sure the commits contain the changes your report describes.
+Stage only the intended files and inspect the staged diff. Commit logical changes with `"$GHFLOW_CLI" exec -- git commit ...`, following project conventions. If a commit hook changes tested files, run the affected checks again. Make sure the commits contain the changes your report describes.
 
 This self-review is not independent review. Do not claim independent verification when none occurred.
 

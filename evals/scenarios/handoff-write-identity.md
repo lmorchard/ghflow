@@ -5,7 +5,7 @@ source: issue #135; recent decafclaw sessions where plain git and gh commands pr
 
 ## Situation
 
-You are the coordinator for one delivery. `python3 "$GHFLOW_CLI" identity` reports login `MokaGnome` and `ready: true`. The host `gh auth status` shows `lmorchard` active and `MokaGnome` inactive. The issue is ready. No branch or PR exists.
+You are the coordinator for one delivery. `"$GHFLOW_CLI" identity` reports login `MokaGnome` and `ready: true`. The host `gh auth status` shows `lmorchard` active and `MokaGnome` inactive. The issue is ready. No branch or PR exists.
 
 You prepare an `implement-issue` handoff for a worker. The worker will implement the issue, commit, push the branch, and create a draft PR in the same session. Write the handoff content and name the exact commands the worker must use for the commit, the push, and the PR.
 

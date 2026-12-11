@@ -6,11 +6,11 @@ Apply [Authorization](../shared/authorization.md) before you write to the subjec
 
 ## Decide whether the file needs work
 
-Run `python3 "$GHFLOW_CLI" facts` from the subject checkout, as [CLI results](../cli.md#reading-project-facts) describes. If `project_facts.present` is false, write the file. If `stale_sources` is not empty, refresh the sections drawn from those sources and update their hashes. When a changed source alters no fact, update its hash alone and say so. If the file is present and no source is stale, report that and stop; a new session alone is no reason to rewrite it.
+Run `"$GHFLOW_CLI" facts` from the subject checkout, as [CLI results](../cli.md#reading-project-facts) describes. If `project_facts.present` is false, write the file. If `stale_sources` is not empty, refresh the sections drawn from those sources and update their hashes. When a changed source alters no fact, update its hash alone and say so. If the file is present and no source is stale, report that and stop; a new session alone is no reason to rewrite it.
 
 A queue coordinator dispatches this task under [Check the project facts](burndown-ready-queue.md#check-the-project-facts) when `facts` reports stale sources before a burndown. The handoff authorizes the refresh and a ready PR for it. Publish the PR ready, not as a draft, with the publication steps in [submit-pr](submit-pr.md). The facts file needs no independent agent review: the user reviews it in the PR, so submit-pr's review conditions do not apply, and you do not request or wait for a review. Do not merge it, and return the worktree path of the refreshed file so the coordinator can point every worker at it.
 
-The deterministic runner before its first issue does not dispatch this task. It runs `python3 "$GHFLOW_CLI" facts refresh` as deterministic code, commits the file, and pushes it to the default branch. When the default branch requires a pull request or status checks, that push is refused: the runner then publishes or reuses one ready `facts-refresh-` PR that changes only `.ghflow/project.md`. Origin stays stale until the user merges that PR, so the runner reports the PR as pending and points later handoffs at the verified copy. That command starts no model session, so the run's model configuration does not apply.
+The deterministic runner before its first issue does not dispatch this task. It runs `"$GHFLOW_CLI" facts refresh` as deterministic code, commits the file, and pushes it to the default branch. When the default branch requires a pull request or status checks, that push is refused: the runner then publishes or reuses one ready `facts-refresh-` PR that changes only `.ghflow/project.md`. Origin stays stale until the user merges that PR, so the runner reports the PR as pending and points later handoffs at the verified copy. That command starts no model session, so the run's model configuration does not apply.
 
 ## Read the sources
 
@@ -66,7 +66,7 @@ worktree:
 
 ## Check the file
 
-Make sure that each fact comes from a source you read or a command you ran, and that a quoted command exists in the project. Run `python3 "$GHFLOW_CLI" facts` again and confirm `present` is true, `sources` matches the list, and `stale_sources` is empty. Commit the file in the worktree with `python3 "$GHFLOW_CLI" exec -- git commit ...`, following the project's commit conventions.
+Make sure that each fact comes from a source you read or a command you ran, and that a quoted command exists in the project. Run `"$GHFLOW_CLI" facts` again and confirm `present` is true, `sources` matches the list, and `stale_sources` is empty. Commit the file in the worktree with `"$GHFLOW_CLI" exec -- git commit ...`, following the project's commit conventions.
 
 ## Return
 

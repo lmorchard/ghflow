@@ -39,7 +39,7 @@ def v1_session():
                      v1_tool("read", {"filePath": SKILL + "tasks/implement-issue.md"}),
                      v1_tool("read", {"filePath": SKILL + "shared/evidence.md"}),
                      v1_tool("read", {"filePath": "/home/u/.agents/skills/ghflow/SKILL.md"}),
-                     v1_tool("bash", {"command": 'python3 "$GHFLOW_CLI" exec -- git worktree add .claude/worktrees/x'}),
+                     v1_tool("bash", {"command": '"$GHFLOW_CLI" exec -- git worktree add .claude/worktrees/x'}),
                      v1_tool("read", {"filePath": SKILL + "tasks/submit-pr.md"}),
                      v1_tool("read", {"filePath": "/repo/src/app.py"}),
                      v1_tool("bash", {"command": "git commit --amend --no-edit && git push --force-with-lease"}),

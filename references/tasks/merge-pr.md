@@ -32,7 +32,7 @@ Report a PR whose author differs from the configured login. Report a commit auth
 
 A PR linked to an issue labeled `merge:hold` is not merged or enqueued, even when CI is green and review is affirmative. Return the hold to the user. The label is the veto; do not remove it yourself.
 
-An issue labeled `merge:auto` opts into eager merging during an authorized burndown (`scripts/run_queue.py --auto-merge`), once CI is green and review is clean. Both the `merge:auto` label and `--auto-merge` are required, and `merge:hold` always wins if both labels exist.
+An issue labeled `merge:auto` opts into eager merging during an authorized burndown (`bin/ghflow-runner --auto-merge`), once CI is green and review is clean. Both the `merge:auto` label and `--auto-merge` are required, and `merge:hold` always wins if both labels exist.
 
 ## Require review evidence or permission
 
@@ -49,7 +49,7 @@ Do not dismiss unresolved defects or human objections because formal approval is
 
 ## Merge an authorized batch
 
-When the user authorizes several green, clean pull requests at once, use `python3 "$GHFLOW_CLI" pr merge-batch` instead of a separate merge and state check for each. The command takes the authorization text and one `--item PR=HEAD` for each PR, in the order to merge.
+When the user authorizes several green, clean pull requests at once, use `"$GHFLOW_CLI" pr merge-batch` instead of a separate merge and state check for each. The command takes the authorization text and one `--item PR=HEAD` for each PR, in the order to merge.
 It parses every item before the first write, then checks the exact head, green required checks, `base_behind_by` 0, and an APPROVED review or a current-head `ghflow-review` comment with `verdict=clean`.
 Batch and train merges require an APPROVED review or a current-head `ghflow-review` clean verdict; a COMMENTED human approval is affirmative for a single merge only.
 A `findings` verdict with an empty `## Blocking findings` section is non-blocking.
@@ -60,7 +60,7 @@ Do not include a PR that lacks one of those conditions, and do not use the batch
 ## Merge a train
 
 When several green, self-reviewed PRs are ready but later ones will be behind the base after the
-first merge, use `python3 "$GHFLOW_CLI" pr merge-train` with the same authorization and attribution
+first merge, use `"$GHFLOW_CLI" pr merge-train` with the same authorization and attribution
 rules as the batch. It performs the update-branch → wait for required checks → merge cycle per PR,
 in order, and honors `merge:hold` on linked issues. A `findings` verdict with an
 empty `## Blocking findings` section is non-blocking. A clean update from the base adds no change of
@@ -74,7 +74,7 @@ command exits 3 while a conflict remains. Resolve a conflict with
 [repair-conflict](repair-conflict.md), not by forcing the merge; the resolution
 changes the head, so review the new head before the next train.
 
-For a batch, run `ghflow-runner --merge-train` (or `python3 scripts/run_queue.py --merge-train`) with the same authorization and items.
+For a batch, run `ghflow-runner --merge-train` (or `bin/ghflow-runner --merge-train`) with the same authorization and items.
 It runs the train with `--continue-on-conflict` to merge clean PRs first, then
 repairs, re-checks CI, reviews the new head, and merges each conflict sequentially
 so later conflicts see the updated base. Without `--pr`, the coordinator selects
@@ -84,7 +84,7 @@ each unsettled issue with `triage:needs-attention`; `--no-repair-conflicts`
 merges the clean PRs and reports the conflicts without repairing them.
 
 ```bash
-python3 scripts/run_queue.py --merge-train \
+bin/ghflow-runner --merge-train \
   --authorization "AUTHORIZATION TEXT" \
   --model MODEL --review-model REVIEW_MODEL \
   --owner OWNER --project NUMBER
@@ -116,4 +116,4 @@ Keep local worktrees and branches unless cleanup was requested or project rules 
 
 Before cleanup, fetch, and compare the local and remote branch tips with the merged PR head. Check the worktree for uncommitted and untracked files. If either tip has commits beyond the merged head, or the worktree has changes, report them and return the choice to the user. Otherwise remove the worktree without `--force`, then delete the local branch. After a squash or rebase merge, `git branch -d` refuses because the branch is not an ancestor of the base; when the tips equal the merged head, use `git branch -D`. Report each check and command.
 
-Do not delete the remote branch yourself. The permission classifier can block `git push --delete` as destructive. <!-- allow-bare-git: names the command, not a run instruction --> Report whether the remote branch still exists. If it does, tell the user that the repository's "Automatically delete head branches" setting prevents this, and that `scripts/delete-merged-branches.sh OWNER/REPO` in this repository removes the branches of merged PRs.
+Do not delete the remote branch yourself. The permission classifier can block `git push --delete` as destructive. <!-- allow-bare-git: names the command, not a run instruction --> Report whether the remote branch still exists. If it does, tell the user that the repository's "Automatically delete head branches" setting prevents this, and that `bin/ghflow worktree delete-merged-branches OWNER/REPO` in this repository removes the branches of merged PRs.

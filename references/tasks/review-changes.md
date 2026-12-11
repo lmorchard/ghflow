@@ -22,7 +22,7 @@ Read the issue, project instructions, and the diff between the supplied commits.
 
 Treat the implementation report as claims, not as your conclusion. Examine tests before you accept their stated coverage.
 
-Keep the implementation checkout unchanged. For a published PR, run `python3 "$GHFLOW_CLI" review prepare PR_URL`: it fetches the base and head, creates a detached worktree at the PR's current head, and lists the changed files with the merge base and the diff command. Review and run checks there, and remove it with `review cleanup PR_URL` when you finish. If tests generate files or modify data, use an isolated temporary copy. Do not change expected results to make the reviewed code pass.
+Keep the implementation checkout unchanged. For a published PR, run `"$GHFLOW_CLI" review prepare PR_URL`: it fetches the base and head, creates a detached worktree at the PR's current head, and lists the changed files with the merge base and the diff command. Review and run checks there, and remove it with `review cleanup PR_URL` when you finish. If tests generate files or modify data, use an isolated temporary copy. Do not change expected results to make the reviewed code pass.
 
 For a published PR, read its current head, reviews, and top-level comments with `pr-state`, described in [CLI results](../cli.md#reading-pr-state). Read the comment and review bodies. A `null` part is unread, not empty; read it again or report incomplete retrieval. Do not report that a PR has no comments or reviews unless a read returned an empty list.
 
@@ -77,7 +77,7 @@ Do not post a GitHub review without authorization to publish it. When the user a
 
 Write the body to `$GHFLOW_NOTES_DIR/verdict.md`, or to `$GHFLOW_SESSION_DIR/verdict.md` when the runner sets a per-session directory, and pass that exact path. Both live under the notes tree the command accepts, and it refuses any body file outside that tree, so `--body-file /tmp/verdict.md` or any fixed path outside it is rejected. A rejected path costs one turn; a body that slips through is posted under this PR's head as a verdict about a different change.
 
-When the handoff requests a verdict, publish it with `python3 "$GHFLOW_CLI" review verdict PR_URL --verdict clean|findings|blocked --body-file "$GHFLOW_NOTES_DIR/verdict.md" --model MODEL_ID`. The command posts a native PR review whose body opens with a visible `## Verdict: ...` heading and records the reviewed head on the review object, then reads back and verifies the author and body before exiting 0; do not spend extra turns running `pr-state` or custom polling scripts to re-verify it.
+When the handoff requests a verdict, publish it with `"$GHFLOW_CLI" review verdict PR_URL --verdict clean|findings|blocked --body-file "$GHFLOW_NOTES_DIR/verdict.md" --model MODEL_ID`. The command posts a native PR review whose body opens with a visible `## Verdict: ...` heading and records the reviewed head on the review object, then reads back and verifies the author and body before exiting 0; do not spend extra turns running `pr-state` or custom polling scripts to re-verify it.
 
 The verdict and the model are ordinary markdown in the review body, so a reader sees them in the web UI without inspecting raw markup. The reviewed head comes from the review's own commit, not from a hidden marker.
 

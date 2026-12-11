@@ -2,8 +2,7 @@
 
 These tools maintain the workflow source checkout. They are not part of the
 agent-facing skill, and they do not form a third loop-facing CLI: run them through
-`make` or their module path. `scripts/` holds only production code that still needs
-its role-based destination; new tooling belongs in `tools/`.
+`make` or their module path. New tooling belongs in `tools/`.
 
 Every tool file has one row below. A new tool needs a row in the same change, and a
 removed tool must lose its row. Categories are `ci`, `setup`, `eval`, `research`,

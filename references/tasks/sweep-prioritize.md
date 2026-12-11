@@ -7,7 +7,7 @@ Apply [Authorization](../shared/authorization.md), [Evidence](../shared/evidence
 ## Select the candidate pool
 
 Identify the set of issues to prioritize:
-- **Unprioritized sweep**: Open issues with label `triage:ready` that lack a `Priority` field on the project board, from `python3 "$GHFLOW_CLI" triage ready --owner OWNER --project NUMBER`, typically scoped by parent theme.
+- **Unprioritized sweep**: Open issues with label `triage:ready` that lack a `Priority` field on the project board, from `"$GHFLOW_CLI" triage ready --owner OWNER --project NUMBER`, typically scoped by parent theme.
 - **Re-sweep of lower tiers**: Query existing issues below `P1` when curate-ready-queue reports a thin `P0`/`P1` pool, when the active `P0`/`P1` queue is exhausted, when a milestone completes, or when new architecture makes previously deferred tasks high-leverage.
 
 When the user says the re-sweep feeds an unattended run, also check each candidate against the conditions in [Unattended fit](curate-ready-queue.md#unattended-fit) and report the result beside its suggested priority. Fit is evidence for the user's promotion decision, not a promotion by itself.
@@ -45,8 +45,8 @@ For an unattended re-sweep, add the unattended-fit result for each candidate. Hi
 
 Once rankings are confirmed, dispatch a subagent to update the project board under the machine identity:
 
-1. If the issue is not on the board, add it with `python3 "$GHFLOW_CLI" board set-status ISSUE_URL --owner OWNER --project NUMBER --status "Backlog"`. Do not use set-status to move an issue that is already on the board.
-2. Set the confirmed `Priority` with `python3 "$GHFLOW_CLI" board set-field ISSUE_URL --owner OWNER --project NUMBER --field "Priority" --value "P1"`, and the confirmed `Size` the same way with `--field "Size"`, under [Other single-select fields](../shared/board-status.md#other-single-select-fields).
+1. If the issue is not on the board, add it with `"$GHFLOW_CLI" board set-status ISSUE_URL --owner OWNER --project NUMBER --status "Backlog"`. Do not use set-status to move an issue that is already on the board.
+2. Set the confirmed `Priority` with `"$GHFLOW_CLI" board set-field ISSUE_URL --owner OWNER --project NUMBER --field "Priority" --value "P1"`, and the confirmed `Size` the same way with `--field "Size"`, under [Other single-select fields](../shared/board-status.md#other-single-select-fields).
 3. Confirm each read-back. Do not use raw `gh project item-edit` commands. <!-- allow-bare-gh: names the forbidden command, not a run instruction -->
 
 An issue keeps its Status: a promotion to `P0` or `P1` leaves it in `Backlog` for curation, and a demotion of an issue in an active column is a separate decision under [Priority tiers](../shared/board-status.md#priority-tiers).

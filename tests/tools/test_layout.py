@@ -150,31 +150,6 @@ class EntrypointTests(LayoutTestCase):
         )
 
 
-class DeprecatedPathTests(LayoutTestCase):
-    def manifest(self):
-        return {"deprecated_paths": {"scripts/": ["scripts/keep.py"]}}
-
-    def test_accepts_an_unchanged_ratchet(self):
-        root = self.fixture({"scripts/keep.py": ""})
-        self.assertEqual([], layout.check_deprecated_paths(root, self.manifest()))
-
-    def test_rejects_a_new_file_in_a_ratcheted_directory(self):
-        root = self.fixture({"scripts/keep.py": "", "scripts/tool.py": ""})
-        self.assertEqual(
-            [
-                "scripts/tool.py: deprecated path: new file under scripts/;"
-                " production code belongs in ghflow/, ghflow_runner/, or"
-                " ghflow_core/, and maintenance tooling in tools/"
-            ],
-            layout.check_deprecated_paths(root, self.manifest()),
-        )
-
-    def test_accepts_a_removed_file(self):
-        root = self.fixture({"scripts/keep.py": ""})
-        (root / "scripts/keep.py").unlink()
-        self.assertEqual([], layout.check_deprecated_paths(root, self.manifest()))
-
-
 class TestPlacementTests(LayoutTestCase):
     def test_rejects_a_test_beside_production_code(self):
         root = self.fixture({"pkg/test_labels.py": ""})
@@ -321,12 +296,6 @@ class NamingTests(LayoutTestCase):
             layout.check_naming(root, {}),
         )
 
-    def test_skips_ratcheted_deprecated_paths(self):
-        root = self.fixture({"scripts/delete-merged-branches.py": ""})
-        manifest = {"deprecated_paths": {"scripts/": ["scripts/delete-merged-branches.py"]}}
-        self.assertEqual([], layout.check_naming(root, manifest))
-
-
 class EvalsCodeTests(LayoutTestCase):
     def test_rejects_code_under_evals(self):
         root = self.fixture({"evals/results/harness.py": ""})
@@ -349,14 +318,6 @@ class AcceptableViolationTests(LayoutTestCase):
     def errors(self, files):
         root = self.fixture(files)
         return layout.check(root, layout.load_manifest(ROOT))
-
-    def test_new_deprecated_path_file_fails(self):
-        self.assertIn(
-            "scripts/tool.py: deprecated path: new file under scripts/; production"
-            " code belongs in ghflow/, ghflow_runner/, or ghflow_core/, and"
-            " maintenance tooling in tools/",
-            self.errors({"scripts/tool.py": ""}),
-        )
 
     def test_third_bin_entrypoint_fails(self):
         errors = self.errors({"bin/ghflow-extra": ENTRYPOINT.format(package="ghflow")})
@@ -405,7 +366,6 @@ class CheckTests(LayoutTestCase):
         manifest = {
             "top_level": {"directories": [], "files": []},
             "entrypoints": [],
-            "deprecated_paths": {},
             "tools": [],
             "exceptions": [],
         }

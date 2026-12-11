@@ -356,7 +356,7 @@ def _policy_identity(auto_merge, correction_limit):
         except OSError:
             digest = None
     return {
-        "module": "cli.scheduler",
+        "module": "ghflow_core.scheduling.scheduler",
         "schema_version": scheduler.SCHEMA_VERSION,
         "source_sha256": digest,
         "rank_labels": list(scheduler.RANK_LABELS),

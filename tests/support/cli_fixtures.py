@@ -323,7 +323,7 @@ class FakeGhHarness:
     """
 
     ROOT = str(Path(__file__).resolve().parents[2])
-    GHFLOW = os.path.join(ROOT, "cli", "ghflow.py")
+    GHFLOW = os.path.join(ROOT, "bin", "ghflow")
     FAKE = os.path.join(ROOT, "tests", "support", "fake_gh.py")
 
     def __init__(self, replies=None, board=None):

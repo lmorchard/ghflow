@@ -4,12 +4,12 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from audit_toil import audit_toil, format_markdown_report, mine_patterns, normalize_command, parse_session_log
+from ghflow_core.audit import audit_toil, format_markdown_report, mine_patterns, normalize_command, parse_session_log
 
 
 class AuditToilTests(unittest.TestCase):
     def test_normalize_command(self):
-        raw = "python3 cli/ghflow.py review prepare https://github.com/lmorchard/ghflow/pull/180 --repo lmorchard/ghflow"
+        raw = "python3 bin/ghflow review prepare https://github.com/lmorchard/ghflow/pull/180 --repo lmorchard/ghflow"
         norm = normalize_command(raw)
         self.assertIn("<PR_URL>", norm)
         self.assertNotIn("180", norm)

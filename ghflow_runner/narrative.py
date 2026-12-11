@@ -268,7 +268,7 @@ class RunNotebook:
 
     def start(self, target=None, model=None, hours=None, notes_dir=None):
         lines = [f"## Run start {time.strftime('%H:%M')}", "",
-                 "- Runner: `scripts/run_queue.py`"]
+                 "- Runner: `bin/ghflow-runner`"]
         if target:
             lines.append(f"- Target: {target}")
         if model:

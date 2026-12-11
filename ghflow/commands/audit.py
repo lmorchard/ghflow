@@ -1,16 +1,8 @@
 """``audit``: mine runner session logs for repeated procedural toil."""
 
 import sys
-from pathlib import Path
 
-try:
-    from audit_toil import audit_toil, format_markdown_report
-except ImportError:
-    try:
-        from scripts.audit_toil import audit_toil, format_markdown_report
-    except ImportError:
-        sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
-        from audit_toil import audit_toil, format_markdown_report
+from ghflow_core.audit import audit_toil, format_markdown_report
 
 from . import emit
 

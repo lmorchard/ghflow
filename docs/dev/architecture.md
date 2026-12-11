@@ -4,7 +4,6 @@ The repository provides two loop-facing command-line interfaces (CLIs) and one
 shared library.
 This document describes their audiences, responsibilities, and allowed
 dependencies.
-It also names the temporary delegations that the extraction issues remove.
 
 ## Audiences
 
@@ -34,13 +33,9 @@ No other module defines a second copy or re-exports these names.
 ## Allowed dependencies
 
 - `ghflow` imports `ghflow_core` and never imports `ghflow_runner`.
-- `ghflow_runner` imports `ghflow_core` and never imports `ghflow` or the
-  legacy `cli/ghflow.py` module.
+- `ghflow_runner` imports `ghflow_core` and never imports `ghflow`.
 - `ghflow_core` imports neither CLI. It contains no argument parsing and no
   printing, so both CLIs can share it without one owning user output.
-- The legacy `cli/` and `scripts/` modules may keep their current edges until
-  #447 and #448 finish the extraction.
-  No new production module goes into either directory.
 
 `tests/test_architecture.py` parses the package sources and rejects a
 forbidden import.
@@ -68,8 +63,8 @@ Build, CI, and evaluation tooling is maintenance, not a loop CLI, and lives in
 ## Layout contract
 
 `tools/layout.json` is the executable description of the repository shape:
-the allowed top-level entries, the `bin/` entrypoints, the temporary `cli/`
-and `scripts/` allowlists, the `tools/` manifest, and named naming exceptions.
+the allowed top-level entries, the `bin/` entrypoints, the `tools/` manifest,
+and named naming exceptions.
 `tools/layout.py` enforces it, and `make check` runs that check through
 `tools/check.py`.
 
@@ -78,10 +73,11 @@ same change, together with the documentation they affect.
 Do not widen an allowlist to admit a new violation.
 `tests/tools/test_layout.py` proves each rule with temporary fixtures.
 
-## Transitional delegations
+## Canonical invocation
 
-`ghflow/__main__.py` calls `ghflow.cli.main()` directly, and `cli/ghflow.py`
-stays only as a thin compatibility wrapper for its absolute path.
+`ghflow/__main__.py` calls `ghflow.cli.main()` directly, and `bin/ghflow` is
+the thin executable that sets the import path and calls it.
 `ghflow_runner/__main__.py` calls `ghflow_runner.cli.main()` directly;
-`scripts/run_queue.py` stays only as a compatibility wrapper for schedules
-that name its absolute path. No runner module starts the operations CLI.
+`bin/ghflow-runner` is its thin executable.
+These two `bin/` paths are the only loop-facing commands, and skill
+instructions invoke them directly. No runner module starts the operations CLI.

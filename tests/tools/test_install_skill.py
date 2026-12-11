@@ -101,14 +101,14 @@ class InstallationTests(unittest.TestCase):
         task = installed / "references/tasks/define-issue.md"
         self.assertTrue(task.is_file())
         self.assertTrue((installed / "docs/writing.md").is_file())
-        cli = installed / "cli/ghflow.py"
+        cli = installed / "bin/ghflow"
         result = subprocess.run(["python3", str(cli), "--help"], cwd=self.root,
                                 text=True, capture_output=True)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("verify-commit", result.stdout)
         # The runner entry point must also start from the installed source link
         # and an unrelated cwd, including its session flags and defaults.
-        runner = installed / "scripts/run_queue.py"
+        runner = installed / "bin/ghflow-runner"
         result = subprocess.run(["python3", str(runner), "--help"], cwd=self.root,
                                 text=True, capture_output=True)
         self.assertEqual(result.returncode, 0, result.stderr)

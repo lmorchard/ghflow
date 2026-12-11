@@ -2,7 +2,7 @@
 
 First apply [Execution mode](../shared/coordination.md#execution-mode). In single-session mode, execute the included task references yourself through the authorized endpoint. The worker separation, fresh-session instructions, dispatch-only source limits, and handoff stops below apply only in delegated mode.
 
-Apply [Agent identity](../shared/identity.md#running-commands-under-the-identity) to every Git and GitHub command. Before the first write, confirm that `python3 "$GHFLOW_CLI" identity` is ready and `python3 "$GHFLOW_CLI" exec -- gh api user` returns the configured login. Run every write through `python3 "$GHFLOW_CLI" exec -- ...` or a ghflow command. A plain `git` or `gh` write is a defect.
+Apply [Agent identity](../shared/identity.md#running-commands-under-the-identity) to every Git and GitHub command. Before the first write, confirm that `"$GHFLOW_CLI" identity` is ready and `"$GHFLOW_CLI" exec -- gh api user` returns the configured login. Run every write through `"$GHFLOW_CLI" exec -- ...` or a ghflow command. A plain `git` or `gh` write is a defect.
 
 In delegated mode, coordinate implementation, independent review, and submission for one selected issue. One implementation worker carries implementation and draft publication through their task references. A separate fresh context reviews. Corrections, re-reviews, and the ready submission each go to a new session from a `handoff` file. The coordinator dispatches, reads the returned evidence, and settles decisions. It does not do subject-repository work. A delegated coordinator stops after ready submission and hands the remaining agreed endpoint to the parent. Each operation remains usable without this coordinator.
 
@@ -21,7 +21,7 @@ Confirm the paths of the linked task references before dispatch. Do not read a w
 Before implementation, run the live per-issue audit against the current checkout:
 
 ```bash
-python3 "$GHFLOW_CLI" audit-issue ISSUE --out FILE
+"$GHFLOW_CLI" audit-issue ISSUE --out FILE
 ```
 
 Read the result, then reproduce the reported behavior (or confirm the premise) on the current head. Confirm the cited paths still exist, check the labels/blockers and any existing branch/PR/worktree, and confirm the acceptance test is writable. Record the audit evidence and a verdict in the task notes and the PR body:
@@ -74,7 +74,7 @@ When resuming with an existing PR, use current independent review evidence if it
 
 ## Park an issue in an unattended flow
 
-When [Decisions](../shared/decisions.md#decide-in-an-unattended-flow) parks the task, or a blocker persists without progress in an unattended run, leave the issue in a state the user can pick up from GitHub. Write the question or blocker, its evidence, and the recommended answer, or for a time park the remaining steps, to a file, and run `python3 "$GHFLOW_CLI" park ISSUE_URL --pr PR_URL --kind question|blocker|time --text FILE`. It does steps 1 and 2 below in one command for committed work that is already published, with a read-back of each write:
+When [Decisions](../shared/decisions.md#decide-in-an-unattended-flow) parks the task, or a blocker persists without progress in an unattended run, leave the issue in a state the user can pick up from GitHub. Write the question or blocker, its evidence, and the recommended answer, or for a time park the remaining steps, to a file, and run `"$GHFLOW_CLI" park ISSUE_URL --pr PR_URL --kind question|blocker|time --text FILE`. It does steps 1 and 2 below in one command for committed work that is already published, with a read-back of each write:
 
 1. Have the implementation worker publish the committed work to the draft PR, if any is committed, and record the open question or blocker, its evidence, and the recommended answer when one exists, in the PR description under "Parked" and in the task notes.
 2. Post the same question or blocker as a comment on the issue, and replace `triage:ready` with `triage:needs-attention`, following [Triage labels](../shared/triage-labels.md#parked-deliveries), so that the user's needs-attention view shows it.

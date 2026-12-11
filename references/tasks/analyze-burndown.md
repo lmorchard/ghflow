@@ -18,7 +18,7 @@ Build one inventory before you classify anything:
 2. List each selected issue with its branch, the head that the run published, its PR, check state, review state, and final state. Use the state at the run's last evidence, not the live checkout.
 3. Read the alerts in `monitor.json` and `monitor.md`. Read the session log only for a novel alert, as [Conclude and hand off](burndown-ready-queue.md#conclude-and-hand-off) states.
 4. When the run used `--auto-merge`, list each skip, conflict, and park with its reason.
-5. Run `python3 "$GHFLOW_CLI" audit toil --dir NOTES_DIR` and record every sequence that reaches the Three Strikes threshold.
+5. Run `"$GHFLOW_CLI" audit toil --dir NOTES_DIR` and record every sequence that reaches the Three Strikes threshold.
 6. Record the revision each step used: the base SHA, the published head, and the PR head. Read the heads from the run evidence, not from an export that was made later.
 
 ## Classify each outcome
@@ -57,7 +57,7 @@ For each row, choose one action:
 - **Triage in the subject repository**: update the issue or its park only when authorized, following [Triage labels](../shared/triage-labels.md). Keep `triage:needs-attention` for issues that need a decision from the user.
 - **No action**: state why the outcome is expected or already covered by an open issue or a merged fix.
 
-Do not change `scripts/run_queue.py` or a task reference in this task. Return the proposed change to the parent or file it as a follow-up.
+Do not change `bin/ghflow-runner` or a task reference in this task. Return the proposed change to the parent or file it as a follow-up.
 
 ## Report and hand off
 

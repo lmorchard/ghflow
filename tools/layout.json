@@ -4,14 +4,12 @@
       ".ghflow",
       ".github",
       "bin",
-      "cli",
       "docs",
       "evals",
       "ghflow",
       "ghflow_core",
       "ghflow_runner",
       "references",
-      "scripts",
       "skills",
       "tests",
       "tools"
@@ -30,28 +28,6 @@
     "bin/ghflow",
     "bin/ghflow-runner"
   ],
-  "deprecated_paths": {
-    "cli/": [
-      "cli/build.py",
-      "cli/facts.py",
-      "cli/ghflow.py",
-      "cli/merge.py",
-      "cli/next_action.py",
-      "cli/observe.py",
-      "cli/scheduler.py",
-      "cli/session.py",
-      "cli/state_cache.py",
-      "cli/tags.py",
-      "cli/triage.py",
-      "cli/worktree.py"
-    ],
-    "scripts/": [
-      "scripts/audit_toil.py",
-      "scripts/delete-merged-branches.py",
-      "scripts/delete-merged-branches.sh",
-      "scripts/run_queue.py"
-    ]
-  },
   "tools": [
     {
       "path": "tools/check.py",

@@ -29,8 +29,8 @@ An issue is blocked when its refinement depends on an open issue: the specificat
 Set and clear the edge with the CLI:
 
 ```bash
-python3 "$GHFLOW_CLI" triage block   ISSUE BLOCKER --repo OWNER/NAME
-python3 "$GHFLOW_CLI" triage unblock ISSUE BLOCKER --repo OWNER/NAME
+"$GHFLOW_CLI" triage block   ISSUE BLOCKER --repo OWNER/NAME
+"$GHFLOW_CLI" triage unblock ISSUE BLOCKER --repo OWNER/NAME
 ```
 
 `block` means "ISSUE waits on BLOCKER". Both commands resolve issue node ids, write through GitHub's `addBlockedBy`/`removeBlockedBy` mutations, and re-read the issue to report the resulting edges. Both are idempotent: a duplicate add reports `already_present` and a missing edge reports `already_absent`, each with exit 0, so a sweep can re-run over its own earlier work.

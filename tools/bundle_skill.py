@@ -31,23 +31,23 @@ All operative rules are inlined below. Do not spend tool turns reading external 
 The queue runner sets `GHFLOW_CLI` in the environment. If it is unset, set it once:
 
 ```sh
-export GHFLOW_CLI="ABSOLUTE_SKILL_DIRECTORY/cli/ghflow.py"
-python3 "$GHFLOW_CLI" --help
+export GHFLOW_CLI="ABSOLUTE_SKILL_DIRECTORY/bin/ghflow"
+"$GHFLOW_CLI" --help
 ```
 
 Do not re-export it in every command. For symbol lookups, use Universal Ctags before `grep`/`rg`:
 
 ```sh
-python3 "$GHFLOW_CLI" tags brief <symbol>...
-python3 "$GHFLOW_CLI" tags find <symbol> --refs
-python3 "$GHFLOW_CLI" tags outline <file>
+"$GHFLOW_CLI" tags brief <symbol>...
+"$GHFLOW_CLI" tags find <symbol> --refs
+"$GHFLOW_CLI" tags outline <file>
 ```
 
 ## 2. Workspace and worktree discipline
 If the handoff does not name a prepared worktree, run the idempotent precondition command:
 
 ```sh
-python3 "$GHFLOW_CLI" worktree prepare <issue>
+"$GHFLOW_CLI" worktree prepare <issue>
 ```
 - **If already inside the worktree**, it returns `"ready": true` with `"action": "already_inside"`. Proceed directly.
 - When the handoff names a prepared worktree, do not run `worktree prepare` again. The shell can start in the project checkout, so `cd` to the worktree or use absolute paths for every command.
@@ -67,25 +67,25 @@ Follow project test-first conventions:
 5. **Gate verification**: Read the issue's `Verify` line. Run those focused tests during iteration. Run `make check` before committing, and run the full `make test` suite once before finishing.
 6. **Bounded test gate output**: For full gate or test suite runs, use `ghflow gate` with `--summary` to protect your context window from multi-thousand-line test dumps:
    ```sh
-   python3 "$GHFLOW_CLI" gate --cmd "make check" --summary
-   python3 "$GHFLOW_CLI" gate --cmd "make test" --summary
+   "$GHFLOW_CLI" gate --cmd "make check" --summary
+   "$GHFLOW_CLI" gate --cmd "make test" --summary
    ```
 7. **Cannot-verify rule**: If the issue needs a measurement this environment cannot take (a container engine, an OS, a host-level tool, a network endpoint, hardware), do not infer a fix and present it as verified. Park and name the missing capability: "cannot verify: `podman` is not installed here." If the issue asks you to check a behavior and it already works, change nothing and say so — "verified, no change needed" is a correct outcome. A patch that removes working code is worse than no patch, and it still passes CI and review.
-8. **UI changes**: If the diff changes templates, components, styles, or other rendered views, capture static before and after viewport screenshots when a browser or CDP endpoint and a preview are reachable, then attach them with `python3 "$GHFLOW_CLI" exec -- gh pr comment PR_URL --body-file BODY.md --attach before.png --attach after.png`. Otherwise post "Screenshot verification unavailable: <reason>" and continue. Never block or delay the PR, and do not install a browser or paste image bytes.
+8. **UI changes**: If the diff changes templates, components, styles, or other rendered views, capture static before and after viewport screenshots when a browser or CDP endpoint and a preview are reachable, then attach them with `"$GHFLOW_CLI" exec -- gh pr comment PR_URL --body-file BODY.md --attach before.png --attach after.png`. Otherwise post "Screenshot verification unavailable: <reason>" and continue. Never block or delay the PR, and do not install a browser or paste image bytes.
 
 ## 4. Addressing review feedback
 
 When tasked with addressing review findings (`address-pr-review`):
-1. Read the review feedback comments on the PR (`python3 "$GHFLOW_CLI" pr-state PR_URL`).
+1. Read the review feedback comments on the PR (`"$GHFLOW_CLI" pr-state PR_URL`).
 2. For each actionable finding: fix the code, update tests, run `make check`, and commit to the same branch.
-3. For non-blocking notes or disputed suggestions: explain your assessment with evidence in a reply comment (`python3 "$GHFLOW_CLI" pr comment PR_URL --body-file REPLY_FILE`).
+3. For non-blocking notes or disputed suggestions: explain your assessment with evidence in a reply comment (`"$GHFLOW_CLI" pr comment PR_URL --body-file REPLY_FILE`).
 
 ## 5. Finish and commit
 
 When implementation and tests are complete, run the atomic finish command:
 
 ```sh
-python3 "$GHFLOW_CLI" build finish --message "type(scope): concise description"
+"$GHFLOW_CLI" build finish --message "type(scope): concise description"
 ```
 - It automatically executes project test gates (`make check`).
 - If gates pass, it stages (`git add -A`) and commits all worktree changes under the configured machine identity.
@@ -119,8 +119,8 @@ You are strictly read-only: do not edit code, resolve threads, approve merges, o
 The queue runner sets `GHFLOW_CLI` in the environment. If it is unset, set it once:
 
 ```sh
-export GHFLOW_CLI="ABSOLUTE_SKILL_DIRECTORY/cli/ghflow.py"
-python3 "$GHFLOW_CLI" --help
+export GHFLOW_CLI="ABSOLUTE_SKILL_DIRECTORY/bin/ghflow"
+"$GHFLOW_CLI" --help
 ```
 
 Do not re-export it in every command.
@@ -130,7 +130,7 @@ Do not re-export it in every command.
 On Turn 1, run the one-turn inspection command:
 
 ```sh
-python3 "$GHFLOW_CLI" review inspect PR_URL
+"$GHFLOW_CLI" review inspect PR_URL
 ```
 - Prepares the review worktree with environment files and dependencies already seeded.
 - The queue runner prepares the implementation worktree at the same head; use it for tests and read the diff from the inspect payload. The shell can start in the project checkout, so `cd` to that worktree or use absolute paths. Do not `cd` to the inspect worktree unless you need a clean detached copy.
@@ -163,7 +163,7 @@ If the environment could not perform a verification the issue demanded, say so i
 When inspection is complete, post your verdict atomically:
 
 ```sh
-python3 "$GHFLOW_CLI" review verdict PR_URL --verdict clean|findings|blocked --body-file VERDICT_FILE --model MODEL_ID
+"$GHFLOW_CLI" review verdict PR_URL --verdict clean|findings|blocked --body-file VERDICT_FILE --model MODEL_ID
 ```
 - Automatically resolves the PR's current head commit SHA and records it on the review object, so the verdict covers only the head it reviewed.
 - Lists blocking findings under `## Blocking findings` and notes under `## Notes`, without a required hidden marker.

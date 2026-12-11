@@ -8,7 +8,7 @@ The agent uses this source checkout while it works in a target project.
 Install Git, Python 3, and GitHub CLI (`gh`) in the agent environment.
 Keep a local checkout of the target project for code investigation.
 A command-line interface (CLI) accepts commands in a terminal.
-The standard-library CLI in [cli/ghflow.py](../cli/ghflow.py) handles repeatable operations.
+The standard-library CLI in [bin/ghflow](../bin/ghflow) handles repeatable operations.
 It uses existing Git and `gh` commands for other work.
 
 Observed on 2026-10-09 while running `make check`: Python 3.14.7 and GitHub CLI 2.101.0.
@@ -82,7 +82,7 @@ git -C ~/.agents/skills/ghflow pull --ff-only
 
 Do not edit the installed checkout.
 Make skill changes in the source checkout, publish them, and pull them in the installed checkout.
-Run `python3 "$GHFLOW_CLI" facts` from a subject checkout and confirm that `skill_source.head` names the intended revision.
+Run `"$GHFLOW_CLI" facts` from a subject checkout and confirm that `skill_source.head` names the intended revision.
 A separate checkout without worktrees gives OpenCode one copy of the skill.
 Check it with:
 
@@ -145,7 +145,7 @@ After the first task in a project, ask for the project facts file:
 Use ghflow to prepare the project facts for this repository.
 ```
 
-The agent writes `.ghflow/project.md` with the worktree setup, gates, generated files, test layout, and conventions that workers otherwise rediscover in every session, and records the source files it read. A `worktree:` frontmatter declaration makes the setup executable, and `worktree create` applies it to every child worktree. `python3 "$GHFLOW_CLI" facts` reports the live checkout and issue state and names the sources that changed since the file was written. Refresh the file when it reports stale sources, not on a schedule.
+The agent writes `.ghflow/project.md` with the worktree setup, gates, generated files, test layout, and conventions that workers otherwise rediscover in every session, and records the source files it read. A `worktree:` frontmatter declaration makes the setup executable, and `worktree create` applies it to every child worktree. `"$GHFLOW_CLI" facts` reports the live checkout and issue state and names the sources that changed since the file was written. Refresh the file when it reports stale sources, not on a schedule.
 
 ## Request another operation
 
@@ -158,13 +158,13 @@ Start a new agent session in the target project. Request an operation explicitly
 > Use ghflow to review PR #456.
 
 Read [ghflow](../SKILL.md) for routing and dependency access.
-The entry skill resolves the source checkout root and uses its absolute `cli/ghflow.py` path.
+The entry skill resolves the source checkout root and uses its absolute `bin/ghflow` path.
 Commands preserve the target project's current directory.
 It does not require the workflow checkout to be the current directory.
 
 ## Source access permissions
 
-The agent needs access to the resolved source checkout, including `references/`, `docs/writing.md`, and `cli/ghflow.py`.
+The agent needs access to the resolved source checkout, including `references/`, `docs/writing.md`, and `bin/ghflow`.
 If the agent requests external directory access, permit that source checkout for this task.
 A link does not grant tool permissions.
 For Claude Code, `--add-dir SOURCE_CHECKOUT` includes that checkout in the session's allowed directories.
@@ -195,10 +195,10 @@ See [OpenCode permissions](https://opencode.ai/docs/permissions/#external-direct
 
 ## Run a queue unattended
 
-`scripts/run_queue.py` drives unattended delivery from the project board with a deterministic reconciliation loop, starting a fresh session for each operation. Run it from the target project checkout:
+`bin/ghflow-runner` drives unattended delivery from the project board with a deterministic reconciliation loop, starting a fresh session for each operation. Run it from the target project checkout:
 
 ```sh
-python3 /PATH/TO/ghflow/scripts/run_queue.py --project OWNER/NUMBER --hours 8 \
+/PATH/TO/ghflow/bin/ghflow-runner --project OWNER/NUMBER --hours 8 \
   --model lmstudio/qwen3.8-27b-mlx@4bit --review-model lmstudio/recursivesi/flint
 ```
 
@@ -218,12 +218,12 @@ Path entries are prefixes or glob patterns. `max_files` and `max_lines` are posi
 To start a long run without shell glue, check the preconditions, launch it detached, and inspect it with one command each:
 
 ```sh
-python3 /PATH/TO/ghflow/bin/ghflow-runner queue preflight --owner OWNER --project NUMBER \
+/PATH/TO/ghflow/bin/ghflow-runner queue preflight --owner OWNER --project NUMBER \
   --checkout /PATH/TO/PROJECT --out /PATH/TO/RUN-STATE --worker-cmd opencode
-python3 /PATH/TO/ghflow/scripts/run_queue.py --project OWNER/NUMBER --detach \
+/PATH/TO/ghflow/bin/ghflow-runner --project OWNER/NUMBER --detach \
   --out /PATH/TO/RUN-STATE --model lmstudio/qwen3.8-27b-mlx@4bit \
   --review-model lmstudio/recursivesi/flint
-python3 /PATH/TO/ghflow/bin/ghflow-runner queue status --out /PATH/TO/RUN-STATE --tail 50
+/PATH/TO/ghflow/bin/ghflow-runner queue status --out /PATH/TO/RUN-STATE --tail 50
 ```
 
 `ghflow-runner queue preflight` checks for a live pid file, a ready identity, that `gh api user` under that identity matches the selected login, the worker executable bit, a clean checkout on the default branch, and a non-empty `Ready` selection. It exits 3 at the first failed check and, with `--write-aborted`, writes `aborted-YYYY-MM-DD.json` in `--out`. `--fast-forward` also pulls both checkouts with `--ff-only`. `--detach` spawns the runner in a new session and writes `run.pid`, `run-YYYY-MM-DD.log`, and `latest.json` in `--out`, then returns; it refuses to launch while a pid file in that directory is alive. `ghflow-runner queue status` reports running or exited, the log tail, the exit outcome, and, with `--owner` and `--project`, the current queue counts.
@@ -243,7 +243,7 @@ The same file holds the other deployment-state settings. Precedence is flag, the
 | `worker_cmd` | `GHFLOW_WORKER_CMD` (deprecated alias: `GHFLOW_OPENCODE_CMD`) | Falls back to `opencode` on `PATH`. |
 | `worker` | `GHFLOW_WORKER_DESCRIPTOR` | The built-in OpenCode dialect with today's behavior. |
 | `worker_skill_dir` | `GHFLOW_WORKER_SKILL_DIR` | No-op: the worker runs in the controller's filesystem. |
-| `cli_path` | `GHFLOW_CLI` | Falls back to `cli/ghflow.py` beside the runner; a configured path that no longer exists is ignored. |
+| `cli_path` | `GHFLOW_CLI` | Falls back to `bin/ghflow` beside the runner; a configured path that no longer exists is ignored. |
 | `runner_lock` | `GHFLOW_RUNNER_LOCK` | Defaults to `~/.local/state/ghflow/runner.lock`. |
 | `no_model_unload` | `GHFLOW_NO_MODEL_UNLOAD` | No-op: models unload normally. A JSON `true`, or any non-empty environment value, skips the unload. |
 
@@ -313,14 +313,14 @@ The runner unloads the LM Studio models with `lms unload --all` before a step th
 Check the installed local models with `lms ls` and the OpenCode names with `opencode models`. Use `--provider lmstudio` with a bare model ID. For example:
 
 ```sh
-python3 /PATH/TO/ghflow/scripts/run_queue.py --project OWNER/NUMBER --hours 8 \
+/PATH/TO/ghflow/bin/ghflow-runner --project OWNER/NUMBER --hours 8 \
   --model lmstudio/qwen3.8-27b-mlx@4bit --review-model lmstudio/recursivesi/flint
 ```
 
 A local model can take minutes to process a large context. The runner logs a warning after 120 seconds without events. It stops a step after `--step-idle-timeout` seconds (default 900). A local-model step uses the greater of that value and `--local-step-idle-timeout` (default 1800), because a local endpoint can stay silent for longer than the base limit. Set `--local-step-idle-timeout` to change the local tier.
 OpenCode reports a background job with a `background_wait` event. When that is the last event, the runner treats the session as busy and gives it one extra idle window before it stops the step. The abort reason names the job. A review directive also warns against starting `make run` or another command that does not exit. On macOS it runs under `caffeinate` so the machine does not sleep.
 
-When `facts` reports stale sources on `origin`, the runner creates a refresh worktree and branch, runs `python3 "$GHFLOW_CLI" facts refresh` as deterministic code before the first issue, and points every later handoff at the refreshed copy. The refresh starts no model session, so `--model` and `--review-model` do not apply to it. The runner records that it selected no model, commits the file, and pushes it to the default branch. A failed refresh continues with the stale-source note unless `--require-facts-refresh` stops the run.
+When `facts` reports stale sources on `origin`, the runner creates a refresh worktree and branch, runs `"$GHFLOW_CLI" facts refresh` as deterministic code before the first issue, and points every later handoff at the refreshed copy. The refresh starts no model session, so `--model` and `--review-model` do not apply to it. The runner records that it selected no model, commits the file, and pushes it to the default branch. A failed refresh continues with the stale-source note unless `--require-facts-refresh` stops the run.
 
 The runner writes `monitor.json` and `monitor.md` to the run notes directory. The report names the preflight, per-step, post-step, and final checks, their states, and their evidence. It prints one status line at each phase boundary and every `--monitor-interval` seconds (default 300). A stop-level failure stops the run; a data-only failure records an alert. `--monitor-endpoint` probes `LLAMA_CPP_BASE_URL` for the endpoint check. The run summary lists every alert.
 For a parent issue, pass `--parent OWNER/REPO#NUMBER`; repeat `--parent` for several parent issues.
@@ -356,6 +356,6 @@ The repository owner grants access before an agent works in the repository or pr
 - For a user-owned project board, add the machine user as a writer with `tools/ops/add-board-writer.sh OWNER PROJECT_NUMBER LOGIN`.
 
 Resolve the script from the source checkout containing the entry skill. Do not resolve it from the target project.
-Check the active identity with `python3 "$GHFLOW_CLI" identity` and `python3 "$GHFLOW_CLI" exec -- gh api user`. Expect `ready: true` and the configured login.
+Check the active identity with `"$GHFLOW_CLI" identity` and `"$GHFLOW_CLI" exec -- gh api user`. Expect `ready: true` and the configured login.
 The [identity reference](../references/shared/identity.md) supplies runtime configuration and credential handling.
 The [identity research and trials](research/agent-identity.md) document records the adoption evidence and historical limits.
