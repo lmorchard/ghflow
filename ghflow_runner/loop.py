@@ -9,6 +9,8 @@ import shutil
 import subprocess
 import sys
 import time
+import urllib.error
+import urllib.request
 from functools import partial
 from pathlib import Path
 
@@ -37,6 +39,7 @@ from .workspace import (
     worktree_snapshot,
     worktree_status,
 )
+from ghflow_core.facts import strip_jsonc
 from ghflow_core.scheduling import scheduler, state_cache
 from ghflow_core.scheduling.scheduler import auto_merge_eligible, is_verdict_blocking, next_step
 
@@ -183,6 +186,8 @@ def action_deps():
         resolve_step_idle_timeout=resolve_step_idle_timeout,
         issue_turn_limit=issue_turn_limit,
         unload_local_models=unload_local_models,
+        prepare_session_model=prepare_session_model,
+        model_not_running=model_not_running,
         run_session=partial(runner_session.run_session, deps=session_deps()),
         session_reference=runner_session.session_reference,
         recent_session_actions=recent_session_actions,
@@ -488,12 +493,221 @@ def format_models(models):
     return f"{models.get('implementation', '-')} / {models.get('review', '-')}"
 
 
-def unload_local_models(model, runner=None, which=None, home=None):
+LLAMA_CPP_PROVIDER = "llama.cpp"
+# A router slot that is loaded or starting occupies the single-model limit.
+ROUTER_MODEL_STATUSES = ("loaded", "loading")
+LLAMA_CPP_POLL_INTERVAL = 1.0
+LLAMA_CPP_POLL_ATTEMPTS = 180
+LLAMA_CPP_HTTP_TIMEOUT = 10
+
+
+def _opencode_config(env, home=None):
+    """Read the OpenCode config that names the configured provider and its model IDs."""
+    candidates = []
+    if env.get("OPENCODE_CONFIG"):
+        candidates.append(Path(env["OPENCODE_CONFIG"]).expanduser())
+    home_path = Path(home or Path.home())
+    candidates += [home_path / ".config" / "opencode" / name
+                   for name in ("opencode.json", "opencode.jsonc")]
+    for path in candidates:
+        if not path.is_file():
+            continue
+        try:
+            data = json.loads(strip_jsonc(path.read_text(encoding="utf-8")))
+        except (OSError, ValueError):
+            continue
+        if isinstance(data, dict):
+            return data
+    return {}
+
+
+def _provider_block(config, provider):
+    blocks = (config or {}).get("provider")
+    block = blocks.get(provider) if isinstance(blocks, dict) else None
+    return block if isinstance(block, dict) else {}
+
+
+def llama_cpp_router_settings(model, env=None, home=None, config=None):
+    """Return (router base URL, API key, router model ID) for a ``llama.cpp/`` model.
+
+    The endpoint and key come from ``LLAMA_CPP_BASE_URL`` and
+    ``LLAMA_CPP_API_KEY`` first, then the OpenCode provider block the worker
+    itself uses. A model alias such as ``llama.cpp/qwen4`` maps to the provider
+    entry's ``id`` (``qwen/qwen4-35b-a3b``), because the router only accepts the
+    full ID. Any ``/v1`` suffix on the configured base URL is removed so router
+    endpoints resolve from the server root.
+    """
+    env = os.environ if env is None else env
+    if config is None:
+        config = _opencode_config(env, home)
+    block = _provider_block(config, LLAMA_CPP_PROVIDER)
+    options = block.get("options") if isinstance(block.get("options"), dict) else {}
+    base_url = str(env.get("LLAMA_CPP_BASE_URL") or options.get("baseURL") or "").strip().rstrip("/")
+    api_key = str(env.get("LLAMA_CPP_API_KEY") or options.get("apiKey") or "").strip()
+    if base_url.endswith("/v1"):
+        base_url = base_url[:-3].rstrip("/")
+    value = str(model)
+    alias = value.split("/", 1)[1] if "/" in value else value
+    models = block.get("models") if isinstance(block.get("models"), dict) else {}
+    entry = models.get(alias)
+    router_model = entry.get("id") if isinstance(entry, dict) and entry.get("id") else alias
+    return base_url, api_key, str(router_model)
+
+
+def _router_http(base_url, api_key, timeout=LLAMA_CPP_HTTP_TIMEOUT):
+    """Build the default HTTP callable: ``(method, path, payload) -> (code, JSON)``."""
+    def http(method, path, payload=None):
+        data = json.dumps(payload).encode("utf-8") if payload is not None else None
+        request = urllib.request.Request(f"{base_url}{path}", data=data, method=method)
+        request.add_header("Authorization", f"Bearer {api_key}")
+        if data is not None:
+            request.add_header("Content-Type", "application/json")
+        try:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                body = response.read().decode("utf-8")
+                return response.status, (json.loads(body) if body else {})
+        except urllib.error.HTTPError as error:
+            body = error.read().decode("utf-8")
+            try:
+                parsed = json.loads(body) if body else {}
+            except ValueError:
+                parsed = {"error": body}
+            return error.code, parsed
+    return http
+
+
+def _router_error(payload):
+    """Return the router's error message from a response body, or ""."""
+    error = (payload or {}).get("error") if isinstance(payload, dict) else None
+    if isinstance(error, dict):
+        return str(error.get("message") or error.get("type") or error)
+    return str(error) if error else ""
+
+
+def _router_model_states(payload):
+    """Map each advertised router model ID to its status value."""
+    data = payload.get("data") if isinstance(payload, dict) else None
+    states = {}
+    for entry in data if isinstance(data, list) else []:
+        if not isinstance(entry, dict) or not entry.get("id"):
+            continue
+        status = entry.get("status")
+        if isinstance(status, dict):
+            status = status.get("value")
+        states[str(entry["id"])] = str(status or "")
+    return states
+
+
+def _poll_router_state(http, model, wanted, sleep, interval, attempts):
+    """Read the router until ``model`` reaches one of ``wanted``; return the last state."""
+    state = None
+    for _ in range(max(1, attempts)):
+        try:
+            code, payload = http("GET", "/v1/models")
+        except (OSError, ValueError):
+            return None
+        if code == 200:
+            state = _router_model_states(payload).get(model, "")
+            if state in wanted:
+                return state
+        sleep(interval)
+    return state
+
+
+def prepare_session_model(model, http=None, env=None, config=None, home=None, sleep=None,
+                          interval=LLAMA_CPP_POLL_INTERVAL, attempts=LLAMA_CPP_POLL_ATTEMPTS):
+    """Prepare a session's model on the llama.cpp router, then verify it is loaded.
+
+    The router keeps one model slot, and a load while another model holds it
+    fails with ``model limit reached``. This unloads every other loaded model,
+    verifies the slot is free, loads the session model when needed, and waits
+    for the router to report it ``loaded``. It never loads over another model.
+
+    Returns ``{"status", "reason"}``: ``prepared`` on success, ``skipped`` with
+    a named reason when this provider or endpoint is not configured, and
+    ``failed`` when the router does not reach the requested state.
+    """
+    if setting("no_model_unload"):
+        return {"status": "skipped", "reason": "disabled"}
+    value = str(model)
+    provider = value.split("/", 1)[0] if "/" in value else ""
+    if provider != LLAMA_CPP_PROVIDER:
+        return {"status": "skipped", "reason": "not a llama.cpp model"}
+    base_url, api_key, router_model = llama_cpp_router_settings(value, env, home, config)
+    if not base_url:
+        return {"status": "skipped", "reason": "no llama.cpp router base URL"}
+    if not api_key:
+        return {"status": "skipped", "reason": "no llama.cpp router API key"}
+    sleep = time.sleep if sleep is None else sleep
+    http = http or _router_http(base_url, api_key)
+    try:
+        code, payload = http("GET", "/v1/models")
+    except (OSError, ValueError) as error:
+        return {"status": "failed", "reason": f"llama.cpp router list failed: {error}"}
+    if code != 200:
+        return {"status": "failed",
+                "reason": f"llama.cpp router list failed: {_router_error(payload) or code}"}
+    states = _router_model_states(payload)
+    if router_model not in states:
+        return {"status": "failed",
+                "reason": f"llama.cpp router does not offer {router_model}"}
+
+    unloaded = []
+    for name in sorted(name for name, state in states.items()
+                       if state in ROUTER_MODEL_STATUSES and name != router_model):
+        for attempt in range(2):
+            try:
+                code, reply = http("POST", "/models/unload", {"model": name})
+            except (OSError, ValueError) as error:
+                return {"status": "failed", "reason": f"llama.cpp unload {name} failed: {error}"}
+            message = _router_error(reply)
+            if code != 200 and "is not running" not in message:
+                return {"status": "failed",
+                        "reason": f"llama.cpp unload {name} failed: {message or code}"}
+            state = _poll_router_state(http, name, ("unloaded",), sleep, interval, attempts)
+            if state == "unloaded":
+                if name not in unloaded:
+                    unloaded.append(name)
+                break
+        else:
+            return {"status": "failed",
+                    "reason": (f"llama.cpp router still reports {name} {state or 'unknown'} "
+                               f"after unload")}
+
+    try:
+        code, payload = http("GET", "/v1/models")
+    except (OSError, ValueError) as error:
+        return {"status": "failed", "reason": f"llama.cpp router list failed: {error}"}
+    state = _router_model_states(payload).get(router_model, "") if code == 200 else ""
+    if state != "loaded":
+        try:
+            code, reply = http("POST", "/models/load", {"model": router_model})
+        except (OSError, ValueError) as error:
+            return {"status": "failed", "reason": f"llama.cpp load {router_model} failed: {error}"}
+        message = _router_error(reply)
+        if code != 200 and "already running" not in message:
+            return {"status": "failed",
+                    "reason": f"llama.cpp load {router_model} failed: {message or code}"}
+        state = _poll_router_state(http, router_model, ("loaded",), sleep, interval, attempts)
+        if state != "loaded":
+            return {"status": "failed",
+                    "reason": (f"llama.cpp model {router_model} did not become loaded "
+                               f"(last state {state or 'unknown'})")}
+    reason = f"{router_model} loaded"
+    if unloaded:
+        reason = f"unloaded {', '.join(unloaded)}; {reason}"
+    return {"status": "prepared", "reason": reason}
+
+
+def unload_local_models(model, runner=None, which=None, home=None, **llama_cpp):
     """Unload local models (LM Studio or Ollama) before a session that uses another model."""
     if setting("no_model_unload"):
         return {"status": "skipped", "reason": "disabled"}
     value = str(model)
     provider = value.split("/", 1)[0] if "/" in value else ""
+
+    if provider == LLAMA_CPP_PROVIDER:
+        return prepare_session_model(value, home=home, **llama_cpp)
 
     # Support Ollama endpoints (including portia-ollama or any local ollama)
     if "ollama" in provider:
@@ -1573,19 +1787,37 @@ WORKER_UNREACHABLE_SIGNATURES = (
     "operation timed out",
 )
 
+# A local model router reports this when a model was idle-unloaded or its slot
+# was taken. It is a provider state, not a lost worker: prepare the model and
+# retry the session once. Matching requires the word "model" so a stopped
+# container ("... is not running") still halts the run.
+MODEL_NOT_RUNNING = re.compile(r"\bmodel(?:\s+(?:name|id)=[^\s]+)?\s+is not running\b",
+                               re.IGNORECASE)
+
+
+def model_not_running(info):
+    """Return the matched text when a failure says the session's model is not running."""
+    match = MODEL_NOT_RUNNING.search(str(info or ""))
+    return match.group(0) if match else None
+
 
 def worker_unreachable_reason(info):
     """Return a short cause when a session failure looks like a lost worker.
 
     ``None`` when the failure is an ordinary task failure, so the caller parks the
-    issue as before. This deliberately checks the *reason string* the adapter and
-    worker surfaced (``Worker exited with status 125``, ``no container with name
-    or ID``) rather than guessing from an exit code: a nonzero exit alone is a
-    task failure, and treating it as infrastructure would stop healthy runs.
+    issue as before. A missing local model is a provider state, not a lost
+    worker, so it never halts the run (#467). Other checks use the *reason
+    string* the adapter and worker surfaced (``Worker exited with status 125``,
+    ``no container with name or ID``) rather than guessing from an exit code: a
+    nonzero exit alone is a task failure, and treating it as infrastructure
+    would stop healthy runs.
     """
-    text = str(info or "").lower()
+    text = str(info or "")
+    if model_not_running(text):
+        return None
+    lowered = text.lower()
     for signature in WORKER_UNREACHABLE_SIGNATURES:
-        if signature.lower() in text:
+        if signature.lower() in lowered:
             return signature
     return None
 

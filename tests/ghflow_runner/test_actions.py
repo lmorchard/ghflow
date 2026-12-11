@@ -47,6 +47,8 @@ class RunnerActionTests(unittest.TestCase):
             resolve_step_idle_timeout=lambda model, base, local, providers: base,
             issue_turn_limit=lambda explicit=None: explicit or 150,
             unload_local_models=lambda *a, **k: {"status": "skipped"},
+            prepare_session_model=lambda *a, **k: {"status": "prepared", "reason": "prepared"},
+            model_not_running=lambda info: None,
             run_session=lambda *a, **k: (True, "ses_1"),
             session_reference=lambda *a, **k: "runner/session",
             recent_session_actions=lambda *a, **k: [],
@@ -167,6 +169,59 @@ class RunnerActionTests(unittest.TestCase):
         self.assertEqual(result.pr_url, "https://github.com/o/r/pull/5")
         self.assertEqual(events, ["session", "publish", "session", "publish"])
         self.assertEqual(captured[1]["extra_text"], "RETRY")
+
+    def test_model_not_running_prepares_once_and_retries(self):
+        runs = [(False, "model name=qwen/qwen3.5-35b-a3b is not running"), (True, "ses_1")]
+        prepared = []
+
+        def session(step, issue, notes, options, log_hook=None, cli_fn=None):
+            return runs.pop(0)
+
+        def prepare(model):
+            prepared.append(model)
+            return {"status": "prepared", "reason": "qwen/qwen3.5-35b-a3b loaded"}
+
+        deps = self.deps(run_session=session, prepare_session_model=prepare,
+                         model_not_running=run_queue.model_not_running,
+                         worker_unreachable_reason=run_queue.worker_unreachable_reason)
+        with tempfile.TemporaryDirectory() as tmp:
+            mon = monitor.Monitor(Path(tmp), write=False)
+            result = self.run_step(deps, mon)
+
+        self.assertEqual(result.outcome, "continue")
+        self.assertEqual(prepared, ["lmstudio/test"])
+
+    def test_model_not_running_twice_parks_instead_of_halting(self):
+        runs = [(False, "model name=qwen/qwen3.5-35b-a3b is not running")] * 2
+        prepared = []
+
+        def session(step, issue, notes, options, log_hook=None, cli_fn=None):
+            return runs.pop(0)
+
+        def prepare(model):
+            prepared.append(model)
+            return {"status": "prepared", "reason": "qwen/qwen3.5-35b-a3b loaded"}
+
+        deps = self.deps(run_session=session, prepare_session_model=prepare,
+                         model_not_running=run_queue.model_not_running,
+                         worker_unreachable_reason=run_queue.worker_unreachable_reason)
+        with tempfile.TemporaryDirectory() as tmp:
+            mon = monitor.Monitor(Path(tmp), write=False)
+            result = self.run_step(deps, mon)
+
+        self.assertEqual(result.outcome, "park")
+        self.assertEqual(len(prepared), 1, "the model is prepared once, before the retry")
+
+    def test_a_stopped_worker_container_still_halts(self):
+        deps = self.deps(run_session=lambda *a, **k: (False, "container abc123 is not running"),
+                         model_not_running=run_queue.model_not_running,
+                         worker_unreachable_reason=run_queue.worker_unreachable_reason)
+        with tempfile.TemporaryDirectory() as tmp:
+            mon = monitor.Monitor(Path(tmp), write=False)
+            result = self.run_step(deps, mon)
+
+        self.assertEqual(result.outcome, "stop")
+        self.assertIn("is not running", result.failure)
 
     def test_unreadable_remote_publish_is_named_and_not_observed(self):
         observed = []

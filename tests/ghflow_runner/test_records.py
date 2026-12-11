@@ -285,6 +285,8 @@ class DurableActionRecordTests(unittest.TestCase):
             resolve_step_idle_timeout=lambda model, base, local, providers: base,
             issue_turn_limit=lambda explicit=None: explicit or 150,
             unload_local_models=lambda *a, **k: {"status": "skipped"},
+            prepare_session_model=lambda *a, **k: {"status": "prepared", "reason": "prepared"},
+            model_not_running=lambda info: None,
             run_session=lambda *a, **k: (True, "ses_1"),
             session_reference=lambda *a, **k: "runner/session",
             recent_session_actions=lambda *a, **k: [],

@@ -948,3 +948,138 @@ class ModelUnloadTests(unittest.TestCase):
                 "lmstudio/qwen", runner=runner, which=lambda name: "/bin/lms")
         self.assertEqual(result["status"], "failed")
         self.assertIn("timed out", result["reason"])
+
+
+class LlamaCppRouterPrepTests(unittest.TestCase):
+    """A llama.cpp router prepares the session model before a session starts (#467)."""
+
+    model = "llama.cpp/qwen4"
+    target = "qwen/qwen4-35b-a3b"
+    other = "qwen/qwen3.5-35b-a3b"
+
+    def setUp(self):
+        enabled = patch.dict(os.environ, {"GHFLOW_NO_MODEL_UNLOAD": ""})
+        enabled.start()
+        self.addCleanup(enabled.stop)
+
+    def env(self):
+        return {"LLAMA_CPP_BASE_URL": "http://127.0.0.1:1235/v1",
+                "LLAMA_CPP_API_KEY": "router-key"}
+
+    def config(self):
+        return {"provider": {"llama.cpp": {"models": {
+            "qwen4": {"id": self.target},
+            "qwen3.5": {"id": self.other},
+        }}}}
+
+    class Router:
+        """One router's model states and the calls that change them."""
+
+        def __init__(self, states, load_error=None, ignore_unload=False):
+            self.states = dict(states)
+            self.load_error = load_error
+            self.ignore_unload = ignore_unload
+            self.calls = []
+
+        def __call__(self, method, path, payload=None):
+            self.calls.append((method, path, payload))
+            if (method, path) == ("GET", "/v1/models"):
+                return 200, {"data": [{"id": name, "status": {"value": state}}
+                                      for name, state in self.states.items()]}
+            if (method, path) == ("POST", "/models/unload"):
+                name = payload["model"]
+                if self.states.get(name) not in ("loaded", "loading"):
+                    return 400, {"error": {"code": 400, "message": "model is not running"}}
+                if not self.ignore_unload:
+                    self.states[name] = "unloaded"
+                return 200, {"success": True}
+            if (method, path) == ("POST", "/models/load"):
+                name = payload["model"]
+                if self.load_error:
+                    return 500, {"error": {"code": 500, "message": self.load_error}}
+                if self.states.get(name) == "loaded":
+                    return 400, {"error": {"code": 400, "message": "model is already running"}}
+                if any(state in ("loaded", "loading")
+                       for other, state in self.states.items() if other != name):
+                    return 500, {"error": {"code": 500,
+                                           "message": "model limit reached, try again later"}}
+                self.states[name] = "loaded"
+                return 200, {"success": True}
+            raise AssertionError(f"unexpected router call {method} {path}")
+
+    def prepare(self, states, **router_options):
+        router = self.Router(states, **router_options)
+        result = run_queue.prepare_session_model(
+            self.model, http=router, env=self.env(), config=self.config(),
+            sleep=lambda seconds: None, attempts=3)
+        return result, router
+
+    def calls(self, router, method, path):
+        return [payload for call_method, call_path, payload in router.calls
+                if (call_method, call_path) == (method, path)]
+
+    def test_unloads_the_other_model_before_loading_the_session_model(self):
+        result, router = self.prepare({self.other: "loaded", self.target: "unloaded"})
+
+        self.assertEqual(result["status"], "prepared")
+        self.assertIn(self.target, result["reason"])
+        self.assertEqual(self.calls(router, "POST", "/models/unload"), [{"model": self.other}])
+        self.assertEqual(self.calls(router, "POST", "/models/load"), [{"model": self.target}])
+        unload_at = router.calls.index(("POST", "/models/unload", {"model": self.other}))
+        load_at = router.calls.index(("POST", "/models/load", {"model": self.target}))
+        self.assertLess(unload_at, load_at, "the slot frees before the load")
+        self.assertEqual(router.states[self.target], "loaded")
+
+    def test_loads_when_the_session_model_is_unloaded(self):
+        result, router = self.prepare({self.target: "unloaded"})
+
+        self.assertEqual(result["status"], "prepared")
+        self.assertEqual(self.calls(router, "POST", "/models/load"), [{"model": self.target}])
+        self.assertEqual(self.calls(router, "POST", "/models/unload"), [])
+
+    def test_already_loaded_model_is_not_loaded_again(self):
+        result, router = self.prepare({self.target: "loaded"})
+
+        self.assertEqual(result["status"], "prepared")
+        self.assertEqual(self.calls(router, "POST", "/models/load"), [])
+        self.assertEqual(self.calls(router, "POST", "/models/unload"), [])
+
+    def test_unload_that_keeps_the_slot_loaded_fails_without_loading(self):
+        result, router = self.prepare(
+            {self.other: "loaded", self.target: "unloaded"}, ignore_unload=True)
+
+        self.assertEqual(result["status"], "failed")
+        self.assertIn(self.other, result["reason"])
+        self.assertIn("after unload", result["reason"])
+        self.assertEqual(self.calls(router, "POST", "/models/load"), [],
+                         "a load must not follow a slot that never freed")
+
+    def test_load_limit_error_reports_failure(self):
+        result, router = self.prepare(
+            {self.target: "unloaded"}, load_error="model limit reached, try again later")
+
+        self.assertEqual(result["status"], "failed")
+        self.assertIn("model limit reached", result["reason"])
+
+    def test_missing_endpoint_or_key_skips_with_a_named_reason(self):
+        cases = (({}, "no llama.cpp router base URL"),
+                 ({"LLAMA_CPP_BASE_URL": "http://127.0.0.1:1235"},
+                  "no llama.cpp router API key"))
+        for env, reason in cases:
+            router = MagicMock()
+            with self.subTest(env=env):
+                result = run_queue.prepare_session_model(
+                    self.model, http=router, env=env, config={}, sleep=lambda seconds: None)
+                self.assertEqual(result["status"], "skipped")
+                self.assertEqual(result["reason"], reason)
+                router.assert_not_called()
+
+    def test_unload_local_models_routes_llama_cpp_to_preparation(self):
+        router = self.Router({self.target: "unloaded"})
+        with patch.dict(os.environ, {"GHFLOW_NO_MODEL_UNLOAD": ""}):
+            result = run_queue.unload_local_models(
+                self.model, http=router, env=self.env(), config=self.config(),
+                sleep=lambda seconds: None, attempts=3)
+
+        self.assertEqual(result["status"], "prepared")
+        self.assertEqual(self.calls(router, "POST", "/models/load"), [{"model": self.target}])
