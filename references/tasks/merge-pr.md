@@ -65,7 +65,11 @@ rules as the batch. It performs the update-branch â†’ wait for required checks â
 in order, and honors `merge:hold` on linked issues. A `findings` verdict with an
 empty `## Blocking findings` section is non-blocking. A clean update from the base adds no change of
 its own, so the reviewed head's clean verdict still covers it; the train requires green checks on
-the new head. Right after a base merge GitHub can report the next PR's mergeability as `UNKNOWN`
+the new head. That carry also covers an update that already happened, such as an earlier train run
+or a manual update-branch, when local Git proves the current head descends from the reviewed head,
+every commit between them is reachable from the PR's base branch, and the current tree equals a
+clean merge of the reviewed head with the base tip. Without a checkout, that proof, or a readable
+base, the train refuses. Right after a base merge GitHub can report the next PR's mergeability as `UNKNOWN`
 while it recomputes; the train polls that state for up to 120 seconds instead of refusing. It stops
 at the first failure and reports each merge commit, the stop, and the remaining PRs. Add
 `--continue-on-conflict` when the PRs are independent: a conflicting PR is

@@ -241,7 +241,8 @@ def run_train(repo, items, method, authorization, *, owner=None, project=None,
               gh=run_gh, gh_text=transport.run_gh_text,
               confirm=confirm_write_identity, state=observe.pr_state,
               merge_fn=merge_core.pr_merge, gh_paginated=run_gh_paginated,
-              identity=_UNSET, sleep=time.sleep, now=time.time):
+              identity=_UNSET, sleep=time.sleep, now=time.time,
+              cwd=None, git_run=None):
     """Execute the merge train over ``{"pr", "head"}`` items."""
     if identity is _UNSET:
         identity = resolve_identity_or_none()
@@ -252,7 +253,8 @@ def run_train(repo, items, method, authorization, *, owner=None, project=None,
         confirm=confirm, state=state, merge_fn=merge_fn, gh_paginated=gh_paginated,
         identity=identity, timeout=timeout, poll_interval=poll_interval,
         mergeability_timeout=mergeability_timeout, sleep=sleep, now=now,
-        continue_on_conflict=continue_on_conflict, require_auto_label=require_auto_label)
+        continue_on_conflict=continue_on_conflict, require_auto_label=require_auto_label,
+        cwd=cwd, git_run=git_run)
 
 
 def train_from_args(args, items):
