@@ -1,7 +1,22 @@
 # ghflow
 
-`ghflow` helps a person and an agent prepare GitHub issues, implement selected work, review changes, and deliver pull requests.
+`ghflow` helps a person and an agent define GitHub issues, implement work, review changes, and deliver pull requests.
 A pull request (PR) proposes changes for review.
+
+The project moves repeatable Git and GitHub steps into deterministic Python code and keeps agent instructions small.
+It pairs stronger interactive models for research and issue shaping with deterministic code and cheaper or local models for unattended delivery.
+This split puts human and frontier attention on clear boundaries while bounded execution runs on cheap compute.
+
+## Project shape
+
+`ghflow` uses three layers, described in [Architecture](docs/dev/architecture.md):
+
+- **Skills (`SKILL.md`, `skills/`, `references/`)**: Route requests, guide interactive issue definition (`ghflow-define`), and give build and review workers short contracts. Slim variants (`ghflow-build-slim`, `ghflow-review-slim`) inline the essential rules for lightweight local models.
+- **Operations CLI (`bin/ghflow`, `ghflow_core/`)**: Performs repeatable operations that have one correct answer. These include Git worktrees, board status transitions, PR state checks, review posting, and merge gates.
+- **Queue controller (`bin/ghflow-runner`, `ghflow_runner/`)**: Drives unattended delivery for a curated `Ready` column or parent epic. At each wake boundary, the controller reads live project state, selects one next action, runs a worker session or deterministic step, and logs the result.
+
+`ghflow` does not invent backlog tasks, run on a hidden schedule, or merge changes without explicit authorization.
+It turns clear, human-reviewed issues into tested, independently reviewed PRs.
 
 ## Get started
 
@@ -41,6 +56,7 @@ Review uses a separate pass with the same model in that session.
 - [Setup](docs/setup.md): Installation, requirements, and access.
 - [Operations](docs/operations.md): Tasks for issues, PRs, delivery, and project boards.
 - [Documentation index](docs/README.md): Guides for the use of ghflow.
+- [Architecture](docs/dev/architecture.md): Packages, CLIs, dependency boundaries, and layout contract.
 - [Development](docs/dev/README.md): Project direction, skill style, checks, and evaluations.
 - [Research and history](docs/research/README.md): Earlier proposals, sources, and trial records.
 - [Entry skill](SKILL.md): Routing from a request to the relevant task instructions.
