@@ -112,7 +112,12 @@ new base before merging. The train checks the reviewed head, a clean review or
 verdict with an empty `## Blocking findings` section is non-blocking. A transient `mergeable=UNKNOWN` after a base merge is polled for up to 120s before refusing. A PR behind
 its base is updated with the API; the train waits for the required checks on the
 new head (bounded by `--timeout`, default 1800s) and accepts the reviewed head's
-clean verdict for the clean base update. It merges in order and stops at the
+clean verdict for the clean base update. A head that moved in an earlier update
+also keeps the reviewed verdict when local Git proves the current head is that
+update: the reviewed head is an ancestor, every commit between the two is in the
+PR's base branch, and the current tree equals a clean merge of the reviewed head
+with the base tip. Without that proof the train refuses. A carried item's record
+names the `reviewed_head` and sets `carried`. It merges in order and stops at the
 first failure, reporting `merged`, `stopped_at`, and `remaining`. Pass `--require-auto-label` to refuse any PR whose linked issues lack `merge:auto`
 (with `merge:hold` still taking precedence). Add
 `--continue-on-conflict` when the PRs are independent: a conflicting PR is

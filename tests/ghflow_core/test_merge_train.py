@@ -1,6 +1,7 @@
 import argparse
 import contextlib
 import io
+import os
 import subprocess
 import tempfile
 import unittest
@@ -8,6 +9,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from ghflow_core import merge as merge_core
 from ghflow_core import merge_train
 from ghflow_core.transport import GhError
 from ghflow_runner import merge_train as runner_merge_train
@@ -492,6 +494,140 @@ class SharedImplementationTests(unittest.TestCase):
             "o/r", owner="o", project=6,
             select_fn=lambda owner, project: [{"number": 10}], gh=fake_gh)
         self.assertEqual(plan, ["10=h10"])
+
+
+class CarryForwardTests(unittest.TestCase):
+    """Prove the train-only carry-forward against a real temporary Git repository."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.repo = self.root / "repo"
+        self.origin = self.root / "origin.git"
+        self.env = dict(os.environ,
+                        GIT_AUTHOR_NAME="Test", GIT_AUTHOR_EMAIL="test@example.com",
+                        GIT_COMMITTER_NAME="Test", GIT_COMMITTER_EMAIL="test@example.com",
+                        GIT_CONFIG_NOSYSTEM="1")
+        self.git("init", "-q", "--bare", "-b", "main", str(self.origin), cwd=self.root)
+        self.git("init", "-q", "-b", "main", str(self.repo), cwd=self.root)
+        self.git("remote", "add", "origin", str(self.origin))
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def git(self, *args, cwd=None):
+        proc = subprocess.run(["git", *args], cwd=str(cwd or self.repo),
+                              env=self.env, capture_output=True, text=True)
+        if proc.returncode != 0:
+            raise AssertionError(f"git {' '.join(args)} failed: {proc.stderr or proc.stdout}")
+        return proc
+
+    def commit(self, name, text):
+        (self.repo / name).write_text(text, encoding="utf-8")
+        self.git("add", name)
+        self.git("commit", "-q", "-m", f"add {name}")
+        return self.git("rev-parse", "HEAD").stdout.strip()
+
+    def scenario(self, kind):
+        """Return the reviewed head and the current head for one train case."""
+        base0 = self.commit("base0.txt", "base")
+        self.git("push", "-q", "-u", "origin", "main")
+        self.git("checkout", "-q", "-b", "feature")
+        reviewed = self.commit("feature.txt", "feature")
+        self.git("checkout", "-q", "main")
+        self.commit("base1.txt", "base1")
+        self.git("push", "-q", "origin", "main")
+        self.git("checkout", "-q", "feature")
+        if kind == "carries":
+            self.git("merge", "-q", "--no-ff", "-m", "merge main", "main")
+        elif kind == "content":
+            self.commit("content.txt", "content")
+        elif kind == "diverged":
+            self.git("checkout", "-q", "-b", "diverged", base0)
+            self.commit("diverged.txt", "diverged")
+        else:
+            raise AssertionError(kind)
+        current = self.git("rev-parse", "HEAD").stdout.strip()
+        self.git("push", "-q", "-f", "origin", "HEAD:feature")
+        return reviewed, current
+
+    @staticmethod
+    def observed(current, reviewed):
+        return {
+            "head": current,
+            "base": "main",
+            "review_summary": {"state": "commented"},
+            "review_verdicts": [{"verdict": "clean", "head": reviewed, "body": ""}],
+        }
+
+    def test_carries_a_clean_verdict_across_a_base_merge(self):
+        reviewed, current = self.scenario("carries")
+        carried, reason = merge_core.carry_reviewed_head(
+            self.observed(current, reviewed), reviewed, cwd=self.repo)
+        self.assertEqual(carried, reviewed)
+        self.assertIsNone(reason)
+
+    def test_refuses_a_content_commit_between_the_heads(self):
+        reviewed, current = self.scenario("content")
+        carried, reason = merge_core.carry_reviewed_head(
+            self.observed(current, reviewed), reviewed, cwd=self.repo)
+        self.assertIsNone(carried)
+        self.assertIn("beyond the reviewed", reason)
+        self.assertIn("main does not contain", reason)
+
+    def test_refuses_when_the_reviewed_head_is_not_an_ancestor(self):
+        reviewed, current = self.scenario("diverged")
+        carried, reason = merge_core.carry_reviewed_head(
+            self.observed(current, reviewed), reviewed, cwd=self.repo)
+        self.assertIsNone(carried)
+        self.assertIn("not an ancestor", reason)
+        self.assertIn(current, reason)
+
+    def test_refuses_when_git_is_unavailable_or_a_fetch_fails(self):
+        reviewed, current = self.scenario("carries")
+        observed = self.observed(current, reviewed)
+
+        def unavailable(argv, **kwargs):
+            raise FileNotFoundError("git is not installed")
+
+        carried, reason = merge_core.carry_reviewed_head(
+            observed, reviewed, cwd=self.repo, run=unavailable)
+        self.assertIsNone(carried)
+        self.assertIn("could not be proven", reason)
+
+        self.git("remote", "remove", "origin")
+        carried, reason = merge_core.carry_reviewed_head(
+            self.observed(current, reviewed), reviewed, cwd=self.repo)
+        self.assertIsNone(carried)
+        self.assertIn("could not be proven", reason)
+
+    def test_train_carries_the_verdict_and_records_the_reviewed_head(self):
+        reviewed, current = self.scenario("carries")
+        observed = self.observed(current, reviewed)
+        observed.update({"state": "OPEN", "is_draft": False, "mergeable": "MERGEABLE",
+                         "ci": "green", "base_behind_by": 0})
+        merged_heads = []
+
+        def merge_fn(repo, number, method, head, **kwargs):
+            merged_heads.append(head)
+            return {"merge_commit": "cafe", "merged_at": "now"}, 0
+
+        result, status = merge_core.pr_merge_train(
+            "o/r", [{"pr": "10", "head": reviewed}], "squash", "User authorized",
+            open_pr_guard=lambda *args, **kwargs: None,
+            parse_pr=lambda ref, repo: (repo, 10),
+            parse_issue=lambda ref, repo: (repo, 1),
+            board_write=lambda *args, **kwargs: {},
+            gh=lambda argv: {"closingIssuesReferences": []},
+            gh_text=lambda argv: "", confirm=lambda *args, **kwargs: None,
+            state=lambda *args, **kwargs: (observed, 0),
+            merge_fn=merge_fn, cwd=self.repo)
+        self.assertEqual(status, 0)
+        record = result["items"][0]
+        self.assertTrue(record["carried"])
+        self.assertEqual(record["reviewed_head"], reviewed)
+        self.assertEqual(record["head"], current)
+        self.assertEqual(merged_heads, [current])
 
 
 if __name__ == "__main__":

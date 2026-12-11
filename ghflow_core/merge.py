@@ -8,7 +8,9 @@ dependencies, so this module never imports the script entrypoint.
 """
 
 import json
+import os
 import re
+import subprocess
 import time
 from pathlib import Path
 
@@ -113,14 +115,16 @@ def pr_merge(repo, number, method, expect_head, *, open_pr_guard,
     return result, 2 if result["errors"] else 0
 
 
-def merge_block_reason(observed, expected_head):
+def merge_block_reason(observed, expected_head, review_head=None):
     """Return why one PR cannot enter an authorized batch merge, or None.
 
     The checks mirror the merge policy: exact reviewed head, open and
     mergeable, green required checks, a base that contains its tip, and an
     affirmative review at that head. A ghflow comment verdict of ``clean``
     counts as the agent-PR review evidence. A ``findings`` verdict with an
-    empty ``## Blocking findings`` section is non-blocking.
+    empty ``## Blocking findings`` section is non-blocking. ``review_head``
+    lets the merge train count a verdict carried from a reviewed head; it
+    defaults to the observed head.
     """
     if not isinstance(observed, dict) or not observed.get("head"):
         return "The PR state could not be read."
@@ -147,9 +151,10 @@ def merge_block_reason(observed, expected_head):
     verdicts = observed.get("review_verdicts")
     if verdicts is None:
         return "The review comments could not be read, so no clean verdict is available."
+    covered = review_head or head
     for verdict in reversed(verdicts):
         if ((verdict.get("verdict") == "clean" or not verdict_is_blocking(verdict))
-                and verdict.get("head") and head.startswith(verdict["head"])):
+                and verdict.get("head") and covered.startswith(verdict["head"])):
             return None
     return "No approved review or non-blocking ghflow verdict covers the current head."
 
@@ -299,6 +304,92 @@ def review_covers_head(observed, reviewed_head):
     return False
 
 
+def carry_reviewed_head(observed, expected_head=None, *, cwd=None, run=None):
+    """Return ``(reviewed_head, None)`` when the current head only adds base commits.
+
+    The merge train may carry a clean, non-blocking verdict from a reviewed
+    head to a current head that a previous base update produced. Local Git, not
+    a commit subject, must prove both heads share the reviewed content: the
+    reviewed head has to be an ancestor of the current head, no non-merge
+    commit may sit between them outside the PR's own base branch, and the
+    current tree must equal Git's clean merge of the reviewed head with the
+    base tip. Any missing checkout, unreadable Git, failed fetch, unreadable
+    base, or extra commit refuses with the missing evidence named.
+    """
+    run = run or subprocess.run
+    if not isinstance(observed, dict) or not observed.get("head"):
+        return None, "The PR state could not be read."
+    head = observed["head"]
+    summary = observed.get("review_summary") or {}
+    if summary.get("changes_requested"):
+        return None, "A current-head review requests changes."
+    reviewed = None
+    for verdict in reversed(observed.get("review_verdicts") or []):
+        if not isinstance(verdict, dict):
+            continue
+        reviewed_head = verdict.get("head")
+        if not isinstance(reviewed_head, str) or not reviewed_head:
+            continue
+        if verdict.get("verdict") != "clean" and verdict_is_blocking(verdict):
+            continue
+        if expected_head and not (reviewed_head.startswith(expected_head)
+                                  or expected_head.startswith(reviewed_head)):
+            continue
+        reviewed = reviewed_head
+        break
+    if not reviewed:
+        return None, "No clean, non-blocking verdict covers a reviewed head that the current head contains."
+    base = observed.get("base")
+    if not isinstance(base, str) or not base.strip():
+        return None, "The PR base branch could not be read, so a base-only update cannot be proven."
+    if not cwd:
+        return None, "No checkout is available to prove the update is base-only."
+
+    def git(*args, check=True):
+        try:
+            proc = run(["git", *args], cwd=cwd, capture_output=True, text=True)
+        except (OSError, ValueError) as error:
+            raise GhError(f"git could not run: {error}")
+        returncode = getattr(proc, "returncode", 1)
+        if check and returncode != 0:
+            detail = (getattr(proc, "stderr", "") or getattr(proc, "stdout", "") or "").strip()
+            raise GhError(detail or f"git {' '.join(args)} exited {returncode}")
+        return proc
+
+    try:
+        git("rev-parse", "--git-dir")
+        for sha in (reviewed, head):
+            present = getattr(git("cat-file", "-e", f"{sha}^{{commit}}", check=False),
+                              "returncode", 1) == 0
+            if not present:
+                git("fetch", "origin", sha)
+        git("fetch", "origin", base)
+        base_tip = git("rev-parse", "FETCH_HEAD").stdout.strip()
+        if not base_tip:
+            raise GhError("the fetched base tip is empty")
+        ancestry = git("merge-base", "--is-ancestor", reviewed, head, check=False)
+        if getattr(ancestry, "returncode", 1) == 1:
+            return None, f"The reviewed head {reviewed} is not an ancestor of the current head {head}."
+        if getattr(ancestry, "returncode", 1) != 0:
+            raise GhError("git merge-base could not compare the two heads")
+        extra = git("rev-list", "--no-merges", f"{reviewed}..{head}", "--not", base_tip).stdout.split()
+        if extra:
+            return None, (f"The current head {head} contains {len(extra)} commit(s) beyond the reviewed "
+                          f"head {reviewed} that the base {base} does not contain.")
+        clean = git("merge-tree", "--write-tree", reviewed, base_tip, check=False)
+        if getattr(clean, "returncode", 1) != 0:
+            return None, (f"Git could not compute a clean merge of the reviewed head {reviewed} "
+                          f"with the base {base}; the update is not proven base-only.")
+        merged_tree = (clean.stdout.splitlines() or [""])[0].strip()
+        current_tree = git("rev-parse", f"{head}^{{tree}}").stdout.strip()
+        if not merged_tree or merged_tree != current_tree:
+            return None, (f"The current head {head} is not the clean merge of the reviewed head "
+                          f"{reviewed} with the base {base}; the update changed content.")
+    except (GhError, OSError, ValueError) as error:
+        return None, f"The update could not be proven base-only with local Git: {error}"
+    return reviewed, None
+
+
 def merge_hold_reason(repo, number, gh=run_gh):
     """Return why a linked issue vetoes merging, or None."""
     try:
@@ -381,16 +472,26 @@ def pr_merge_train(repo, items, method, authorization, owner=None, project=None,
                    gh_paginated=run_gh_paginated, identity=None,
                    timeout=1800, poll_interval=15, mergeability_timeout=120,
                    sleep=time.sleep, now=time.time, continue_on_conflict=False,
-                   require_auto_label=False):
+                   require_auto_label=False, cwd=None, git_run=None):
     """Merge green, self-reviewed PRs in order, updating each onto the new base first.
 
     Each item is checked at its reviewed head, including the ``merge:hold``
     veto. A PR behind its base is updated; the train waits for the required
     checks on the new head and accepts the reviewed head's clean verdict (a
-    clean base update adds no change of its own). It stops at the first failure.
+    clean base update adds no change of its own). When the head moved since the
+    review without the train's own update, local Git may carry the verdict
+    across a proven base-only update (see ``carry_reviewed_head``); the record
+    then names the carried ``reviewed_head`` and sets ``carried``. It stops at
+    the first failure.
     With ``continue_on_conflict``, a conflicting PR is recorded in ``conflicts``
     and skipped so independent PRs later in the train still merge.
     """
+    git_run = git_run or subprocess.run
+    if not cwd:
+        try:
+            cwd = os.getcwd()
+        except OSError:
+            cwd = None
     result = {"repo": repo, "method": method, "authorization": authorization,
               "items": [], "merged": [], "conflicts": [], "stopped_at": None,
               "remaining": [], "errors": []}
@@ -465,7 +566,19 @@ def pr_merge_train(repo, items, method, authorization, owner=None, project=None,
 
         check = dict(observed) if isinstance(observed, dict) else {}
         check["base_behind_by"] = 0  # the update step below is allowed to resolve this
-        reason = merge_block_reason(check, item["head"])
+        current = check.get("head")
+        exact = isinstance(current, str) and current and (
+            current == item["head"] or (len(item["head"]) >= 7 and current.startswith(item["head"])))
+        if exact:
+            reason = merge_block_reason(check, item["head"])
+        else:
+            reviewed_head, carry_reason = carry_reviewed_head(
+                observed, item["head"], cwd=cwd, run=git_run)
+            if reviewed_head:
+                record.update({"reviewed_head": reviewed_head, "carried": True})
+                reason = merge_block_reason(check, current, review_head=reviewed_head)
+            else:
+                reason = carry_reason
         if reason:
             record.update(result="refused", reason=reason)
             return stop(record, 1 if read_status == 1 else 3)
