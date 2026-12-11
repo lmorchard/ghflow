@@ -602,7 +602,10 @@ def _poll_router_state(http, model, wanted, sleep, interval, attempts):
     """Read the router until ``model`` reaches one of ``wanted``; return the last state."""
     state = None
     for _ in range(max(1, attempts)):
-        code, payload = http("GET", "/v1/models")
+        try:
+            code, payload = http("GET", "/v1/models")
+        except (OSError, ValueError):
+            return None
         if code == 200:
             state = _router_model_states(payload).get(model, "")
             if state in wanted:
