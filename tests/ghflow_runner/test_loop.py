@@ -2563,14 +2563,51 @@ class OneActionDispatchTests(unittest.TestCase):
         self.assertIn("reselection would repeat the same action", parks[0])
         self.assertIn(("https://github.com/o/r/issues/2", "implement-issue"), steps)
 
-    def test_an_incomplete_observation_dispatches_nothing(self):
-        broken = self.snapshot([self.issue(1)], complete=False,
-                               errors=[{"part": "board", "error": "read failed"}])
-        ret, output, steps, merged, _ = self.run_main([broken])
+    def test_a_transient_incomplete_observation_is_retried_and_dispatched(self):
+        broken = self.snapshot([], complete=False,
+                               errors=[{"part": "board", "error": "timeout"}])
+        recovered = self.snapshot([self.issue(1)])
+        with patch("ghflow_runner.loop.OBSERVATION_RETRY_DELAY_SECONDS", 0), \
+             patch("ghflow_runner.loop.time.sleep") as sleep:
+            ret, output, steps, merged, calls = self.run_main(
+                [broken, recovered, self.snapshot([])])
         self.assertEqual(ret, 0)
-        self.assertEqual(steps, [])
+        self.assertEqual([step for _, step in steps], ["implement-issue"])
         self.assertEqual(merged, [])
-        self.assertIn("No executable decision", output)
+        self.assertEqual(len(calls), 3, "one retry, then the next boundary")
+        self.assertIn("Observation recovered on retry 1/3", output)
+        sleep.assert_called_once_with(0)
+
+    def test_a_persistent_incomplete_observation_fails_the_run(self):
+        broken = self.snapshot([], complete=False,
+                               errors=[{"part": "board", "error": "read failed"}])
+        with patch("ghflow_runner.loop.OBSERVATION_RETRIES", 3), \
+             patch("ghflow_runner.loop.OBSERVATION_RETRY_DELAY_SECONDS", 0), \
+             patch("ghflow_runner.loop.time.sleep"):
+            ret, output, steps, _, calls = self.run_main([broken] * 4)
+        self.assertEqual(ret, 1)
+        self.assertEqual(steps, [])
+        self.assertEqual(len(calls), 4, "the initial read plus three retries")
+        self.assertIn("Observation failed after 3 retries", output)
+        self.assertIn("board: read failed", output)
+        self.assertIn("scheduler_acquisition (boundary)", output)
+        self.assertIn("Stopped: observation failed", output)
+        self.assertNotIn("scope exhausted", output)
+
+    def test_observation_retries_are_bounded_by_the_configured_count(self):
+        broken = self.snapshot([], complete=False,
+                               errors=[{"part": "board", "error": "timeout"}])
+        with patch("ghflow_runner.loop.OBSERVATION_RETRIES", 2), \
+             patch("ghflow_runner.loop.OBSERVATION_RETRY_DELAY_SECONDS", 0), \
+             patch("ghflow_runner.loop.time.sleep") as sleep:
+            ret, output, steps, _, calls = self.run_main([broken] * 3)
+        self.assertEqual(ret, 1)
+        self.assertEqual(steps, [])
+        self.assertEqual(len(calls), 3, "the initial read plus two retries")
+        self.assertEqual([call.args for call in sleep.call_args_list], [(0,), (0,)])
+        self.assertIn("retry 1/2", output)
+        self.assertIn("retry 2/2", output)
+        self.assertNotIn("retry 3/2", output)
 
     def test_a_waiting_only_scope_stops_with_no_action(self):
         waiting = self.snapshot([self.issue(1, status="In review",
@@ -2580,6 +2617,7 @@ class OneActionDispatchTests(unittest.TestCase):
         self.assertEqual(steps, [])
         self.assertEqual(merged, [])
         self.assertIn("No executable action", output)
+        self.assertIn("Stopped: scope exhausted", output)
 
     def test_once_keeps_the_first_item_as_the_narrowed_scope(self):
         board = self.snapshot([self.issue(1, priority="P0")])

@@ -43,6 +43,13 @@ from ghflow_core.scheduling.scheduler import auto_merge_eligible, is_verdict_blo
 DEFAULT_FLOOR_MINUTES = 30
 CORRECTION_LIMIT = 2
 DEFAULT_MAX_TURNS = 150
+# A transient read failure during observation must not end an unattended run as
+# "scope exhausted" (#465): one GraphQL timeout killed a burndown with 307
+# minutes left and pending drafts. An incomplete boundary is re-observed and
+# re-decided a bounded number of times before the run stops. Both values are
+# module constants so tests can patch the count and a zero delay.
+OBSERVATION_RETRIES = 3
+OBSERVATION_RETRY_DELAY_SECONDS = 30
 # A local model can take minutes to start a long-context request. In the
 # 2026-11-23 run one issue survived a 629s silence while two others died at
 # 900s and were parked (#245). Local-model steps therefore get a longer idle
@@ -2923,11 +2930,13 @@ class RiskObserver:
 
 def format_run_summary(records, park_failures, notes_dir, start_time, cwd=None, facts_refresh=None,
                        session_monitor=None, model_note=None, remote_workspace=False,
-                       board_reconcile=None):
+                       board_reconcile=None, stop_reason=None):
     """Render the run's deliveries, parked items, worktree state, and token totals."""
     lines = ["", "## Run summary", ""]
     if model_note:
         lines += [f"- Model: {model_note}.", ""]
+    if stop_reason:
+        lines += [f"- Stopped: {stop_reason}.", ""]
     if session_monitor is not None:
         snapshot = session_monitor.snapshot()
         lines += ["## Monitor", "",
@@ -3225,6 +3234,14 @@ def record_detached_exit(code):
             tmp.unlink()
         except OSError:
             pass
+
+
+def observation_error_message(decision):
+    """Render an incomplete decision's errors for logs and the final report."""
+    return "; ".join(
+        f"{(error.get('part') + ': ') if isinstance(error, dict) and error.get('part') else ''}"
+        f"{error.get('error') if isinstance(error, dict) else error}"
+        for error in decision.get("errors") or []) or "the observation is incomplete"
 
 
 def run(args, raw_argv, exclude, parser):
@@ -3629,40 +3646,89 @@ def run(args, raw_argv, exclude, parser):
             parent_ref = None
             active_issue = None
 
+        def observe_scope(prefetch):
+            return acquire_runner_snapshot(
+                kind=kind, owner=owner, project=project,
+                exclude=set(exclude) | stopped_issues,
+                require_labels=require_labels, exclude_labels=exclude_labels,
+                auto_merge=args.auto_merge, correction_limit=CORRECTION_LIMIT,
+                cwd=options.get("cwd"), prefetched=prefetch,
+                cache_path=args.state_cache, **scope_args)
+
+        def note_scope(state):
+            remember_scope(state.get("issues") or [])
+            if risk_observer is not None:
+                # Existing snapshot checkpoint: dedupe by exact head/base/policy
+                # before any new read.
+                for record in state.get("issues") or []:
+                    risk_observer.maybe_observe(record)
+
+        def record_selection(state):
+            session_monitor.selection(selection_snapshot(state),
+                                      required_labels=require_labels,
+                                      exclude_labels=exclude_labels)
+            session_monitor.write(force=True)
+            print(session_monitor.status_line(), flush=True)
+
         print(f"[{time.strftime('%X')}] Observing {kind} scope"
               + (f" {parent_ref}" if parent_ref else "") + "...", flush=True)
-        snapshot = acquire_runner_snapshot(
-            kind=kind, owner=owner, project=project,
-            exclude=set(exclude) | stopped_issues,
-            require_labels=require_labels, exclude_labels=exclude_labels,
-            auto_merge=args.auto_merge, correction_limit=CORRECTION_LIMIT,
-            cwd=options.get("cwd"), prefetched=prefetched,
-            cache_path=args.state_cache, **scope_args)
+        snapshot = observe_scope(prefetched)
         prefetched = {}
         final_snapshot = snapshot
-        remember_scope(snapshot.get("issues") or [])
-        if risk_observer is not None:
-            # Existing snapshot checkpoint: dedupe by exact head/base/policy
-            # before any new read.
-            for record in snapshot.get("issues") or []:
-                risk_observer.maybe_observe(record)
-
+        note_scope(snapshot)
         if kind == "queue" and not selection_recorded:
-            session_monitor.selection(selection_snapshot(snapshot),
-                                      required_labels=require_labels,
-                                      exclude_labels=exclude_labels)
-            session_monitor.write(force=True)
-            print(session_monitor.status_line(), flush=True)
+            record_selection(snapshot)
             selection_recorded = True
         if kind == "parent" and parent_ref not in recorded_parents:
-            session_monitor.selection(selection_snapshot(snapshot),
-                                      required_labels=require_labels,
-                                      exclude_labels=exclude_labels)
-            session_monitor.write(force=True)
-            print(session_monitor.status_line(), flush=True)
+            record_selection(snapshot)
             recorded_parents.add(parent_ref)
 
         decision = scheduler.decide(snapshot)
+        if not decision.get("complete"):
+            scope_mismatch = checkout_repo_mismatch(checkout_repo,
+                                                    snapshot.get("issues") or [])
+            if scope_mismatch:
+                session_monitor.add("checkout_repo", "selection", monitor_mod.STOP,
+                                    monitor_mod.FAIL, scope_mismatch,
+                                    {"checkout_repo": checkout_repo})
+                session_monitor.write(force=True)
+                print(session_monitor.status_line(), flush=True)
+                print(f"[{time.strftime('%X')}] {scope_mismatch}", flush=True)
+                return 1
+            message = observation_error_message(decision)
+            for attempt in range(1, OBSERVATION_RETRIES + 1):
+                print(f"[{time.strftime('%X')}] Observation incomplete: {message}; "
+                      f"retry {attempt}/{OBSERVATION_RETRIES} in "
+                      f"{OBSERVATION_RETRY_DELAY_SECONDS}s.", flush=True)
+                time.sleep(OBSERVATION_RETRY_DELAY_SECONDS)
+                # Retry the failed read itself with a fresh acquisition, not the
+                # just-completed action's prefetched observation.
+                snapshot = observe_scope({})
+                final_snapshot = snapshot
+                note_scope(snapshot)
+                if kind == "queue" or parent_ref is not None:
+                    record_selection(snapshot)
+                decision = scheduler.decide(snapshot)
+                if decision.get("complete"):
+                    print(f"[{time.strftime('%X')}] Observation recovered on retry "
+                          f"{attempt}/{OBSERVATION_RETRIES}.", flush=True)
+                    break
+                message = observation_error_message(decision)
+            if not decision.get("complete"):
+                # A persistent read failure is not an exhausted scope: say so
+                # and fail the run instead of reporting success.
+                print(f"[{time.strftime('%X')}] Observation failed after "
+                      f"{OBSERVATION_RETRIES} retries: {message}", flush=True)
+                session_monitor.add(
+                    "scheduler_acquisition", "boundary", monitor_mod.ALERT,
+                    monitor_mod.FAIL,
+                    f"Observation failed after {OBSERVATION_RETRIES} retries: {message}",
+                    {"errors": decision.get("errors"),
+                     "attempts": OBSERVATION_RETRIES + 1})
+                session_monitor.write(force=True)
+                run_stop_reason = run_stop_reason or "observation failed"
+                break
+
         chosen = decision.get("chosen")
         if observer is not None:
             if chosen:
@@ -3677,27 +3743,6 @@ def run(args, raw_argv, exclude, parser):
                 scope=boundary_scope(kind, parent_ref, direct_issue or once_issue),
                 context={"active_issue": chosen.get("url") if chosen else None,
                          "head": None})
-        if not decision.get("complete"):
-            scope_mismatch = checkout_repo_mismatch(checkout_repo,
-                                                    snapshot.get("issues") or [])
-            if scope_mismatch:
-                session_monitor.add("checkout_repo", "selection", monitor_mod.STOP,
-                                    monitor_mod.FAIL, scope_mismatch,
-                                    {"checkout_repo": checkout_repo})
-                session_monitor.write(force=True)
-                print(session_monitor.status_line(), flush=True)
-                print(f"[{time.strftime('%X')}] {scope_mismatch}", flush=True)
-                return 1
-            message = "; ".join(
-                f"{(error.get('part') + ': ') if isinstance(error, dict) and error.get('part') else ''}"
-                f"{error.get('error') if isinstance(error, dict) else error}"
-                for error in decision.get("errors") or []) or "the observation is incomplete"
-            print(f"[{time.strftime('%X')}] No executable decision: {message}", flush=True)
-            session_monitor.add("scheduler_acquisition", "boundary", monitor_mod.ALERT,
-                                monitor_mod.FAIL, message, {"errors": decision.get("errors")})
-            session_monitor.write(force=True)
-            run_stop_reason = run_stop_reason or "scope exhausted"
-            break
         if chosen is None:
             if parents and parent_index + 1 < len(parents):
                 print(f"[{time.strftime('%X')}] Parent {parent_ref} has no executable action; "
@@ -4128,8 +4173,10 @@ def run(args, raw_argv, exclude, parser):
                              options.get("cwd"), facts_refresh=facts_refresh,
                              session_monitor=session_monitor, model_note=model_note,
                              remote_workspace=worker_owns_workspace(options),
-                             board_reconcile=reconcile), flush=True)
-    notebook.finish(delivered, park_failures, toil_report=toil_report)
+                             board_reconcile=reconcile, stop_reason=run_stop_reason),
+          flush=True)
+    notebook.finish(delivered, park_failures, stop_reason=run_stop_reason,
+                    toil_report=toil_report)
     # One summary row per selected issue, including the ones the run never
     # started.
     summary = build_summary_rows(delivery_records, owner, project, cli_fn=run_cli,
@@ -4148,5 +4195,8 @@ def run(args, raw_argv, exclude, parser):
         print(f"[{time.strftime('%X')}] {len(park_failures)} park attempt(s) failed; these items were not recorded:")
         for entry in park_failures:
             print(f"  {entry['issue']}: {entry['reason']}")
+        return 1
+    if run_stop_reason == "observation failed":
+        # The run did not finish its scope; a read failure is not exhaustion.
         return 1
     return 0
