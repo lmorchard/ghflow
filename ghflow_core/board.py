@@ -481,4 +481,3 @@ def board_items(owner, project, gh=run_gh):
 def field_name(item, key):
     value = item.get(key)
     return value.get("name") if isinstance(value, dict) else None
-

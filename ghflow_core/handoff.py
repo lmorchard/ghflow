@@ -361,5 +361,3 @@ def write_handoff(operation, issue_url, out, decisions=None, review_plan=None, l
         errors.append({"part": "preamble", "error": str(error)})
     return {"out": str(out), "chars": len(text), "dispatch_prompt": prompt, "facts_path": facts_line,
             "reused": reused, "errors": errors}, 0
-
-
