@@ -11,9 +11,94 @@ from ghflow_runner import loop
 
 PACKAGE = Path(__file__).resolve().parents[2] / "ghflow_runner"
 
+SUBPROCESS_FUNCTIONS = {"run", "Popen", "call", "check_call", "check_output"}
+
 
 def runner_modules():
     return sorted(PACKAGE.rglob("*.py"))
+
+
+def _is_subprocess_function(node):
+    return (isinstance(node, ast.Attribute) and node.attr in SUBPROCESS_FUNCTIONS
+            and isinstance(node.value, ast.Name) and node.value.id == "subprocess")
+
+
+def _module_assignments(tree):
+    assignments = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    assignments.setdefault(target.id, []).append(node.value)
+    return assignments
+
+
+def _subprocess_aliases(tree):
+    """Names bound to ``subprocess.run`` and friends, including parameter defaults."""
+    aliases = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign) and _is_subprocess_function(node.value):
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    aliases.add(target.id)
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            positional = node.args.args[-len(node.args.defaults):] if node.args.defaults else []
+            for argument, default in zip(positional, node.args.defaults):
+                if _is_subprocess_function(default):
+                    aliases.add(argument.arg)
+            for argument, default in zip(node.args.kwonlyargs, node.args.kw_defaults):
+                if _is_subprocess_function(default):
+                    aliases.add(argument.arg)
+    return aliases
+
+
+def _string_parts(node, assignments, seen=frozenset()):
+    """Every string constant reachable from one expression."""
+    if isinstance(node, ast.Constant):
+        return {node.value} if isinstance(node.value, str) else set()
+    if isinstance(node, ast.Name):
+        if node.id in seen:
+            return set()
+        parts = set()
+        for value in assignments.get(node.id, []):
+            parts |= _string_parts(value, assignments, seen | {node.id})
+        return parts
+    if isinstance(node, ast.BinOp):
+        return (_string_parts(node.left, assignments, seen)
+                | _string_parts(node.right, assignments, seen))
+    if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+        parts = set()
+        for element in node.elts:
+            parts |= _string_parts(element, assignments, seen)
+        return parts
+    if isinstance(node, ast.Call):
+        parts = set()
+        for argument in node.args:
+            parts |= _string_parts(argument, assignments, seen)
+        for keyword in node.keywords:
+            parts |= _string_parts(keyword.value, assignments, seen)
+        return parts
+    return set()
+
+
+def executes_operations_cli(tree):
+    """True when a module runs ``bin/ghflow`` through subprocess.run/Popen or an alias."""
+    assignments = _module_assignments(tree)
+    aliases = _subprocess_aliases(tree)
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call) or not node.args:
+            continue
+        func = node.func
+        is_call = (_is_subprocess_function(func)
+                   or (isinstance(func, ast.Name) and func.id in aliases))
+        if not is_call:
+            continue
+        parts = _string_parts(node.args[0], assignments)
+        if any("bin/ghflow" in part for part in parts):
+            return True
+        if "bin" in parts and "ghflow" in parts:
+            return True
+    return False
 
 
 class ImportBoundaryTests(unittest.TestCase):
@@ -40,6 +125,38 @@ class ImportBoundaryTests(unittest.TestCase):
             text = path.read_text(encoding="utf-8")
             self.assertNotIn('"run_queue.py"', text, path)
             self.assertNotIn("cli/ghflow.py", text, path)
+
+    def test_no_runner_module_executes_the_operations_cli(self):
+        for path in runner_modules():
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+            self.assertFalse(executes_operations_cli(tree),
+                             f"{path.relative_to(PACKAGE.parent)} runs bin/ghflow as a subprocess")
+
+    def test_the_operations_cli_execution_guard_catches_the_forbidden_shape(self):
+        tree = ast.parse(
+            "import subprocess, sys\n"
+            "from pathlib import Path\n"
+            "ROOT = Path(__file__).resolve().parent\n"
+            'CLI = ROOT / "bin" / "ghflow"\n'
+            'subprocess.run([sys.executable, str(CLI), "park"])\n')
+        self.assertTrue(executes_operations_cli(tree))
+
+        tree = ast.parse(
+            "import subprocess, sys\n"
+            "from pathlib import Path\n"
+            "ROOT = Path(__file__).resolve().parent\n"
+            'RUNNER = ROOT / "bin" / "ghflow-runner"\n'
+            'run = subprocess.run\n'
+            'run([sys.executable, str(RUNNER), "--once"])\n')
+        self.assertFalse(executes_operations_cli(tree))
+
+    def test_the_operations_cli_execution_guard_catches_an_alias(self):
+        tree = ast.parse(
+            "import subprocess, sys\n"
+            'CLI = "/repo/bin/ghflow"\n'
+            'run = subprocess.run\n'
+            'run([sys.executable, CLI, "park"])\n')
+        self.assertTrue(executes_operations_cli(tree))
 
 
 class NoSubprocessControllerTests(unittest.TestCase):

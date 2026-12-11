@@ -49,7 +49,6 @@
       "scripts/audit_toil.py",
       "scripts/delete-merged-branches.py",
       "scripts/delete-merged-branches.sh",
-      "scripts/merge_train.py",
       "scripts/run_queue.py"
     ]
   },

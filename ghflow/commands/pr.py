@@ -2,7 +2,7 @@
 
 import json
 
-from ghflow_core import merge, observe
+from ghflow_core import merge, merge_train, observe
 from ghflow_core.board import board_set_status as _board_set_status
 from ghflow_core.pr import (REVIEW_STATES, _open_pr_guard, pr_body, pr_comment, pr_create, pr_ready,
                             pr_review_post)
@@ -170,20 +170,16 @@ def run(args, parser):
     elif args.pr_command == "merge-train":
         if bool(args.owner) != (args.project is not None):
             parser.error("--owner and --project are required together for board updates.")
-        items = []
-        for raw in args.item:
-            if "=" not in raw:
-                parser.error("--item takes PR=HEAD.")
-            ref, head = raw.rsplit("=", 1)
-            items.append({"pr": ref, "head": head})
-        result, status = merge.pr_merge_train(args.repo, items, args.method, args.authorization,
-                                              owner=args.owner, project=args.project,
-                                              open_pr_guard=_open_pr_guard, parse_pr=parse_pr,
-                                              parse_issue=parse_issue, board_write=_board_set_status,
-                                              timeout=args.timeout, poll_interval=args.poll_interval,
-                                              identity=resolve_identity_or_none(),
-                                              continue_on_conflict=args.continue_on_conflict,
-                                              require_auto_label=args.require_auto_label)
+        try:
+            items = merge_train.parse_train_items(args.item)
+        except ValueError:
+            parser.error("--item takes PR=HEAD.")
+        result, status = merge_train.run_train(
+            args.repo, items, args.method, args.authorization,
+            owner=args.owner, project=args.project,
+            timeout=args.timeout, poll_interval=args.poll_interval,
+            continue_on_conflict=args.continue_on_conflict,
+            require_auto_label=args.require_auto_label)
     else:
         repo, number = parse_pr(args.pr, args.repo)
         board = None

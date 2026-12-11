@@ -74,7 +74,7 @@ command exits 3 while a conflict remains. Resolve a conflict with
 [repair-conflict](repair-conflict.md), not by forcing the merge; the resolution
 changes the head, so review the new head before the next train.
 
-For a batch, run `scripts/merge_train.py` (or `scripts/run_queue.py --merge-train`) with the same authorization and items.
+For a batch, run `ghflow-runner --merge-train` (or `python3 scripts/run_queue.py --merge-train`) with the same authorization and items.
 It runs the train with `--continue-on-conflict` to merge clean PRs first, then
 repairs, re-checks CI, reviews the new head, and merges each conflict sequentially
 so later conflicts see the updated base. Without `--pr`, the coordinator selects
