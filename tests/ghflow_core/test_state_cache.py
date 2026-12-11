@@ -17,7 +17,7 @@ from unittest.mock import patch
 import ghflow
 import scheduler
 import state_cache
-import transport
+import ghflow_core.transport as transport
 
 
 T0 = datetime(2026, 6, 1, 12, 0, tzinfo=timezone.utc)

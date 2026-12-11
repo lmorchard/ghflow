@@ -74,13 +74,10 @@ except ImportError:
         from audit_toil import audit_toil, format_markdown_report
 
 try:
-    import transport
+    from ghflow_core import transport
 except ImportError:
-    try:
-        from cli import transport
-    except ImportError:
-        sys.path.insert(0, str(Path(__file__).resolve().parent))
-        import transport
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+    from ghflow_core import transport
 
 GhError = transport.GhError
 IdentityError = transport.IdentityError

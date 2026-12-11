@@ -9,11 +9,14 @@ pass its runners as dependencies.
 
 import json
 import re
+import sys
+from pathlib import Path
 
 try:
-    import transport
+    from ghflow_core import transport
 except ImportError:
-    from cli import transport
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+    from ghflow_core import transport
 
 GhError = transport.GhError
 response_type = transport.response_type
