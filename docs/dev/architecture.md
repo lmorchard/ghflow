@@ -65,6 +65,19 @@ Build, CI, and evaluation tooling is maintenance, not a loop CLI, and lives in
 `tools/`.
 `evals/` holds scenario data and results, not harness code.
 
+## Layout contract
+
+`tools/layout.json` is the executable description of the repository shape:
+the allowed top-level entries, the `bin/` entrypoints, the temporary `cli/`
+and `scripts/` allowlists, the `tools/` manifest, and named naming exceptions.
+`tools/layout.py` enforces it, and `make check` runs that check through
+`tools/check.py`.
+
+A layout change is not complete until the manifest and its check change in the
+same change, together with the documentation they affect.
+Do not widen an allowlist to admit a new violation.
+`tests/tools/test_layout.py` proves each rule with temporary fixtures.
+
 ## Transitional delegations
 
 This slice adds the skeleton without moving behavior.

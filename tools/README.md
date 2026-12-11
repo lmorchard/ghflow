@@ -12,6 +12,8 @@ removed tool must lose its row. Categories are `ci`, `setup`, `eval`, `research`
 | Path | Category | Invocation | Owner |
 |---|---|---|---|
 | `tools/check.py` | ci | `make check` (or `python3 tools/check.py`) | ghflow maintainers |
+| `tools/layout.py` | ci | `make check` (or `python3 tools/layout.py`) | ghflow maintainers |
+| `tools/layout.json` | ci | none (manifest data) | ghflow maintainers |
 | `tools/bundle_skill.py` | ci | `python3 tools/bundle_skill.py --all` | ghflow maintainers |
 | `tools/install_skill.py` | setup | `make install` (or `python3 tools/install_skill.py AGENT...`) | ghflow maintainers |
 | `tools/scenario_index.py` | eval | `python3 tools/scenario_index.py [--check]` | ghflow maintainers |
