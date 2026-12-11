@@ -12,6 +12,11 @@ try:
 except ImportError:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import bundle_skill
+try:
+    import layout
+except ImportError:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import layout
 LINK = re.compile(r"\[[^\]]*\]\(([^)\s]+)\)")
 NAME = re.compile(r"^[a-z0-9]+(-[a-z0-9]+)*$")
 TASK_NAME = NAME
@@ -318,7 +323,8 @@ def check_line_width(root=ROOT):
 
 def main():
     errors = (check_skills() + bundle_skill.check_bundles(ROOT) + check_links() + check_scenario_skills()
-              + check_bare_gh_writes() + check_bare_git_writes() + check_line_width())
+              + check_bare_gh_writes() + check_bare_git_writes() + check_line_width()
+              + layout.check(ROOT))
     for error in errors:
         print(error, file=sys.stderr)
     return 1 if errors else 0

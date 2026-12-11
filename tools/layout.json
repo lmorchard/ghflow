@@ -1,0 +1,146 @@
+{
+  "top_level": {
+    "directories": [
+      ".ghflow",
+      ".github",
+      "bin",
+      "cli",
+      "docs",
+      "evals",
+      "ghflow",
+      "ghflow_core",
+      "ghflow_runner",
+      "references",
+      "scripts",
+      "skills",
+      "tests",
+      "tools"
+    ],
+    "files": [
+      ".gitignore",
+      "AGENTS.md",
+      "LICENSE",
+      "Makefile",
+      "README.md",
+      "REFERENCE-CHANGES.md",
+      "SKILL.md"
+    ]
+  },
+  "entrypoints": [
+    "bin/ghflow",
+    "bin/ghflow-runner"
+  ],
+  "deprecated_paths": {
+    "cli/": [
+      "cli/build.py",
+      "cli/facts.py",
+      "cli/ghflow.py",
+      "cli/merge.py",
+      "cli/next_action.py",
+      "cli/observe.py",
+      "cli/scheduler.py",
+      "cli/session.py",
+      "cli/state_cache.py",
+      "cli/tags.py",
+      "cli/triage.py",
+      "cli/worktree.py"
+    ],
+    "scripts/": [
+      "scripts/audit_toil.py",
+      "scripts/delete-merged-branches.py",
+      "scripts/delete-merged-branches.sh",
+      "scripts/merge_train.py",
+      "scripts/monitor.py",
+      "scripts/narrative.py",
+      "scripts/run_queue.py",
+      "scripts/runner_action.py",
+      "scripts/runner_prompts.py",
+      "scripts/runner_records.py",
+      "scripts/runner_session.py",
+      "scripts/runner_workspace.py",
+      "scripts/scheduler_observer.py",
+      "scripts/worker.py"
+    ]
+  },
+  "tools": [
+    {
+      "path": "tools/check.py",
+      "category": "ci",
+      "invocation": "`make check` (or `python3 tools/check.py`)",
+      "owner": "ghflow maintainers"
+    },
+    {
+      "path": "tools/layout.py",
+      "category": "ci",
+      "invocation": "`make check` (or `python3 tools/layout.py`)",
+      "owner": "ghflow maintainers"
+    },
+    {
+      "path": "tools/layout.json",
+      "category": "ci",
+      "invocation": "none (manifest data)",
+      "owner": "ghflow maintainers"
+    },
+    {
+      "path": "tools/bundle_skill.py",
+      "category": "ci",
+      "invocation": "`python3 tools/bundle_skill.py --all`",
+      "owner": "ghflow maintainers"
+    },
+    {
+      "path": "tools/install_skill.py",
+      "category": "setup",
+      "invocation": "`make install` (or `python3 tools/install_skill.py AGENT...`)",
+      "owner": "ghflow maintainers"
+    },
+    {
+      "path": "tools/scenario_index.py",
+      "category": "eval",
+      "invocation": "`python3 tools/scenario_index.py [--check]`",
+      "owner": "ghflow maintainers"
+    },
+    {
+      "path": "tools/run_scenario.py",
+      "category": "eval",
+      "invocation": "`make run-scenario` (or `python3 tools/run_scenario.py SCENARIO --runner RUNNER ...`)",
+      "owner": "ghflow maintainers"
+    },
+    {
+      "path": "tools/research/export_opencode_sessions.py",
+      "category": "research",
+      "invocation": "`python3 tools/research/export_opencode_sessions.py SESSION_ID`",
+      "owner": "ghflow maintainers"
+    },
+    {
+      "path": "tools/research/trial_stats.py",
+      "category": "research",
+      "invocation": "`python3 tools/research/trial_stats.py EXPORT_DIR [--watch TEXT ...] [--json]`",
+      "owner": "ghflow maintainers"
+    },
+    {
+      "path": "tools/ops/add-board-writer.sh",
+      "category": "ops",
+      "invocation": "`tools/ops/add-board-writer.sh OWNER PROJECT_NUMBER LOGIN`",
+      "owner": "ghflow maintainers"
+    },
+    {
+      "path": "tools/ops/legacy/README.md",
+      "category": "legacy",
+      "invocation": "none (documentation)",
+      "owner": "ghflow maintainers"
+    },
+    {
+      "path": "tools/ops/legacy/identity-trial-setup.sh",
+      "category": "legacy",
+      "invocation": "`tools/ops/legacy/identity-trial-setup.sh`",
+      "owner": "ghflow maintainers"
+    },
+    {
+      "path": "tools/ops/legacy/identity-trial-teardown.sh",
+      "category": "legacy",
+      "invocation": "`tools/ops/legacy/identity-trial-teardown.sh`",
+      "owner": "ghflow maintainers"
+    }
+  ],
+  "exceptions": []
+}
