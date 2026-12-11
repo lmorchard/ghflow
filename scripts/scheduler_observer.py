@@ -366,7 +366,7 @@ def _policy_identity(auto_merge, correction_limit):
 
 
 def _live_acquire(**kwargs):
-    from cli.ghflow import board_items, field_name
+    from ghflow_core.board import board_items, field_name
     return next_action.acquire_state(board_reader=board_items, field_name=field_name, **kwargs)
 
 

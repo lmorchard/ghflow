@@ -302,7 +302,7 @@ def worktree_prepare(issue_url, branch=None, cwd=None, path=None, copy=(), setup
     # Extract target symbols via tags if available
     target_symbols = []
     try:
-        from cli import tags as tags_mod
+        from ghflow_core import tags as tags_mod
         cands = re.findall(r"`([^`\n]+)`", f"{title}\n{body}")
         clean_cands = [re.sub(r"\(\s*\)$", "", c).strip().lstrip("#") for c in cands]
         valid_cands = [c for c in clean_cands if len(c) >= 3 and not c.startswith("make")]

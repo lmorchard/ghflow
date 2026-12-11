@@ -14,8 +14,9 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import ghflow
-from ghflow_core import facts
-from ghflow import discussion_post, discussion_read, format_discussion_read, issue_comment, GhError, guard_primary_checkout, git_subcommand, is_git_write_command, board_set_status_guarded, budget, estimate_tokens, preamble_text, queue_items, queue_select, queue_summary, queue_preflight, queue_status, park_delivery, review_inspect, review_verdict, run_gate, pr_body, pr_review_post, pr_comment, pr_create, write_handoff, board_set_field, board_set_status, identity_env, IdentityError, main, parse_issue, pr_ready, PREAMBLE_TOKEN_BUDGET, resolve_identity, run_gh
+from ghflow_core import board, facts
+from ghflow_core.transport import guard_primary_checkout, git_subcommand, is_git_write_command
+from ghflow import discussion_post, discussion_read, format_discussion_read, issue_comment, GhError, board_set_status_guarded, budget, estimate_tokens, preamble_text, queue_items, queue_select, queue_summary, queue_preflight, queue_status, park_delivery, review_inspect, review_verdict, run_gate, pr_body, pr_review_post, pr_comment, pr_create, write_handoff, board_set_field, board_set_status, identity_env, IdentityError, main, parse_issue, pr_ready, PREAMBLE_TOKEN_BUDGET, resolve_identity, run_gh
 from ghflow_core.facts import (audit_issue, cited_paths, parse_facts_sources, parse_facts_worktree, parse_remote,
                    project_facts, read_runtime, read_skill_source, strip_jsonc)
 from ghflow_core.observe import parse_review_verdicts, pr_state, review_summary, verify_commit, pr_changed_files
@@ -29,7 +30,7 @@ from ghflow_core.scheduling.triage import (triage_bucket, triage_citations, tria
 
 # The triage module takes the entrypoint's shared board read and field reader as
 # explicit dependencies, so tests supply the same callables the CLI does.
-TRIAGE_DEPS = {"board_items": ghflow.board_items, "field_name": ghflow.field_name}
+TRIAGE_DEPS = {"board_items": board.board_items, "field_name": board.field_name}
 
 # The merge module takes the entrypoint's PR write guard and reference parsers
 # as explicit dependencies, so tests supply the same callables the CLI does.
@@ -5408,7 +5409,7 @@ class ReviewInspectTests(unittest.TestCase):
 
             with patch("ghflow_core.worktree.review_prepare", return_value=(prep, 0)), \
                  patch("ghflow_core.observe.pr_state", side_effect=fake_state), \
-                 patch("ghflow.run_gate") as gate:
+                 patch("ghflow_core.gate.run_gate") as gate:
                 result, status = review_inspect("o/r", 7, no_gate=True, git=lambda args, cwd=None: "")
         self.assertEqual(status, 0)
         self.assertEqual(result["gate"], "skipped")
@@ -7319,7 +7320,7 @@ class ReviewVerdictTests(unittest.TestCase):
             return self._review_result(path)
 
         with patch("ghflow_core.observe.pr_state", return_value=({"head": "abcd123"}, 0)), \
-             patch("ghflow.pr_review_post", side_effect=fake_review):
+             patch("ghflow_core.pr.pr_review_post", side_effect=fake_review):
             res, code = review_verdict("o/r", 5, "clean", body="## Blocking findings\n\nNone.\n")
         self.assertEqual(code, 0)
         self.assertTrue(res["success"])
@@ -7338,7 +7339,7 @@ class ReviewVerdictTests(unittest.TestCase):
         """
         states = []
         with patch("ghflow_core.observe.pr_state", return_value=({"head": "abcd123"}, 0)), \
-             patch("ghflow.pr_review_post",
+             patch("ghflow_core.pr.pr_review_post",
                    side_effect=lambda repo, number, state, path, identity=None: (
                        states.append(state) or self._review_result(path))):
             review_verdict("o/r", 5, "clean", body="LGTM")
@@ -7357,7 +7358,7 @@ class ReviewVerdictTests(unittest.TestCase):
         body = ("## Verdict: clean\nmodel=m/x\n\n"
                 "## Blocking findings\n\nNone.\n")
         with patch("ghflow_core.observe.pr_state", return_value=({"head": "abcd123"}, 0)), \
-             patch("ghflow.pr_review_post", side_effect=fake_review):
+             patch("ghflow_core.pr.pr_review_post", side_effect=fake_review):
             res, code = review_verdict("o/r", 5, "clean", body=body)
         self.assertEqual(code, 0)
         self.assertIn("model=m/x", seen["body"])
@@ -7373,7 +7374,7 @@ class ReviewVerdictTests(unittest.TestCase):
             return self._review_result(path)
 
         with patch("ghflow_core.observe.pr_state", return_value=({"head": "abcd123"}, 0)), \
-             patch("ghflow.pr_review_post", side_effect=fake_review):
+             patch("ghflow_core.pr.pr_review_post", side_effect=fake_review):
             res, code = review_verdict("o/r", 5, "clean",
                                        body="## Blocking findings\n\nNone.\n", model="m/x")
         self.assertEqual(code, 0)
@@ -7388,7 +7389,7 @@ class ReviewVerdictTests(unittest.TestCase):
             return self._review_result(path)
 
         with patch("ghflow_core.observe.pr_state", return_value=({"head": "abcd123"}, 0)), \
-             patch("ghflow.pr_review_post", side_effect=fake_review):
+             patch("ghflow_core.pr.pr_review_post", side_effect=fake_review):
             res, code = review_verdict("o/r", 5, "findings",
                                        body="## Blocking findings\n\nNone.\n\n## Notes\n\n1. Minor note.")
         self.assertEqual(code, 0)
@@ -7398,7 +7399,7 @@ class ReviewVerdictTests(unittest.TestCase):
 
     def test_a_failing_review_post_is_reported(self):
         with patch("ghflow_core.observe.pr_state", return_value=({"head": "abcd123"}, 0)), \
-             patch("ghflow.pr_review_post",
+             patch("ghflow_core.pr.pr_review_post",
                    return_value=({"errors": [{"part": "write", "error": "boom"}]}, 2)):
             res, code = review_verdict("o/r", 5, "clean", body="LGTM")
         self.assertEqual(code, 2)
@@ -7415,7 +7416,7 @@ class ReviewVerdictTests(unittest.TestCase):
         for body in bodies:
             with self.subTest(body=body):
                 with patch("ghflow_core.observe.pr_state", return_value=({"head": "abcd123"}, 0)), \
-                     patch("ghflow.pr_review_post") as post:
+                     patch("ghflow_core.pr.pr_review_post") as post:
                     res, code = review_verdict("o/r", 5, "clean", body=body)
                 self.assertEqual(code, 1)
                 self.assertNotIn("success", res)
@@ -7433,7 +7434,7 @@ class ReviewVerdictTests(unittest.TestCase):
             return self._review_result(path)
 
         with patch("ghflow_core.observe.pr_state", return_value=({"head": "abcd123"}, 0)), \
-             patch("ghflow.pr_review_post", side_effect=fake_review):
+             patch("ghflow_core.pr.pr_review_post", side_effect=fake_review):
             res, code = review_verdict("o/r", 5, "clean", body=body)
         self.assertEqual(code, 0)
         self.assertTrue(res["success"])
@@ -7446,7 +7447,7 @@ class ReviewVerdictTests(unittest.TestCase):
             return self._review_result(path)
 
         with patch("ghflow_core.observe.pr_state", return_value=({"head": "abcd123"}, 0)), \
-             patch("ghflow.pr_review_post", side_effect=fake_review):
+             patch("ghflow_core.pr.pr_review_post", side_effect=fake_review):
             res, code = review_verdict("o/r", 5, "clean", body=body)
         self.assertEqual(code, 0)
 
@@ -7454,7 +7455,7 @@ class ReviewVerdictTests(unittest.TestCase):
         """Header/body contradiction is refused, not silently resolved (#320)."""
         body = "## Verdict: findings\n\n## Blocking findings\n- real bug"
         with patch("ghflow_core.observe.pr_state", return_value=({"head": "abcd123"}, 0)), \
-             patch("ghflow.pr_review_post") as post:
+             patch("ghflow_core.pr.pr_review_post") as post:
             res, code = review_verdict("o/r", 5, "clean", body=body)
         self.assertEqual(code, 1)
         self.assertNotIn("success", res)
@@ -7470,7 +7471,7 @@ class ReviewVerdictTests(unittest.TestCase):
             return self._review_result(path)
 
         with patch("ghflow_core.observe.pr_state", return_value=({"head": "abcd123"}, 0)), \
-             patch("ghflow.pr_review_post", side_effect=fake_review):
+             patch("ghflow_core.pr.pr_review_post", side_effect=fake_review):
             res, code = review_verdict("o/r", 5, "clean", body=body)
         self.assertEqual(code, 0)
         self.assertTrue(res["success"])
@@ -7483,7 +7484,7 @@ class ReviewVerdictTests(unittest.TestCase):
             return self._review_result(path)
 
         with patch("ghflow_core.observe.pr_state", return_value=({"head": "feed123"}, 0)), \
-             patch("ghflow.pr_review_post", side_effect=fake_review):
+             patch("ghflow_core.pr.pr_review_post", side_effect=fake_review):
             code = main(["review", "verdict", "https://github.com/o/r/pull/5", "--verdict", "clean",
                          "--body", "LGTM", "--model", "m/x"])
         self.assertEqual(code, 0)
@@ -7561,7 +7562,7 @@ class AgentInputPathTests(unittest.TestCase):
             outside.write_text("## Verdict: clean\n\nLooks fine.", encoding="utf-8")
             with patch.dict(os.environ, {"GHFLOW_NOTES_DIR": root}), \
                  patch("ghflow_core.observe.pr_state", return_value=({"head": "abcd123"}, 0)), \
-                 patch("ghflow.pr_review_post") as post:
+                 patch("ghflow_core.pr.pr_review_post") as post:
                 res, code = review_verdict("o/r", 5, "clean", body_file=str(outside))
             self.assertEqual(code, 1)
             self.assertNotIn("success", res)
@@ -7580,7 +7581,7 @@ class AgentInputPathTests(unittest.TestCase):
 
             with patch.dict(os.environ, {"GHFLOW_NOTES_DIR": root}), \
                  patch("ghflow_core.observe.pr_state", return_value=({"head": "abcd123"}, 0)), \
-                 patch("ghflow.pr_review_post", side_effect=fake_review):
+                 patch("ghflow_core.pr.pr_review_post", side_effect=fake_review):
                 res, code = review_verdict("o/r", 5, "clean", body_file=str(body))
             self.assertEqual(code, 0)
             self.assertTrue(res["success"])
@@ -7610,7 +7611,7 @@ class AgentInputPathTests(unittest.TestCase):
 
             with patch.dict(os.environ, {"GHFLOW_NOTES_DIR": root}), \
                  patch("ghflow_core.observe.pr_state", return_value=({"head": "abcd123"}, 0)), \
-                 patch("ghflow.pr_review_post", side_effect=fake_post):
+                 patch("ghflow_core.pr.pr_review_post", side_effect=fake_post):
                 res, code = review_verdict("o/r", 5, "clean", body_file=str(body))
             self.assertEqual(code, 0, res.get("errors"))
             self.assertTrue(res["success"])
@@ -7796,7 +7797,7 @@ class PrimaryCheckoutGuardTests(unittest.TestCase):
     def test_cli_refuses_before_child(self):
         ident = {"login": "Bot", "name": "Bot", "email": "b@example.com", "token_file": None,
                  "token_present": False, "configured": True, "ready": True}
-        with patch("ghflow.guard_primary_checkout", return_value="refuse"), \
+        with patch("ghflow_core.transport.guard_primary_checkout", return_value="refuse"), \
                 patch("ghflow.resolve_identity", return_value=ident), \
                 patch("ghflow.subprocess.run") as run:
             stderr = io.StringIO()
