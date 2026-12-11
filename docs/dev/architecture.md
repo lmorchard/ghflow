@@ -23,7 +23,7 @@ It also names the temporary delegations that the extraction issues remove.
 
 | Package | Responsibility |
 |---|---|
-| `ghflow/` | Operations CLI. Today: entry point only. Later: parser assembly and command handlers. |
+| `ghflow/` | Operations CLI: `cli.py` assembles the parser and dispatches, and `commands/` holds one module per operation group. |
 | `ghflow_runner/` | Controller CLI. Today: entry point only. Later: loop, actions, records, sessions, workspace, monitor, narrative, prompts, and providers. |
 | `ghflow_core/` | Shared library: GitHub and Git transport, board and issue evidence, worktrees, PR and review state, merge policy, build and review steps, handoff, park, gate, tags, and scheduling policy. |
 
@@ -80,16 +80,13 @@ Do not widen an allowlist to admit a new violation.
 
 ## Transitional delegations
 
-This slice adds the skeleton without moving behavior.
-Two delegations keep the new entry points working:
+`ghflow/__main__.py` calls `ghflow.cli.main()` directly, and `cli/ghflow.py`
+stays only as a thin compatibility wrapper for its absolute path.
+The controller CLI still delegates:
 
-- `ghflow/__main__.py` loads `cli/ghflow.py` from its file path under the
-  private module name `_ghflow_legacy_cli` and calls its `main`.
 - `ghflow_runner/__main__.py` loads `scripts/run_queue.py` from its file path
   under the private module name `_ghflow_legacy_runner` and calls its `main`.
 
-The private names prevent the loaded script from shadowing the package of the
+The private name prevents the loaded script from shadowing the package of the
 same name.
-The delegations live only in `__main__.py`.
-#447 removes the operations delegation, and #448 removes the runner
-delegation.
+#448 removes the runner delegation.

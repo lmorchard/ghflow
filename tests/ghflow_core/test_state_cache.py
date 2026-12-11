@@ -14,7 +14,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 
-import ghflow
+from ghflow.cli import main
+
 from ghflow_core.scheduling import scheduler
 from ghflow_core.scheduling import state_cache
 import ghflow_core.transport as transport
@@ -412,7 +413,7 @@ class NextCacheReadTests(unittest.TestCase):
             with patch.object(state_cache, "save", side_effect=AssertionError("cache write")), \
                  patch.object(transport, "run_gh", side_effect=AssertionError("network")), \
                  contextlib.redirect_stdout(out):
-                status = ghflow.main(["next", "--cache", str(path), "--json"])
+                status = main(["next", "--cache", str(path), "--json"])
             self.assertEqual(status, 0)
             payload = json.loads(out.getvalue())
             self.assertEqual(payload["decision"]["chosen"]["number"], 1)
@@ -425,7 +426,7 @@ class NextCacheReadTests(unittest.TestCase):
             state_cache.save(path, snapshot, now=T0)
             stderr = io.StringIO()
             with contextlib.redirect_stderr(stderr):
-                status = ghflow.main(["next", "--cache", str(path)])
+                status = main(["next", "--cache", str(path)])
         self.assertEqual(status, 4)
         self.assertIn("state cache is missing, stale", stderr.getvalue())
 
@@ -439,7 +440,7 @@ class NextCacheReadTests(unittest.TestCase):
                                   encoding="utf-8")
             out = io.StringIO()
             with contextlib.redirect_stdout(out):
-                status = ghflow.main(["state-cache", "ingest", "--event", str(event_path),
+                status = main(["state-cache", "ingest", "--event", str(event_path),
                                       "--cache", str(path)])
             self.assertEqual(status, 0)
             self.assertEqual(json.loads(out.getvalue())["status"], "updated")

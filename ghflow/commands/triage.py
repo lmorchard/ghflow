@@ -1,0 +1,65 @@
+"""``triage``: deterministic issue selection and per-issue state."""
+
+from ghflow_core.board import board_items, field_name
+from ghflow_core.scheduling import triage
+from ghflow_core.transport import checkout_repo, parse_issue
+
+from . import emit
+
+
+def add_arguments(commands):
+    triage_cmd = commands.add_parser("triage", help="Deterministic issue selection and per-issue state for a triage sweep.")
+    triage_commands = triage_cmd.add_subparsers(dest="triage_command")
+    triage_list_cmd = triage_commands.add_parser("list", help="List the issue selection for one sweep category.")
+    triage_list_cmd.add_argument("category", choices=sorted(set(triage.TRIAGE_BOARD_CATEGORIES)
+                                                            | set(triage.TRIAGE_REPO_CATEGORIES)),
+                                 help="sweep category: untriaged, blocked, and ready read the board; needs-attention, parked, and agent-closed read one label")
+    triage_list_cmd.add_argument("--repo", help="OWNER/NAME for a label-based category")
+    triage_list_cmd.add_argument("--owner", help="project owner login for a board-based category")
+    triage_list_cmd.add_argument("--project", type=int, help="project number for a board-based category")
+    triage_status_cmd = triage_commands.add_parser(
+        "status", help="Derive one issue's bucket, stage, blockers, and eligibility without storing anything.")
+    triage_status_cmd.add_argument("issue", help="issue URL, or a number with --repo")
+    triage_status_cmd.add_argument("--repo", help="OWNER/NAME when giving an issue number")
+    triage_status_cmd.add_argument("--verify-evidence", action="store_true",
+                                   help="resolve each commit, path, and issue cited by the latest assessment")
+    triage_block_cmd = triage_commands.add_parser(
+        "block", help="Record a native blocked-by edge: ISSUE waits on BLOCKER.")
+    triage_block_cmd.add_argument("issue", help="the blocked issue: URL, or a number with --repo")
+    triage_block_cmd.add_argument("blocker", help="the blocking issue: URL, or a number with --blocker-repo")
+    triage_block_cmd.add_argument("--repo", help="OWNER/NAME for the blocked issue when giving a number")
+    triage_block_cmd.add_argument("--blocker-repo", help="OWNER/NAME for the blocker when giving a number")
+    triage_unblock_cmd = triage_commands.add_parser(
+        "unblock", help="Remove a native blocked-by edge: ISSUE no longer waits on BLOCKER.")
+    triage_unblock_cmd.add_argument("issue", help="the blocked issue: URL, or a number with --repo")
+    triage_unblock_cmd.add_argument("blocker", help="the blocking issue: URL, or a number with --blocker-repo")
+    triage_unblock_cmd.add_argument("--repo", help="OWNER/NAME for the blocked issue when giving a number")
+    triage_unblock_cmd.add_argument("--blocker-repo", help="OWNER/NAME for the blocker when giving a number")
+
+def run(args, parser):
+    if args.triage_command in ("block", "unblock"):
+        issue_repo = args.repo or checkout_repo()
+        blocker_repo = args.blocker_repo or issue_repo
+        if not issue_repo:
+            parser.error(f"triage {args.triage_command} needs --repo OWNER/NAME outside a checkout.")
+        issue_repo, number = parse_issue(args.issue, issue_repo)
+        blocker_repo, blocker_number = parse_issue(args.blocker, blocker_repo)
+        result, status = triage.triage_edit_edge("add" if args.triage_command == "block" else "remove",
+                                                 issue_repo, number, blocker_repo, blocker_number)
+    elif args.triage_command == "status":
+        repo = args.repo or checkout_repo()
+        if not repo:
+            parser.error("triage status needs --repo OWNER/NAME outside a checkout.")
+        issue_repo, number = parse_issue(args.issue, repo)
+        result, status = triage.triage_status(issue_repo, number, verify_evidence=args.verify_evidence)
+    else:
+        if not getattr(args, "category", None):
+            parser.error("triage needs a subcommand: list or status.")
+        if args.category in triage.TRIAGE_BOARD_CATEGORIES and (not args.owner or args.project is None):
+            parser.error(f"triage list {args.category} needs --owner and --project.")
+        if args.category in triage.TRIAGE_REPO_CATEGORIES and not args.repo:
+            parser.error(f"triage list {args.category} needs --repo OWNER/NAME.")
+        result, status = triage.triage_list(args.category, repo=args.repo, owner=args.owner,
+                                            project=args.project, board_items=board_items,
+                                            field_name=field_name)
+    return emit(result, status)

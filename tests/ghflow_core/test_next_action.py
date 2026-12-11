@@ -8,7 +8,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-import ghflow
+from ghflow.cli import main
+
 from ghflow_core.scheduling import next_action
 from ghflow_core.scheduling import scheduler
 import ghflow_core.transport as transport
@@ -690,14 +691,14 @@ class ReplayAndCliTests(unittest.TestCase):
             path = self.snapshot_file(directory, snapshot)
             out = io.StringIO()
             with contextlib.redirect_stdout(out):
-                status = ghflow.main(["next", "--state", str(path), "--json"])
+                status = main(["next", "--state", str(path), "--json"])
             self.assertEqual(status, 0)
             payload = json.loads(out.getvalue())
             self.assertEqual(payload["decision"]["chosen"]["number"], 1)
             self.assertEqual(len(payload["decision"]["ranked"]), 3)
             out = io.StringIO()
             with contextlib.redirect_stdout(out):
-                status = ghflow.main(["next", "--state", str(path), "--top", "1"])
+                status = main(["next", "--state", str(path), "--top", "1"])
             self.assertEqual(status, 0)
             self.assertIn("Chosen: o/r#1", out.getvalue())
             self.assertEqual(out.getvalue().count("Ranked alternatives:"), 1)
@@ -708,7 +709,7 @@ class ReplayAndCliTests(unittest.TestCase):
             path = self.snapshot_file(directory, snapshot)
             out = io.StringIO()
             with contextlib.redirect_stdout(out):
-                ghflow.main(["next", "--state", str(path), "--json", "--top", "1"])
+                main(["next", "--state", str(path), "--json", "--top", "1"])
             payload = json.loads(out.getvalue())
             self.assertEqual(len(payload["decision"]["ranked"]), 3)
 
@@ -718,14 +719,14 @@ class ReplayAndCliTests(unittest.TestCase):
             path.write_text(json.dumps({**make_snapshot([]), "schema_version": 9}), encoding="utf-8")
             stderr = io.StringIO()
             with contextlib.redirect_stderr(stderr):
-                status = ghflow.main(["next", "--state", str(path)])
+                status = main(["next", "--state", str(path)])
         self.assertEqual(status, 4)
         self.assertIn("Unsupported snapshot schema_version", stderr.getvalue())
 
     def test_cli_rejects_unreadable_state(self):
         stderr = io.StringIO()
         with contextlib.redirect_stderr(stderr):
-            status = ghflow.main(["next", "--state", "/definitely/missing/state.json"])
+            status = main(["next", "--state", "/definitely/missing/state.json"])
         self.assertEqual(status, 4)
         self.assertIn("Cannot read", stderr.getvalue())
 
