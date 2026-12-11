@@ -16,7 +16,7 @@ When interrupted or handing off, carry the selected issue IDs, endpoint, and aut
 Read the whole board with one command:
 
 ```bash
-python3 "$GHFLOW_CLI" queue select --owner OWNER --project NUMBER
+python3 /PATH/TO/ghflow/bin/ghflow-runner queue select --owner OWNER --project NUMBER
 ```
 
 It reads every page, validates each one, and lists the `Ready` issues in burndown order under `selection`. A non-zero exit means incomplete discovery: it returns no selection, and any earlier output is void. Do not report a clear queue or dispatch work from a failed read, and do not rebuild the traversal by hand to get around the failure. Report the error and retry the command once; if it fails again, report discovery as incomplete.
@@ -62,14 +62,16 @@ Complete one action at a time; an active worker finishes its step before another
 Check the launch preconditions, start the detached run, and inspect it without hand-written shell glue:
 
 ```bash
-python3 "$GHFLOW_CLI" queue preflight --owner OWNER --project NUMBER \
+python3 /PATH/TO/ghflow/bin/ghflow-runner queue preflight --owner OWNER --project NUMBER \
   --checkout /PATH/TO/PROJECT --out /PATH/TO/RUN-STATE --worker-cmd opencode
 python3 /PATH/TO/ghflow/scripts/run_queue.py --project OWNER/NUMBER --detach \
   --out /PATH/TO/RUN-STATE --model MODEL --review-model REVIEW_MODEL
-python3 "$GHFLOW_CLI" queue status --out /PATH/TO/RUN-STATE --tail 50
+python3 /PATH/TO/ghflow/bin/ghflow-runner queue status --out /PATH/TO/RUN-STATE --tail 50
 ```
 
-`queue preflight` checks for a live pid file, a ready identity, that `gh api user` under that identity matches the selected login, the worker executable bit, a clean checkout on the default branch, and a non-empty `Ready` selection. It stops at the first failed check and exits 3. Add `--write-aborted` to record the failure as `aborted-YYYY-MM-DD.json` in `--out`. `--detach` spawns the runner in a new session and writes `run.pid`, a dated log, and `latest.json` in `--out`; it refuses to launch while a pid file in that directory is alive. `queue status` reads `latest.json`, reports whether the process is running or exited, returns the last `--tail` log lines, and adds `status_counts`, `ready`, and `parked` when you pass `--owner` and `--project`.
+`ghflow-runner queue preflight` checks for a live pid file, a ready identity, that `gh api user` under that identity matches the selected login, the worker executable bit, a clean checkout on the default branch, and a non-empty `Ready` selection. It stops at the first failed check and exits 3. Add `--write-aborted` to record the failure as `aborted-YYYY-MM-DD.json` in `--out`. `--detach` spawns the runner in a new session and writes `run.pid`, a dated log, and `latest.json` in `--out`; it refuses to launch while a pid file in that directory is alive.
+
+`ghflow-runner queue status` reads `latest.json`, reports whether the process is running or exited, returns the last `--tail` log lines, and adds `status_counts`, `ready`, and `parked` when you pass `--owner` and `--project`.
 
 For an interactive delivery:
 
@@ -87,7 +89,7 @@ Keep a short per-issue block in the run notes: start and end time (from `date`, 
 
 When all selected issues have reached the agreed endpoint:
 
-1. Present a delivery summary table with `python3 "$GHFLOW_CLI" queue summary ISSUE_URL... --owner OWNER --project NUMBER`.
+1. Present a delivery summary table with `python3 /PATH/TO/ghflow/bin/ghflow-runner queue summary ISSUE_URL... --owner OWNER --project NUMBER`.
 2. Read `monitor.json` and `monitor.md` in the run notes directory. The report names every check, its state, its evidence, and the alerts. Investigate only a novel alert instead of reading session logs by hand.
 3. Report the result, sources, check evidence, and remaining decisions to the user.
 4. Audit worker session logs for recurring operational toil with `python3 "$GHFLOW_CLI" audit toil`. Report any patterns that hit the Three Strikes threshold as candidates for deterministic automation.

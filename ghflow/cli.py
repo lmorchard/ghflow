@@ -23,12 +23,7 @@ the discussion does not exist, so a caller can tell "no record yet" from an
 existing discussion with no comments. It exits 3 when the notebook is
 unavailable and 2 when part of the comments could not be read. It never writes.
 issue comment exits 2 on a failed read-back.
-queue select exits 1 on incomplete discovery and then returns no selection.
-queue preflight exits 3 at the first failed precondition. queue status exits 1
-when latest.json is missing or unreadable, and 2 when the optional board read
-fails.
-queue summary exits 2 when an issue, or part of its linked PR's check or review
-state, could not be read. triage exits 2 when the board or repository issues could
+triage exits 2 when the board or repository issues could
 not be read in full and returns no selection then. budget exits 1 for an end mark
 without a start. preamble
 prints plain text and exits 1 when the checkout itself could not be read.
@@ -37,9 +32,9 @@ prints plain text and exits 1 when the checkout itself could not be read.
 import argparse
 
 from ghflow.commands import (audit, board, budget, build, discussion, facts, gate, handoff, identity, issue,
-                             next as next_command, park, pr, queue, review, session, tags, triage,
-                             worktree)
+                             park, pr, queue, review, session, tags, triage, worktree)
 from ghflow.commands import exec as exec_command
+from ghflow.commands import state_cache as state_cache_command
 
 
 def build_parser():
@@ -60,8 +55,7 @@ def build_parser():
     triage.add_arguments(commands)
     budget.add_arguments(commands)
     facts.add_arguments(commands)
-    next_command.add_arguments(commands)
-    next_command.add_state_cache_arguments(commands)
+    state_cache_command.add_arguments(commands)
     handoff.add_preamble_arguments(commands)
     identity.add_arguments(commands)
     exec_command.add_arguments(commands)
@@ -91,8 +85,7 @@ HANDLERS = {
     "triage": triage.run,
     "budget": budget.run,
     "facts": facts.run,
-    "next": next_command.run,
-    "state-cache": next_command.run_state_cache,
+    "state-cache": state_cache_command.run_state_cache,
     "preamble": handoff.run_preamble,
     "identity": identity.run,
     "exec": exec_command.run,

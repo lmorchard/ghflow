@@ -24,14 +24,14 @@ python3 "$GHFLOW_CLI" audit toil [--last 30] [--min-strikes 3]
 For unattended queue burndowns across a parent epic or Ready queue, check the launch preconditions, start the detached runner, and inspect it with one command each:
 
 ```sh
-python3 "$GHFLOW_CLI" queue preflight --owner OWNER --project NUMBER \
+python3 ABSOLUTE_SKILL_DIRECTORY/bin/ghflow-runner queue preflight --owner OWNER --project NUMBER \
   --checkout /PATH/TO/PROJECT --out /PATH/TO/RUN-STATE --worker-cmd opencode
 python3 ABSOLUTE_SKILL_DIRECTORY/scripts/run_queue.py --project OWNER/NUMBER --detach \
   --out /PATH/TO/RUN-STATE --model MODEL --review-model REVIEW_MODEL
-python3 "$GHFLOW_CLI" queue status --out /PATH/TO/RUN-STATE --tail 50
+python3 ABSOLUTE_SKILL_DIRECTORY/bin/ghflow-runner queue status --out /PATH/TO/RUN-STATE --tail 50
 ```
 
-`queue preflight` stops at the first failed precondition and exits 3. `--detach` writes `run.pid`, a dated log, and `latest.json` in `--out`, then returns. `queue status` reports liveness, the log tail, and the exit outcome; add `--owner` and `--project` to include queue counts. Run `python3 ABSOLUTE_SKILL_DIRECTORY/scripts/run_queue.py --help` for every runner flag.
+`ghflow-runner queue preflight` stops at the first failed precondition and exits 3. `--detach` writes `run.pid`, a dated log, and `latest.json` in `--out`, then returns. `ghflow-runner queue status` reports liveness, the log tail, and the exit outcome; add `--owner` and `--project` to include queue counts. Run `python3 ABSOLUTE_SKILL_DIRECTORY/scripts/run_queue.py --help` for every runner flag.
 
 Open shared references when their conditions apply: [Authorization](../../references/shared/authorization.md) when permission or scope boundaries arise; [Evidence](../../references/shared/evidence.md) before reporting results; [Decisions](../../references/shared/decisions.md) when a choice is missing; [Agent identity](../../references/shared/identity.md) before Git or GitHub writes; [GitHub writes](../../references/shared/github-writes.md) before mutating records.
 

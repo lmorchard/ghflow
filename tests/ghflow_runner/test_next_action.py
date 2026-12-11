@@ -5,13 +5,15 @@ import io
 import json
 import tempfile
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
 
-from ghflow.cli import main
+from ghflow_runner.cli import main
 
 from ghflow_core.scheduling import next_action
 from ghflow_core.scheduling import scheduler
+from ghflow_core.scheduling import state_cache
 import ghflow_core.transport as transport
 
 
@@ -739,6 +741,35 @@ class ReplayAndCliTests(unittest.TestCase):
                 result, status = next_action.run_next(state_path=str(path))
         self.assertEqual(status, 0)
         self.assertEqual(result["decision"]["chosen"]["number"], 1)
+
+
+class NextCacheReadTests(unittest.TestCase):
+    def test_next_reads_the_cache_without_writing_or_networking(self):
+        snapshot = make_snapshot([make_issue(1)])
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "state.json"
+            state_cache.save(path, snapshot)
+            before = path.read_bytes()
+            out = io.StringIO()
+            with patch.object(state_cache, "save", side_effect=AssertionError("cache write")), \
+                 patch.object(transport, "run_gh", side_effect=AssertionError("network")), \
+                 contextlib.redirect_stdout(out):
+                status = main(["next", "--cache", str(path), "--json"])
+            self.assertEqual(status, 0)
+            payload = json.loads(out.getvalue())
+            self.assertEqual(payload["decision"]["chosen"]["number"], 1)
+            self.assertEqual(path.read_bytes(), before)
+
+    def test_next_rejects_a_stale_cache_without_live_scope(self):
+        snapshot = make_snapshot([make_issue(1)], captured_at="2020-01-01T00:00:00+00:00")
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "state.json"
+            state_cache.save(path, snapshot, now=datetime(2026, 6, 1, 12, 0, tzinfo=timezone.utc))
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                status = main(["next", "--cache", str(path)])
+        self.assertEqual(status, 4)
+        self.assertIn("state cache is missing, stale", stderr.getvalue())
 
 
 if __name__ == "__main__":

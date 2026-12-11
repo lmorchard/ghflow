@@ -403,33 +403,6 @@ class ReceiverTests(unittest.TestCase):
 
 
 class NextCacheReadTests(unittest.TestCase):
-    def test_next_reads_the_cache_without_writing_or_networking(self):
-        snapshot = make_snapshot([make_issue(1)])
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "state.json"
-            state_cache.save(path, snapshot)
-            before = path.read_bytes()
-            out = io.StringIO()
-            with patch.object(state_cache, "save", side_effect=AssertionError("cache write")), \
-                 patch.object(transport, "run_gh", side_effect=AssertionError("network")), \
-                 contextlib.redirect_stdout(out):
-                status = main(["next", "--cache", str(path), "--json"])
-            self.assertEqual(status, 0)
-            payload = json.loads(out.getvalue())
-            self.assertEqual(payload["decision"]["chosen"]["number"], 1)
-            self.assertEqual(path.read_bytes(), before)
-
-    def test_next_rejects_a_stale_cache_without_live_scope(self):
-        snapshot = make_snapshot([make_issue(1)], captured_at="2020-01-01T00:00:00+00:00")
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "state.json"
-            state_cache.save(path, snapshot, now=T0)
-            stderr = io.StringIO()
-            with contextlib.redirect_stderr(stderr):
-                status = main(["next", "--cache", str(path)])
-        self.assertEqual(status, 4)
-        self.assertIn("state cache is missing, stale", stderr.getvalue())
-
     def test_ingest_cli_applies_an_event_file(self):
         snapshot = make_snapshot([make_issue(1)])
         with tempfile.TemporaryDirectory() as directory:

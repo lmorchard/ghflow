@@ -1,4 +1,4 @@
-"""Read-only acquisition edge for ``ghflow next`` and snapshot replay.
+"""Read-only acquisition edge for ``ghflow-runner next`` and snapshot replay.
 
 This module is the only part of the next-action feature that reads GitHub or
 the filesystem. It normalizes one observation into the versioned snapshot that

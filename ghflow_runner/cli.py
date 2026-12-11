@@ -2,6 +2,11 @@
 
 The run lifecycle lives in ``loop``; this module owns the flag surface and the
 validation that must fail before any state is touched.
+
+Dispatch rule: when the first argument is ``queue`` or ``next``, the queue
+command parser in ``queue_commands`` handles the invocation. Every other
+invocation uses the run-flag parser below. The run parser takes no
+positionals, so a run flag can never be mistaken for a command word.
 """
 
 import argparse
@@ -11,6 +16,7 @@ from pathlib import Path
 from . import loop
 from . import monitor as monitor_mod
 from . import narrative
+from . import queue_commands
 from . import session as runner_session
 from .loop import (DEFAULT_FLOOR_MINUTES, DEFAULT_LOCAL_STEP_IDLE_TIMEOUT, LOCAL_MODEL_PROVIDERS_ENV,
                    setting)
@@ -128,6 +134,8 @@ def build_parser():
 def main(argv=None):
     """Parse argv, reject invalid combinations, and hand the run to the loop."""
     raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if raw_argv and raw_argv[0] in queue_commands.COMMANDS:
+        return queue_commands.main(raw_argv)
     parser = build_parser()
     args = parser.parse_args(raw_argv)
     args.worker_skill_dir = args.worker_skill_dir or setting("worker_skill_dir")

@@ -1,12 +1,12 @@
 # CLI results for PRs and commits
 
 Read this reference when using `pr-state`, local Git verification, `verify-commit`, or `pr ready`.
-The entry skill resolves `GHFLOW_CLI` to the source checkout CLI. Run commands from the target project directory.
+The entry skill resolves `GHFLOW_CLI` to the source checkout CLI. Run commands from the target project directory. The queue and next-task commands below run from the controller CLI at `bin/ghflow-runner` in the same checkout.
 These commands apply the configured [agent identity](shared/identity.md) to their GitHub reads.
 
 ## Issue inputs
 
-`facts --issue`, `preamble`, `handoff`, `board`, `park`, `queue summary`, and `pr ready --issue` take an issue reference. The reference is an issue URL or a bare issue number. A bare number resolves through the `origin` remote of the checkout that runs the command. Pass `--repo OWNER/NAME` to name another repository. Outside a checkout, a bare number needs `--repo`.
+`facts --issue`, `preamble`, `handoff`, `board`, `park`, `ghflow-runner queue summary`, and `pr ready --issue` take an issue reference. The reference is an issue URL or a bare issue number. A bare number resolves through the `origin` remote of the checkout that runs the command. Pass `--repo OWNER/NAME` to name another repository. Outside a checkout, a bare number needs `--repo`.
 
 These commands refuse a PR URL with: ``That is a PR URL. Give the issue URL, or use `pr-state` for the PR.`` They do not resolve a PR to an issue, because a PR can close no issue or several. Read the PR with [pr-state](#reading-pr-state) instead.
 
@@ -178,9 +178,9 @@ With `--summary`, it outputs a 1-3 line text summary that names each command, it
 
 ## Queue helpers
 
-`queue select --owner OWNER --project NUMBER [--status Ready]` reads every board page and validates each one: no GraphQL errors, the selected project, every item with `status`, `priority`, and `size` keys, and a cursor on every page that claims a next page. It lists that column's issues under `selection` in burndown order, with `below_tier` for issues below `P1`, `unresolved` for items that are not issues, and `status_counts` for every column. `parked` lists issues In progress whose open PR holds a "Parked (time budget)" section, in the same order; it exits 2 when that check fails for an issue. It exits 1 on incomplete discovery and then returns no selection.
+`ghflow-runner queue select --owner OWNER --project NUMBER [--status Ready]` reads every board page and validates each one: no GraphQL errors, the selected project, every item with `status`, `priority`, and `size` keys, and a cursor on every page that claims a next page. It lists that column's issues under `selection` in burndown order, with `below_tier` for issues below `P1`, `unresolved` for items that are not issues, and `status_counts` for every column. `parked` lists issues In progress whose open PR holds a "Parked (time budget)" section, in the same order; it exits 2 when that check fails for an issue. It exits 1 on incomplete discovery and then returns no selection.
 
-`queue summary ISSUE_URL... --owner OWNER --project NUMBER` reads each issue's linked PR, preferring an open one, with its head, draft state, board Status, and `triage:needs-attention` label, and prints them as a Markdown `table`. For the linked PR it also reads the current head's check and review state through the same reads as `pr-state`: `ci`, `checks`, `required_checks`, and `review`. The review read uses every page of the reviews and review requests. A cell or row field the tool could not read is marked `unread` or `incomplete`, never as empty or green. A linked PR with no checks reports `none`.
+`ghflow-runner queue summary ISSUE_URL... --owner OWNER --project NUMBER` reads each issue's linked PR, preferring an open one, with its head, draft state, board Status, and `triage:needs-attention` label, and prints them as a Markdown `table`. For the linked PR it also reads the current head's check and review state through the same reads as `pr-state`: `ci`, `checks`, `required_checks`, and `review`. The review read uses every page of the reviews and review requests. A cell or row field the tool could not read is marked `unread` or `incomplete`, never as empty or green. A linked PR with no checks reports `none`.
 
 The CI cell names the checks that are not passed or skipped, such as `failing: test` or `pending: test`. When none is outstanding, it names the required checks, such as `green (test)`. The review cell reports `none`, `stale` for reviews that do not cover the current head, `pending` with the requested reviewers, `changes_requested` with the reviewers, `approved`, `commented`, or `incomplete`.
 `review.pending` includes a live request and a latest request that no later review by that reviewer answers. `review.completed` lists the latest review by each author that covers the current head. `review.changes_requested` names the authors whose current-head change request still stands: a later comment does not clear it, while a later approval by that author or a dismissal does. Each `checks` entry carries `required` when required-check discovery succeeded.
@@ -193,7 +193,7 @@ Review evidence: the Review cell also names a current-head `ghflow-review` verdi
 
 `triage list CATEGORY` returns the deterministic issue selection for one triage sweep, so a sweep does not derive its own query each run. `CATEGORY` is `untriaged`, `blocked`, `ready`, `needs-attention`, `parked`, or `agent-closed`.
 
-Board categories read every board page and validate each page, as `queue select` does. `triage list untriaged --owner OWNER --project NUMBER` selects open issues with no `triage:*` label, no open sub-issues, no open blocked-by edge, and a Priority other than the literal `P-null` marker. An unset Priority stays, because a normal issue that has not been prioritized yet is still untriaged. `triage list blocked --owner OWNER --project NUMBER` selects open issues holding an open blocked-by edge, including labelled ones, and comes from the same board read. `triage list ready --owner OWNER --project NUMBER` selects open issues carrying `triage:ready` that still lack a Priority, the pool for [sweep-prioritize](tasks/sweep-prioritize.md).
+Board categories read every board page and validate each page, as `ghflow-runner queue select` does. `triage list untriaged --owner OWNER --project NUMBER` selects open issues with no `triage:*` label, no open sub-issues, no open blocked-by edge, and a Priority other than the literal `P-null` marker. An unset Priority stays, because a normal issue that has not been prioritized yet is still untriaged. `triage list blocked --owner OWNER --project NUMBER` selects open issues holding an open blocked-by edge, including labelled ones, and comes from the same board read. `triage list ready --owner OWNER --project NUMBER` selects open issues carrying `triage:ready` that still lack a Priority, the pool for [sweep-prioritize](tasks/sweep-prioritize.md).
 
 `blocked` has no label. It is derived from native blocked-by edges, so there is nothing to apply, nothing to keep in sync, and no way for the queue to disagree with the relationship.
 
@@ -209,7 +209,7 @@ Each selection entry carries `issue`, `number`, `title`, `url`, `repo`, and `sta
 
 ## Reading next-action advice
 
-`next --owner OWNER --project NUMBER [--issue ISSUE | --parent ISSUE ...] [--exclude N,N] [--require-label LABEL] [--exclude-label LABEL] [--auto-merge] [--correction-limit N] [--top N] [--json] [--state FILE]` recommends one permitted `(issue, step)` and never executes it. `scripts/run_queue.py` uses the same acquisition and decision core to execute one action per controller boundary; this command remains read-only advice.
+`ghflow-runner next --owner OWNER --project NUMBER [--issue ISSUE | --parent ISSUE ...] [--exclude N,N] [--require-label LABEL] [--exclude-label LABEL] [--auto-merge] [--correction-limit N] [--top N] [--json] [--state FILE]` recommends one permitted `(issue, step)` and never executes it. `scripts/run_queue.py` uses the same acquisition and decision core to execute one action per controller boundary; this command remains read-only advice.
 
 Live mode reads the project board once and every issue's native relationships, labels, linked PR state, head, base, CI, and review evidence. It reads no Git state and writes nothing. Queue scope is Ready, In progress, and In review; Backlog and Done are not authorized. `--issue` observes one issue. `--parent` observes the parent's native children. `--exclude` names issue numbers to skip. `--require-label` and `--exclude-label` apply to every candidate. `--auto-merge` records merge authority for advice only; a merge action also needs `merge:auto`, no `merge:hold`, an open non-draft mergeable PR, a green current head, a base at its tip, and an approved or clean-review verdict at that head.
 
