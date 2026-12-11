@@ -337,6 +337,8 @@ class RunnerDeps:
     resolve_step_idle_timeout: object
     issue_turn_limit: object
     unload_local_models: object
+    prepare_session_model: object
+    model_not_running: object
     run_session: object
     session_reference: object
     recent_session_actions: object
@@ -996,7 +998,9 @@ def run_action(state, step, *, issue_ref, options, deps, monitor, notebook, owne
     step_model = step_options.get("model")
     if step_model != last_model:
         unload = deps.unload_local_models(step_model)
-        if unload.get("status") == "unloaded":
+        if unload.get("status") == "prepared":
+            print(f"[{time.strftime('%X')}] Prepared local model before {step}: {unload.get('reason')}", flush=True)
+        elif unload.get("status") == "unloaded":
             print(f"[{time.strftime('%X')}] Unloaded previous local models before {step}: {unload.get('reason')}", flush=True)
         elif unload.get("status") == "failed":
             print(f"[{time.strftime('%X')}] Model unload failed: {unload.get('reason')}", flush=True)
@@ -1038,7 +1042,16 @@ def run_action(state, step, *, issue_ref, options, deps, monitor, notebook, owne
                            publication=(f"failed: {reason}" if "failed to publish" in reason
                                         else f"unchanged: {reason}"))
     if not success:
-        lost_worker = deps.worker_unreachable_reason(info)
+        if deps.model_not_running(info):
+            # The router idle-unloaded the model or another model took its
+            # slot. Reload it once, then retry; a missing model does not mean
+            # the worker is gone (#467).
+            prepared = deps.prepare_session_model(step_model)
+            print(f"[{time.strftime('%X')}] Session model was not running; "
+                  f"prepared it before the retry: {prepared.get('reason')}", flush=True)
+            lost_worker = None
+        else:
+            lost_worker = deps.worker_unreachable_reason(info)
         if lost_worker:
             # The worker itself is gone. Retrying a dead container wastes
             # the budget and would park an issue that was never worked, so
