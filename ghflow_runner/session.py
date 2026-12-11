@@ -26,9 +26,9 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-import monitor as monitor_mod
-import worker
-from runner_workspace import git_output, worker_owns_workspace
+from . import monitor as monitor_mod
+from .providers import worker
+from .workspace import git_output, worker_owns_workspace
 
 DEFAULT_SESSION_TIMEOUT = 5400
 DEFAULT_STEP_IDLE_TIMEOUT = 900

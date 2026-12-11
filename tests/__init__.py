@@ -1,11 +1,9 @@
 """Test suite for the ghflow skill repository.
 
 Shared production modules are imported from their packages (`from ghflow_core
-import facts`, `patch("ghflow_core.facts.x")`, `from ghflow.commands import pr`).
-The transitional `scripts/` entrypoints are still imported by their flat names
-(`import run_queue`), so the checkout root and that directory are on the import
-path. The `scripts/` bootstrap goes away when #448 finishes the runner
-extraction.
+import facts`, `patch("ghflow_core.facts.x")`, `from ghflow.commands import pr`,
+`from ghflow_runner import loop`). The one remaining flat import is
+`scripts/audit_toil.py`, which still ships beside the compatibility wrapper.
 """
 
 import sys

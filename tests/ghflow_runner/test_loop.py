@@ -1,0 +1,3592 @@
+"""Controller loop unit tests (split from test_run_queue.py)."""
+
+from tests.ghflow_runner import support as _support
+from tests.ghflow_runner.support import *  # noqa: F401,F403
+
+setUpModule = _support.setUpModule
+tearDownModule = _support.tearDownModule
+
+
+class NextStepTableTests(unittest.TestCase):
+    """Table tests for next_step pure function covering each observed state."""
+
+    def test_needs_input_is_parked(self):
+        state = {"labels": ["triage:needs-attention"], "pr": None}
+        self.assertEqual(run_queue.next_step(state), "PARKED")
+
+    def test_needs_input_waived_for_conflict_repair_reaches_the_repair(self):
+        # The merge train parks a conflicting PR with triage:needs-attention, then
+        # repairs it via --conflict-repair. Without the waiver the repair re-reads
+        # its own park label and parks again, so it can never repair the conflict.
+        state = {
+            "labels": ["triage:needs-attention"],
+            "pr": {"url": "https://github.com/o/r/pull/1", "head": "abc", "is_draft": False,
+                   "mergeable": "CONFLICTING"},
+            "ci": "green",
+        }
+        self.assertEqual(run_queue.next_step(state), "PARKED")
+        self.assertEqual(
+            run_queue.next_step(state, waive_needs_attention=True), "repair-conflict")
+
+    def test_needs_input_waiver_only_lifts_the_veto(self):
+        # Waiving the veto must not invent work: an issue with no PR and no other
+        # signal still starts at implement-issue, exactly as it would unlabelled.
+        state = {"labels": ["triage:needs-attention"], "pr": None}
+        self.assertEqual(
+            run_queue.next_step(state, waive_needs_attention=True), "implement-issue")
+
+    def test_no_pr_is_implement(self):
+        state = {"labels": ["triage:ready"], "pr": None}
+        self.assertEqual(run_queue.next_step(state), "implement-issue")
+
+    def test_draft_no_verdict_is_review(self):
+        state = {
+            "pr": {"url": "https://github.com/o/r/pull/1", "head": "abc", "is_draft": True},
+            "review_verdicts": [],
+        }
+        self.assertEqual(run_queue.next_step(state), "review-changes")
+
+    def test_draft_stale_verdict_is_review(self):
+        state = {
+            "pr": {"url": "https://github.com/o/r/pull/1", "head": "new_head", "is_draft": True},
+            "review_verdicts": [{"head": "old_head", "verdict": "clean"}],
+        }
+        self.assertEqual(run_queue.next_step(state), "review-changes")
+
+    def test_draft_clean_verdict_is_submit_pr(self):
+        state = {
+            "pr": {"url": "https://github.com/o/r/pull/1", "head": "abc", "is_draft": True},
+            "review_verdicts": [{"head": "abc", "verdict": "clean"}],
+        }
+        self.assertEqual(run_queue.next_step(state), "submit-pr")
+
+    def test_draft_findings_verdict_with_no_blockers_is_submit_pr(self):
+        state = {
+            "pr": {"url": "https://github.com/o/r/pull/1", "head": "abc", "is_draft": True},
+            "review_verdicts": [{
+                "head": "abc",
+                "verdict": "findings",
+                "body": "## Verdict: findings (no blockers)\n\n## Blocking findings\n\nNone.\n\n## Notes\n\n1. Note.",
+            }],
+        }
+        self.assertEqual(run_queue.next_step(state), "submit-pr")
+
+    def test_draft_uses_latest_verdict_on_head(self):
+        state = {
+            "pr": {"url": "https://github.com/o/r/pull/1", "head": "abc", "is_draft": True},
+            "review_verdicts": [
+                {"head": "abc", "verdict": "findings"},
+                {"head": "abc", "verdict": "clean"},
+            ],
+        }
+        self.assertEqual(run_queue.next_step(state), "submit-pr")
+
+    def test_draft_blocking_findings_under_limit_is_address_review(self):
+        state = {
+            "pr": {"url": "https://github.com/o/r/pull/1", "head": "abc", "is_draft": True},
+            "review_verdicts": [{"head": "abc", "verdict": "findings"}],
+        }
+        self.assertEqual(run_queue.next_step(state, correction_limit=2), "address-pr-review")
+
+    def test_draft_blocking_findings_reaches_limit_is_park_blocker(self):
+        state = {
+            "pr": {"url": "https://github.com/o/r/pull/1", "head": "head2", "is_draft": True},
+            "review_verdicts": [
+                {"head": "head1", "verdict": "findings"},
+                {"head": "head2", "verdict": "findings"},
+            ],
+        }
+        self.assertEqual(run_queue.next_step(state, correction_limit=2), "park-blocker")
+    def test_default_step_idle_timeout_is_900(self):
+        self.assertEqual(runner_session.DEFAULT_STEP_IDLE_TIMEOUT, 900)
+        self.assertEqual(runner_session.SLOW_STEP_WARN_SECONDS, 120)
+
+
+    def test_human_changes_requested_on_draft_triggers_address_review(self):
+        state = {
+            "pr": {"url": "https://github.com/o/r/pull/1", "head": "abc", "is_draft": True},
+            "reviews": [{"author": "lmorchard", "state": "CHANGES_REQUESTED", "commit": "abc", "covers_head": True}],
+            "review_summary": {"state": "changes_requested", "changes_requested": ["lmorchard"]},
+        }
+        self.assertEqual(run_queue.next_step(state), "address-pr-review")
+
+    def test_human_changes_requested_on_ready_pr_triggers_address_review(self):
+        state = {
+            "pr": {"url": "https://github.com/o/r/pull/1", "head": "abc", "is_draft": False},
+            "ci": "green",
+            "reviews": [{"author": "lmorchard", "state": "CHANGES_REQUESTED", "commit": "abc", "covers_head": True}],
+            "review_summary": {"state": "changes_requested", "changes_requested": ["lmorchard"]},
+        }
+        self.assertEqual(run_queue.next_step(state), "address-pr-review")
+
+    def test_human_approved_on_draft_triggers_submit_pr(self):
+        state = {
+            "pr": {"url": "https://github.com/o/r/pull/1", "head": "abc", "is_draft": True},
+            "reviews": [{"author": "lmorchard", "state": "APPROVED", "commit": "abc", "covers_head": True}],
+            "review_summary": {"state": "approved", "changes_requested": []},
+        }
+        self.assertEqual(run_queue.next_step(state), "submit-pr")
+
+    def test_ready_pr_pending_ci_waits(self):
+        state = {
+            "pr": {"url": "https://github.com/o/r/pull/1", "head": "abc", "is_draft": False},
+            "ci": "pending",
+        }
+        self.assertEqual(run_queue.next_step(state), "wait-ci")
+
+    def test_ready_pr_failed_ci_is_address_review(self):
+        state = {
+            "pr": {"url": "https://github.com/o/r/pull/1", "head": "abc", "is_draft": False},
+            "ci": "failing",
+        }
+        self.assertEqual(run_queue.next_step(state), "address-pr-review")
+
+    def test_ready_pr_pending_review_is_waiting(self):
+        state = {
+            "pr": {"url": "https://github.com/o/r/pull/1", "head": "abc", "is_draft": False},
+            "ci": "green",
+            "pending_review_requests": ["les"],
+        }
+        self.assertEqual(run_queue.next_step(state), "WAITING")
+
+    def test_ready_pr_green_ci_is_done(self):
+        state = {
+            "pr": {"url": "https://github.com/o/r/pull/1", "head": "abc", "is_draft": False},
+            "ci": "green",
+            "pending_review_requests": [],
+            "review_verdicts": [{"head": "abc", "verdict": "clean"}],
+        }
+        self.assertEqual(run_queue.next_step(state), "DONE")
+
+    def test_ready_pr_green_ci_without_verdict_needs_review(self):
+        state = {
+            "pr": {"url": "https://github.com/o/r/pull/1", "head": "abc", "is_draft": False},
+            "ci": "green",
+            "pending_review_requests": [],
+            "review_verdicts": [],
+        }
+        self.assertEqual(run_queue.next_step(state), "review-changes")
+
+    def test_findings_with_empty_blocking_is_not_blocking(self):
+        state = {
+            "pr": {"url": "https://github.com/o/r/pull/1", "head": "abc", "is_draft": True},
+            "review_verdicts": [{
+                "head": "abc", "verdict": "findings",
+                "body": "## Blocking findings\n\n## Notes\n\n1. A note.",
+            }],
+        }
+        self.assertEqual(run_queue.next_step(state), "submit-pr")
+        self.assertFalse(run_queue.is_verdict_blocking(state["review_verdicts"][0]))
+        self.assertTrue(run_queue.is_verdict_blocking({
+            "verdict": "findings", "body": "## Blocking findings\n- Real defect\n",
+        }))
+
+    def test_conflicting_pr_is_repair(self):
+        state = {
+            "pr": {"url": "https://github.com/o/r/pull/1", "head": "abc", "is_draft": False,
+                   "mergeable": "CONFLICTING"},
+            "ci": "green",
+            "review_verdicts": [{"head": "old_head", "verdict": "clean"}],
+        }
+        self.assertEqual(run_queue.next_step(state), "repair-conflict")
+
+    def test_ready_pr_green_ci_with_stale_verdict_is_review(self):
+        state = {
+            "pr": {"url": "https://github.com/o/r/pull/1", "head": "new_head", "is_draft": False},
+            "ci": "green",
+            "pending_review_requests": [],
+            "review_verdicts": [{"head": "old_head", "verdict": "clean"}],
+        }
+        self.assertEqual(run_queue.next_step(state), "review-changes")
+
+    def test_ready_pr_without_checks_needs_a_clean_verdict(self):
+        state = {
+            "pr": {"url": "https://github.com/o/r/pull/1", "head": "abc", "is_draft": False},
+            "ci": "none", "review_verdicts": [], "pending_review_requests": [],
+        }
+        self.assertEqual(run_queue.next_step(state), "review-changes")
+        state["review_verdicts"] = [{"head": "abc", "verdict": "clean"}]
+        self.assertEqual(run_queue.next_step(state), "DONE")
+
+    def test_missing_required_checks_is_not_done(self):
+        state = {
+            "pr": {"url": "https://github.com/o/r/pull/1", "head": "abc", "is_draft": False},
+            "ci": "missing", "pending_review_requests": [],
+        }
+        self.assertEqual(run_queue.next_step(state), "address-pr-review")
+
+    def test_incomplete_ci_waits_and_unknown_ci_is_not_done(self):
+        base = {"pr": {"url": "https://github.com/o/r/pull/1", "head": "abc", "is_draft": False},
+                "pending_review_requests": []}
+        self.assertEqual(run_queue.next_step({**base, "ci": "incomplete"}), "wait-ci")
+        self.assertEqual(run_queue.next_step({**base, "ci": "unread"}), "WAITING")
+
+    def test_issue_turn_limit_is_flat(self):
+        self.assertEqual(run_queue.DEFAULT_MAX_TURNS, 150)
+        self.assertEqual(run_queue.issue_turn_limit(), 150)
+        self.assertEqual(run_queue.issue_turn_limit(42), 42)
+
+    def test_context_helpers(self):
+        self.assertIsNone(runner_session.context_warning(99999, 100000, False))
+        self.assertIn("100000", runner_session.context_warning(100000, 100000, False))
+        self.assertIsNone(runner_session.context_warning(100000, 100000, True))
+        self.assertIsNone(runner_session.context_cap_reason(100000, 0))
+        self.assertIsNone(runner_session.context_cap_reason(99999, 100000))
+        self.assertIn("cap 100000", runner_session.context_cap_reason(100000, 100000))
+        self.assertEqual(runner_session.step_context_tokens(
+            {"input": 500, "cache": {"read": 105000, "write": 7}}), 105507)
+        self.assertEqual(runner_session.step_context_tokens({"input": 10}), 10)
+        self.assertEqual(runner_session.step_context_tokens({}), 0)
+
+    def test_guard_touching_paths_flags_guard_files(self):
+        """A reviewer must be told when the diff reaches a permission boundary."""
+        seen = {}
+
+        def fake_git(args, cwd=None):
+            seen["args"] = args
+            return "\n".join([
+                "src/decafclaw/tools/prompt_tools.py",
+                "src/decafclaw/web/static/styles/host-gauges.css",
+                "src/decafclaw/prompts/SOUL.md",
+            ])
+
+        paths = run_queue.guard_touching_paths(
+            {}, {"session_cwd": str(run_queue.Path(run_queue.__file__).resolve().parent),
+                 "review_base": "origin/main"},
+            git=fake_git)
+
+        self.assertIn("src/decafclaw/tools/prompt_tools.py", paths)
+        self.assertIn("src/decafclaw/prompts/SOUL.md", paths)
+        self.assertNotIn("src/decafclaw/web/static/styles/host-gauges.css", paths)
+
+    def test_guard_touching_paths_is_empty_without_a_worktree(self):
+        """Missing worktree must yield no note, not an exception or a false guard hit."""
+        self.assertEqual(run_queue.guard_touching_paths({}, {}), [])
+
+    def test_review_independence_note(self):
+        """A run must say out loud whether its review can disagree."""
+        same = run_queue.review_independence_note("otari/x", "otari/x")
+        self.assertIn("implementation model", same)
+        self.assertIn("weak independence", same)
+
+        distinct = run_queue.review_independence_note("otari/a", "otari/b")
+        self.assertIn("independent", distinct)
+
+        self.assertIsNone(run_queue.review_independence_note("", "otari/b"))
+
+    def test_context_breakdown_shows_the_split(self):
+        """The warning must name the input/cache split, not just a total.
+
+        A bare total cannot distinguish a genuinely large prompt from cache
+        traffic, so an operator reading the alert cannot tell whether to act.
+        """
+        text = runner_session.context_warning(
+            150000, 100000, False,
+            {"input": 9000, "cache": {"read": 140000, "write": 1000}})
+        self.assertIn("input=9000", text)
+        self.assertIn("cache_read=140000", text)
+        self.assertIn("cache_write=1000", text)
+
+    def test_context_warn_default_does_not_fire_on_ordinary_sessions(self):
+        """The 2026-11-27 burndown peaked near 131k on every step and stayed silent-worthy.
+
+        A warning that fires on every long session is noise; the default must
+        sit above ordinary cache-inflated totals.
+        """
+        self.assertGreater(runner_session.DEFAULT_CONTEXT_WARN_TOKENS, 131000)
+        self.assertIsNone(runner_session.context_warning(
+            131000, runner_session.DEFAULT_CONTEXT_WARN_TOKENS, False))
+
+    def test_negative_context_limits_are_rejected(self):
+        with self.assertRaises(SystemExit):
+            runner_cli.main(["--model", "lmstudio/test", "--review-model", "lmstudio/review", "--context-warn-tokens", "-1", "--no-notebook"])
+
+    def test_verification_lines_extracts_verify_clause(self):
+        body = "**Size:** S\n\n**Verify.** `make test` — `tests/test_x.py`.\n\n**Tests.** Add a case."
+        self.assertEqual(run_queue.verification_lines(body),
+                         ["**Verify.** `make test` — `tests/test_x.py`."])
+        self.assertEqual(run_queue.verification_lines("no verification"), [])
+
+
+class ProgressRuleAndLoopTests(unittest.TestCase):
+    """Tests for session execution, progress detection, and retry rules."""
+
+    def test_park_issue_writes_file_and_calls_cli(self):
+        calls = []
+
+        def fake_cli(*args, cwd=None):
+            calls.append(args)
+            return {}, 0
+
+        with tempfile.TemporaryDirectory() as tmp:
+            notes_dir = Path(tmp)
+            run_queue.park_issue("https://github.com/o/r/issues/1", "https://github.com/o/r/pull/2", "blocker",
+                                 "Stalled progress", notes_dir, cli_fn=fake_cli)
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(calls[0][0], "park")
+            self.assertEqual(calls[0][1], "https://github.com/o/r/issues/1")
+            self.assertEqual(calls[0][3], "https://github.com/o/r/pull/2")
+            self.assertEqual(calls[0][5], "blocker")
+
+    def test_run_session_creates_handoff_runs_opencode_and_deletes_session(self):
+        cli_calls = []
+        subproc_calls = []
+
+        def fake_cli(*args, cwd=None):
+            cli_calls.append(args)
+            return {"dispatch_prompt": "Prompt for step"}, 0
+
+        def fake_subproc_run(cmd, **kwargs):
+            subproc_calls.append(cmd)
+            return MagicMock(returncode=0, stdout="", stderr="")
+
+        mock_proc = MagicMock()
+        mock_proc.stdout = ['{"type": "step_start", "sessionID": "ses_test123"}\n', '{"type": "step_finish"}\n']
+        mock_proc.returncode = 0
+        mock_proc.wait.return_value = 0
+
+        with tempfile.TemporaryDirectory() as tmp:
+            notes_dir = Path(tmp)
+            skill_dir = notes_dir / "skill"
+            skill_dir.mkdir()
+            (skill_dir / "SKILL.md").write_text("# Skill", encoding="utf-8")
+            options = {"skill_dir": str(skill_dir), "opencode_cmd": "fake_opencode"}
+
+            with patch("subprocess.Popen", return_value=mock_proc), \
+                 patch("subprocess.run", side_effect=fake_subproc_run):
+                ok, ses_id = run_session("review-changes", "https://github.com/o/r/issues/1",
+                                                   notes_dir, options, cli_fn=fake_cli)
+            self.assertTrue(ok)
+            self.assertEqual(ses_id, "ses_test123")
+            # Verified handoff passed --verdict for review-changes
+            self.assertIn("--verdict", cli_calls[0])
+            # Verified opencode session delete was called
+            delete_calls = [c for c in subproc_calls if "delete" in c]
+            self.assertEqual(len(delete_calls), 1)
+            self.assertEqual(delete_calls[0][-1], "ses_test123")
+
+    def test_run_session_sends_an_issue_less_handoff_with_the_facts_path(self):
+        cli_calls = []
+        mock_proc = MagicMock()
+        mock_proc.stdout = ['{"type": "step_start", "sessionID": "ses_test123"}\n', '{"type": "step_finish"}\n']
+        mock_proc.returncode = 0
+        mock_proc.wait.return_value = 0
+
+        def fake_cli(*args, cwd=None):
+            cli_calls.append(args)
+            return {"dispatch_prompt": "Refresh the facts"}, 0
+
+        with tempfile.TemporaryDirectory() as tmp:
+            notes_dir = Path(tmp)
+            skill_dir = notes_dir / "skill"
+            skill_dir.mkdir()
+            (skill_dir / "SKILL.md").write_text("# Skill", encoding="utf-8")
+            options = {"skill_dir": str(skill_dir), "opencode_cmd": "fake_opencode",
+                       "facts_path": "/wt/.ghflow/project.md"}
+            with patch("subprocess.Popen", return_value=mock_proc), \
+                 patch("subprocess.run"):
+                ok, _ = run_session("prepare-project-facts", None, notes_dir,
+                                              options, cli_fn=fake_cli)
+            self.assertTrue(ok)
+            handoff = cli_calls[0]
+            self.assertEqual(handoff[:2], ("handoff", "prepare-project-facts"))
+            self.assertFalse(any(arg is None for arg in handoff))
+            self.assertIn("--facts-path", handoff)
+            self.assertIn("/wt/.ghflow/project.md", handoff)
+
+    def test_run_session_uses_worker_cmd_over_opencode_cmd(self):
+        subproc_calls = []
+        mock_proc = MagicMock()
+        mock_proc.stdout = ['{"type": "step_start", "sessionID": "ses_test123"}\n', '{"type": "step_finish"}\n']
+        mock_proc.returncode = 0
+        mock_proc.wait.return_value = 0
+
+        def fake_subproc_run(*args, **kwargs):
+            subproc_calls.append(args[0])
+            return MagicMock(returncode=0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            notes_dir = Path(tmp)
+            skill_dir = notes_dir / "skill"
+            skill_dir.mkdir()
+            (skill_dir / "SKILL.md").write_text("# Skill", encoding="utf-8")
+            options = {"skill_dir": str(skill_dir), "worker_cmd": "my_custom_worker", "opencode_cmd": "ignored"}
+
+            with patch("subprocess.Popen", return_value=mock_proc) as popen, \
+                 patch("subprocess.run", side_effect=fake_subproc_run):
+                ok, ses_id = run_session("implement-issue", "https://github.com/o/r/issues/1",
+                                                   notes_dir, options, cli_fn=lambda *a, **k: ({}, 0))
+            self.assertTrue(ok)
+            # Popen invocation uses worker_cmd. On darwin run_session prepends
+            # "caffeinate -i" to keep the host awake, so skip that documented
+            # prefix before asserting the worker is the spawned program.
+            popen_cmd = popen.call_args[0][0]
+            spawned = popen_cmd[2:] if popen_cmd[:2] == ["caffeinate", "-i"] else popen_cmd
+            self.assertEqual(spawned[0], "my_custom_worker")
+            self.assertNotIn("ignored", spawned)
+            # Cleanup uses worker_cmd
+            delete_calls = [c for c in subproc_calls if "delete" in c]
+            self.assertEqual(delete_calls[0][0], "my_custom_worker")
+
+    def test_run_session_uses_worktree_cwd_and_sets_cli_env(self):
+        mock_proc = MagicMock()
+        mock_proc.stdout = ['{"type": "step_start", "sessionID": "ses_test123"}\n', '{"type": "step_finish"}\n']
+        mock_proc.returncode = 0
+        mock_proc.wait.return_value = 0
+
+        with tempfile.TemporaryDirectory() as tmp:
+            notes_dir = Path(tmp)
+            skill_dir = notes_dir / "skill"
+            (skill_dir / "cli").mkdir(parents=True)
+            (skill_dir / "SKILL.md").write_text("# Skill", encoding="utf-8")
+            options = {"skill_dir": str(skill_dir), "opencode_cmd": "fake_opencode",
+                       "session_cwd": "/tmp/task-worktree"}
+            with patch("subprocess.Popen", return_value=mock_proc) as popen, \
+                 patch("subprocess.run"):
+                ok, _ = run_session("implement-issue", "https://github.com/o/r/issues/1",
+                                              notes_dir, options, cli_fn=lambda *a, **k: ({"dispatch_prompt": "p"}, 0))
+            self.assertTrue(ok)
+            kwargs = popen.call_args.kwargs
+            self.assertEqual(kwargs["cwd"], "/tmp/task-worktree")
+            self.assertEqual(kwargs["env"]["GHFLOW_CLI"],
+                             str((skill_dir / "cli" / "ghflow.py").resolve()))
+
+    def test_run_session_aborts_on_turn_limit(self):
+        mock_proc = MagicMock()
+        mock_proc.stdout = [
+            '{"type": "step_start", "sessionID": "ses_1"}\n',
+            '{"type": "step_finish"}\n',
+            '{"type": "step_start"}\n',
+            '{"type": "step_finish"}\n',
+            '{"type": "step_start"}\n',
+            '{"type": "step_finish"}\n',
+        ]
+        mock_proc.returncode = 0
+        with tempfile.TemporaryDirectory() as tmp:
+            notes_dir = Path(tmp)
+            options = {"skill_dir": str(notes_dir), "max_turns": 2}
+            with patch("subprocess.Popen", return_value=mock_proc), \
+                 patch("subprocess.run"):
+                ok, reason = run_session("implement-issue", "https://github.com/o/r/issues/1",
+                                                   notes_dir, options, cli_fn=lambda *a, **k: ({}, 0))
+            self.assertFalse(ok)
+            self.assertIn("exceeded turn limit", reason)
+            mock_proc.terminate.assert_called()
+
+    def test_session_tail_counts_mutations_from_the_event_stream(self):
+        # Four turns: read (non-mutating), edit (last mutation), grep and shell.
+        mock_proc = MagicMock()
+        mock_proc.stdout = [
+            '{"type": "step_start", "sessionID": "ses_tail"}\n',
+            '{"type": "tool", "part": {"type": "tool", "tool": "read", "state": {"input": {"path": "a"}}}}\n',
+            '{"type": "step_start"}\n',
+            '{"type": "tool", "part": {"type": "tool", "tool": "edit", "state": {"input": {"path": "b"}}}}\n',
+            '{"type": "step_start"}\n',
+            '{"type": "tool", "part": {"type": "tool", "tool": "grep", "state": {"input": {"pattern": "x"}}}}\n',
+            '{"type": "step_start"}\n',
+            '{"type": "tool", "part": {"type": "tool", "tool": "shell", "state": {"input": {"command": "make check"}}}}\n',
+            '{"type": "step_finish", "part": {"tokens": {"input": 100, "cache": {"read": 900}, "output": 20}}}\n',
+        ]
+        mock_proc.returncode = 0
+        with tempfile.TemporaryDirectory() as tmp:
+            notes_dir = Path(tmp)
+            running = monitor.Monitor(tmp, write=False)
+            options = {"skill_dir": str(notes_dir), "monitor": running}
+            with patch("subprocess.Popen", return_value=mock_proc), \
+                 patch("subprocess.run"):
+                ok, _ = run_session("implement-issue", "https://github.com/o/r/issues/1",
+                                    notes_dir, options, cli_fn=lambda *a, **k: ({}, 0))
+            self.assertTrue(ok)
+            record = running.snapshot()["sessions"][0]
+            self.assertEqual(record["total_turns"], 4)
+            self.assertEqual(record["mutating_calls"], 1)
+            self.assertEqual(record["non_mutating_calls"], 3)
+            self.assertEqual(record["write_ratio"], 0.25)
+            self.assertEqual(record["turns_since_last_mutation"], 2)
+            self.assertEqual(record["last_tool"], "shell")
+            self.assertFalse(record["cap_hit"])
+            self.assertEqual(record["tokens"]["cache_read"], 900)
+            self.assertEqual(record["context_tokens"], 1000)
+            names = {entry["name"]: entry for entry in running.checks}
+            self.assertNotIn("session_tail_stall", names)
+
+    def test_session_tail_stall_flags_a_capped_read_only_tail(self):
+        # A mutation at turn 1, then the cap lands 20 turns later.
+        mock_proc = MagicMock()
+        mock_proc.stdout = [
+            '{"type": "step_start", "sessionID": "ses_tail"}\n',
+            '{"type": "tool", "part": {"type": "tool", "tool": "edit", "state": {"input": {"path": "a"}}}}\n',
+        ] + ['{"type": "step_start"}\n'] * 20
+        mock_proc.returncode = 0
+        with tempfile.TemporaryDirectory() as tmp:
+            notes_dir = Path(tmp)
+            running = monitor.Monitor(tmp, write=False)
+            options = {"skill_dir": str(notes_dir), "monitor": running, "max_turns": 20}
+            with patch("subprocess.Popen", return_value=mock_proc), \
+                 patch("subprocess.run"):
+                ok, reason = run_session("implement-issue", "https://github.com/o/r/issues/1",
+                                         notes_dir, options, cli_fn=lambda *a, **k: ({}, 0))
+            self.assertFalse(ok)
+            self.assertIn("exceeded turn limit", reason)
+            record = running.snapshot()["sessions"][0]
+            self.assertTrue(record["cap_hit"])
+            self.assertEqual(record["total_turns"], 21)
+            self.assertEqual(record["turns_since_last_mutation"], 20)
+            names = {entry["name"]: entry for entry in running.checks}
+            self.assertEqual(names["session_tail_stall"]["state"], monitor.FAIL)
+            self.assertTrue(names["session_tail_stall"]["evidence"]["cap_hit"])
+            self.assertIn("turn cap", names["session_tail_stall"]["message"])
+
+    def test_session_tail_stall_reports_an_uncapped_tail(self):
+        # 21 turns with the last mutation at turn 1, but the cap is out of reach.
+        mock_proc = MagicMock()
+        mock_proc.stdout = [
+            '{"type": "step_start", "sessionID": "ses_tail"}\n',
+            '{"type": "tool", "part": {"type": "tool", "tool": "write", "state": {"input": {"path": "a"}}}}\n',
+        ] + ['{"type": "step_start"}\n'] * 20
+        mock_proc.returncode = 0
+        with tempfile.TemporaryDirectory() as tmp:
+            notes_dir = Path(tmp)
+            running = monitor.Monitor(tmp, write=False)
+            options = {"skill_dir": str(notes_dir), "monitor": running}
+            with patch("subprocess.Popen", return_value=mock_proc), \
+                 patch("subprocess.run"):
+                ok, _ = run_session("implement-issue", "https://github.com/o/r/issues/1",
+                                    notes_dir, options, cli_fn=lambda *a, **k: ({}, 0))
+            self.assertTrue(ok)
+            record = running.snapshot()["sessions"][0]
+            self.assertFalse(record["cap_hit"])
+            self.assertEqual(record["turns_since_last_mutation"], 20)
+            names = {entry["name"]: entry for entry in running.checks}
+            self.assertEqual(names["session_tail_stall"]["state"], monitor.FAIL)
+            self.assertNotIn("turn cap", names["session_tail_stall"]["message"])
+
+    def test_run_session_aborts_on_stalled_reasoning_loop(self):
+        mock_proc = MagicMock()
+        mock_proc.stdout = [
+            '{"type": "step_start", "sessionID": "ses_1"}\n',
+            '{"type": "step_finish", "part": {"tokens": {"input": 50000, "output": 0, "reasoning": 32000}}, "reason": "length"}\n',
+        ]
+        mock_proc.returncode = 0
+        with tempfile.TemporaryDirectory() as tmp:
+            notes_dir = Path(tmp)
+            options = {"skill_dir": str(notes_dir)}
+            with patch("subprocess.Popen", return_value=mock_proc), \
+                 patch("subprocess.run"):
+                ok, reason = run_session("implement-issue", "https://github.com/o/r/issues/1",
+                                                   notes_dir, options, cli_fn=lambda *a, **k: ({}, 0))
+            self.assertFalse(ok)
+            self.assertIn("stalled in reasoning loop", reason)
+            mock_proc.terminate.assert_called()
+
+    def test_run_session_aborts_on_output_limit_error(self):
+        mock_proc = MagicMock()
+        mock_proc.stdout = [
+            '{"type": "step_start", "sessionID": "ses_1"}\n',
+            '{"type": "error", "error": {"type": "output-limit", "message": "Response still truncated"}}\n',
+        ]
+        mock_proc.returncode = 0
+        with tempfile.TemporaryDirectory() as tmp:
+            notes_dir = Path(tmp)
+            options = {"skill_dir": str(notes_dir)}
+            with patch("subprocess.Popen", return_value=mock_proc), \
+                 patch("subprocess.run"):
+                ok, reason = run_session("implement-issue", "https://github.com/o/r/issues/1",
+                                                   notes_dir, options, cli_fn=lambda *a, **k: ({}, 0))
+            self.assertFalse(ok)
+            self.assertIn("output limit exceeded", reason)
+            mock_proc.terminate.assert_called()
+
+    def test_run_session_names_a_cancelled_web_request(self):
+        mock_proc = MagicMock()
+        mock_proc.stdout = [
+            '{"type": "step_start", "sessionID": "ses_web"}\n',
+            '{"type": "error", "error": {"type": "unknown", "message": '
+            '"Cancelled a request for input this run cannot answer: Web Search"}}\n',
+        ]
+        mock_proc.returncode = 1
+        with tempfile.TemporaryDirectory() as tmp:
+            notes_dir = Path(tmp)
+            options = {"skill_dir": str(notes_dir)}
+            with patch("subprocess.Popen", return_value=mock_proc), \
+                 patch("subprocess.run"):
+                ok, reason = run_session("implement-issue", "https://github.com/o/r/issues/1",
+                                                   notes_dir, options, cli_fn=lambda *a, **k: ({}, 0))
+            self.assertFalse(ok)
+            self.assertIn("Web Search", reason)
+            self.assertIn("last error", reason)
+            self.assertIn("ses_web", reason)
+
+    def test_run_session_fails_a_terminal_error_even_on_a_zero_exit(self):
+        """A cancelled request is a failure, not a silent success (#325)."""
+        mock_proc = MagicMock()
+        mock_proc.stdout = [
+            '{"type": "step_start", "sessionID": "ses_web"}\n',
+            '{"type": "error", "error": {"type": "unknown", "message": '
+            '"Cancelled a request for input this run cannot answer: Web Search"}}\n',
+        ]
+        mock_proc.returncode = 0
+        with tempfile.TemporaryDirectory() as tmp:
+            notes_dir = Path(tmp)
+            options = {"skill_dir": str(notes_dir)}
+            with patch("subprocess.Popen", return_value=mock_proc), \
+                 patch("subprocess.run"):
+                ok, reason = run_session("implement-issue", "https://github.com/o/r/issues/1",
+                                                   notes_dir, options, cli_fn=lambda *a, **k: ({}, 0))
+            self.assertFalse(ok)
+            self.assertIn("Session ended with an error", reason)
+            self.assertIn("Web Search", reason)
+
+    def test_run_session_names_a_worker_exit(self):
+        mock_proc = MagicMock()
+        mock_proc.stdout = ['{"type": "step_start", "sessionID": "ses_1"}\n']
+        mock_proc.returncode = 1
+        with tempfile.TemporaryDirectory() as tmp:
+            notes_dir = Path(tmp)
+            options = {"skill_dir": str(notes_dir)}
+            with patch("subprocess.Popen", return_value=mock_proc), \
+                 patch("subprocess.run"):
+                ok, reason = run_session("implement-issue", "https://github.com/o/r/issues/1",
+                                                   notes_dir, options, cli_fn=lambda *a, **k: ({}, 0))
+            self.assertFalse(ok)
+            self.assertIn("Worker exited with status 1", reason)
+            self.assertIn("ses_1", reason)
+
+    def test_run_session_aborts_on_session_timeout(self):
+        mock_proc = MagicMock()
+        mock_proc.stdout = [
+            '{"type": "step_start", "sessionID": "ses_1"}\n',
+        ]
+        mock_proc.returncode = 0
+        with tempfile.TemporaryDirectory() as tmp:
+            notes_dir = Path(tmp)
+            options = {"skill_dir": str(notes_dir), "session_timeout": 0.001}
+            with patch("subprocess.Popen", return_value=mock_proc), \
+                 patch("subprocess.run"), \
+                 patch("time.time", side_effect=[100.0, 100.0, 200.0, 200.0, 200.0]):
+                ok, reason = run_session("implement-issue", "https://github.com/o/r/issues/1",
+                                                   notes_dir, options, cli_fn=lambda *a, **k: ({}, 0))
+            self.assertFalse(ok)
+            self.assertIn("exceeded timeout", reason)
+            mock_proc.terminate.assert_called()
+    def test_run_session_aborts_on_step_idle_timeout(self):
+        mock_proc = MagicMock()
+        mock_proc.stdout = MagicMock()
+        mock_proc.stdout.fileno.return_value = 1
+        mock_proc.stdout.readline.return_value = ""
+        mock_proc.poll.return_value = None
+        with tempfile.TemporaryDirectory() as tmp:
+            notes_dir = Path(tmp)
+            options = {"skill_dir": str(notes_dir), "session_timeout": 5400, "step_idle_timeout": 0.001}
+            with patch("subprocess.Popen", return_value=mock_proc), \
+                 patch("subprocess.run"), \
+                 patch("select.select", return_value=([], [], [])), \
+                 patch("time.time", side_effect=[100.0, 100.0, 100.0, 200.0, 200.0, 200.0]):
+                ok, reason = run_session("implement-issue", "https://github.com/o/r/issues/1",
+                                                   notes_dir, options, cli_fn=lambda *a, **k: ({}, 0))
+            self.assertFalse(ok)
+            self.assertIn("idle timeout", reason)
+            mock_proc.terminate.assert_called()
+
+    def test_review_directives_applied_to_initial_review_and_submit(self):
+        captured_options = []
+
+        def fake_run_session(step, issue_url, notes_dir, options, cli_fn=None, log_hook=None, **kwargs):
+            captured_options.append((step, dict(options)))
+            return True, "ses_id"
+
+        states = [
+            {"issue": "https://github.com/o/r/issues/1", "number": 1, "labels": ["triage:ready"],
+             "pr": {"url": "https://github.com/o/r/pull/1", "head": "c1", "is_draft": True}, "review_verdicts": []},
+            {"issue": "https://github.com/o/r/issues/1", "number": 1, "labels": ["triage:ready"],
+             "pr": {"url": "https://github.com/o/r/pull/1", "head": "c1", "is_draft": True},
+             "review_verdicts": [{"head": "c1", "verdict": "clean"}]},
+            {"issue": "https://github.com/o/r/issues/1", "number": 1, "labels": ["triage:ready"],
+             "pr": {"url": "https://github.com/o/r/pull/1", "head": "c1", "is_draft": False},
+             "ci": "green", "pending_review_requests": [],
+             "review_verdicts": [{"head": "c1", "verdict": "clean"}]},
+        ]
+        step_calls = []
+
+        def fake_observe(issue_ref, cli_fn=None, cwd=None):
+            idx = min(len(step_calls), len(states) - 1)
+            step_calls.append(idx)
+            return dict(states[idx])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            notes_dir = Path(tmp)
+            board = {"in_flight": [], "parked": [], "selection": [{"number": 1, "issue": "https://github.com/o/r/issues/1"}]}
+            with patch("ghflow_runner.loop.discover_project", return_value=("o", 12)), \
+                 patch("ghflow_runner.loop.check_active_runs"), \
+                 patch("ghflow_runner.loop.observe_board", return_value=board), \
+                 patch("ghflow_runner.loop.observe_issue", side_effect=fake_observe), \
+                 patch("ghflow_runner.session.run_session", side_effect=fake_run_session), \
+                 patch("ghflow_runner.loop.run_cli", return_value=({}, 0)):
+                runner_cli.main(["--model", "lmstudio/test", "--review-model", "lmstudio/review", "--once", "--no-notebook", "--no-deterministic-pr", "--notes-dir", str(notes_dir)])
+
+        steps = [s for s, _ in captured_options]
+        self.assertEqual(steps, ["review-changes", "submit-pr"])
+        review_opt = captured_options[0][1]
+        self.assertIn("Inspect the commit diff", review_opt.get("extra_text", ""))
+        self.assertIn("Do not write new end-to-end integration test suites", review_opt.get("extra_text", ""))
+        self.assertIn("gate --summary", review_opt.get("extra_text", ""))
+        self.assertIn("Web Search", review_opt.get("extra_text", ""))
+        self.assertIn("webfetch", review_opt.get("extra_text", ""))
+        # The session's exact verdict path leads the directive, before the scope
+        # prose, so the model reads where to write before it drafts (#327).
+        self.assertTrue(
+            review_opt.get("extra_text", "").startswith(
+                "Write the verdict body to `$GHFLOW_SESSION_DIR/verdict.md`"),
+            review_opt.get("extra_text", "")[:160],
+        )
+    def test_end_to_end_reconciliation_flow(self):
+        """An issue goes through implement -> review -> submit-pr to DONE."""
+        states = [
+            # 1. Initially no PR
+            {"issue": "https://github.com/o/r/issues/1", "number": 1, "labels": ["triage:ready"], "pr": None},
+            # 2. After implement: draft PR exists, no verdict
+            {"issue": "https://github.com/o/r/issues/1", "number": 1, "labels": ["triage:ready"],
+             "pr": {"url": "https://github.com/o/r/pull/1", "head": "c1", "is_draft": True}, "review_verdicts": []},
+            # 3. After review: draft PR with clean verdict
+            {"issue": "https://github.com/o/r/issues/1", "number": 1, "labels": ["triage:ready"],
+             "pr": {"url": "https://github.com/o/r/pull/1", "head": "c1", "is_draft": True},
+             "review_verdicts": [{"head": "c1", "verdict": "clean"}]},
+            # 4. After submit-pr: ready PR with green CI
+            {"issue": "https://github.com/o/r/issues/1", "number": 1, "labels": ["triage:ready"],
+             "pr": {"url": "https://github.com/o/r/pull/1", "head": "c1", "is_draft": False},
+             "ci": "green", "pending_review_requests": [],
+             "review_verdicts": [{"head": "c1", "verdict": "clean"}]},
+        ]
+        step_calls = []
+
+        def fake_observe(issue_ref, cli_fn=None, cwd=None):
+            idx = min(len(step_calls), len(states) - 1)
+            return dict(states[idx])
+
+        def fake_run_session(step, issue_url, notes_dir, options, cli_fn=None, log_hook=None, **kwargs):
+            step_calls.append(step)
+            return True, "ses_id"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            notes_dir = Path(tmp)
+            board = {
+                "in_flight": [],
+                "parked": [],
+                "selection": [{"number": 1, "issue": "https://github.com/o/r/issues/1"}],
+            }
+            with patch("ghflow_runner.loop.discover_project", return_value=("o", 12)), \
+                 patch("ghflow_runner.loop.check_active_runs"), \
+                 patch("ghflow_runner.loop.observe_board", return_value=board), \
+                 patch("ghflow_runner.loop.observe_issue", side_effect=fake_observe), \
+                 patch("ghflow_runner.session.run_session", side_effect=fake_run_session), \
+                 patch("ghflow_runner.loop.run_cli", return_value=({}, 0)) as mock_cli:
+                ret = runner_cli.main(["--model", "lmstudio/test", "--review-model", "lmstudio/review", "--once", "--no-notebook", "--no-deterministic-pr", "--notes-dir", str(notes_dir)])
+                self.assertEqual(ret, 0)
+                self.assertEqual(step_calls, ["implement-issue", "review-changes", "submit-pr"])
+                # queue summary was called
+                summary_calls = [c for c in mock_cli.call_args_list if "summary" in c[0]]
+                self.assertTrue(summary_calls)
+
+    def test_end_to_end_reconciliation_flow_deterministic_pr(self):
+        """By default, submit-pr runs deterministically without an LLM worker session."""
+        states = [
+            # 1. Initially no PR
+            {"issue": "https://github.com/o/r/issues/1", "number": 1, "labels": ["triage:ready"], "pr": None},
+            # 2. After implement: draft PR exists, no verdict
+            {"issue": "https://github.com/o/r/issues/1", "number": 1, "labels": ["triage:ready"],
+             "pr": {"url": "https://github.com/o/r/pull/1", "head": "c1", "is_draft": True}, "review_verdicts": []},
+            # 3. After review: draft PR with clean verdict
+            {"issue": "https://github.com/o/r/issues/1", "number": 1, "labels": ["triage:ready"],
+             "pr": {"url": "https://github.com/o/r/pull/1", "head": "c1", "is_draft": True},
+             "review_verdicts": [{"head": "c1", "verdict": "clean"}]},
+            # 4. After deterministic submit-pr: ready PR with green CI
+            {"issue": "https://github.com/o/r/issues/1", "number": 1, "labels": ["triage:ready"],
+             "pr": {"url": "https://github.com/o/r/pull/1", "head": "c1", "is_draft": False},
+             "ci": "green", "pending_review_requests": [],
+             "review_verdicts": [{"head": "c1", "verdict": "clean"}]},
+        ]
+        step_calls = []
+        observe_count = 0
+
+        def fake_observe(issue_ref, cli_fn=None, cwd=None):
+            nonlocal observe_count
+            idx = min(observe_count, len(states) - 1)
+            observe_count += 1
+            return dict(states[idx])
+
+        def fake_run_session(step, issue_url, notes_dir, options, cli_fn=None, log_hook=None, **kwargs):
+            step_calls.append(step)
+            return True, "ses_id"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            notes_dir = Path(tmp)
+            board = {
+                "in_flight": [],
+                "parked": [],
+                "selection": [{"number": 1, "issue": "https://github.com/o/r/issues/1"}],
+            }
+            with patch("ghflow_runner.loop.discover_project", return_value=("o", 12)), \
+                 patch("ghflow_runner.loop.check_active_runs"), \
+                 patch("ghflow_runner.loop.observe_board", return_value=board), \
+                 patch("ghflow_runner.loop.observe_issue", side_effect=fake_observe), \
+                 patch("ghflow_runner.session.run_session", side_effect=fake_run_session), \
+                 patch("ghflow_runner.loop.run_cli", return_value=({}, 0)) as mock_cli:
+                ret = runner_cli.main(["--model", "lmstudio/test", "--review-model", "lmstudio/review", "--once", "--no-notebook", "--notes-dir", str(notes_dir)])
+                self.assertEqual(ret, 0)
+                self.assertEqual(step_calls, ["implement-issue", "review-changes"])
+                ready_calls = [c for c in mock_cli.call_args_list if c[0][:2] == ("pr", "ready")]
+                self.assertTrue(ready_calls)
+
+    def test_execute_submit_pr_composes_body_and_marks_ready(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            notes_dir = Path(tmp)
+            (notes_dir / "pr-summary-42.md").write_text("Summary text", encoding="utf-8")
+            (notes_dir / "pr-review-42.md").write_text("Review text", encoding="utf-8")
+            (notes_dir / "pr-decisions-42.md").write_text("Decisions text", encoding="utf-8")
+
+            cli_calls = []
+            def fake_cli(*args, **kwargs):
+                cli_calls.append(args)
+                if args[:2] == ("pr", "body"):
+                    Path(args[args.index("--out") + 1]).write_text("Full body", encoding="utf-8")
+                return {"url": "https://github.com/o/r/pull/42"}, 0
+
+            state = {
+                "issue": "https://github.com/o/r/issues/42",
+                "repo": "o/r",
+                "pr": {"url": "https://github.com/o/r/pull/42", "number": 42, "head": "head123"},
+            }
+            options = {"cwd": "/repo"}
+            ok, out = runner_workspace.execute_submit_pr(state, "o", 12, notes_dir, options, cli_fn=fake_cli)
+            self.assertTrue(ok)
+            body_call = next(c for c in cli_calls if c[:2] == ("pr", "body"))
+            self.assertIn("--summary", body_call)
+            self.assertIn("--review", body_call)
+            self.assertIn("--decisions", body_call)
+            ready_call = next(c for c in cli_calls if c[:2] == ("pr", "ready"))
+            self.assertIn("--expect-head", ready_call)
+            self.assertIn("head123", ready_call)
+            self.assertIn("--status", ready_call)
+            self.assertIn("In review", ready_call)
+
+
+class ParentSubIssueTests(unittest.TestCase):
+    """Unit tests for parent issue burndown, sub-issue discovery, stacked PRs, and board visibility."""
+
+    def test_prepare_worktree_creates_from_origin(self):
+        calls = []
+
+        def fake_cli(*args, cwd=None):
+            calls.append(args)
+            return {"path": "/repo/.claude/worktrees/issue-42-add-a-thing", "base": "origin/main"}, 0
+
+        res = runner_workspace.prepare_worktree("https://github.com/o/r/issues/42", "Add a Thing", "o", 12,
+                                         {"cwd": "/repo"}, cli_fn=fake_cli)
+        self.assertEqual(res, {"branch": "issue-42-add-a-thing", "path": "/repo/.claude/worktrees/issue-42-add-a-thing",
+                               "created": True, "base": "origin/main", "setup": None})
+        self.assertEqual(calls[0][:3], ("worktree", "create", "https://github.com/o/r/issues/42"))
+        self.assertIn("issue-42-add-a-thing", calls[0])
+        self.assertIn("--owner", calls[0])
+        self.assertIn("--project", calls[0])
+
+    def test_prepare_worktree_passes_a_stacked_base(self):
+        calls = []
+
+        def fake_cli(*args, cwd=None):
+            calls.append(args)
+            return {"path": "/repo/.claude/worktrees/issue-42-add-a-thing",
+                    "base": "origin/issue-41-base"}, 0
+
+        res = runner_workspace.prepare_worktree("https://github.com/o/r/issues/42", "Add a Thing", "o", 12,
+                                         {"cwd": "/repo"}, cli_fn=fake_cli,
+                                         base_branch="issue-41-base")
+        self.assertEqual(res["base"], "origin/issue-41-base")
+        self.assertIn("--base", calls[0])
+        self.assertIn("issue-41-base", calls[0])
+
+    def test_prepare_worktree_reuses_existing_branch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            existing = Path(tmp) / "issue-7-x"
+            existing.mkdir()
+
+            def fake_cli(*args, cwd=None):
+                return {"path": str(existing), "action": "exists"}, 3
+
+            res = runner_workspace.prepare_worktree("https://github.com/o/r/issues/7", "x", None, None,
+                                             {"cwd": "/repo"}, cli_fn=fake_cli)
+        self.assertEqual(res["created"], False)
+        self.assertEqual(res["branch"], "issue-7-x")
+
+    def test_prepare_worktree_refuses_a_reuse_path_that_is_gone(self):
+        """A reused path that no longer exists must not become the session cwd.
+
+        Popen on a missing cwd raises FileNotFoundError and kills the run;
+        2026-12-08 that lost ~5h40m of burndown budget. Park the issue instead.
+        """
+        def fake_cli(*args, cwd=None):
+            return {"path": "/repo/.claude/worktrees/issue-7-x", "action": "exists"}, 3
+
+        with contextlib.redirect_stdout(io.StringIO()):
+            res = runner_workspace.prepare_worktree("https://github.com/o/r/issues/7", "x", None, None,
+                                             {"cwd": "/repo"}, cli_fn=fake_cli)
+        self.assertIsNone(res)
+
+    def test_prepare_worktree_returns_none_on_failure(self):
+        def fake_cli(*args, cwd=None):
+            return {"errors": [{"part": "worktree", "error": "boom"}]}, 1
+
+        self.assertIsNone(runner_workspace.prepare_worktree("https://github.com/o/r/issues/9", "t", "o", 1,
+                                                    {"cwd": "/repo"}, cli_fn=fake_cli))
+
+    def test_prepare_worktree_keeps_worktree_when_only_the_board_failed(self):
+        """A board write failure must not discard a prepared worktree (#272).
+
+        Dropping it leaves publish_committed without a worktree, so the session's
+        commits never reach a PR and the issue parks as "no progress".
+        """
+        def fake_cli(*args, cwd=None):
+            return {"path": "/repo/.claude/worktrees/issue-42-add-a-thing",
+                    "base": "origin/main",
+                    "errors": [{"part": "board", "error": "board set-status exited 1."}]}, 2
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            res = runner_workspace.prepare_worktree("https://github.com/o/r/issues/42", "Add a Thing", "o", 12,
+                                             {"cwd": "/repo"}, cli_fn=fake_cli)
+        self.assertIsNotNone(res)
+        self.assertEqual(res["path"], "/repo/.claude/worktrees/issue-42-add-a-thing")
+        self.assertIn("non-fatal board error", out.getvalue())
+
+    def test_prepare_worktree_logs_a_copy_warning(self):
+        """An absent copy target is reported but must not look like a failure.
+
+        ghflow records a missing .env as a warning rather than an error, so the
+        worktree still succeeds. The runner should surface it so the absence is
+        visible instead of silently skipped.
+        """
+        def fake_cli(*args, cwd=None):
+            return {"path": "/repo/.claude/worktrees/issue-42-add-a-thing",
+                    "base": "origin/main",
+                    "errors": [],
+                    "warnings": [{"part": "copy",
+                                  "warning": ".env is not in the primary checkout; skipped."}]}, 0
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            res = runner_workspace.prepare_worktree("https://github.com/o/r/issues/42", "Add a Thing", "o", 12,
+                                             {"cwd": "/repo"}, cli_fn=fake_cli)
+        self.assertIsNotNone(res)
+        self.assertIn("Worktree warning: .env is not in the primary checkout", out.getvalue())
+
+    def test_prepare_worktree_still_fails_on_a_non_board_error(self):
+        def fake_cli(*args, cwd=None):
+            return {"path": "/repo/.claude/worktrees/issue-42-add-a-thing",
+                    "errors": [{"part": "setup", "error": "'uv sync' exited 1."}]}, 2
+
+        self.assertIsNone(runner_workspace.prepare_worktree("https://github.com/o/r/issues/42", "Add a Thing",
+                                                     "o", 12, {"cwd": "/repo"}, cli_fn=fake_cli))
+
+    def test_stall_reason_names_unpublished_commits(self):
+        with patch("ghflow_runner.loop.committed_count", return_value=2):
+            reason = run_queue.stall_reason({"path": "/wt", "branch": "issue-42-x"}, "implement-issue")
+        self.assertIn("2 commit(s)", reason)
+        self.assertIn("issue-42-x", reason)
+        self.assertIn("unpublished", reason)
+        self.assertNotIn("No progress", reason)
+
+    def test_stall_reason_falls_back_when_nothing_was_committed(self):
+        with patch("ghflow_runner.loop.committed_count", return_value=0):
+            self.assertEqual(run_queue.stall_reason({"path": "/wt", "branch": "b"}, "implement-issue"),
+                             "No progress made in session.")
+
+    def test_stall_reason_falls_back_without_a_worktree(self):
+        self.assertEqual(run_queue.stall_reason(None, "implement-issue"), "No progress made in session.")
+
+    def test_park_issue_omits_pr_when_none(self):
+        calls = []
+
+        def fake_cli(*args, cwd=None):
+            calls.append(args)
+            return {}, 0
+
+        with tempfile.TemporaryDirectory() as tmp:
+            run_queue.park_issue("https://github.com/o/r/issues/5", "", "blocker", "no progress", Path(tmp), cli_fn=fake_cli)
+        self.assertNotIn("--pr", calls[0])
+        self.assertEqual(calls[0][:2], ("park", "https://github.com/o/r/issues/5"))
+
+    def test_run_fails_when_a_park_fails(self):
+        def fake_run_cli(*args, cwd=None):
+            if args and args[0] == "park":
+                return {"errors": [{"part": "labels", "error": "label missing"}]}, 1
+            return {}, 0
+
+        def fake_observe(issue_ref, cli_fn=None, cwd=None):
+            return {"issue": str(issue_ref), "number": 1, "labels": ["triage:ready"], "pr": None}
+
+        def fake_run_session(step, issue_url, notes_dir, options, cli_fn=None, log_hook=None, **kwargs):
+            # Fail both attempts so the one-action loop reaches its park
+            # endpoint; a successful step over a fixture that never advances
+            # would be re-selected forever.
+            return False, "ses_failed"
+
+        board = {"in_flight": [], "parked": [], "selection": [{"number": 1, "issue": "https://github.com/o/r/issues/1"}]}
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch("ghflow_runner.loop.discover_project", return_value=("o", 12)), \
+             patch("ghflow_runner.loop.check_active_runs"), \
+             patch("ghflow_runner.loop.observe_board", return_value=board), \
+             patch("ghflow_runner.loop.observe_issue", side_effect=fake_observe), \
+             patch("ghflow_runner.session.run_session", side_effect=fake_run_session), \
+             patch("ghflow_runner.loop.run_cli", side_effect=fake_run_cli):
+            status = runner_cli.main(["--model", "lmstudio/test", "--review-model", "lmstudio/review", "--once", "--no-notebook", "--notes-dir", tmp])
+        self.assertEqual(status, 1)
+
+    def test_parse_issue_ref(self):
+        self.assertEqual(run_queue.parse_issue_ref("https://github.com/o/r/issues/10"), ["https://github.com/o/r/issues/10"])
+        self.assertEqual(run_queue.parse_issue_ref("o/r#10"), ["10", "--repo", "o/r"])
+        self.assertEqual(run_queue.parse_issue_ref("#10"), ["10"])
+        self.assertEqual(run_queue.parse_issue_ref("10"), ["10"])
+        self.assertEqual(run_queue.parse_issue_ref(10), ["10"])
+
+    def test_observe_parent_queries_subissues(self):
+        fake_data = {
+            "number": 100,
+            "title": "Epic: Code Debt",
+            "state": "OPEN",
+            "url": "https://github.com/o/r/issues/100",
+            "subIssues": {
+                "nodes": [
+                    {"number": 101, "title": "Child 1", "state": "OPEN", "url": "https://github.com/o/r/issues/101"},
+                    {"number": 102, "title": "Child 2", "state": "OPEN", "url": "https://github.com/o/r/issues/102"},
+                ],
+                "totalCount": 2,
+            },
+            "subIssuesSummary": {"completed": 0, "percentCompleted": 0, "total": 2},
+        }
+        mock_proc = MagicMock(returncode=0, stdout=json.dumps(fake_data), stderr="")
+        with patch("subprocess.run", return_value=mock_proc):
+            res = run_queue.observe_parent("100")
+        self.assertEqual(res["parent"]["number"], 100)
+        self.assertEqual(len(res["children"]), 2)
+        self.assertEqual(res["children"][0]["number"], 101)
+        self.assertEqual(res["children"][1]["number"], 102)
+
+    def test_observe_parent_raises_on_error(self):
+        mock_proc = MagicMock(returncode=1, stdout="", stderr="Could not resolve issue")
+        with patch("subprocess.run", return_value=mock_proc):
+            with self.assertRaises(RuntimeError) as ctx:
+                run_queue.observe_parent("999")
+            self.assertIn("Failed to query parent issue", str(ctx.exception))
+
+    def test_find_base_pr_stacked_branch(self):
+        children = [
+            {"number": 101, "state": "OPEN", "url": "https://github.com/o/r/issues/101"},
+            {"number": 102, "state": "OPEN", "url": "https://github.com/o/r/issues/102"},
+        ]
+        # 101 has an open PR on branch issue-101-feat
+        def fake_observe(ref, cli_fn=None, cwd=None):
+            if "101" in str(ref):
+                return {"issue": str(ref), "number": 101, "pr": {"number": 51, "head_branch": "issue-101-feat", "state": "OPEN"}}
+            return {"issue": str(ref), "number": 102, "pr": None}
+
+        with patch("ghflow_runner.loop.observe_issue", side_effect=fake_observe):
+            # A child with no native blocker has no base PR.
+            self.assertIsNone(run_queue.find_base_pr(101, children))
+            self.assertIsNone(run_queue.find_base_pr(102, children))
+            # The one open native blocker supplies the base PR.
+            base = run_queue.find_base_pr(
+                102, children, child_state={"blocked_by": [{"number": 101, "state": "OPEN"}]})
+            self.assertIsNotNone(base)
+            self.assertEqual(base["number"], 101)
+            self.assertEqual(base["pr"], 51)
+            self.assertEqual(base["branch"], "issue-101-feat")
+
+    def test_find_base_pr_skips_merged_prs(self):
+        children = [
+            {"number": 101, "state": "OPEN", "url": "https://github.com/o/r/issues/101"},
+            {"number": 102, "state": "OPEN", "url": "https://github.com/o/r/issues/102"},
+        ]
+        # 101 was already merged
+        def fake_observe(ref, cli_fn=None, cwd=None):
+            return {"issue": str(ref), "number": 101, "pr": {"number": 51, "head_branch": "issue-101-feat", "state": "MERGED"}}
+
+        with patch("ghflow_runner.loop.observe_issue", side_effect=fake_observe):
+            self.assertIsNone(run_queue.find_base_pr(
+                102, children, child_state={"blocked_by": [{"number": 101, "state": "OPEN"}]}))
+
+    def test_find_base_pr_waits_for_no_pr_or_multiple_blockers(self):
+        children = [
+            {"number": 101, "state": "OPEN", "url": "https://github.com/o/r/issues/101"},
+            {"number": 102, "state": "OPEN", "url": "https://github.com/o/r/issues/102"},
+            {"number": 103, "state": "OPEN", "url": "https://github.com/o/r/issues/103"},
+        ]
+
+        def fake_observe(ref, cli_fn=None, cwd=None):
+            return {"issue": str(ref), "number": 101, "pr": None}
+
+        with patch("ghflow_runner.loop.observe_issue", side_effect=fake_observe):
+            self.assertIsNone(run_queue.find_base_pr(
+                102, children, child_state={"blocked_by": [{"number": 101, "state": "OPEN"}]}))
+            self.assertIsNone(run_queue.find_base_pr(
+                102, children, child_state={"blocked_by": [
+                    {"number": 101, "state": "OPEN"},
+                    {"number": 103, "state": "OPEN"}]}))
+
+    def test_find_base_pr_skips_a_closed_blocker_without_a_read(self):
+        children = [
+            {"number": 101, "state": "CLOSED", "url": "https://github.com/o/r/issues/101"},
+            {"number": 102, "state": "OPEN", "url": "https://github.com/o/r/issues/102"},
+        ]
+        calls = []
+
+        def fake_observe(ref, cli_fn=None, cwd=None):
+            calls.append(ref)
+            return {"issue": str(ref), "number": 101, "pr": {"number": 51, "head_branch": "issue-101-feat", "state": "OPEN"}}
+
+        with patch("ghflow_runner.loop.observe_issue", side_effect=fake_observe):
+            self.assertIsNone(run_queue.find_base_pr(
+                102, children, child_state={"blocked_by": [{"number": 101, "state": "CLOSED"}]}))
+        self.assertEqual(calls, [])
+
+    def test_set_board_status(self):
+        calls = []
+        def fake_cli(*args, cwd=None):
+            calls.append(args)
+            return {}, 0
+
+        # None owner/project does nothing
+        run_queue.set_board_status("https://github.com/o/r/issues/1", "In progress", cli_fn=fake_cli)
+        self.assertEqual(len(calls), 0)
+
+        # Calls board set-status when configured
+        run_queue.set_board_status("https://github.com/o/r/issues/1", "In progress", owner="o", project=12, cli_fn=fake_cli)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0], ("board", "set-status", "https://github.com/o/r/issues/1", "--owner", "o", "--project", "12", "--status", "In progress"))
+
+    def test_parent_burndown_flow_with_stacked_prs_and_board_updates(self):
+        """Burndown a parent issue with 2 sub-issues, generating stacked PR directive on child 2."""
+        parent_data = {
+            "parent": {"number": 100, "title": "Epic", "state": "OPEN", "url": "https://github.com/o/r/issues/100"},
+            "children": [
+                {"number": 101, "title": "Child 1", "state": "OPEN", "url": "https://github.com/o/r/issues/101"},
+                {"number": 102, "title": "Child 2", "state": "OPEN", "url": "https://github.com/o/r/issues/102"},
+            ],
+        }
+        # Child 1: reaches DONE with PR #51 on branch issue-101-feat
+        # Child 2: unstarted, needs implement
+        child1_done = {
+            "issue": "https://github.com/o/r/issues/101", "number": 101, "labels": ["triage:ready"],
+            "pr": {"number": 51, "url": "https://github.com/o/r/pull/51", "head": "c1", "head_branch": "issue-101-feat", "state": "OPEN", "is_draft": False},
+            "ci": "green", "pending_review_requests": [],
+            "review_verdicts": [{"head": "c1", "verdict": "clean"}]
+        }
+        child2_start = {
+            "issue": "https://github.com/o/r/issues/102", "number": 102, "labels": ["triage:ready"], "pr": None,
+            "blocked_by": [{"number": 101, "state": "OPEN"}]
+        }
+        child2_done = {
+            "issue": "https://github.com/o/r/issues/102", "number": 102, "labels": ["triage:ready"],
+            "pr": {"number": 52, "url": "https://github.com/o/r/pull/52", "head": "c2", "head_branch": "issue-102-feat", "state": "OPEN", "is_draft": False},
+            "ci": "green", "pending_review_requests": [],
+            "review_verdicts": [{"head": "c2", "verdict": "clean"}],
+            "blocked_by": [{"number": 101, "state": "OPEN"}]
+        }
+
+        session_called = False
+        def fake_observe(ref, cli_fn=None, cwd=None):
+            if "101" in str(ref):
+                return dict(child1_done)
+            if not session_called:
+                return dict(child2_start)
+            return dict(child2_done)
+
+        captured_sessions = []
+        def fake_run_session(step, issue_url, notes_dir, options, cli_fn=None, log_hook=None, **kwargs):
+            nonlocal session_called
+            session_called = True
+            captured_sessions.append((step, issue_url, dict(options)))
+            return True, "ses_id"
+        board_moves = []
+        worktree_calls = []
+        def fake_cli(*args, cwd=None):
+            if args and args[0] == "board" and args[1] == "set-status":
+                board_moves.append(args)
+            if args and args[0] == "worktree" and args[1] == "create":
+                worktree_calls.append(args)
+                branch = args[args.index("--branch") + 1]
+                return {"path": f"/tmp/wt/{branch}", "action": "created"}, 0
+            return {}, 0
+
+        with tempfile.TemporaryDirectory() as tmp:
+            notes_dir = Path(tmp)
+            with patch("ghflow_runner.loop.observe_parent", return_value=parent_data), \
+                 patch("ghflow_runner.loop.check_active_runs"), \
+                 patch("ghflow_runner.loop.observe_issue", side_effect=fake_observe), \
+                 patch("ghflow_runner.session.run_session", side_effect=fake_run_session), \
+                 patch("ghflow_runner.loop.run_cli", side_effect=fake_cli):
+                ret = runner_cli.main(["--model", "lmstudio/test", "--review-model", "lmstudio/review", "--parent", "100", "--project", "o/12", "--no-notebook", "--notes-dir", str(notes_dir)])
+                self.assertEqual(ret, 0)
+
+        # Child 2 was implemented
+        self.assertTrue(any(s[0] == "implement-issue" and "102" in s[1] for s in captured_sessions))
+        child2_session = next(s for s in captured_sessions if s[0] == "implement-issue" and "102" in s[1])
+        extra = child2_session[2].get("extra_text", "")
+        self.assertIn("Stacked PR", extra)
+        self.assertIn("issue-101-feat", extra)
+        self.assertTrue(any("--base" in call and "issue-101-feat" in call for call in worktree_calls))
+
+        # Board status updates occurred
+        self.assertTrue(any("In progress" in str(m) for m in board_moves))
+        # The runner created the worktree and named it in the directive
+        self.assertIn("/tmp/wt/issue-102", extra)
+        self.assertEqual(child2_session[2].get("branch"), "issue-102-child-2")
+        self.assertIn("created now", extra)
+        self.assertIn("project checkout", extra)
+        self.assertIn("do not re-export", extra)
+        self.assertIn("do not run `worktree prepare`", extra)
+        self.assertIn("tags brief", extra)
+
+    def test_review_directive_uses_the_stacked_base(self):
+        parent_data = {
+            "parent": {"number": 100, "title": "Epic", "state": "OPEN", "url": "https://github.com/o/r/issues/100"},
+            "children": [
+                {"number": 101, "title": "Base", "state": "OPEN", "url": "https://github.com/o/r/issues/101"},
+                {"number": 102, "title": "Child", "state": "OPEN", "url": "https://github.com/o/r/issues/102"},
+            ],
+        }
+        base_done = {
+            "issue": "https://github.com/o/r/issues/101", "number": 101, "labels": ["triage:ready"],
+            "pr": {"number": 51, "url": "https://github.com/o/r/pull/51", "head": "h1",
+                   "head_branch": "issue-101-base", "state": "OPEN", "is_draft": False},
+            "ci": "green", "pending_review_requests": [],
+            "review_verdicts": [{"head": "h1", "verdict": "clean"}]
+        }
+        child_draft = {
+            "issue": "https://github.com/o/r/issues/102", "number": 102, "labels": ["triage:ready"],
+            "pr": {"number": 52, "url": "https://github.com/o/r/pull/52", "head": "c2",
+                   "head_branch": "issue-102-child", "base": "issue-101-base",
+                   "state": "OPEN", "is_draft": True},
+            "blocked_by": [{"number": 101, "state": "OPEN"}], "review_verdicts": []
+        }
+        captured = []
+        reviewed = {"n": 0}
+        child_done = {**child_draft,
+                      "pr": {**child_draft["pr"], "is_draft": False},
+                      "ci": "green", "review_summary": {"state": "none"},
+                      "review_verdicts": [{"head": "c2", "verdict": "clean"}]}
+
+        def fake_observe(ref, cli_fn=None, cwd=None):
+            if "101" in str(ref):
+                return dict(base_done)
+            return dict(child_done) if reviewed["n"] else dict(child_draft)
+
+        def fake_session(step, issue_url, notes_dir, options, **kwargs):
+            captured.append((step, options))
+            reviewed["n"] += 1
+            return True, "ses_1"
+
+        def fake_cli(*args, cwd=None):
+            return {}, 0
+
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch("ghflow_runner.loop.observe_parent", return_value=parent_data), \
+             patch("ghflow_runner.loop.check_active_runs"), \
+             patch("ghflow_runner.loop.observe_issue", side_effect=fake_observe), \
+             patch("ghflow_runner.session.run_session", side_effect=fake_session), \
+             patch("ghflow_runner.loop.run_cli", side_effect=fake_cli):
+            ret = runner_cli.main(["--model", "lmstudio/test", "--review-model", "lmstudio/review", "--parent", "100", "--project", "o/12",
+                                  "--no-notebook", "--no-precompute-gates", "--notes-dir", tmp])
+        self.assertEqual(ret, 0)
+        review = next(options for step, options in captured if step == "review-changes")
+        self.assertIn("git diff origin/issue-101-base...HEAD", review["extra_text"])
+        self.assertIn("keep the PR a draft", review["extra_text"])
+        self.assertIn("Web Search", review["extra_text"])
+
+    def test_published_pr_state_builds_a_draft_view(self):
+        seeded = runner_workspace.published_pr_state({
+            "number": 52, "url": "https://github.com/o/r/pull/52",
+            "head": "c2", "head_branch": "issue-102-feat",
+        })
+        self.assertEqual(seeded["number"], 52)
+        self.assertEqual(seeded["head"], "c2")
+        self.assertTrue(seeded["is_draft"])
+        self.assertEqual(seeded["state"], "OPEN")
+        self.assertIsNone(runner_workspace.published_pr_state(None))
+        self.assertIsNone(runner_workspace.published_pr_state({"number": 1}))
+
+    def test_primary_checkout_change_reports_only_a_difference(self):
+        self.assertIsNone(run_queue.primary_checkout_change(None, " M x"))
+        self.assertIsNone(run_queue.primary_checkout_change("", ""))
+        self.assertIsNone(run_queue.primary_checkout_change(" M x", " M x"))
+        change = run_queue.primary_checkout_change("", " M src/agent.py")
+        self.assertEqual(change["before"], "")
+        self.assertEqual(change["after"], " M src/agent.py")
+
+    def test_parked_pr_url_reads_the_linked_pr(self):
+        self.assertEqual(run_queue.parked_pr_url({"pr": {"url": "https://github.com/o/r/pull/52"}}),
+                         "https://github.com/o/r/pull/52")
+        with patch("ghflow_runner.loop.observe_issue",
+                   return_value={"pr": {"url": "https://github.com/o/r/pull/51"}}):
+            self.assertEqual(run_queue.parked_pr_url({"issue": "https://github.com/o/r/issues/101"}),
+                             "https://github.com/o/r/pull/51")
+        self.assertEqual(run_queue.parked_pr_url({}), "")
+
+    def test_retry_directive_names_the_prior_actions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "session.log"
+            log.write_text("\n".join([
+                json.dumps({"type": "tool_use", "part": {"type": "tool", "tool": "read",
+                                                        "state": {"input": {"path": "/w/a.py"}}}}),
+                json.dumps({"type": "tool_use", "part": {"type": "tool", "tool": "shell",
+                                                        "state": {"input": {"command": "grep -n x /w/a.py"}}}}),
+                "42", "null", '"text"',
+            ]) + "\n", encoding="utf-8")
+            actions = run_queue.recent_session_actions(log)
+        self.assertEqual(len(actions), 2)
+        self.assertIn("grep -n x", actions[-1])
+        text = runner_prompts.retry_directive("Base.", actions, step="implement-issue")
+        self.assertTrue(text.startswith("Base."))
+        self.assertIn("grep -n x /w/a.py", text)
+        self.assertIn("first edit", text)
+        review_text = runner_prompts.retry_directive("Base.", actions, step="review-changes")
+        self.assertIn("grep -n x /w/a.py", review_text)
+        self.assertNotIn("first edit", review_text)
+        self.assertIn("Continue the assigned task", review_text)
+        self.assertEqual(runner_prompts.retry_directive("Base.", []), "Base.")
+
+    def test_retry_directive_matches_the_pre_extraction_output(self):
+        """The retry note's complete text is unchanged by the module move."""
+        actions = ["read: /w/a.py", "shell: grep -n x /w/a.py"]
+        self.assertEqual(runner_prompts.retry_directive("Base.", actions, step="implement-issue"),
+                         golden("retry_impl"))
+        self.assertEqual(runner_prompts.retry_directive("Base.", actions, step="review-changes"),
+                         golden("retry_review"))
+        self.assertEqual(runner_prompts.retry_directive("", actions), golden("retry_empty_base"))
+        self.assertEqual(runner_prompts.retry_directive("Base.", []), golden("retry_none"))
+
+    def test_slow_step_warning_helper(self):
+        self.assertIsNone(runner_session.slow_step_warning(1120, 1000, 900, False))
+        self.assertEqual(runner_session.slow_step_warning(1121, 1000, 900, False),
+                         "No session events for 121s; waiting up to 900s")
+        self.assertIsNone(runner_session.slow_step_warning(2000, 1000, 900, True))
+
+    def test_stale_facts_warning_names_the_sources(self):
+        facts = {"project_facts": {"origin": {"stale_sources": [
+            {"path": "Makefile"}, {"path": "pyproject.toml"}]}}}
+        warning = run_queue.stale_facts_warning(facts)
+        self.assertIn("Makefile", warning)
+        self.assertIn("pyproject.toml", warning)
+        self.assertIsNone(run_queue.stale_facts_warning(
+            {"project_facts": {"origin": {"stale_sources": []}}}))
+        self.assertIsNone(run_queue.stale_facts_warning({}))
+
+    def test_dispatch_facts_refresh_points_handoffs_at_the_refreshed_copy(self):
+        """A stale facts file is rewritten by code and pushed, with no model session.
+
+        Opening a PR per run was a self-sustaining loop: nothing merged them, so the
+        staleness never cleared and each run repeated the work (ghflow#301).
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            calls = []
+            sessions = []
+
+            def fake_cli(*args, cwd=None):
+                calls.append(args)
+                if args[:3] == ("exec", "--", "git") and "worktree" in args:
+                    path = Path(args[args.index("add") + 3])
+                    (path / ".ghflow").mkdir(parents=True)
+                    (path / ".ghflow" / "project.md").write_text("---\n---\n", encoding="utf-8")
+                    return {}, 0
+                if args[:2] == ("facts", "refresh"):
+                    return {"changed": True, "updated": ["Makefile"]}, 0
+                if args[:1] == ("facts",):
+                    return {"project_facts": {"present": True, "stale_sources": []}}, 0
+                return {}, 0
+
+            def fake_session(*a, **k):
+                sessions.append(a)
+                return True, "ses_1"
+
+            def fake_git(args, cwd=None):
+                if args and args[0] == "diff":
+                    return ".ghflow/project.md"
+                if args and args[0] == "rev-parse":
+                    return "f" * 40
+                return None
+
+            facts = {
+                "project_facts": {"origin": {"present": True,
+                                             "stale_sources": [{"path": "Makefile"}]}},
+                "repository": {"remote": "o/r", "default_branch": "main"},
+                "checkout": {"primary_root": tmp},
+            }
+            with patch("ghflow_runner.loop.git_output", side_effect=fake_git):
+                record, path = run_queue.dispatch_facts_refresh(
+                    facts, {"cwd": tmp}, Path(tmp), cli_fn=fake_cli, session_fn=fake_session)
+
+            self.assertEqual(record["status"], "refreshed", record)
+            self.assertEqual(record["mode"], "direct")
+            self.assertEqual(record["stale_sources"], ["Makefile"])
+            self.assertIsNone(record["model"], "the refresh selects no model")
+            self.assertEqual(path, str(Path(record["path"]) / ".ghflow" / "project.md"))
+            # No model session: the refresh is a deterministic frontmatter rewrite.
+            self.assertEqual(sessions, [])
+            # It pushed to the default branch rather than opening a PR.
+            self.assertTrue(any("commit" in c for c in calls))
+            self.assertTrue(any("push" in c for c in calls))
+            self.assertFalse(any(c[:3] == ("exec", "--", "gh") for c in calls),
+                             "a facts refresh must not ask gh for a PR")
+
+    def test_dispatch_facts_refresh_reads_the_uncommitted_refresh_edit(self):
+        """The refresh rewrites the working tree, so the diff must need no commit.
+
+        ``facts refresh`` leaves .ghflow/project.md modified but uncommitted. A
+        diff of commits (``origin/main...HEAD``) sees no files and failed every
+        real refresh instead of pushing the rewrite (ghflow#326).
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            root.mkdir()
+            run = lambda *args: subprocess.run(["git", *args], cwd=root, check=True,
+                                               capture_output=True, text=True)
+            run("init", "-q", "-b", "main")
+            run("config", "user.email", "t@example.com")
+            run("config", "user.name", "Test")
+            (root / ".ghflow").mkdir()
+            (root / ".ghflow" / "project.md").write_text("---\n---\n", encoding="utf-8")
+            run("add", ".ghflow/project.md")
+            run("commit", "-q", "-m", "one")
+            run("update-ref", "refs/remotes/origin/main", "HEAD")
+
+            calls = []
+
+            def fake_cli(*args, cwd=None):
+                calls.append(args)
+                if args[:2] == ("facts", "refresh"):
+                    path = Path(args[args.index("--path") + 1])
+                    (path / ".ghflow" / "project.md").write_text(
+                        "---\nwritten: 2026-12-07\n---\n", encoding="utf-8")
+                    return {"changed": True, "updated": ["Makefile"]}, 0
+                if args[:1] == ("facts",):
+                    return {"project_facts": {"present": True, "stale_sources": []}}, 0
+                if args[:3] == ("exec", "--", "git"):
+                    if "push" in args:
+                        return {}, 0
+                    subprocess.run(["git", *args[3:]], cwd=root, check=True,
+                                   capture_output=True, text=True)
+                    return {}, 0
+                return {}, 0
+
+            facts = {
+                "project_facts": {"origin": {"present": True,
+                                             "stale_sources": [{"path": "Makefile"}]}},
+                "repository": {"remote": "o/r", "default_branch": "main"},
+                "checkout": {"primary_root": str(root)},
+            }
+            record, path = run_queue.dispatch_facts_refresh(
+                facts, {"cwd": str(root)}, Path(tmp), cli_fn=fake_cli)
+
+            self.assertEqual(record["status"], "refreshed", record)
+            self.assertTrue(any("commit" in c for c in calls))
+            self.assertTrue(any("push" in c for c in calls))
+
+    def test_dispatch_facts_refresh_treats_an_empty_diff_as_current(self):
+        """changed=True with no diff is a no-op against origin, not a failure (ghflow#326)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            calls = []
+
+            def fake_cli(*args, cwd=None):
+                calls.append(args)
+                if args[:3] == ("exec", "--", "git") and "worktree" in args:
+                    path = Path(args[args.index("add") + 3])
+                    (path / ".ghflow").mkdir(parents=True)
+                    (path / ".ghflow" / "project.md").write_text("---\n---\n", encoding="utf-8")
+                    return {}, 0
+                if args[:2] == ("facts", "refresh"):
+                    return {"changed": True, "updated": ["Makefile"]}, 0
+                return {}, 0
+
+            facts = {
+                "project_facts": {"origin": {"present": True,
+                                             "stale_sources": [{"path": "Makefile"}]}},
+                "repository": {"remote": "o/r", "default_branch": "main"},
+                "checkout": {"primary_root": tmp},
+            }
+            with patch("ghflow_runner.loop.git_output", return_value=None):
+                record, path = run_queue.dispatch_facts_refresh(
+                    facts, {"cwd": tmp}, Path(tmp), cli_fn=fake_cli)
+
+            self.assertEqual(record["status"], "current", record)
+            self.assertIn("no-op", record["reason"])
+            self.assertEqual(record["remaining_stale_sources"], [])
+            self.assertIsNotNone(path)
+            self.assertFalse(any(c[:3] == ("exec", "--", "git") and "push" in c for c in calls),
+                             "an empty diff must not be committed or pushed")
+
+    def test_dispatch_facts_refresh_reports_already_current_without_writing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            calls = []
+
+            def fake_cli(*args, cwd=None):
+                calls.append(args)
+                if args[:3] == ("exec", "--", "git") and "worktree" in args:
+                    path = Path(args[args.index("add") + 3])
+                    (path / ".ghflow").mkdir(parents=True)
+                    (path / ".ghflow" / "project.md").write_text("---\n---\n", encoding="utf-8")
+                    return {}, 0
+                if args[:2] == ("facts", "refresh"):
+                    return {"changed": False, "updated": []}, 0
+                return {}, 0
+
+            facts = {
+                "project_facts": {"origin": {"present": True,
+                                             "stale_sources": [{"path": "Makefile"}]}},
+                "repository": {"remote": "o/r", "default_branch": "main"},
+                "checkout": {"primary_root": tmp},
+            }
+            with patch("ghflow_runner.loop.git_output", return_value=None):
+                record, path = run_queue.dispatch_facts_refresh(
+                    facts, {"cwd": tmp}, Path(tmp), cli_fn=fake_cli)
+            self.assertEqual(record["status"], "current", record)
+            self.assertIsNotNone(path)
+            self.assertFalse(any(c[:3] == ("exec", "--", "git") and "push" in c for c in calls),
+                             "a settled file must not be committed or pushed")
+
+    def test_dispatch_facts_refresh_records_a_failed_refresh(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            def fake_cli(*args, cwd=None):
+                if args[:3] == ("exec", "--", "git") and "worktree" in args:
+                    path = Path(args[args.index("add") + 3])
+                    (path / ".ghflow").mkdir(parents=True)
+                    (path / ".ghflow" / "project.md").write_text("old\n", encoding="utf-8")
+                    return {}, 0
+                if args[:2] == ("facts", "refresh"):
+                    return {"changed": False, "error": "no frontmatter block."}, 1
+                return {}, 0
+
+            facts = {
+                "project_facts": {"origin": {"present": True,
+                                             "stale_sources": [{"path": "AGENTS.md"}]}},
+                "repository": {"remote": "o/r", "default_branch": "main"},
+                "checkout": {"primary_root": tmp},
+            }
+            record, path = run_queue.dispatch_facts_refresh(
+                facts, {"cwd": tmp}, Path(tmp), cli_fn=fake_cli)
+
+            self.assertEqual(record["status"], "failed")
+            self.assertIsNone(path)
+            self.assertIn("facts refresh failed", record["reason"])
+            self.assertEqual(record["stale_sources"], ["AGENTS.md"])
+            self.assertIsNone(record["model"], "a failed refresh still selects no model")
+
+    def test_dispatch_facts_refresh_refuses_a_branch_changing_other_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            def fake_cli(*args, cwd=None):
+                if args[:3] == ("exec", "--", "git") and "worktree" in args:
+                    path = Path(args[args.index("add") + 3])
+                    (path / ".ghflow").mkdir(parents=True)
+                    (path / ".ghflow" / "project.md").write_text("---\n---\n", encoding="utf-8")
+                    return {}, 0
+                if args[:2] == ("facts", "refresh"):
+                    return {"changed": True, "updated": ["Makefile"]}, 0
+                return {}, 0
+
+            facts = {
+                "project_facts": {"origin": {"present": True,
+                                             "stale_sources": [{"path": "Makefile"}]}},
+                "repository": {"remote": "o/r", "default_branch": "main"},
+                "checkout": {"primary_root": tmp},
+            }
+            with patch("ghflow_runner.loop.git_output",
+                       side_effect=lambda args, cwd=None: ".ghflow/project.md\nsrc/app.py"
+                       if args and args[0] == "diff" else None):
+                record, path = run_queue.dispatch_facts_refresh(
+                    facts, {"cwd": tmp}, Path(tmp), cli_fn=fake_cli)
+            self.assertEqual(record["status"], "failed")
+            self.assertIn("only .ghflow/project.md is allowed", record["reason"])
+
+    def test_dispatch_facts_refresh_skips_a_missing_facts_file(self):
+        facts = {"project_facts": {"origin": {"present": False,
+                                              "stale_sources": [{"path": "Makefile"}]}}}
+        record, path = run_queue.dispatch_facts_refresh(
+            facts, {"cwd": "/repo"}, Path("."), cli_fn=lambda *a, **k: ({}, 0),
+            session_fn=lambda *a, **k: (_ for _ in ()).throw(AssertionError("no session")))
+        self.assertIsNone(record)
+        self.assertIsNone(path)
+
+    def test_run_summary_lists_the_facts_refresh(self):
+        refresh = {"status": "refreshed", "head": "abcdef1234567890",
+                   "branch": "facts-refresh-x", "path": "/tmp/facts.md",
+                   "stale_sources": ["Makefile"]}
+        summary = run_queue.format_run_summary([], [], Path("."), 0, facts_refresh=refresh)
+        self.assertIn("## Project facts refresh", summary)
+        self.assertIn("pushed to `facts-refresh-x`", summary)
+        self.assertIn("abcdef12", summary)
+        self.assertIn("/tmp/facts.md", summary)
+        self.assertIn("Model: none", summary)
+        self.assertIn("not a model session", summary)
+        self.assertNotIn("PR ", summary, "a facts refresh no longer opens a pull request")
+
+    def test_run_summary_reports_an_already_current_facts_refresh(self):
+        refresh = {"status": "current", "path": "/tmp/facts.md"}
+        summary = run_queue.format_run_summary([], [], Path("."), 0, facts_refresh=refresh)
+        self.assertIn("Already current", summary)
+        self.assertIn("/tmp/facts.md", summary)
+        self.assertIn("Model: none", summary)
+
+    def test_run_summary_lists_followups(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "followups.md").write_text("- #1600 filed for agent.py:185.\n", encoding="utf-8")
+            summary = run_queue.format_run_summary([], [], Path(tmp), 0)
+        self.assertIn("## Follow-ups", summary)
+        self.assertIn("#1600 filed for agent.py:185", summary)
+
+    def test_publish_with_a_lagging_issue_link_does_not_park(self):
+        """A publish whose PR is not yet linked must advance to review, not park."""
+        parent_data = {
+            "parent": {"number": 100, "title": "Epic", "state": "OPEN",
+                       "url": "https://github.com/o/r/issues/100"},
+            "children": [{"number": 102, "title": "Child 2", "state": "OPEN",
+                          "url": "https://github.com/o/r/issues/102"}],
+        }
+        base = {"issue": "https://github.com/o/r/issues/102", "number": 102,
+                "title": "Child 2", "body": "", "labels": ["triage:ready"], "repo": "o/r"}
+        calls = {"n": 0}
+
+        def fake_observe(ref, cli_fn=None, cwd=None):
+            calls["n"] += 1
+            if calls["n"] <= 3:
+                return {**base, "pr": None}
+            if calls["n"] == 4:
+                return {**base,
+                        "pr": {"number": 52, "url": "https://github.com/o/r/pull/52",
+                               "head": "c2", "head_branch": "issue-102-feat",
+                               "state": "OPEN", "is_draft": True},
+                        "ci": "pending",
+                        "review_verdicts": [{"head": "c2", "verdict": "clean"}],
+                        "pending_review_requests": []}
+            return {**base,
+                    "pr": {"number": 52, "url": "https://github.com/o/r/pull/52",
+                           "head": "c2", "head_branch": "issue-102-feat",
+                           "state": "OPEN", "is_draft": False},
+                    "ci": "green", "pending_review_requests": [],
+                    "review_verdicts": [{"head": "c2", "verdict": "clean"}]}
+
+        sessions, cli_calls = [], []
+
+        def fake_run_session(step, issue_url, notes_dir, options, cli_fn=None, log_hook=None, **kwargs):
+            sessions.append((step, dict(options)))
+            return True, "ses_id"
+
+        def fake_publish(*args, **kwargs):
+            return {"number": 52, "url": "https://github.com/o/r/pull/52",
+                    "head": "c2", "head_branch": "issue-102-feat"}
+
+        def fake_cli(*args, cwd=None):
+            cli_calls.append(args)
+            if args and args[0] == "worktree" and args[1] == "create":
+                branch = args[args.index("--branch") + 1]
+                return {"path": f"/tmp/wt/{branch}", "action": "created"}, 0
+            return {}, 0
+
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch("ghflow_runner.loop.observe_parent", return_value=parent_data), \
+             patch("ghflow_runner.loop.acquire_run_lock"), \
+             patch("ghflow_runner.loop.check_active_runs"), \
+             patch("ghflow_runner.loop.observe_issue", side_effect=fake_observe), \
+             patch("ghflow_runner.session.run_session", side_effect=fake_run_session), \
+             patch("ghflow_runner.loop.publish_committed", side_effect=fake_publish), \
+             patch("ghflow_runner.loop.run_cli", side_effect=fake_cli):
+            ret = runner_cli.main(["--parent", "100", "--project", "o/12", "--no-notebook",
+                                  "--no-symbol-indexing", "--model", "lmstudio/test", "--review-model", "lmstudio/review",
+                                  "--notes-dir", tmp])
+
+        self.assertEqual(ret, 0)
+        steps = [step for step, _ in sessions]
+        self.assertIn("implement-issue", steps)
+        self.assertIn("review-changes", steps)
+        review = next(options for step, options in sessions if step == "review-changes")
+        self.assertIn("model=lmstudio/review", review.get("extra_text", ""))
+        self.assertFalse([args for args in cli_calls if args and args[0] == "park"],
+                         "a successful publish must not be parked")
+
+    def test_retry_directive_uses_the_prior_attempt(self):
+        parent_data = {
+            "parent": {"number": 100, "title": "Epic", "state": "OPEN",
+                       "url": "https://github.com/o/r/issues/100"},
+            "children": [{"number": 102, "title": "Child 2", "state": "OPEN",
+                          "url": "https://github.com/o/r/issues/102"}],
+        }
+        base = {"issue": "https://github.com/o/r/issues/102", "number": 102,
+                "title": "Child 2", "body": "**Size:** XL", "labels": ["triage:ready"], "repo": "o/r"}
+        observes = {"n": 0}
+
+        def fake_observe(ref, cli_fn=None, cwd=None):
+            observes["n"] += 1
+            if observes["n"] <= 1:
+                return {**base, "pr": None}
+            return {**base,
+                    "pr": {"number": 52, "url": "https://github.com/o/r/pull/52",
+                           "head": "c2", "head_branch": "issue-102-feat",
+                           "state": "OPEN", "is_draft": False},
+                    "ci": "green", "pending_review_requests": [],
+                    "review_verdicts": [{"head": "c2", "verdict": "clean"}]}
+
+        sessions = []
+
+        def fake_run_session(step, issue_url, notes_dir, options, cli_fn=None, log_hook=None, **kwargs):
+            sessions.append((step, dict(options)))
+            if len(sessions) == 1:
+                log = Path(notes_dir) / "session-fail.log"
+                log.write_text(json.dumps({
+                    "type": "tool_use",
+                    "part": {"type": "tool", "tool": "shell",
+                             "state": {"input": {"command": "grep -n x /w/a.py"}}}}) + "\n",
+                    encoding="utf-8")
+                if log_hook:
+                    log_hook(str(log))
+                return False, "boom"
+            return True, "ses_id"
+
+        def fake_cli(*args, cwd=None):
+            if args and args[0] == "worktree" and args[1] == "create":
+                branch = args[args.index("--branch") + 1]
+                return {"path": f"/tmp/wt/{branch}", "action": "created"}, 0
+            return {}, 0
+
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch("ghflow_runner.loop.observe_parent", return_value=parent_data), \
+             patch("ghflow_runner.loop.acquire_run_lock"), \
+             patch("ghflow_runner.loop.check_active_runs"), \
+             patch("ghflow_runner.loop.observe_issue", side_effect=fake_observe), \
+             patch("ghflow_runner.session.run_session", side_effect=fake_run_session), \
+             patch("ghflow_runner.loop.run_cli", side_effect=fake_cli):
+            ret = runner_cli.main(["--model", "lmstudio/test", "--review-model", "lmstudio/review", "--parent", "100", "--project", "o/12", "--no-notebook",
+                                  "--no-symbol-indexing", "--step-idle-timeout", "1200",
+                                  "--local-step-idle-timeout", "1200",
+                                  "--context-warn-tokens", "50000",
+                                  "--max-context-tokens", "90000",
+                                  "--notes-dir", tmp])
+
+        self.assertEqual(ret, 0)
+        self.assertEqual([step for step, _ in sessions], ["implement-issue", "implement-issue"])
+        self.assertEqual(sessions[0][1]["step_idle_timeout"], 1200)
+        self.assertEqual(sessions[0][1]["max_turns"], 150)
+        self.assertEqual(sessions[0][1]["context_warn_tokens"], 50000)
+        self.assertEqual(sessions[0][1]["max_context_tokens"], 90000)
+        self.assertIn("grep -n x /w/a.py", sessions[1][1]["extra_text"])
+        self.assertIn("first edit", sessions[1][1]["extra_text"])
+
+    def test_local_step_session_gets_the_local_idle_tier(self):
+        state = {"issue": "https://github.com/o/r/issues/102", "number": 102,
+                 "title": "Child 2", "labels": ["triage:ready"], "pr": None}
+        sessions = []
+
+        def fake_run_session(step, issue_url, notes_dir, options, cli_fn=None, log_hook=None, **kwargs):
+            sessions.append((step, dict(options)))
+            return True, "ses_ok"
+
+        def fake_cli(*args, cwd=None):
+            if args[:2] == ("worktree", "create"):
+                return {"path": f"/tmp/wt/{args[args.index('--branch') + 1]}",
+                        "action": "created"}, 0
+            return {}, 0
+
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch("ghflow_runner.loop.acquire_run_lock"), \
+             patch("ghflow_runner.loop.check_active_runs"), \
+             patch("ghflow_runner.loop.observe_issue", return_value=state), \
+             patch("ghflow_runner.loop.scheduler.decide", new=decision_script("implement-issue", "DONE")), \
+             patch("ghflow_runner.session.run_session", side_effect=fake_run_session), \
+             patch("ghflow_runner.loop.publish_committed", return_value=None), \
+             patch("ghflow_runner.loop.run_cli", side_effect=fake_cli):
+            ret = runner_cli.main(["--issue", state["issue"],
+                                  "--owner", "o", "--project", "6",
+                                  "--model", "lmstudio/test",
+                                  "--review-model", "lmstudio/review",
+                                  "--no-notebook", "--no-symbol-indexing",
+                                  "--notes-dir", tmp])
+
+        self.assertEqual(ret, 0)
+        self.assertEqual(sessions[0][1]["step_idle_timeout"],
+                         run_queue.DEFAULT_LOCAL_STEP_IDLE_TIMEOUT)
+
+    def test_park_record_names_the_session_failure_cause(self):
+        state = {"issue": "https://github.com/o/r/issues/102", "number": 102,
+                 "title": "Child 2", "labels": ["triage:ready"], "pr": None}
+        parks = []
+
+        def fake_run_session(step, issue_url, notes_dir, options, cli_fn=None, log_hook=None, **kwargs):
+            return False, ("Session idle timeout (1800s without stream events; "
+                           "last event 1800s ago; session ses_stalled)")
+
+        def fake_cli(*args, cwd=None):
+            if args[:2] == ("worktree", "create"):
+                return {"path": f"/tmp/wt/{args[args.index('--branch') + 1]}",
+                        "action": "created"}, 0
+            if args and args[0] == "park":
+                parks.append(args)
+            return {}, 0
+
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch("ghflow_runner.loop.acquire_run_lock"), \
+             patch("ghflow_runner.loop.check_active_runs"), \
+             patch("ghflow_runner.loop.observe_issue", return_value=state), \
+             patch("ghflow_runner.loop.scheduler.decide", new=decision_script(repeat_last="implement-issue")), \
+             patch("ghflow_runner.session.run_session", side_effect=fake_run_session), \
+             patch("ghflow_runner.loop.publish_committed", return_value=None), \
+             patch("ghflow_runner.loop.run_cli", side_effect=fake_cli):
+            ret = runner_cli.main(["--issue", state["issue"],
+                                  "--owner", "o", "--project", "6",
+                                  "--model", "lmstudio/test",
+                                  "--review-model", "lmstudio/review",
+                                  "--no-notebook", "--no-symbol-indexing",
+                                  "--notes-dir", tmp])
+            self.assertEqual(ret, 0)
+            self.assertTrue(parks, "the step must park after both attempts fail")
+            text = Path(parks[0][parks[0].index("--text") + 1]).read_text(encoding="utf-8")
+
+        self.assertIn("failed in 2 fresh session(s)", text)
+        self.assertIn("endpoint idle", text)
+        self.assertIn("ses_stalled", text)
+        self.assertIn("last event 1800s ago", text)
+
+    def test_park_record_uses_published_pr(self):
+        parent_data = {
+            "parent": {"number": 100, "title": "Epic", "state": "OPEN",
+                       "url": "https://github.com/o/r/issues/100"},
+            "children": [{"number": 102, "title": "Child 2", "state": "OPEN",
+                          "url": "https://github.com/o/r/issues/102"}],
+        }
+        base = {"issue": "https://github.com/o/r/issues/102", "number": 102,
+                "title": "Child 2", "body": "", "labels": ["triage:ready"], "repo": "o/r"}
+        cli_calls = []
+
+        def fake_cli(*args, cwd=None):
+            cli_calls.append(args)
+            if args and args[0] == "worktree" and args[1] == "create":
+                branch = args[args.index("--branch") + 1]
+                return {"path": f"/tmp/wt/{branch}", "action": "created"}, 0
+            return {}, 0
+
+        def fake_publish(*args, **kwargs):
+            return {"number": 52, "url": "https://github.com/o/r/pull/52",
+                    "head": "c2", "head_branch": "issue-102-feat"}
+
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch("ghflow_runner.loop.observe_parent", return_value=parent_data), \
+             patch("ghflow_runner.loop.acquire_run_lock"), \
+             patch("ghflow_runner.loop.check_active_runs"), \
+             patch("ghflow_runner.loop.observe_issue", return_value={**base, "pr": None}), \
+             patch("ghflow_runner.session.run_session", return_value=(False, "boom")), \
+             patch("ghflow_runner.loop.publish_committed", side_effect=fake_publish), \
+             patch("ghflow_runner.loop.run_cli", side_effect=fake_cli):
+            ret = runner_cli.main(["--model", "lmstudio/test", "--review-model", "lmstudio/review", "--parent", "100", "--project", "o/12", "--no-notebook",
+                                  "--no-symbol-indexing", "--notes-dir", tmp])
+
+        self.assertEqual(ret, 0)
+        parks = [args for args in cli_calls if args and args[0] == "park"]
+        self.assertTrue(parks, cli_calls)
+        self.assertIn("https://github.com/o/r/pull/52", parks[0])
+
+    def test_primary_checkout_warning_in_run_session(self):
+        class FakeStdout:
+            def __init__(self, lines):
+                self.lines = iter(lines)
+
+            def __iter__(self):
+                return self
+
+            def __next__(self):
+                return next(self.lines)
+
+        class FakeProc:
+            def __init__(self, lines):
+                self.stdout = FakeStdout(lines)
+                self.returncode = 0
+
+            def poll(self):
+                return 0
+
+            def wait(self, timeout=None):
+                return 0
+
+            def terminate(self):
+                pass
+
+            def kill(self):
+                pass
+
+        with tempfile.TemporaryDirectory() as tmp:
+            notes = Path(tmp)
+            skill = notes / "skill"
+            skill.mkdir()
+            (skill / "SKILL.md").write_text("# skill\n", encoding="utf-8")
+            primary = notes / "primary"
+            primary.mkdir()
+            worktree = notes / "worktree"
+            worktree.mkdir()
+            options = {"cwd": str(primary), "session_cwd": str(worktree),
+                       "skill_dir": str(skill), "model": None, "standalone": False}
+            lines = [json.dumps({"type": "text", "sessionID": "s1",
+                                 "part": {"type": "text", "text": "hi"}}) + "\n"]
+
+            def fake_cli(*args, cwd=None):
+                return {"dispatch_prompt": "do it"}, 0
+
+            with patch("ghflow_runner.session.git_output", side_effect=["", "", "", " M changed"]), \
+                 patch("ghflow_runner.session.subprocess.Popen", return_value=FakeProc(lines)), \
+                 patch("ghflow_runner.session.subprocess.run"):
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    ok, _ = run_session(
+                        "implement-issue", "https://github.com/o/r/issues/1", notes,
+                        options, cli_fn=fake_cli)
+
+        self.assertTrue(ok)
+        self.assertIn("primary checkout changed", out.getvalue())
+
+    def test_slow_step_warning_in_run_session(self):
+        class FakeStdout:
+            def fileno(self):
+                return 0
+
+            def __iter__(self):
+                return iter(())
+
+            def readline(self):
+                return ""
+
+        class FakeProc:
+            def __init__(self):
+                self.stdout = FakeStdout()
+                self.returncode = 0
+                self.polls = 0
+
+            def poll(self):
+                self.polls += 1
+                return 0 if self.polls > 2 else None
+
+            def wait(self, timeout=None):
+                return 0
+
+            def terminate(self):
+                pass
+
+            def kill(self):
+                pass
+
+        with tempfile.TemporaryDirectory() as tmp:
+            notes = Path(tmp)
+            skill = notes / "skill"
+            skill.mkdir()
+            (skill / "SKILL.md").write_text("# skill\n", encoding="utf-8")
+            primary = notes / "primary"
+            primary.mkdir()
+            worktree = notes / "worktree"
+            worktree.mkdir()
+            options = {"cwd": str(primary), "session_cwd": str(worktree),
+                       "skill_dir": str(skill), "model": None, "standalone": False}
+
+            def fake_cli(*args, cwd=None):
+                return {"dispatch_prompt": "do it"}, 0
+
+            with patch("ghflow_runner.session.git_output", return_value=""), \
+                 patch("ghflow_runner.session.subprocess.Popen", return_value=FakeProc()), \
+                 patch("ghflow_runner.session.subprocess.run"), \
+                 patch("ghflow_runner.session.time.time", side_effect=[0, 0, 1, 121, 122]):
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    ok, _ = run_session(
+                        "implement-issue", "https://github.com/o/r/issues/1", notes,
+                        options, cli_fn=fake_cli)
+
+        self.assertTrue(ok)
+        self.assertIn("No session events for 121s", out.getvalue())
+
+    def test_context_warning_and_cap_in_run_session(self):
+        class FakeStdout:
+            def __init__(self, lines):
+                self.lines = iter(lines)
+
+            def __iter__(self):
+                return self
+
+            def __next__(self):
+                return next(self.lines)
+
+        class FakeProc:
+            def __init__(self, lines):
+                self.stdout = FakeStdout(lines)
+                self.returncode = 0
+
+            def poll(self):
+                return 0
+
+            def wait(self, timeout=None):
+                return 0
+
+            def terminate(self):
+                pass
+
+            def kill(self):
+                pass
+
+        line = json.dumps({
+            "type": "step_finish", "sessionID": "s1",
+            "part": {"type": "step-finish",
+                     "tokens": {"input": 500, "output": 10, "reasoning": 0,
+                                "cache": {"read": 105000, "write": 0}}}}) + "\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            notes = Path(tmp)
+            skill = notes / "skill"
+            skill.mkdir()
+            (skill / "SKILL.md").write_text("# skill\n", encoding="utf-8")
+            primary = notes / "primary"
+            primary.mkdir()
+            worktree = notes / "worktree"
+            worktree.mkdir()
+            options = {"cwd": str(primary), "session_cwd": str(worktree),
+                       "skill_dir": str(skill), "model": None, "standalone": False,
+                       "context_warn_tokens": 100000, "max_context_tokens": 0}
+
+            def fake_cli(*args, cwd=None):
+                return {"dispatch_prompt": "do it"}, 0
+
+            with patch("ghflow_runner.session.git_output", return_value=""), \
+                 patch("ghflow_runner.session.subprocess.Popen", return_value=FakeProc([line, line])), \
+                 patch("ghflow_runner.session.subprocess.run"):
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    ok, _ = run_session(
+                        "implement-issue", "https://github.com/o/r/issues/1", notes,
+                        options, cli_fn=fake_cli)
+            self.assertTrue(ok)
+            self.assertEqual(out.getvalue().count("Session context reached"), 1)
+            self.assertIn("Session context reached 105500", out.getvalue())
+            log_text = next(notes.glob("session-*.log")).read_text(encoding="utf-8")
+            self.assertEqual(log_text.count("runner_warning"), 1)
+            self.assertIn("105500", log_text)
+
+            options["max_context_tokens"] = 100000
+            with patch("ghflow_runner.session.git_output", return_value=""), \
+                 patch("ghflow_runner.session.subprocess.Popen", return_value=FakeProc([line])), \
+                 patch("ghflow_runner.session.subprocess.run"):
+                ok, reason = run_session(
+                    "implement-issue", "https://github.com/o/r/issues/1", notes,
+                    options, cli_fn=fake_cli)
+            self.assertFalse(ok)
+            self.assertIn("cap 100000", reason)
+
+    def test_main_warns_on_stale_facts(self):
+        facts = {"project_facts": {"origin": {"stale_sources": [{"path": "Makefile"}]}}}
+
+        def fake_cli(*args, cwd=None):
+            if args and args[0] == "facts":
+                return facts, 0
+            return {}, 0
+
+        refresh = {"status": "failed", "reason": "session failed", "stale_sources": ["Makefile"],
+                   "pr": None, "branch": None, "path": None}
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch("ghflow_runner.loop.discover_project", return_value=("o", 12)), \
+             patch("ghflow_runner.loop.acquire_run_lock"), \
+             patch("ghflow_runner.loop.check_active_runs"), \
+             patch("ghflow_runner.loop.dispatch_facts_refresh", return_value=(refresh, None)), \
+             patch("ghflow_runner.loop.observe_board", return_value={"in_flight": [], "parked": [], "selection": []}), \
+             patch("ghflow_runner.loop.run_cli", side_effect=fake_cli):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                ret = runner_cli.main(["--model", "lmstudio/test", "--review-model", "lmstudio/review", "--once", "--no-notebook", "--no-symbol-indexing",
+                                      "--notes-dir", tmp])
+
+        self.assertEqual(ret, 0)
+        self.assertIn("stale on origin", out.getvalue())
+        self.assertIn("Project facts refresh failed", out.getvalue())
+
+    def test_main_stops_when_required_facts_refresh_fails(self):
+        facts = {"project_facts": {"origin": {"stale_sources": [{"path": "Makefile"}]}}}
+        refresh = {"status": "failed", "reason": "session failed", "stale_sources": ["Makefile"],
+                   "pr": None, "branch": None, "path": None}
+
+        def fake_cli(*args, cwd=None):
+            if args and args[0] == "facts":
+                return facts, 0
+            return {}, 0
+
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch("ghflow_runner.loop.discover_project", return_value=("o", 12)), \
+             patch("ghflow_runner.loop.acquire_run_lock"), \
+             patch("ghflow_runner.loop.check_active_runs"), \
+             patch("ghflow_runner.loop.dispatch_facts_refresh", return_value=(refresh, None)), \
+             patch("ghflow_runner.loop.observe_board") as board, \
+             patch("ghflow_runner.loop.run_cli", side_effect=fake_cli):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                ret = runner_cli.main(["--model", "lmstudio/test", "--review-model", "lmstudio/review", "--once", "--no-notebook", "--no-symbol-indexing",
+                                      "--require-facts-refresh", "--notes-dir", tmp])
+
+        self.assertEqual(ret, 1)
+        self.assertIn("Stopping: --require-facts-refresh", out.getvalue())
+        board.assert_not_called()
+
+    def test_main_points_sessions_at_the_refreshed_facts(self):
+        facts = {"project_facts": {"origin": {"stale_sources": [{"path": "Makefile"}]}}}
+        refresh = {"status": "refreshed", "reason": None, "stale_sources": ["Makefile"],
+                   "pr": "https://github.com/o/r/pull/9", "branch": "facts-refresh-x",
+                   "path": "/tmp/refreshed/project.md"}
+        issue = {"issue": "https://github.com/o/r/issues/7", "number": 7, "title": "Fix it",
+                 "labels": ["triage:ready"], "pr": None}
+        captured = []
+
+        def fake_cli(*args, cwd=None):
+            if args and args[0] == "facts":
+                return facts, 0
+            return {}, 0
+
+        def fake_session(step, issue_url, notes_dir, options, cli_fn=None, log_hook=None, **kwargs):
+            captured.append((step, options))
+            return True, "ses_1"
+
+        board = {"in_flight": [], "parked": [], "selection": [{"number": 7, "issue": issue["issue"]}]}
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch("ghflow_runner.loop.discover_project", return_value=("o", 12)), \
+             patch("ghflow_runner.loop.acquire_run_lock"), \
+             patch("ghflow_runner.loop.check_active_runs"), \
+             patch("ghflow_runner.loop.dispatch_facts_refresh", return_value=(refresh, refresh["path"])), \
+             patch("ghflow_runner.loop.observe_board", return_value=board), \
+             patch("ghflow_runner.loop.observe_issue", side_effect=observe_then_done(issue)), \
+             patch("ghflow_runner.loop.publish_committed", return_value=None), \
+             patch("ghflow_runner.loop.park_issue", return_value=({}, 0)), \
+             patch("ghflow_runner.session.run_session", side_effect=fake_session), \
+             patch("ghflow_runner.loop.run_cli", side_effect=fake_cli):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                ret = runner_cli.main(["--model", "lmstudio/test", "--review-model", "lmstudio/review", "--once", "--no-notebook", "--no-symbol-indexing",
+                                      "--notes-dir", tmp])
+
+        self.assertEqual(ret, 0)
+        implement = [options for step, options in captured if step == "implement-issue"]
+        self.assertTrue(implement)
+        self.assertEqual(implement[0]["facts_path"], refresh["path"])
+        self.assertIn("Project facts refreshed", out.getvalue())
+
+    def test_main_continues_with_a_pending_facts_pr(self):
+        facts = {"project_facts": {"origin": {"stale_sources": [{"path": "Makefile"}]}}}
+        refresh = {"status": "pending", "reason": None, "stale_sources": ["Makefile"],
+                   "pr": "https://github.com/o/r/pull/9", "head": "a" * 40,
+                   "branch": "facts-refresh-old", "base": "main",
+                   "copy": "/tmp/refreshed/project.md", "duplicates": []}
+        issue = {"issue": "https://github.com/o/r/issues/7", "number": 7, "title": "Fix it",
+                 "labels": ["triage:ready"], "pr": None}
+        captured = []
+
+        def fake_cli(*args, cwd=None):
+            if args and args[0] == "facts":
+                return facts, 0
+            return {}, 0
+
+        def fake_session(step, issue_url, notes_dir, options, cli_fn=None, log_hook=None, **kwargs):
+            captured.append((step, options))
+            return True, "ses_1"
+
+        board = {"in_flight": [], "parked": [], "selection": [{"number": 7, "issue": issue["issue"]}]}
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch("ghflow_runner.loop.discover_project", return_value=("o", 12)), \
+             patch("ghflow_runner.loop.acquire_run_lock"), \
+             patch("ghflow_runner.loop.check_active_runs"), \
+             patch("ghflow_runner.loop.dispatch_facts_refresh", return_value=(refresh, refresh["copy"])), \
+             patch("ghflow_runner.loop.observe_board", return_value=board), \
+             patch("ghflow_runner.loop.observe_issue", side_effect=observe_then_done(issue)), \
+             patch("ghflow_runner.loop.publish_committed", return_value=None), \
+             patch("ghflow_runner.loop.park_issue", return_value=({}, 0)), \
+             patch("ghflow_runner.session.run_session", side_effect=fake_session), \
+             patch("ghflow_runner.loop.run_cli", side_effect=fake_cli):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                ret = runner_cli.main(["--model", "lmstudio/test", "--review-model", "lmstudio/review",
+                                      "--once", "--no-notebook", "--no-symbol-indexing",
+                                      "--require-facts-refresh", "--notes-dir", tmp])
+
+        self.assertEqual(ret, 0)
+        implement = [options for step, options in captured if step == "implement-issue"]
+        self.assertTrue(implement)
+        self.assertEqual(implement[0]["facts_path"], refresh["copy"])
+        # The copy is current, but origin is not until the PR merges.
+        self.assertIn("stale on origin", implement[0]["extra_text"])
+        self.assertIn("https://github.com/o/r/pull/9", implement[0]["extra_text"])
+        self.assertIn("origin stays stale until", implement[0]["extra_text"])
+        self.assertIn("pending PR https://github.com/o/r/pull/9", out.getvalue())
+        self.assertIn("origin remains stale until it merges", out.getvalue())
+
+    def test_main_stops_before_selection_when_a_required_pending_pr_failed(self):
+        facts = {"project_facts": {"origin": {"stale_sources": [{"path": "Makefile"}]}}}
+        refresh = {"status": "failed", "stale_sources": ["Makefile"],
+                   "reason": "The refresh could not push to main: refused. "
+                             "The refresh PR fallback also failed: the open refresh PR list "
+                             "could not be read.",
+                   "pr": None, "branch": None, "copy": None}
+
+        def fake_cli(*args, cwd=None):
+            if args and args[0] == "facts":
+                return facts, 0
+            return {}, 0
+
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch("ghflow_runner.loop.discover_project", return_value=("o", 12)), \
+             patch("ghflow_runner.loop.acquire_run_lock"), \
+             patch("ghflow_runner.loop.check_active_runs"), \
+             patch("ghflow_runner.loop.dispatch_facts_refresh", return_value=(refresh, None)), \
+             patch("ghflow_runner.loop.observe_board") as board, \
+             patch("ghflow_runner.loop.run_cli", side_effect=fake_cli):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                ret = runner_cli.main(["--model", "lmstudio/test", "--review-model", "lmstudio/review",
+                                      "--once", "--no-notebook", "--no-symbol-indexing",
+                                      "--require-facts-refresh", "--notes-dir", tmp])
+
+        self.assertEqual(ret, 1)
+        self.assertIn("fallback also failed", out.getvalue())
+        self.assertIn("Stopping: --require-facts-refresh", out.getvalue())
+        board.assert_not_called()
+
+    def test_main_processes_multiple_parents_sequentially(self):
+        parents = {
+            "100": {"parent": {"number": 100, "title": "Epic 1", "state": "OPEN", "url": "https://github.com/o/r/issues/100"},
+                    "children": [{"number": 101, "title": "Child 1", "state": "OPEN", "url": "https://github.com/o/r/issues/101"}]},
+            "200": {"parent": {"number": 200, "title": "Epic 2", "state": "OPEN", "url": "https://github.com/o/r/issues/200"},
+                    "children": [{"number": 201, "title": "Child 2", "state": "OPEN", "url": "https://github.com/o/r/issues/201"}]},
+        }
+        done = {}
+
+        def fake_observe_parent(ref, gh_cmd="gh", cwd=None):
+            return parents[str(ref).split("#")[-1]]
+
+        def fake_observe(ref, cli_fn=None, cwd=None):
+            number = int(str(ref).rstrip("/").split("/")[-1])
+            if number in done:
+                return dict(done[number])
+            return {"issue": str(ref), "number": number, "labels": ["triage:ready"], "pr": None}
+
+        def fake_run_session(step, issue_url, notes_dir, options, cli_fn=None, log_hook=None, **kwargs):
+            number = int(str(issue_url).rstrip("/").split("/")[-1])
+            done[number] = {
+                "issue": issue_url, "number": number, "labels": ["triage:ready"],
+                "pr": {"number": number + 1000, "url": f"https://github.com/o/r/pull/{number + 1000}",
+                       "head": "h", "head_branch": f"issue-{number}-fix", "state": "OPEN", "is_draft": False},
+                "ci": "green", "pending_review_requests": [],
+                "review_verdicts": [{"head": "h", "verdict": "clean"}],
+            }
+            return True, "ses_id"
+
+        def fake_cli(*args, cwd=None):
+            if args and args[0] == "worktree" and args[1] == "create":
+                branch = args[args.index("--branch") + 1]
+                return {"path": f"/tmp/wt/{branch}", "action": "created"}, 0
+            return {}, 0
+
+        sessions = []
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch("ghflow_runner.loop.observe_parent", side_effect=fake_observe_parent), \
+             patch("ghflow_runner.loop.check_active_runs"), \
+             patch("ghflow_runner.loop.observe_issue", side_effect=fake_observe), \
+             patch("ghflow_runner.session.run_session", side_effect=lambda *a, **k: (sessions.append(a[1]), fake_run_session(*a, **k))[1]), \
+             patch("ghflow_runner.loop.run_cli", side_effect=fake_cli):
+            ret = runner_cli.main(["--model", "lmstudio/test", "--review-model", "lmstudio/review", "--parent", "100", "--parent", "200", "--project", "o/12",
+                                  "--no-notebook", "--notes-dir", tmp])
+        self.assertEqual(ret, 0)
+        self.assertEqual([int(url.rsplit("/", 1)[-1]) for url in sessions], [101, 201])
+
+    def test_reused_worktree_directive_asks_for_resumption(self):
+        captured = {}
+
+        def fake_run_session(step, issue_url, notes_dir, options, cli_fn=None, log_hook=None, **kwargs):
+            captured.update(options)
+            return True, "ses_id"
+
+        state = {"issue": "https://github.com/o/r/issues/7", "number": 7, "title": "Fix it",
+                 "labels": ["triage:ready"], "pr": None}
+
+        reuse_dir = tempfile.TemporaryDirectory()
+        Path(reuse_dir.name, "issue-7-fix-it").mkdir()
+
+        def fake_cli(*args, cwd=None):
+            if args and args[0] == "worktree" and args[1] == "create":
+                return {"path": str(Path(reuse_dir.name, "issue-7-fix-it")), "action": "exists"}, 3
+            return {}, 0
+
+        board = {"in_flight": [], "parked": [], "selection": [{"number": 7, "issue": state["issue"]}]}
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch("ghflow_runner.loop.discover_project", return_value=("o", 12)), \
+             patch("ghflow_runner.loop.check_active_runs"), \
+             patch("ghflow_runner.loop.observe_board", return_value=board), \
+             patch("ghflow_runner.loop.observe_issue", side_effect=observe_then_done(state)), \
+             patch("ghflow_runner.loop.publish_committed", return_value=None), \
+             patch("ghflow_runner.session.run_session", side_effect=fake_run_session), \
+             patch("ghflow_runner.loop.run_cli", side_effect=fake_cli):
+            runner_cli.main(["--model", "lmstudio/test", "--review-model", "lmstudio/review", "--once", "--no-notebook", "--notes-dir", tmp])
+        extra = captured.get("extra_text", "")
+        self.assertIn("reused from an earlier attempt", extra)
+        self.assertIn("continue that work", extra)
+        self.assertIn("not overwritten", extra)
+        self.assertIn("gate --summary", extra)
+        self.assertIn("do not repeat a command", extra)
+
+
+class OneActionDispatchTests(unittest.TestCase):
+    """The runner observes, decides once, and completes exactly one action."""
+
+    def pr(self, number, *, draft=False, ci="green", verdict="clean", labels=None):
+        head = f"head{number}"
+        return {"number": number, "url": f"https://github.com/o/r/pull/{number}",
+                "state": "OPEN", "is_draft": draft, "head": head,
+                "head_branch": f"issue-{number}-fix", "base": "main",
+                "mergeable": "MERGEABLE", "ci": ci, "base_behind_by": 0,
+                "reviews": [], "review_summary": {"state": "none"},
+                "review_verdicts": [{"head": head, "verdict": verdict}] if verdict else [],
+                "pending_review_requests": [], "unresolved_threads": False}
+
+    def issue(self, number, *, priority="P1", status="Ready", labels=None, pr=None,
+              state="OPEN"):
+        return {"repo": "o/r", "number": number,
+                "url": f"https://github.com/o/r/issues/{number}",
+                "title": f"issue {number}", "body": "", "state": state,
+                "labels": list(labels or []), "status": status, "priority": priority,
+                "size": "S", "pr": pr, "blocked_by": [], "blocking": [],
+                "evidence_complete": True, "errors": []}
+
+    def snapshot(self, issues, *, complete=True, errors=None, kind="queue", auto_merge=True):
+        return {"schema_version": 1, "captured_at": None,
+                "scope": {"kind": kind, "owner": "o", "project": 12,
+                          "exclude": [], "require_labels": [], "exclude_labels": [],
+                          "issue": None, "parents": []},
+                "policy": {"auto_merge": auto_merge, "correction_limit": 2},
+                "sources": {"project": {"owner": "o", "number": 12, "pages": 1,
+                                        "complete": complete}},
+                "complete": complete, "errors": list(errors or []), "issues": issues}
+
+    def run_main(self, snapshots, extra_args=(), *, observations=None, merge=None, cli=None):
+        pending = list(snapshots)
+        calls = []
+
+        def acquire(**kwargs):
+            calls.append(kwargs)
+            return pending.pop(0) if pending else self.snapshot([])
+
+        steps = []
+
+        def action(state, step, **kwargs):
+            steps.append((state.get("issue"), step))
+            return runner_action.ActionResult(issue=state.get("issue"), step=step,
+                                              outcome="continue")
+
+        merged = []
+
+        def fake_merge(pr_url, head, repo, **kwargs):
+            merged.append((pr_url, head, repo))
+            return {"merged": True, "merge_commit": "m1"}
+
+        cli_patch = (patch("ghflow_runner.loop.run_cli", side_effect=cli) if cli is not None
+                     else patch("ghflow_runner.loop.run_cli", return_value=({}, 0)))
+        patches = [
+            patch("ghflow_runner.loop.discover_project", return_value=("o", 12)),
+            patch("ghflow_runner.loop.acquire_run_lock"),
+            patch("ghflow_runner.loop.check_active_runs"),
+            cli_patch,
+            patch("ghflow_runner.loop.monitor_mod.probe_model", return_value=True),
+            patch("ghflow_runner.loop.acquire_runner_snapshot", side_effect=acquire),
+            patch("ghflow_runner.loop.runner_action.run_action", side_effect=action),
+            patch("ghflow_runner.loop.auto_merge_pr", side_effect=merge or fake_merge),
+            patch("ghflow_runner.loop.narrative.post_issue_checkpoint"),
+            patch("ghflow_runner.loop.set_board_status"),
+        ]
+        stack = contextlib.ExitStack()
+        try:
+            for item in patches:
+                stack.enter_context(item)
+            with tempfile.TemporaryDirectory() as tmp:
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    ret = runner_cli.main(["--model", "lmstudio/test",
+                                          "--review-model", "lmstudio/review",
+                                          "--no-notebook", "--no-symbol-indexing",
+                                          "--notes-dir", tmp] + list(extra_args))
+        finally:
+            stack.close()
+        return ret, out.getvalue(), steps, merged, calls
+
+    def test_old_selection_memory_and_deferred_merge_paths_are_gone(self):
+        for name in ("next_item", "next_item_for_parent",
+                     "drain_auto_merge_candidates"):
+            self.assertFalse(hasattr(run_queue, name), name)
+
+    def test_a_new_p0_between_actions_wins_the_next_boundary(self):
+        first = self.snapshot([self.issue(1)])
+        second = self.snapshot([self.issue(1), self.issue(2, priority="P0")])
+        ret, output, steps, _, calls = self.run_main([first, second, self.snapshot([])])
+        self.assertEqual(ret, 0)
+        self.assertEqual([step for _, step in steps], ["implement-issue", "implement-issue"])
+        self.assertEqual([issue for issue, _ in steps],
+                         ["https://github.com/o/r/issues/1",
+                          "https://github.com/o/r/issues/2"])
+        self.assertGreaterEqual(len(calls), 3, "each boundary acquires fresh state")
+
+    def test_a_late_merge_auto_label_is_a_candidate_without_registration(self):
+        done = self.issue(1, status="In review", pr=self.pr(11))
+        first = self.snapshot([done, self.issue(2)])
+        done_late = self.issue(1, status="In review", labels=["merge:auto"],
+                               pr=self.pr(11))
+        second = self.snapshot([done_late, self.issue(2)])
+        ret, output, steps, merged, _ = self.run_main([first, second, self.snapshot([])])
+        self.assertEqual(ret, 0)
+        self.assertEqual(merged, [("https://github.com/o/r/pull/11", "head11", "o/r")])
+        self.assertIn(("https://github.com/o/r/issues/2", "implement-issue"), steps)
+        self.assertEqual([step for _, step in steps], ["implement-issue"])
+
+    def test_a_late_merge_auto_label_on_a_waiting_pr_is_a_candidate(self):
+        waiting = {**self.issue(1, status="In review", pr=self.pr(11)),
+                   "pending_review_requests": ["les"]}
+        first = self.snapshot([waiting, self.issue(2)])
+        late = self.issue(1, status="In review", labels=["merge:auto"], pr=self.pr(11))
+        second = self.snapshot([late, self.issue(2)])
+        ret, output, steps, merged, _ = self.run_main([first, second, self.snapshot([])])
+        self.assertEqual(ret, 0)
+        self.assertEqual(merged, [("https://github.com/o/r/pull/11", "head11", "o/r")])
+        self.assertEqual([step for _, step in steps], ["implement-issue"])
+        self.assertIn(("https://github.com/o/r/issues/2", "implement-issue"), steps)
+
+    def test_checks_finishing_between_steps_make_a_merge_candidate(self):
+        pending = self.issue(1, status="In review", pr=self.pr(11, ci="pending"))
+        first = self.snapshot([pending, self.issue(2)])
+        green = self.issue(1, status="In review", labels=["merge:auto"],
+                           pr=self.pr(11))
+        second = self.snapshot([green, self.issue(2)])
+        ret, output, steps, merged, _ = self.run_main([first, second, self.snapshot([])])
+        self.assertEqual(ret, 0)
+        self.assertEqual(merged, [("https://github.com/o/r/pull/11", "head11", "o/r")])
+        self.assertEqual([step for _, step in steps], ["implement-issue"])
+
+    def test_a_merge_auto_label_added_after_submission_is_a_candidate(self):
+        draft = self.issue(1, status="In progress", pr=self.pr(11, draft=True))
+        first = self.snapshot([draft, self.issue(2)])
+        late = self.issue(1, status="In review", labels=["merge:auto"], pr=self.pr(11))
+        second = self.snapshot([late, self.issue(2)])
+        ret, output, steps, merged, _ = self.run_main([first, second, self.snapshot([])])
+        self.assertEqual(ret, 0)
+        self.assertEqual([step for _, step in steps], ["submit-pr"])
+        self.assertEqual(merged, [("https://github.com/o/r/pull/11", "head11", "o/r")])
+
+    def test_a_merge_is_permitted_below_the_time_floor(self):
+        done = self.issue(1, status="In review", labels=["merge:auto"], pr=self.pr(11))
+        ret, output, steps, merged, _ = self.run_main(
+            [self.snapshot([done]), self.snapshot([])],
+            extra_args=["--hours", "0.001"])
+        self.assertEqual(ret, 0)
+        self.assertEqual(steps, [])
+        self.assertEqual(merged, [("https://github.com/o/r/pull/11", "head11", "o/r")])
+        self.assertIn("Auto-merged", output)
+
+    def test_merge_permission_refusals_do_not_starve_other_work(self):
+        cases = ((["merge:auto", "merge:hold"], True),
+                 ([], True),
+                 (["merge:auto"], False))
+        for labels, auto_merge in cases:
+            with self.subTest(labels=labels, auto_merge=auto_merge):
+                done = self.issue(1, status="In review", labels=labels,
+                                  pr=self.pr(11))
+                ret, output, steps, merged, _ = self.run_main(
+                    [self.snapshot([done, self.issue(2)], auto_merge=auto_merge),
+                     self.snapshot([])])
+                self.assertEqual(ret, 0)
+                self.assertEqual(merged, [])
+                self.assertIn(("https://github.com/o/r/issues/2", "implement-issue"),
+                              steps)
+
+    def test_a_refused_merge_records_its_reason_and_continues(self):
+        done = self.issue(1, status="In review", labels=["merge:auto"], pr=self.pr(11))
+        held = self.issue(1, status="In review", labels=["merge:auto", "merge:hold"],
+                          pr=self.pr(11))
+        posted = []
+
+        def cli(*args, cwd=None):
+            if args[:2] == ("issue", "comment"):
+                posted.append(Path(args[args.index("--text") + 1]).read_text(encoding="utf-8"))
+            return {}, 0
+
+        def refuse(pr_url, head, repo, **kwargs):
+            return {"merged": False, "reason": "the base moved"}
+
+        ret, output, steps, merged, _ = self.run_main(
+            [self.snapshot([done, self.issue(2)]),
+             self.snapshot([held, self.issue(2)]),
+             self.snapshot([])],
+            merge=refuse, cli=cli)
+        self.assertEqual(ret, 0)
+        self.assertEqual(merged, [])
+        self.assertIn(("https://github.com/o/r/issues/2", "implement-issue"), steps)
+        self.assertTrue(any("the base moved" in body for body in posted),
+                        "the live refusal reason must be recorded")
+
+    def test_an_unchanged_merge_action_stops_from_durable_records(self):
+        done = self.issue(1, status="In review", labels=["merge:auto"], pr=self.pr(11))
+        prior = runner_records.format_completion(
+            done["url"], "merge", repo="o/r", pr=done["pr"],
+            branch="issue-11-fix", base="main",
+            initial_pr=done["pr"], initial_head="head11",
+            final_pr=done["pr"], final_head="head11",
+            attempts=[{"success": True, "reason": "merged"}],
+            publication="merged: `mergecommit`")
+        comments = [{"body": prior, "url": "https://github.com/o/r/issues/1#comment-1",
+                     "author": {"login": "MokaGnome"}}]
+        parks = []
+        merges = []
+
+        def cli(*args, cwd=None):
+            if args[:5] == ("exec", "--", "gh", "issue", "view"):
+                return {"comments": comments}, 0
+            if args and args[0] == "park":
+                parks.append(Path(args[args.index("--text") + 1]).read_text(encoding="utf-8"))
+            return {}, 0
+
+        def merge(pr_url, head, repo, **kwargs):
+            merges.append(pr_url)
+            return {"merged": True, "merge_commit": "must-not-merge"}
+
+        ret, output, steps, merged, _ = self.run_main(
+            [self.snapshot([done, self.issue(2)]),
+             self.snapshot([self.issue(2)]),
+             self.snapshot([])],
+            merge=merge, cli=cli)
+        self.assertEqual(ret, 0)
+        self.assertEqual(merges, [], "a reselected unchanged merge must not run again")
+        self.assertEqual(merged, [])
+        self.assertTrue(parks, "the reselected merge must record an attention stop")
+        self.assertIn("reselection would repeat the same action", parks[0])
+        self.assertIn(("https://github.com/o/r/issues/2", "implement-issue"), steps)
+
+    def test_an_incomplete_observation_dispatches_nothing(self):
+        broken = self.snapshot([self.issue(1)], complete=False,
+                               errors=[{"part": "board", "error": "read failed"}])
+        ret, output, steps, merged, _ = self.run_main([broken])
+        self.assertEqual(ret, 0)
+        self.assertEqual(steps, [])
+        self.assertEqual(merged, [])
+        self.assertIn("No executable decision", output)
+
+    def test_a_waiting_only_scope_stops_with_no_action(self):
+        waiting = self.snapshot([self.issue(1, status="In review",
+                                            pr=self.pr(11, ci="pending"))])
+        ret, output, steps, merged, _ = self.run_main([waiting])
+        self.assertEqual(ret, 0)
+        self.assertEqual(steps, [])
+        self.assertEqual(merged, [])
+        self.assertIn("No executable action", output)
+
+    def test_once_keeps_the_first_item_as_the_narrowed_scope(self):
+        board = self.snapshot([self.issue(1, priority="P0")])
+        draft = self.snapshot([self.issue(1, priority="P0",
+                                          pr=self.pr(11, draft=True, verdict=None))],
+                              kind="issue")
+        reviewed = self.snapshot([self.issue(1, priority="P0", pr=self.pr(11, draft=True))],
+                                 kind="issue")
+        done = self.snapshot([self.issue(1, priority="P0", status="In review",
+                                         pr=self.pr(11))], kind="issue")
+        ret, output, steps, _, calls = self.run_main(
+            [board, draft, reviewed, done], extra_args=["--once", "--no-deterministic-pr"])
+        self.assertEqual(ret, 0)
+        self.assertEqual([step for _, step in steps],
+                         ["implement-issue", "review-changes", "submit-pr"])
+        self.assertEqual(calls[0].get("kind"), "queue")
+        self.assertEqual(calls[1].get("kind"), "issue")
+        self.assertEqual(calls[1].get("issue"), "https://github.com/o/r/issues/1")
+        self.assertTrue(all(call.get("kind") == "issue" for call in calls[1:]))
+
+
+class RiskObservationTests(unittest.TestCase):
+    HEAD_A = "a" * 40
+    HEAD_B = "b" * 40
+
+    def policy(self, **overrides):
+        policy = {
+            "status": "configured",
+            "identity": "sha256:test",
+            "path": "policy.json",
+            "allowed_paths": ["docs/"],
+            "protected_paths": [],
+            "max_files": 5,
+            "max_lines": 100,
+            "errors": [],
+        }
+        policy.update(overrides)
+        return policy
+
+    def state(self, labels=None, head=None, base="main", ci="green",
+              verdicts=None, number=9):
+        return {
+            "issue": "https://github.com/o/r/issues/1",
+            "repo": "o/r",
+            "labels": list(labels or []),
+            "ci": ci,
+            "review_verdicts": list(verdicts or []),
+            "pr": {
+                "number": number,
+                "url": f"https://github.com/o/r/pull/{number}",
+                "head": head or self.HEAD_A,
+                "base": base,
+                "state": "OPEN",
+                "is_draft": False,
+                "ci": ci,
+                "review_verdicts": list(verdicts or []),
+            },
+        }
+
+    def files(self, paths=("docs/a.md",), additions=2, deletions=1, complete=True,
+              binary=None, patch_unavailable=None, renames=None, file_count=None):
+        path_list = list(paths)
+        return {
+            "complete": complete,
+            "errors": [] if complete else [{"part": "files", "error": "read failed"}],
+            "paths": path_list,
+            "renames": list(renames or []),
+            "binary": list(binary or []),
+            "patch_unavailable": list(patch_unavailable or []),
+            "counts": {
+                "files": len(path_list) if file_count is None else file_count,
+                "additions": additions,
+                "deletions": deletions,
+                "changed_lines": additions + deletions,
+            },
+        }
+
+    def test_label_combinations_are_never_observed_and_authorization_is_unchanged(self):
+        def fail(*args, **kwargs):
+            raise AssertionError("a labelled issue must not read its PR files")
+
+        for enabled in (True, False):
+            observer = run_queue.RiskObserver(policy=self.policy(), cli_fn=fail,
+                                              enabled=enabled)
+            for labels in (["merge:hold"], ["merge:auto"],
+                           ["merge:auto", "merge:hold"]):
+                self.assertIsNone(observer.maybe_observe(self.state(labels=labels)))
+            self.assertEqual(observer.seen, {})
+        # The existing eager-merge gate keeps its label-only semantics.
+        self.assertTrue(run_queue.auto_merge_eligible({"labels": ["merge:auto"]}))
+        self.assertFalse(run_queue.auto_merge_eligible({"labels": ["merge:hold"]}))
+        self.assertFalse(run_queue.auto_merge_eligible(
+            {"labels": ["merge:auto", "merge:hold"]}))
+        self.assertFalse(run_queue.auto_merge_eligible({"labels": []}))
+
+    def test_qualifying_unlabelled_pr_is_observed_without_merge_or_relabel(self):
+        calls = []
+
+        def cli(*args, cwd=None):
+            calls.append(args)
+            return self.files(), 0
+
+        run_monitor = monitor.Monitor(Path("."), write=False)
+        observer = run_queue.RiskObserver(policy=self.policy(), monitor=run_monitor, cli_fn=cli)
+        record = observer.maybe_observe(self.state())
+
+        self.assertEqual(record["result"], "would-qualify")
+        self.assertFalse(record["grants_merge_permission"])
+        self.assertIn("no merge permission", record["statement"])
+        self.assertEqual([call[:2] for call in calls], [("pr", "files")])
+        self.assertEqual(len(run_monitor.snapshot()["risk_observations"]), 1)
+        self.assertEqual(run_monitor.alerts(), [])
+
+    def test_complete_collection_matches_renames_protected_paths_and_signal_counts(self):
+        files = self.files(
+            paths=["old/auth.py", "new/auth.py", "docs/a.md",
+                   "package-lock.json", "dist/app.min.js"],
+            additions=10, deletions=2, file_count=5,
+            renames=[{"from": "old/auth.py", "to": "new/auth.py"}])
+        policy = self.policy(allowed_paths=["docs/"], protected_paths=["old/"],
+                             max_files=10, max_lines=100)
+        record = run_queue.build_risk_observation(self.state(), files, policy)
+        evidence = record["evidence"]
+
+        self.assertEqual(evidence["counts"]["files"], 5)
+        self.assertEqual(evidence["counts"]["changed_lines"], 12)
+        self.assertIn("old/auth.py", evidence["paths"])
+        self.assertIn("new/auth.py", evidence["paths"])
+        self.assertEqual(record["matches"]["protected"],
+                         [{"path": "old/auth.py", "rule": "old/"}])
+        self.assertEqual(evidence["lockfile_count"], 1)
+        self.assertEqual(evidence["lockfiles"], ["package-lock.json"])
+        self.assertEqual(evidence["generated_count"], 1)
+        self.assertEqual(evidence["generated"], ["dist/app.min.js"])
+        self.assertEqual(record["result"], "would-require-review")
+        self.assertTrue(any("protected path" in reason for reason in record["reasons"]))
+        self.assertTrue(any("allowlist" in reason for reason in record["reasons"]))
+
+    def test_threshold_equality_is_accepted_and_excess_requires_review(self):
+        evidence = {
+            "complete": True, "errors": [], "binary": [], "patch_unavailable": [],
+            "paths": ["docs/a.md", "docs/b.md", "docs/c.md"],
+            "counts": {"files": 3, "additions": 60, "deletions": 40,
+                       "changed_lines": 100},
+        }
+        policy = self.policy(max_files=3, max_lines=100)
+        result, reasons, _ = run_queue.evaluate_risk_candidate(evidence, policy)
+        self.assertEqual(result, "would-qualify")
+        self.assertEqual(reasons, [])
+
+        over_files = dict(evidence, counts=dict(evidence["counts"], files=4))
+        result, reasons, _ = run_queue.evaluate_risk_candidate(over_files, policy)
+        self.assertEqual(result, "would-require-review")
+        self.assertTrue(any("file count 4" in reason for reason in reasons))
+
+        over_lines = dict(evidence, counts=dict(evidence["counts"], changed_lines=101))
+        result, reasons, _ = run_queue.evaluate_risk_candidate(over_lines, policy)
+        self.assertEqual(result, "would-require-review")
+        self.assertTrue(any("changed lines 101" in reason for reason in reasons))
+
+    def test_unknown_binary_incomplete_and_missing_policy_never_qualify(self):
+        policy = self.policy()
+        evidence = {
+            "complete": True, "errors": [], "binary": [], "patch_unavailable": [],
+            "paths": ["docs/a.md"],
+            "counts": {"files": 1, "additions": 1, "deletions": 0, "changed_lines": 1},
+        }
+        for bad in (
+            dict(evidence, complete=False),
+            dict(evidence, binary=["logo.png"]),
+            dict(evidence, patch_unavailable=["huge.txt"]),
+        ):
+            result, reasons, _ = run_queue.evaluate_risk_candidate(bad, policy)
+            self.assertEqual(result, "unknown")
+            self.assertTrue(reasons)
+
+        result, reasons, _ = run_queue.evaluate_risk_candidate(
+            evidence, run_queue.load_risk_policy(None))
+        self.assertEqual(result, "unknown")
+        self.assertEqual(reasons, ["policy-not-configured"])
+
+    def test_readiness_is_reported_separately_from_path_and_size_eligibility(self):
+        stale = [{"head": "old", "verdict": "clean"}]
+        record = run_queue.build_risk_observation(
+            self.state(ci="pending", verdicts=stale),
+            self.files(), self.policy())
+        self.assertEqual(record["result"], "would-qualify")
+        self.assertEqual(record["readiness"]["ci"], "pending")
+        self.assertEqual(record["readiness"]["review_verdicts_at_head"], [])
+        self.assertIn("no merge permission", record["readiness"]["note"])
+        self.assertNotIn("ready", record["result"])
+
+        current = [{"head": self.HEAD_A, "verdict": "clean"}]
+        record = run_queue.build_risk_observation(
+            self.state(ci="green", verdicts=current), self.files(), self.policy())
+        self.assertEqual(record["readiness"]["review_verdicts_at_head"], current)
+
+    def test_policy_identity_and_head_base_change_produce_fresh_observations(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "policy.json"
+            path.write_text(json.dumps({"allowed_paths": ["docs/"], "max_files": 5}),
+                            encoding="utf-8")
+            first = run_queue.load_risk_policy(str(path))
+            second = run_queue.load_risk_policy(str(path))
+            self.assertEqual(first["status"], "configured")
+            self.assertEqual(first["identity"], second["identity"])
+            self.assertTrue(first["identity"].startswith("sha256:"))
+
+            path.write_text(json.dumps({"allowed_paths": ["docs/"], "max_files": 6}),
+                            encoding="utf-8")
+            changed = run_queue.load_risk_policy(str(path))
+            self.assertNotEqual(first["identity"], changed["identity"])
+
+        calls = []
+
+        def cli(*args, cwd=None):
+            calls.append(args)
+            return self.files(), 0
+
+        observer = run_queue.RiskObserver(policy=first, cli_fn=cli)
+        self.assertIsNotNone(observer.maybe_observe(self.state()))
+        self.assertIsNone(observer.maybe_observe(self.state()))
+        self.assertIsNotNone(observer.maybe_observe(self.state(head=self.HEAD_B)))
+        self.assertIsNotNone(observer.maybe_observe(self.state(head=self.HEAD_B, base="release")))
+        self.assertEqual(len(observer.records), 3)
+        self.assertEqual(len(calls), 3)
+
+        fresh = run_queue.RiskObserver(policy=changed, cli_fn=cli)
+        self.assertIsNotNone(fresh.maybe_observe(self.state()))
+        self.assertEqual(len(calls), 4)
+
+    def test_pr_cannot_supply_or_weaken_its_own_policy(self):
+        state = self.state()
+        state["policy"] = {"status": "configured", "allowed_paths": [],
+                           "protected_paths": [], "max_files": 9999, "max_lines": 9999}
+        state["risk_policy"] = {"status": "configured", "allowed_paths": []}
+        files = self.files(paths=["scripts/secret.py"], file_count=1)
+        record = run_queue.build_risk_observation(
+            state, files, self.policy(allowed_paths=["docs/"]))
+        self.assertEqual(record["result"], "would-require-review")
+        self.assertTrue(any("allowlist" in reason for reason in record["reasons"]))
+
+    def test_missing_policy_reports_raw_signals_and_continues(self):
+        observer = run_queue.RiskObserver(
+            policy=run_queue.load_risk_policy(None),
+            cli_fn=lambda *args, cwd=None: (self.files(additions=7, deletions=3), 0))
+        record = observer.maybe_observe(self.state())
+        self.assertEqual(record["result"], "unknown")
+        self.assertEqual(record["reasons"], ["policy-not-configured"])
+        self.assertEqual(record["policy"]["status"], "policy-not-configured")
+        self.assertEqual(record["evidence"]["counts"]["changed_lines"], 10)
+        self.assertEqual(record["evidence"]["counts"]["files"], 1)
+
+    def test_invalid_and_failed_evidence_are_visible_but_nonfatal(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "policy.json"
+            path.write_text("{not json", encoding="utf-8")
+            policy = run_queue.load_risk_policy(str(path))
+        self.assertEqual(policy["status"], "policy-invalid")
+
+        run_monitor = monitor.Monitor(Path("."), write=False)
+
+        def failed(*args, cwd=None):
+            raise RuntimeError("gh exploded")
+
+        observer = run_queue.RiskObserver(policy=policy, monitor=run_monitor, cli_fn=failed)
+        record = observer.maybe_observe(self.state())
+        self.assertEqual(record["result"], "unknown")
+        self.assertFalse(record["evidence"]["complete"])
+        self.assertTrue(any("gh exploded" in str(error.get("error"))
+                            for error in record["evidence"]["errors"]))
+        alerts = run_monitor.alerts()
+        self.assertEqual([alert["name"] for alert in alerts], ["risk_observation"])
+
+        malformed = monitor.Monitor(Path("."), write=False)
+        malformed_observer = run_queue.RiskObserver(
+            policy=self.policy(), monitor=malformed,
+            cli_fn=lambda *args, **kwargs: ({"complete": True, "counts": "bad"}, 0))
+        self.assertIsNone(malformed_observer.maybe_observe(self.state()))
+        self.assertEqual([alert["name"] for alert in malformed.alerts()],
+                         ["risk_observation"])
+
+    def test_disabled_observation_adds_no_reads_or_records(self):
+        calls = []
+        observer = run_queue.RiskObserver(
+            policy=self.policy(), enabled=False,
+            cli_fn=lambda *args, **kwargs: calls.append(args))
+        self.assertIsNone(observer.maybe_observe(self.state()))
+        self.assertEqual(calls, [])
+        self.assertEqual(observer.records, [])
+
+    def test_monitor_markdown_and_run_summary_show_observations_and_reasons(self):
+        run_monitor = monitor.Monitor(Path("."), write=False)
+        record = run_queue.build_risk_observation(
+            self.state(), self.files(paths=["scripts/x.py"], file_count=1),
+            self.policy())
+        run_monitor.record_risk_observation(record)
+        snapshot = run_monitor.snapshot()
+        self.assertEqual(snapshot["risk_observations"], [record])
+        markdown = run_monitor.render_markdown()
+        self.assertIn("## Risk observations", markdown)
+        self.assertIn("would-require-review", markdown)
+        self.assertIn("no merge permission", markdown)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            summary = run_queue.format_run_summary(
+                [], [], Path(tmp), time.time(), session_monitor=run_monitor)
+        self.assertIn("## Risk observations", summary)
+        self.assertIn("would-require-review", summary)
+        self.assertIn("grant no merge permission", summary)
+
+
+    def _run_observe_risk_main(self, tmp, extra_args):
+        state = self.state()
+        board = {"in_flight": [state], "parked": [], "selection": []}
+        calls = []
+
+        def fake_cli(*args, cwd=None):
+            calls.append(args)
+            if args[0] == "facts":
+                return {"base_ci": {"commit": "a", "summary": "green",
+                                    "checks": [{"name": "check", "state": "passed"}]},
+                        "project_facts": {"present": True,
+                                          "origin": {"present": True, "stale_sources": []}}}, 0
+            if args[0] == "identity":
+                return {"login": "MokaGnome", "ready": True}, 0
+            if args[0] == "exec":
+                return {"login": "MokaGnome"}, 0
+            if args[:2] == ("pr", "files"):
+                return self.files(), 0
+            if args[0] == "queue":
+                return {"rows": []}, 0
+            return {}, 0
+
+        with patch("ghflow_runner.loop.discover_project", return_value=("o", 12)), \
+             patch("ghflow_runner.loop.acquire_run_lock"), \
+             patch("ghflow_runner.loop.check_active_runs"), \
+             patch("ghflow_runner.loop.observe_board", return_value=board), \
+             patch("ghflow_runner.loop.scheduler.decide",
+                   return_value={"complete": True, "chosen": None}), \
+             patch("ghflow_runner.loop.monitor_mod.probe_model", return_value=True), \
+             patch("ghflow_runner.loop.run_cli", side_effect=fake_cli):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                ret = runner_cli.main([
+                    "--model", "lmstudio/test", "--review-model", "lmstudio/review",
+                    "--no-symbol-indexing", "--no-notebook", "--notes-dir", tmp,
+                    *extra_args,
+                ])
+        return ret, calls, out.getvalue()
+
+    def test_main_reads_evidence_only_when_observe_risk_is_enabled(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ret, calls, _ = self._run_observe_risk_main(tmp, [])
+            self.assertEqual(ret, 0)
+            self.assertEqual([c for c in calls if c[:2] == ("pr", "files")], [])
+            report = json.loads((Path(tmp) / "monitor.json").read_text(encoding="utf-8"))
+            self.assertEqual(report["risk_observations"], [])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            policy_path = Path(tmp) / "policy.json"
+            policy_path.write_text(json.dumps({"allowed_paths": ["docs/"], "max_files": 5}),
+                                   encoding="utf-8")
+            ret, calls, out = self._run_observe_risk_main(
+                tmp, ["--observe-risk", "--risk-policy", str(policy_path)])
+            self.assertEqual(ret, 0)
+            self.assertEqual([c[:2] for c in calls if c[:2] == ("pr", "files")],
+                             [("pr", "files")])
+            report = json.loads((Path(tmp) / "monitor.json").read_text(encoding="utf-8"))
+            self.assertEqual(len(report["risk_observations"]), 1)
+            record = report["risk_observations"][0]
+            self.assertEqual(record["result"], "would-qualify")
+            self.assertFalse(record["grants_merge_permission"])
+            self.assertIn("no merge permission", record["statement"])
+
+
+class AutoMergeTests(unittest.TestCase):
+    def _base_facts(self):
+        return {
+            "base_ci": {"commit": "a", "summary": "green",
+                        "checks": [{"name": "check", "state": "passed"}]},
+            "project_facts": {"present": True, "origin": {"present": True, "stale_sources": []}},
+        }
+
+    def test_auto_merge_eligible_respects_hold(self):
+        self.assertTrue(run_queue.auto_merge_eligible({"labels": ["merge:auto", "triage:ready"]}))
+        self.assertFalse(run_queue.auto_merge_eligible({"labels": ["triage:ready"]}))
+        self.assertFalse(run_queue.auto_merge_eligible({"labels": ["merge:auto", "merge:hold"]}))
+
+    def test_done_with_auto_merge_flag_and_label_merges_and_skips_in_review_reset(self):
+        state = {
+            "issue": "https://github.com/o/r/issues/7", "number": 7,
+            "labels": ["triage:ready", "merge:auto"],
+            "pr": {"url": "https://github.com/o/r/pull/8", "head": "abcdef1234567",
+                   "is_draft": False, "state": "OPEN", "mergeable": "MERGEABLE",
+                   "base_behind_by": 0},
+            "ci": "green", "pending_review_requests": [], "review_summary": {"state": "none"},
+            "review_verdicts": [{"head": "abcdef1234567", "verdict": "clean"}],
+        }
+        board = {"in_flight": [], "parked": [], "selection": [{"number": 7, "issue": state["issue"]}]}
+        calls = []
+
+        def fake_cli(*args, cwd=None):
+            calls.append(args)
+            if args and args[0] == "facts":
+                return self._base_facts(), 0
+            if args and args[0] == "identity":
+                return {"login": "MokaGnome", "ready": True}, 0
+            if args and args[0] == "exec":
+                return {"login": "MokaGnome"}, 0
+            if args and args[0] == "pr" and args[1] == "merge-train":
+                return {"merged": [{"pr": "o/r#8", "merge_commit": "deadbeef"}]}, 0
+            if args and args[0] == "queue":
+                return {"rows": [{"issue": "o/r#7"}]}, 0
+            return {}, 0
+
+        board_moves = []
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch("ghflow_runner.loop.discover_project", return_value=("o", 12)), \
+             patch("ghflow_runner.loop.acquire_run_lock"), \
+             patch("ghflow_runner.loop.check_active_runs"), \
+             patch("ghflow_runner.loop.observe_board", return_value=board), \
+             patch("ghflow_runner.loop.observe_issue", return_value=state), \
+             patch("ghflow_runner.loop.set_board_status", side_effect=lambda *a, **k: board_moves.append(a[1])), \
+             patch("ghflow_runner.loop.run_cli", side_effect=fake_cli):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                ret = runner_cli.main([
+                    "--model", "lmstudio/test", "--review-model", "lmstudio/review",
+                    "--once", "--no-notebook", "--no-symbol-indexing",
+                    "--auto-merge", "--authorization", "Les authorized merge:auto",
+                    "--notes-dir", tmp,
+                ])
+
+        self.assertEqual(ret, 0)
+        train_calls = [c for c in calls if c[:2] == ("pr", "merge-train")]
+        self.assertEqual(len(train_calls), 1)
+        self.assertIn("--require-auto-label", train_calls[0])
+        self.assertIn("Les authorized merge:auto", train_calls[0])
+        self.assertNotIn("In review", board_moves)
+        self.assertIn("Auto-merged", out.getvalue())
+
+    def test_done_without_auto_merge_flag_keeps_in_review(self):
+        state = {
+            "issue": "https://github.com/o/r/issues/7", "number": 7,
+            "labels": ["triage:ready", "merge:auto"],
+            "pr": {"url": "https://github.com/o/r/pull/8", "head": "abcdef1234567",
+                   "is_draft": False, "state": "OPEN", "mergeable": "MERGEABLE",
+                   "base_behind_by": 0},
+            "ci": "green", "pending_review_requests": [], "review_summary": {"state": "none"},
+            "review_verdicts": [{"head": "abcdef1234567", "verdict": "clean"}],
+        }
+        board = {"in_flight": [], "parked": [], "selection": [{"number": 7, "issue": state["issue"]}]}
+        calls = []
+
+        def fake_cli(*args, cwd=None):
+            calls.append(args)
+            if args and args[0] == "facts":
+                return self._base_facts(), 0
+            if args and args[0] == "identity":
+                return {"login": "MokaGnome", "ready": True}, 0
+            if args and args[0] == "exec":
+                return {"login": "MokaGnome"}, 0
+            if args and args[0] == "queue":
+                return {"rows": [{"issue": "o/r#7"}]}, 0
+            return {}, 0
+
+        board_moves = []
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch("ghflow_runner.loop.discover_project", return_value=("o", 12)), \
+             patch("ghflow_runner.loop.acquire_run_lock"), \
+             patch("ghflow_runner.loop.check_active_runs"), \
+             patch("ghflow_runner.loop.observe_board", return_value=board), \
+             patch("ghflow_runner.loop.observe_issue", return_value=state), \
+             patch("ghflow_runner.loop.set_board_status", side_effect=lambda *a, **k: board_moves.append(a[1])), \
+             patch("ghflow_runner.loop.run_cli", side_effect=fake_cli):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                ret = runner_cli.main([
+                    "--model", "lmstudio/test", "--review-model", "lmstudio/review",
+                    "--once", "--no-notebook", "--no-symbol-indexing",
+                    "--notes-dir", tmp,
+                ])
+
+        self.assertEqual(ret, 0)
+        self.assertEqual([c for c in calls if c[:2] == ("pr", "merge-train")], [])
+        self.assertIn("In review", board_moves)
+
+    def test_auto_merge_conflict_or_refusal_falls_back_to_in_review_and_continues(self):
+        state = {
+            "issue": "https://github.com/o/r/issues/7", "number": 7,
+            "labels": ["triage:ready", "merge:auto"],
+            "pr": {"url": "https://github.com/o/r/pull/8", "head": "abcdef1234567",
+                   "is_draft": False, "state": "OPEN", "mergeable": "MERGEABLE",
+                   "base_behind_by": 0},
+            "ci": "green", "pending_review_requests": [], "review_summary": {"state": "none"},
+            "review_verdicts": [{"head": "abcdef1234567", "verdict": "clean"}],
+        }
+        board = {"in_flight": [], "parked": [], "selection": [{"number": 7, "issue": state["issue"]}]}
+
+        def fake_cli(*args, cwd=None):
+            if args and args[0] == "facts":
+                return self._base_facts(), 0
+            if args and args[0] == "identity":
+                return {"login": "MokaGnome", "ready": True}, 0
+            if args and args[0] == "exec":
+                return {"login": "MokaGnome"}, 0
+            if args and args[0] == "pr" and args[1] == "merge-train":
+                return {"merged": [], "items": [{"reason": "The PR conflicts with its base."}]}, 3
+            if args and args[0] == "queue":
+                return {"rows": [{"issue": "o/r#7"}]}, 0
+            return {}, 0
+
+        board_moves = []
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch("ghflow_runner.loop.discover_project", return_value=("o", 12)), \
+             patch("ghflow_runner.loop.acquire_run_lock"), \
+             patch("ghflow_runner.loop.check_active_runs"), \
+             patch("ghflow_runner.loop.observe_board", return_value=board), \
+             patch("ghflow_runner.loop.observe_issue", return_value=state), \
+             patch("ghflow_runner.loop.set_board_status", side_effect=lambda *a, **k: board_moves.append(a[1])), \
+             patch("ghflow_runner.loop.run_cli", side_effect=fake_cli):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                ret = runner_cli.main([
+                    "--model", "lmstudio/test", "--review-model", "lmstudio/review",
+                    "--once", "--no-notebook", "--no-symbol-indexing",
+                    "--auto-merge", "--notes-dir", tmp,
+                ])
+
+        self.assertEqual(ret, 0)
+        self.assertIn("In review", board_moves)
+        self.assertIn("Auto-merge skipped", out.getvalue())
+
+    def test_auto_merge_respects_merge_hold_and_missing_label_in_main(self):
+        for labels in (["triage:ready", "merge:auto", "merge:hold"], ["triage:ready"]):
+            state = {
+                "issue": "https://github.com/o/r/issues/7", "number": 7,
+                "labels": labels,
+                "pr": {"url": "https://github.com/o/r/pull/8", "head": "abcdef1234567", "is_draft": False},
+                "ci": "green", "pending_review_requests": [],
+                "review_verdicts": [{"head": "abcdef1234567", "verdict": "clean"}],
+            }
+            board = {"in_flight": [], "parked": [], "selection": [{"number": 7, "issue": state["issue"]}]}
+            calls = []
+
+            def fake_cli(*args, cwd=None):
+                calls.append(args)
+                if args and args[0] == "facts":
+                    return self._base_facts(), 0
+                if args and args[0] == "identity":
+                    return {"login": "MokaGnome", "ready": True}, 0
+                if args and args[0] == "exec":
+                    return {"login": "MokaGnome"}, 0
+                if args and args[0] == "queue":
+                    return {"rows": [{"issue": "o/r#7"}]}, 0
+                return {}, 0
+
+            board_moves = []
+            with tempfile.TemporaryDirectory() as tmp, \
+                 patch("ghflow_runner.loop.discover_project", return_value=("o", 12)), \
+                 patch("ghflow_runner.loop.acquire_run_lock"), \
+                 patch("ghflow_runner.loop.check_active_runs"), \
+                 patch("ghflow_runner.loop.observe_board", return_value=board), \
+                 patch("ghflow_runner.loop.observe_issue", return_value=state), \
+                 patch("ghflow_runner.loop.set_board_status", side_effect=lambda *a, **k: board_moves.append(a[1])), \
+                 patch("ghflow_runner.loop.run_cli", side_effect=fake_cli):
+                ret = runner_cli.main([
+                    "--model", "lmstudio/test", "--review-model", "lmstudio/review",
+                    "--once", "--no-notebook", "--no-symbol-indexing",
+                    "--auto-merge", "--notes-dir", tmp,
+                ])
+            self.assertEqual(ret, 0)
+            self.assertEqual([c for c in calls if c[:2] == ("pr", "merge-train")], [])
+            self.assertIn("In review", board_moves)
+
+    def test_compose_prompt_remote_repair_conflict(self):
+        prompt = runner_prompts.compose_prompt(
+            "/skill", "Resolve conflict in worktree", step="repair-conflict", remote=True,
+        )
+        self.assertIn("`repair-conflict`", prompt)
+        self.assertIn("GHFLOW_CLI", prompt)
+        self.assertIn("Resolve conflict in worktree", prompt)
+
+    def test_remote_address_pr_review_directive_owns_the_workspace(self):
+        text = runner_prompts.remote_address_pr_review_directive(
+            "https://github.com/o/r/issues/7", "https://github.com/o/r/pull/8",
+            "issue-7-fix", base_branch="main",
+        )
+        self.assertIn("worktree ensure https://github.com/o/r/issues/7 --branch issue-7-fix --base main", text)
+        self.assertIn("pr-state PR_URL", text)
+        self.assertIn("git push origin HEAD:issue-7-fix", text)
+        self.assertIn("the runner does not push this branch for you", text)
+        self.assertIn("Do not merge.", text)
+
+    def test_remote_worker_repair_conflict_dispatches_without_local_worktree(self):
+        facts = {
+            "base_ci": {"commit": "a", "summary": "green",
+                        "checks": [{"name": "check", "state": "passed"}]},
+            "project_facts": {"present": True, "origin": {"present": True, "stale_sources": []}},
+        }
+        conflicting = {
+            "issue": "https://github.com/o/r/issues/2199", "number": 2199,
+            "title": "follow worker logs", "labels": ["triage:ready"],
+            "pr": {"url": "https://github.com/o/r/pull/2246", "head": "oldsha1",
+                   "head_branch": "issue-2199-follow", "base": "main",
+                   "is_draft": False, "mergeable": "CONFLICTING"},
+            "ci": "green", "pending_review_requests": [],
+            "review_verdicts": [{"head": "oldsha1", "verdict": "clean"}],
+        }
+        done_state = {
+            "issue": "https://github.com/o/r/issues/2199", "number": 2199,
+            "title": "follow worker logs", "labels": ["triage:ready"],
+            "pr": {"url": "https://github.com/o/r/pull/2246", "head": "newsha2",
+                   "head_branch": "issue-2199-follow", "base": "main",
+                   "is_draft": False, "mergeable": "MERGEABLE"},
+            "ci": "green", "pending_review_requests": [],
+            "review_verdicts": [{"head": "newsha2", "verdict": "clean"}],
+        }
+        observed_seq = iter([conflicting, done_state])
+        seen_steps = []
+
+        def fake_run_session(step, issue_url, notes_dir, step_options, **kwargs):
+            seen_steps.append((step, step_options.get("branch"), step_options.get("extra_text")))
+            return True, "ses_repair"
+
+        def fake_cli(*args, cwd=None):
+            if args and args[0] == "facts":
+                return facts, 0
+            if args and args[0] == "identity":
+                return {"login": "MokaGnome", "ready": True}, 0
+            if args and args[0] == "exec":
+                return {"login": "MokaGnome"}, 0
+            if args and args[0] == "queue":
+                return {"rows": [{"issue": "o/r#2199"}]}, 0
+            return {}, 0
+
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch("ghflow_runner.loop.discover_project", return_value=("o", 6)), \
+             patch("ghflow_runner.loop.acquire_run_lock"), \
+             patch("ghflow_runner.loop.check_active_runs"), \
+             patch("ghflow_runner.loop.observe_issue", side_effect=lambda *a, **k: next(observed_seq)), \
+             patch("ghflow_runner.session.run_session", side_effect=fake_run_session), \
+             patch("ghflow_runner.loop.set_board_status"), \
+             patch("ghflow_runner.loop.run_cli", side_effect=fake_cli):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                ret = runner_cli.main([
+                    "--issue", "https://github.com/o/r/issues/2199",
+                    "--model", "lmstudio/test", "--review-model", "lmstudio/review",
+                    "--worker-skill-dir", "/workspace/ghflow",
+                    "--once", "--no-notebook", "--no-symbol-indexing",
+                    "--notes-dir", tmp,
+                ])
+
+        self.assertEqual(ret, 0)
+        self.assertEqual(len(seen_steps), 1)
+        self.assertEqual(seen_steps[0][0], "repair-conflict")
+        self.assertEqual(seen_steps[0][1], "issue-2199-follow")
+        self.assertIn("git fetch origin main && git merge --no-edit origin/main", seen_steps[0][2])
+        self.assertIn("Do not merge; a fresh review must cover the repaired head.", seen_steps[0][2])
+
+    def test_merge_train_flag_requires_authorization_and_delegates(self):
+        with self.assertRaises(SystemExit) as ctx:
+            runner_cli.main([
+                "--merge-train", "--pr", "10", "--model", "lmstudio/test", "--review-model", "lmstudio/review",
+            ])
+        self.assertNotEqual(ctx.exception.code, 0)
+
+        with patch("merge_train.run_from_queue_args", return_value=0) as delegate:
+            ret = runner_cli.main([
+                "--merge-train", "--pr", "10", "--authorization", "User authorized",
+                "--model", "lmstudio/test", "--review-model", "lmstudio/review",
+                "--local-provider", "lmstudio",
+            ])
+        self.assertEqual(ret, 0)
+        delegate.assert_called_once()
+
+    def test_merge_train_repair_conflicts_flag_reaches_the_coordinator(self):
+        with patch("merge_train.run_from_queue_args", return_value=0) as delegate:
+            ret = runner_cli.main([
+                "--merge-train", "--pr", "10", "--no-repair-conflicts",
+                "--authorization", "User authorized",
+                "--model", "lmstudio/test", "--review-model", "lmstudio/review",
+                "--local-provider", "lmstudio",
+            ])
+        self.assertEqual(ret, 0)
+        self.assertFalse(delegate.call_args[0][0].repair_conflicts)
+
+        with patch("merge_train.run_from_queue_args", return_value=0) as delegate:
+            ret = runner_cli.main([
+                "--merge-train", "--pr", "10", "--repair-conflicts",
+                "--authorization", "User authorized",
+                "--model", "lmstudio/test", "--review-model", "lmstudio/review",
+                "--local-provider", "lmstudio",
+            ])
+        self.assertEqual(ret, 0)
+        self.assertTrue(delegate.call_args[0][0].repair_conflicts)
+
+    def test_observe_issue_prefers_issue_url_repo_over_facts_remote(self):
+        cli_calls = []
+
+        def fake_cli(*args, cwd=None):
+            cli_calls.append(args)
+            if args[:2] == ("facts", "--issue"):
+                return {
+                    "repository": {"remote": "o/wrong-checkout"},
+                    "issue": {
+                        "url": "https://github.com/o/right-repo/issues/42",
+                        "number": 42,
+                        "title": "Cross-repo test",
+                        "body": "",
+                        "labels": [],
+                        "prs": [{"number": 99, "state": "OPEN", "url": "https://github.com/o/right-repo/pull/99"}],
+                    },
+                }, 0
+            if args and args[0] == "pr-state":
+                return {"ci": "green", "head": "abc", "state": "OPEN"}, 0
+            return {}, 0
+
+        state = run_queue.observe_issue("https://github.com/o/right-repo/issues/42", cli_fn=fake_cli)
+        self.assertEqual(state["repo"], "o/right-repo")
+        self.assertIn(("pr-state", "99", "--repo=o/right-repo"), cli_calls)
+
+    def test_remote_review_compose_prompt_inlines_review_rules_without_controller_paths(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            skill_dir = Path(tmp)
+            slim_dir = skill_dir / "skills" / "review-slim"
+            slim_dir.mkdir(parents=True)
+            (slim_dir / "SKILL.md").write_text(
+                "---\nname: ghflow-review-slim\n---\n"
+                "## 1. Tool setup\nexport GHFLOW_CLI=\"ABSOLUTE_SKILL_DIRECTORY/cli/ghflow.py\"\n\n"
+                "## 3. What to examine\nCheck requirements.\n\n"
+                "## 4. Post the review verdict\nUse `review verdict`.\n",
+                encoding="utf-8",
+            )
+            prompt = runner_prompts.compose_prompt(skill_dir, "Handoff", step="review-changes", remote=True)
+        self.assertIn("on a worker that owns its workspace", prompt)
+        self.assertIn("## 3. What to examine", prompt)
+        self.assertIn("## 4. Post the review verdict", prompt)
+        self.assertNotIn("ABSOLUTE_SKILL_DIRECTORY", prompt)
+
+    def test_review_changes_directive_requires_review_verdict_not_pr_comment(self):
+        state = {
+            "issue": "https://github.com/o/r/issues/55", "number": 55,
+            "title": "Fix bug", "repo": "o/r", "labels": ["triage:ready"],
+            "pr": {"number": 56, "url": "https://github.com/o/r/pull/56",
+                   "head": "abc1234", "head_branch": "issue-55-fix-bug",
+                   "base": "main", "is_draft": False, "state": "OPEN"},
+            "ci": "green", "review_verdicts": [], "pending_review_requests": [],
+        }
+        done_state = dict(state, review_verdicts=[{"head": "abc1234", "verdict": "clean"}])
+        observed = iter([state, done_state])
+        captured = []
+
+        def fake_session(step, issue_url, notes_dir, step_options, **kwargs):
+            captured.append((step, step_options.get("extra_text", "")))
+            return True, "ses_rev"
+
+        def fake_cli(*args, cwd=None):
+            if args and args[0] == "facts":
+                return {"repository": {"remote": "o/r", "default_branch": "main"}}, 0
+            if args and args[0] == "identity":
+                return {"login": "MokaGnome", "ready": True}, 0
+            if args and args[0] == "exec":
+                return {"login": "MokaGnome"}, 0
+            return {}, 0
+
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch("ghflow_runner.loop.discover_project", return_value=("o", 6)), \
+             patch("ghflow_runner.loop.acquire_run_lock"), \
+             patch("ghflow_runner.loop.check_active_runs"), \
+             patch("ghflow_runner.loop.observe_issue", side_effect=lambda *a, **k: next(observed)), \
+             patch("ghflow_runner.session.run_session", side_effect=fake_session), \
+             patch("ghflow_runner.loop.set_board_status"), \
+             patch("ghflow_runner.loop.run_cli", side_effect=fake_cli):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                ret = runner_cli.main([
+                    "--issue", state["issue"], "--model", "lmstudio/test",
+                    "--review-model", "lmstudio/review",
+                    "--worker-skill-dir", "/workspace/ghflow",
+                    "--once", "--no-notebook", "--no-symbol-indexing",
+                    "--notes-dir", tmp,
+                ])
+        self.assertEqual(ret, 0)
+        self.assertEqual(len(captured), 1)
+        extra = captured[0][1]
+        self.assertIn("review verdict https://github.com/o/r/pull/56", extra)
+        self.assertIn("Do NOT post the verdict with `pr comment`", extra)
+        self.assertNotIn("Post the verdict comment directly with `pr comment`", extra)
+
+    def test_dispatch_facts_refresh_runs_exec_git_writes_in_worktree_cwd(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            primary_root = Path(tmp) / "primary"
+            primary_root.mkdir()
+            exec_cwds = []
+
+            def fake_cli(*args, cwd=None):
+                if args[:3] == ("exec", "--", "git") and "worktree" in args:
+                    path = Path(args[args.index("add") + 3])
+                    (path / ".ghflow").mkdir(parents=True)
+                    (path / ".ghflow" / "project.md").write_text("---\n---\n", encoding="utf-8")
+                    return {}, 0
+                if args[:3] == ("exec", "--", "git"):
+                    exec_cwds.append((args, cwd))
+                    return {}, 0
+                if args[:2] == ("facts", "refresh"):
+                    return {"changed": True, "updated": ["Makefile"]}, 0
+                if args[:1] == ("facts",):
+                    return {"project_facts": {"present": True, "stale_sources": []}}, 0
+                return {}, 0
+
+            facts = {
+                "project_facts": {"origin": {"present": True, "stale_sources": [{"path": "Makefile"}]}},
+                "repository": {"remote": "o/r", "default_branch": "main"},
+                "checkout": {"primary_root": str(primary_root)},
+            }
+            with patch("ghflow_runner.loop.git_output", side_effect=lambda a, cwd=None: ".ghflow/project.md" if a and a[0] == "diff" else "f" * 40):
+                record, _ = run_queue.dispatch_facts_refresh(
+                    facts, {"cwd": str(primary_root)}, Path(tmp), cli_fn=fake_cli)
+
+            self.assertEqual(record["status"], "refreshed", record)
+            self.assertEqual(len(exec_cwds), 3)
+            for _, used_cwd in exec_cwds:
+                self.assertEqual(used_cwd, record["path"])
+                self.assertNotEqual(used_cwd, str(primary_root))
+
+
+class BoardReconcileTests(unittest.TestCase):
+    """Reconcile only selected open PRs against live GitHub state at run stop."""
+
+    def _record(self, pr_url="https://github.com/o/r/pull/8"):
+        return {"issue": "https://github.com/o/r/issues/7", "pr": pr_url, "endpoint": "DONE"}
+
+    def _run(self, cli_fn, records=None, owner="o", project=12):
+        return run_queue.reconcile_selected_prs(
+            records if records is not None else [self._record()], [],
+            owner=owner, project=project, cli_fn=cli_fn)
+
+    def test_open_ready_green_pr_moves_to_in_review(self):
+        board_calls = []
+
+        def fake_cli(*args, cwd=None):
+            if args[:1] == ("pr-state",):
+                return {"state": "OPEN", "is_draft": False, "mergeable": "MERGEABLE",
+                        "ci": "green", "head": "abc"}, 0
+            if args[:2] == ("board", "set-status"):
+                board_calls.append(args)
+                return {"action": "moved", "before": "In progress", "after": "In review"}, 0
+            return {}, 0
+
+        result = self._run(fake_cli)
+        self.assertEqual(len(result["items"]), 1)
+        entry = result["items"][0]
+        self.assertEqual(entry["action"], "moved")
+        self.assertEqual(entry["before"], "In progress")
+        self.assertEqual(entry["after"], "In review")
+        self.assertEqual(entry["github"]["ci"], "green")
+        self.assertEqual(board_calls[0][-1], "In review")
+
+    def test_merged_pr_moves_to_done(self):
+        def fake_cli(*args, cwd=None):
+            if args[:1] == ("pr-state",):
+                return {"state": "MERGED", "is_draft": False, "mergeable": "UNKNOWN",
+                        "ci": None, "head": "abc"}, 0
+            if args[:2] == ("board", "set-status"):
+                return {"action": "moved", "before": "In review", "after": "Done"}, 0
+            return {}, 0
+
+        entry = self._run(fake_cli)["items"][0]
+        self.assertEqual(entry["action"], "moved")
+        self.assertEqual(entry["after"], "Done")
+
+    def test_draft_and_pending_ci_leave_the_board_unchanged(self):
+        for state in ({"state": "OPEN", "is_draft": True, "mergeable": "MERGEABLE", "ci": "green"},
+                      {"state": "OPEN", "is_draft": False, "mergeable": "MERGEABLE", "ci": "pending"},
+                      {"state": "OPEN", "is_draft": False, "mergeable": "CONFLICTING", "ci": "green"}):
+            wrote = []
+
+            def fake_cli(*args, cwd=None, state=state):
+                if args[:1] == ("pr-state",):
+                    return state, 0
+                if args[:2] == ("board", "set-status"):
+                    wrote.append(args)
+                return {}, 0
+
+            entry = self._run(fake_cli)["items"][0]
+            self.assertEqual(entry["action"], "skipped", state)
+            self.assertTrue(entry["reason"])
+            self.assertEqual(wrote, [], state)
+            self.assertEqual(entry["github"]["ci"], state["ci"])
+            self.assertEqual(entry["github"]["mergeable"], state["mergeable"])
+            self.assertEqual(entry["github"]["draft"], state["is_draft"])
+
+    def test_unreadable_pr_state_is_recorded_and_nonfatal(self):
+        def fake_cli(*args, cwd=None):
+            if args[:1] == ("pr-state",):
+                return {"errors": [{"part": "pr", "error": "boom"}]}, 1
+            if args[:2] == ("board", "set-status"):
+                raise AssertionError("a board write must not follow an unreadable PR")
+            return {}, 0
+
+        entry = self._run(fake_cli)["items"][0]
+        self.assertEqual(entry["action"], "error")
+        self.assertIn("no readable state", entry["reason"])
+
+    def test_board_write_failure_is_recorded_and_nonfatal(self):
+        def fake_cli(*args, cwd=None):
+            if args[:1] == ("pr-state",):
+                return {"state": "MERGED", "is_draft": False, "mergeable": "UNKNOWN",
+                        "ci": None, "head": "abc"}, 0
+            if args[:2] == ("board", "set-status"):
+                return {"action": "refused", "reason": "stale status",
+                        "before": "In review", "after": "In review"}, 3
+            return {}, 0
+
+        entry = self._run(fake_cli)["items"][0]
+        self.assertEqual(entry["action"], "error")
+        self.assertEqual(entry["reason"], "stale status")
+
+    def test_no_board_configured_skips_reconciliation(self):
+        def fake_cli(*args, cwd=None):
+            raise AssertionError("no reads or writes without --owner/--project")
+
+        result = self._run(fake_cli, owner=None, project=None)
+        self.assertTrue(result["skipped"])
+        self.assertEqual(result["items"], [])
+
+    def test_only_selected_issues_with_a_pr_are_visited(self):
+        calls = []
+        records = [
+            self._record(),
+            {"issue": "https://github.com/o/r/issues/9", "pr": None},
+        ]
+
+        def fake_cli(*args, cwd=None):
+            calls.append(args)
+            if args[:1] == ("pr-state",):
+                return {"state": "OPEN", "is_draft": False, "mergeable": "MERGEABLE",
+                        "ci": "green"}, 0
+            if args[:2] == ("board", "set-status"):
+                return {"action": "unchanged", "before": "In review", "after": "In review"}, 0
+            return {}, 0
+
+        result = self._run(fake_cli, records=records)
+        self.assertEqual([entry["issue"] for entry in result["items"]],
+                         ["https://github.com/o/r/issues/7"])
+        self.assertEqual(len([c for c in calls if c[:2] == ("board", "set-status")]), 1)
+
+
+class SummaryCoverageTests(unittest.TestCase):
+    """The final summary names every selected issue, started or not."""
+
+    def test_not_started_issue_gets_a_row_and_coverage_passes(self):
+        records = [
+            {"issue": "https://github.com/o/r/issues/7", "pr": "https://github.com/o/r/pull/8",
+             "endpoint": "DONE"},
+            {"issue": "https://github.com/o/r/issues/9", "pr": None,
+             "endpoint": "not-started", "note": "run completed"},
+        ]
+
+        def fake_cli(*args, cwd=None):
+            # Deliberately omit #9: the runner must still emit its row.
+            self.assertEqual(args[:2], ("queue", "summary"))
+            return {"rows": [{"issue": "o/r#7"}], "table": "| summary |\n"}, 0
+
+        summary = run_queue.build_summary_rows(records, "o", 12, cli_fn=fake_cli)
+        numbers = sorted(run_queue.monitor_mod._issue_number(row["issue"])
+                         for row in summary["rows"])
+        self.assertEqual(numbers, [7, 9])
+        row_9 = next(row for row in summary["rows"]
+                     if run_queue.monitor_mod._issue_number(row["issue"]) == 9)
+        self.assertEqual(row_9["endpoint"], "not-started")
+        self.assertEqual(row_9["note"], "run completed")
+
+        running = monitor.Monitor(".", write=False)
+        running.finish(records=records, selection=[{"number": 7}, {"number": 9}])
+        running.summary_coverage(summary["rows"])
+        coverage = next(check for check in running.checks
+                        if check["name"] == "summary_coverage")
+        self.assertEqual(coverage["state"], monitor.PASS)
+        self.assertEqual(coverage["evidence"]["rows"], [7, 9])
+
+    def test_missing_board_rows_fall_back_to_run_records(self):
+        records = [{"issue": "https://github.com/o/r/issues/7", "endpoint": "not-started",
+                    "note": "budget floor"}]
+
+        def fake_cli(*args, cwd=None):
+            return {"errors": [{"part": "queue", "error": "unreadable"}], "rows": None}, 2
+
+        summary = run_queue.build_summary_rows(records, "o", 12, cli_fn=fake_cli)
+        self.assertIn("exited 2", summary["message"])
+        self.assertEqual(len(summary["rows"]), 1)
+        self.assertEqual(summary["rows"][0]["endpoint"], "not-started")
+        self.assertEqual(summary["rows"][0]["note"], "budget floor")
+
+    def test_no_board_names_rows_from_run_records(self):
+        records = [{"issue": "https://github.com/o/r/issues/7", "endpoint": "DONE"}]
+
+        def fake_cli(*args, cwd=None):
+            raise AssertionError("no queue read without a board")
+
+        summary = run_queue.build_summary_rows(records, cli_fn=fake_cli)
+        self.assertEqual(len(summary["rows"]), 1)
+        self.assertIn("No board configured", summary["message"])
+
+
+if __name__ == "__main__":
+    unittest.main()

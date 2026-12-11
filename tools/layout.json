@@ -50,16 +50,7 @@
       "scripts/delete-merged-branches.py",
       "scripts/delete-merged-branches.sh",
       "scripts/merge_train.py",
-      "scripts/monitor.py",
-      "scripts/narrative.py",
-      "scripts/run_queue.py",
-      "scripts/runner_action.py",
-      "scripts/runner_prompts.py",
-      "scripts/runner_records.py",
-      "scripts/runner_session.py",
-      "scripts/runner_workspace.py",
-      "scripts/scheduler_observer.py",
-      "scripts/worker.py"
+      "scripts/run_queue.py"
     ]
   },
   "tools": [

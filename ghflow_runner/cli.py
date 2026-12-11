@@ -1,0 +1,161 @@
+"""Controller CLI: argument parsing, startup dispatch, and the run entrypoint.
+
+The run lifecycle lives in ``loop``; this module owns the flag surface and the
+validation that must fail before any state is touched.
+"""
+
+import argparse
+import sys
+from pathlib import Path
+
+from . import loop
+from . import monitor as monitor_mod
+from . import narrative
+from . import session as runner_session
+from .loop import (DEFAULT_FLOOR_MINUTES, DEFAULT_LOCAL_STEP_IDLE_TIMEOUT, LOCAL_MODEL_PROVIDERS_ENV,
+                   setting)
+from .providers import worker
+
+
+def build_parser():
+    """Build the controller's parser; the option surface is frozen behavior."""
+    parser = argparse.ArgumentParser(prog="ghflow-runner", description="Deterministic runner for unattended delivery from the project board.")
+    parser.add_argument("--owner", help="project board owner login")
+    parser.add_argument("--project", help="project board number or OWNER/NUMBER")
+    parser.add_argument("--parent", action="append", dest="parents",
+                        help="parent issue number, URL, or OWNER/REPO#NUMBER to burndown; repeat for several parents")
+    parser.add_argument("--issue",
+                        help="drive one issue URL directly, bypassing parent and board selection")
+    parser.add_argument("--exclude", help="comma-separated issue numbers to skip when selecting from --parent (e.g. 1294,1295)")
+    parser.add_argument("--state-cache", metavar="FILE",
+                        help="read and refresh a warmed ProjectState cache; a miss does a full observation")
+    parser.add_argument("--require-label", action="append", default=[],
+                        help="only select children carrying this label; repeat for several labels")
+    parser.add_argument("--exclude-label", action="append", default=[],
+                        help="skip children carrying this label; repeat for several labels")
+    parser.add_argument("--model", required=True,
+                        help="local implementation model in OpenCode's provider/model format (e.g. lmstudio/qwen3.8-27b-mlx@4bit)")
+    parser.add_argument("--review-model", required=True,
+                        help="local review model in OpenCode's provider/model format (e.g. lmstudio/recursivesi/flint)")
+    parser.add_argument("--provider", help="local provider prefix for a model ID without a slash (e.g. lmstudio, ollama)")
+    parser.add_argument("--allow-remote-models", action="store_true",
+                        help="allow homelab gateway or cloud providers (e.g. otari/); local models remain the default")
+    parser.add_argument("--local-provider", action="append", default=[], metavar="NAME",
+                        help="provider prefix to treat as local, repeatable; adds to "
+                             f"{LOCAL_MODEL_PROVIDERS_ENV} (there is no built-in default)")
+    parser.add_argument("--hours", type=float, default=8.0, help="maximum run duration in hours (default 8)")
+    parser.add_argument("--floor", type=int, default=DEFAULT_FLOOR_MINUTES, help="minimum minutes required to start a new issue")
+    parser.add_argument("--once", action="store_true", help="drive exactly one item to desired state and exit")
+    parser.add_argument("--conflict-repair", action="store_true", dest="conflict_repair",
+                        help="this run is a merge-train conflict repair: waive the "
+                             "triage:needs-attention veto, since that label was applied by the "
+                             "train's own park for the conflict being repaired")
+    parser.add_argument("--allow-concurrent", action="store_true", help="bypass active session check")
+    parser.add_argument("--skill-dir", default=str(Path(__file__).resolve().parent.parent), help="path to ghflow skill root")
+    parser.add_argument("--worker-skill-dir", default=None,
+                        help="path to ghflow skill root inside the worker's filesystem; "
+                             "enables remote worker mode where the worker owns its workspace "
+                             "(default: GHFLOW_WORKER_SKILL_DIR or the config file's worker_skill_dir)")
+    parser.add_argument("--notes-dir", help="custom task notes directory")
+    parser.add_argument("--max-turns", type=int, default=None,
+                        help="maximum turns per session (default 150)")
+    parser.add_argument("--session-timeout", type=int, default=runner_session.DEFAULT_SESSION_TIMEOUT, help="maximum seconds per session (default 5400)")
+    parser.add_argument("--step-idle-timeout", type=int, default=runner_session.DEFAULT_STEP_IDLE_TIMEOUT,
+                        help=f"maximum idle seconds without stream events before session abort (default {runner_session.DEFAULT_STEP_IDLE_TIMEOUT}); a local-model step uses the greater of this value and --local-step-idle-timeout")
+    parser.add_argument("--local-step-idle-timeout", type=int, default=DEFAULT_LOCAL_STEP_IDLE_TIMEOUT,
+                        help=f"minimum idle seconds for a local-model step; takes the greater of this and --step-idle-timeout (default {DEFAULT_LOCAL_STEP_IDLE_TIMEOUT})")
+    parser.add_argument("--context-warn-tokens", type=int, default=runner_session.DEFAULT_CONTEXT_WARN_TOKENS,
+                        help=f"warn when a step reaches this input and cached-prompt token count (default {runner_session.DEFAULT_CONTEXT_WARN_TOKENS})")
+    parser.add_argument("--max-context-tokens", type=int, default=runner_session.DEFAULT_MAX_CONTEXT_TOKENS,
+                        help="stop a session at a step boundary at this input and cached-prompt token count (default 0, off)")
+    parser.add_argument("--no-precompute-gates", action="store_true",
+                        help="do not run pre-computed test gates before review-changes")
+    parser.add_argument("--require-facts-refresh", action="store_true",
+                        help="stop before the first issue when a stale-facts refresh fails")
+    parser.add_argument("--no-symbol-indexing", action="store_true",
+                        help="do not index subsystem symbols before implement-issue")
+    parser.add_argument("--narrative-category", default=narrative.DEFAULT_CATEGORY, help="discussion category slug for the run notebook (default lab-notebook)")
+    parser.add_argument("--no-notebook", action="store_true", help="do not publish the run narrative to GitHub Discussions")
+    parser.add_argument("--dry-run-scheduler", action="store_true",
+                        help="record read-only scheduler evidence at each controller boundary "
+                             "(the dispatcher already executes the scheduler decision)")
+    parser.add_argument("--no-deterministic-pr", action="store_true",
+                        help="dispatch an LLM worker session for submit-pr instead of submitting deterministically")
+    parser.add_argument("--monitor-interval", type=int, default=monitor_mod.DEFAULT_INTERVAL_SECONDS,
+                        help=f"seconds between monitor samples during a session (default {monitor_mod.DEFAULT_INTERVAL_SECONDS})")
+    parser.add_argument("--monitor-endpoint", action="store_true",
+                        help="probe LLAMA_CPP_BASE_URL for the model endpoint check")
+    parser.add_argument("--worker-cmd",
+                        help="worker executable command (e.g. opencode, custom wrapper; default: opencode or GHFLOW_WORKER_CMD)")
+    parser.add_argument("--opencode-cmd", dest="worker_cmd",
+                        help="deprecated alias for --worker-cmd")
+    parser.add_argument("--worker-descriptor", metavar="JSON",
+                        help="per-run worker descriptor as a JSON object; overrides "
+                             f"{worker.DESCRIPTOR_ENV} and the settings file's worker key")
+    parser.add_argument("--auto-merge", action="store_true",
+                        help="eagerly merge DONE issues carrying the merge:auto label")
+    parser.add_argument("--observe-risk", action="store_true",
+                        help="record read-only risk-policy observations for open PRs whose "
+                             "linked issue has neither merge:auto nor merge:hold; it never "
+                             "merges, relabels, or changes merge authorization")
+    parser.add_argument("--risk-policy", metavar="FILE",
+                        help="trusted operator JSON policy for --observe-risk: allowed_paths, "
+                             "protected_paths, max_files, and max_lines")
+    parser.add_argument("--merge-train", action="store_true",
+                        help="run merge-train with sequential conflict repair + review before re-merging")
+    repair = parser.add_mutually_exclusive_group()
+    repair.add_argument("--repair-conflicts", dest="repair_conflicts", action="store_true",
+                        default=None,
+                        help="repair conflicting PRs after the clean merges (the --merge-train default)")
+    repair.add_argument("--no-repair-conflicts", dest="repair_conflicts", action="store_false",
+                        help="merge the clean PRs and report conflicts without repairing them")
+    parser.add_argument("--pr", action="append", default=[], metavar="PR[=HEAD]",
+                        help="PR ref or PR=HEAD to include in --merge-train; repeatable; "
+                             "omit to use the board's In review PRs")
+    parser.add_argument("--method", default="squash", choices=("merge", "squash", "rebase"),
+                        help="merge method for --merge-train (default squash)")
+    parser.add_argument("--authorization",
+                        help="user authorization required for --merge-train and recorded on --auto-merge")
+    parser.add_argument("--repo", help="OWNER/NAME repository for --merge-train")
+    parser.add_argument("--detach", action="store_true",
+                        help="launch the runner in a new session and return immediately")
+    parser.add_argument("--out", help="state directory for --detach pid, log, and latest.json files")
+    parser.add_argument("--log", help="log path for --detach (default <out>/run-YYYY-MM-DD.log)")
+
+    return parser
+
+
+def main(argv=None):
+    """Parse argv, reject invalid combinations, and hand the run to the loop."""
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    parser = build_parser()
+    args = parser.parse_args(raw_argv)
+    args.worker_skill_dir = args.worker_skill_dir or setting("worker_skill_dir")
+    if args.detach and not args.out:
+        parser.error("--detach requires --out")
+    if not args.detach and (args.out or args.log):
+        parser.error("--out and --log require --detach")
+    if args.authorization is not None and not args.authorization.strip():
+        parser.error("--authorization must not be empty")
+    if args.context_warn_tokens < 0 or args.max_context_tokens < 0:
+        parser.error("--context-warn-tokens and --max-context-tokens must be 0 or greater")
+    if args.monitor_interval < 0:
+        parser.error("--monitor-interval must be 0 or greater")
+    if args.merge_train and (not args.authorization or not args.authorization.strip()):
+        parser.error("--authorization is required with --merge-train")
+    if args.risk_policy and not args.observe_risk:
+        parser.error("--risk-policy requires --observe-risk")
+    if args.merge_train and args.dry_run_scheduler:
+        parser.error("--dry-run-scheduler observes queue boundaries; it is not supported with --merge-train")
+
+    exclude = set()
+    if args.exclude:
+        try:
+            exclude = {int(n.strip().lstrip("#")) for n in args.exclude.split(",") if n.strip()}
+        except ValueError:
+            parser.error("--exclude takes comma-separated issue numbers")
+    return loop.run(args, raw_argv, exclude, parser)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -20,14 +20,301 @@ never imports the script entrypoint. ``ActionResult`` names only the state the
 caller needs.
 """
 
+import json
+import subprocess
 import time
 from dataclasses import dataclass
+from pathlib import Path
 
-import narrative
-import runner_records
+from ghflow_core import discussion as discussion_core
+from ghflow_core import facts as facts_core
+from ghflow_core import handoff as handoff_core
+from ghflow_core import issue as issue_core
+from ghflow_core import merge as merge_core
+from ghflow_core import observe as observe_core
+from ghflow_core import park as park_core
+from ghflow_core import queue as queue_core
+from ghflow_core import worktree as worktree_core
+from ghflow_core.board import board_set_status as _board_set_status
+from ghflow_core.board import board_set_status_guarded
+from ghflow_core.pr import _open_pr_guard, parse_pr, pr_body, pr_create, pr_ready
+from ghflow_core.transport import (GhError, bare_gh_login, checkout_repo, guard_primary_checkout,
+                                   identity_env, is_git_commit_command, parse_issue, resolve_identity,
+                                   resolve_identity_or_none)
+
+from . import narrative
+from . import records as runner_records
 
 
 PUBLISHING_STEPS = ("implement-issue", "repair-conflict", "address-pr-review")
+
+
+# --- In-process operations transport ---------------------------------------
+#
+# Every controller call that used to spawn the operations CLI goes through
+# ``run_cli``. It accepts the same command words the call sites already pass
+# and returns the same ``(result, exit code)`` tuple, but it calls
+# ``ghflow_core`` directly. No runner module may add a second adapter.
+
+
+def parse_cli_output(stdout, stderr, code):
+    """Shape one finished process's output exactly as the old CLI transport did."""
+    out = None
+    if stdout.strip():
+        try:
+            out = json.loads(stdout)
+        except json.JSONDecodeError:
+            out = {"raw": stdout}
+    if out is None:
+        out = {}
+    if code != 0:
+        err = stderr.strip()
+        if isinstance(out, dict):
+            if err:
+                out["stderr"] = err
+                if "error" not in out:
+                    out["error"] = err
+        else:
+            out = {"error": err, "raw": out}
+    return out, code
+
+
+def _cli_error(message):
+    """Return the failure shape the old CLI subprocess produced for a refused run."""
+    return {"stderr": message, "error": message}, 1
+
+
+def _split_args(rest):
+    """Split CLI-shaped words into positionals and flags (``--k=v`` or ``--k v``)."""
+    positionals, flags = [], {}
+    index = 0
+    while index < len(rest):
+        word = rest[index]
+        if word == "--":
+            positionals.extend(rest[index + 1:])
+            break
+        if word.startswith("--"):
+            if "=" in word:
+                key, value = word[2:].split("=", 1)
+            else:
+                key = word[2:]
+                if index + 1 < len(rest) and not rest[index + 1].startswith("--"):
+                    index += 1
+                    value = rest[index]
+                else:
+                    value = True
+            if key.startswith("no-"):
+                flags[key[3:]] = False
+            elif key in flags:
+                current = flags[key] if isinstance(flags[key], list) else [flags[key]]
+                flags[key] = current + [value]
+            else:
+                flags[key] = value
+        else:
+            positionals.append(word)
+        index += 1
+    return positionals, flags
+
+
+def _as_list(value):
+    """Return a flag value as a list, accepting one occurrence or several."""
+    if value is None:
+        return []
+    return value if isinstance(value, list) else [value]
+
+
+def _exec_command(words, cwd):
+    """Run one ``exec`` command under the agent identity, capturing its output."""
+    cmd_args = list(words)
+    if cmd_args and cmd_args[0] == "--":
+        cmd_args = cmd_args[1:]
+    if not cmd_args:
+        return _cli_error("Give a command to run with exec.")
+    guard = guard_primary_checkout(cmd_args, cwd=cwd)
+    if guard:
+        return _cli_error(guard)
+    try:
+        identity = resolve_identity()
+        env = identity_env(identity)
+    except GhError as error:
+        return _cli_error(str(error))
+    if is_git_commit_command(cmd_args) and (not identity.get("name") or not identity.get("email")):
+        return _cli_error("A selected Git author name and email are required before a commit.")
+    proc = subprocess.run(cmd_args, cwd=cwd, env=env, capture_output=True, text=True)
+    return parse_cli_output(proc.stdout or "", proc.stderr or "", proc.returncode)
+
+
+def _facts(words, cwd):
+    if words[:1] == ["refresh"]:
+        _, flags = _split_args(words[1:])
+        target = Path(flags.get("path")).resolve() if flags.get("path") else Path(cwd or Path.cwd())
+        result = facts_core.refresh_facts_sources(target)
+        return result, (0 if not result.get("error") else 1)
+    _, flags = _split_args(words)
+    issue = parse_issue(flags["issue"], flags.get("repo"), cwd=cwd) if flags.get("issue") else None
+    return facts_core.project_facts(cwd=cwd, issue=issue, bare_login=bare_gh_login)
+
+
+def _identity():
+    try:
+        identity = resolve_identity()
+    except GhError as error:
+        return _cli_error(str(error))
+    return identity, (0 if identity["ready"] else 1)
+
+
+def _pr(words, cwd):
+    if not words:
+        return _cli_error("Give a pr subcommand.")
+    sub, rest = words[0], words[1:]
+    if sub == "merge-train":
+        _, flags = _split_args(rest)
+        if bool(flags.get("owner")) != (flags.get("project") is not None):
+            return _cli_error("--owner and --project are required together for board updates.")
+        items = []
+        for raw in _as_list(flags.get("item")):
+            ref, head = raw.rsplit("=", 1)
+            items.append({"pr": ref, "head": head})
+        return merge_core.pr_merge_train(
+            flags["repo"], items, flags["method"], flags["authorization"],
+            owner=flags.get("owner"), project=int(flags["project"]) if flags.get("project") is not None else None,
+            open_pr_guard=_open_pr_guard, parse_pr=parse_pr, parse_issue=parse_issue,
+            board_write=_board_set_status, timeout=flags.get("timeout", 1800),
+            poll_interval=flags.get("poll-interval", 15.0),
+            identity=resolve_identity_or_none(),
+            continue_on_conflict=bool(flags.get("continue-on-conflict")),
+            require_auto_label=bool(flags.get("require-auto-label")))
+    positionals, flags = _split_args(rest)
+    if sub == "create":
+        return pr_create(flags["repo"], flags["head"], flags["base"], flags["title"],
+                         flags["body-file"], bool(flags.get("draft")), flags.get("expect-head"))
+    if sub == "body":
+        repo, number = parse_pr(positionals[0], flags.get("repo"))
+        try:
+            return pr_body(repo, number, flags["out"], flags.get("issue-number"),
+                           flags.get("summary"), flags.get("review"), flags.get("decisions"))
+        except (GhError, OSError, json.JSONDecodeError, TypeError, KeyError, ValueError) as error:
+            return {"errors": [{"part": "body", "error": str(error)}]}, 1
+    if sub == "ready":
+        repo, number = parse_pr(positionals[0], flags.get("repo"))
+        board = None
+        if flags.get("issue") or flags.get("owner") or flags.get("project") is not None:
+            if not (flags.get("issue") and flags.get("owner") and flags.get("project") is not None):
+                return _cli_error("--issue, --owner, and --project are required together for a board move.")
+            issue_repo, issue_number = parse_issue(flags["issue"], repo, cwd=cwd)
+            board = (issue_repo, issue_number, flags["owner"], int(flags["project"]),
+                     flags.get("status", "In review"))
+        return pr_ready(repo, number, flags.get("body-file"), flags.get("expect-head"), board)
+    if sub == "files":
+        repo, number = parse_pr(positionals[0], flags.get("repo"))
+        return observe_core.pr_changed_files(repo, number)
+    return _cli_error(f"Unknown pr subcommand {sub!r}.")
+
+
+def _queue(words, cwd):
+    if not words:
+        return _cli_error("Give a queue subcommand.")
+    sub, rest = words[0], words[1:]
+    positionals, flags = _split_args(rest)
+    owner, project = flags["owner"], int(flags["project"])
+    if sub == "items":
+        return queue_core.queue_items(owner, project)
+    if sub == "select":
+        return queue_core.queue_select(owner, project, flags.get("status", "Ready"))
+    if sub == "summary":
+        issues = [parse_issue(issue, flags.get("repo"), cwd=cwd) for issue in positionals]
+        return queue_core.queue_summary(issues, owner, project)
+    return _cli_error(f"Unknown queue subcommand {sub!r}.")
+
+
+def _handoff(words, cwd):
+    positionals, flags = _split_args(words)
+    operation = positionals[0]
+    issue = positionals[1] if len(positionals) > 1 else None
+    return handoff_core.write_handoff(
+        operation, issue, flags["out"], flags.get("decisions"), flags.get("review-plan"),
+        flags.get("limits"), flags.get("notes"), flags.get("branch"), flags.get("extra"),
+        flags.get("facts-path"), deadline=flags.get("deadline"),
+        verdict=bool(flags.get("verdict")), runner=bool(flags.get("runner")))
+
+
+def _worktree(words, cwd):
+    if not words:
+        return _cli_error("Give a worktree subcommand.")
+    sub, rest = words[0], words[1:]
+    positionals, flags = _split_args(rest)
+    owner, project = flags.get("owner"), flags.get("project")
+    board = (owner, int(project)) if owner and project is not None else None
+    if (owner or project is not None) and board is None:
+        return _cli_error("--owner and --project are required together for a board move.")
+    if sub in ("prepare", "ensure"):
+        return worktree_core.worktree_prepare(
+            positionals[0], branch=flags.get("branch"), cwd=cwd, path=flags.get("path"),
+            board=board, base=flags.get("base"), board_write=_board_set_status,
+            parse_issue=parse_issue)
+    if sub == "create":
+        return worktree_core.worktree_create(
+            positionals[0], flags["branch"], cwd=cwd, path=flags.get("path"),
+            copy=_as_list(flags.get("copy")), setup=_as_list(flags.get("setup")),
+            notes=bool(flags.get("notes")), board=board, base=flags.get("base"),
+            board_write=_board_set_status, parse_issue=parse_issue)
+    return _cli_error(f"Unknown worktree subcommand {sub!r}.")
+
+
+def run_cli(*args, cwd=None):
+    """Run one ghflow operation in-process and return its result and exit code.
+
+    This is the runner's only adapter between controller call sites and
+    ``ghflow_core``. The words match the operations CLI so log lines, state
+    files, and error handling keep their existing shape.
+    """
+    if not args:
+        return _cli_error("Give a ghflow command.")
+    command, rest = args[0], list(args[1:])
+    if command == "exec":
+        return _exec_command(rest, cwd)
+    if command == "facts":
+        return _facts(rest, cwd)
+    if command == "identity":
+        return _identity()
+    if command == "pr":
+        return _pr(rest, cwd)
+    if command == "pr-state":
+        positionals, flags = _split_args(rest)
+        repo, number = parse_pr(positionals[0], flags.get("repo"))
+        return observe_core.pr_state(repo, number, bare_login=bare_gh_login,
+                                     identity=resolve_identity_or_none())
+    if command == "queue":
+        return _queue(rest, cwd)
+    if command == "issue":
+        positionals, flags = _split_args(rest[1:])
+        repo, number = parse_issue(positionals[0], flags.get("repo"), cwd=cwd)
+        return issue_core.issue_comment(repo, number, flags["text"],
+                                        identity=resolve_identity_or_none())
+    if command == "discussion":
+        _, flags = _split_args(rest[1:])
+        repo = flags.get("repo") or checkout_repo(cwd)
+        if not repo:
+            return _cli_error("Give --repo OWNER/NAME, or run inside a checkout.")
+        return discussion_core.discussion_post(repo, flags["category"], flags["title"],
+                                               flags["body-file"],
+                                               identity=resolve_identity_or_none())
+    if command == "board":
+        positionals, flags = _split_args(rest[1:])
+        repo, number = parse_issue(positionals[0], flags.get("repo"), cwd=cwd)
+        return board_set_status_guarded(repo, number, flags["owner"], int(flags["project"]),
+                                        flags["status"], bool(flags.get("allow-backward")))
+    if command == "worktree":
+        return _worktree(rest, cwd)
+    if command == "handoff":
+        return _handoff(rest, cwd)
+    if command == "park":
+        positionals, flags = _split_args(rest)
+        issue_repo, issue_number = parse_issue(positionals[0], None, cwd=cwd)
+        pr_repo, pr_number = parse_pr(flags["pr"], None) if flags.get("pr") else (None, None)
+        return park_core.park_delivery(issue_repo, issue_number, pr_repo, pr_number,
+                                       flags["kind"], flags["text"])
+    return _cli_error(f"Unknown ghflow command {command!r}.")
 
 
 @dataclass(frozen=True)

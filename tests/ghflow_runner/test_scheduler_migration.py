@@ -2,7 +2,7 @@
 
 import unittest
 
-import run_queue
+from ghflow_runner import loop as run_queue
 from ghflow_core.scheduling import scheduler
 
 

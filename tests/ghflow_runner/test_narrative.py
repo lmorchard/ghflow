@@ -9,8 +9,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-import narrative
-import worker
+from ghflow_runner import narrative
+from ghflow_runner.providers import worker
 
 
 class FakeCli:
@@ -78,7 +78,7 @@ class SummaryTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "session.log"
             path.write_text("tool output", encoding="utf-8")
-            with patch("narrative.worker_major", return_value=1):
+            with patch("ghflow_runner.narrative.worker_major", return_value=1):
                 narrative.summarize_session(
                     "implement-issue", "https://github.com/o/r/issues/1", True, "ses_1", path,
                     {"opencode_cmd": "fake", "model": "m", "standalone": True},
@@ -95,7 +95,7 @@ class SummaryTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "session.log"
             path.write_text("tool output", encoding="utf-8")
-            with patch("narrative.worker_major", return_value=2):
+            with patch("ghflow_runner.narrative.worker_major", return_value=2):
                 narrative.summarize_session(
                     "implement-issue", "https://github.com/o/r/issues/1", True, "ses_1", path,
                     {"opencode_cmd": "fake", "model": "m", "standalone": True},
@@ -105,7 +105,7 @@ class SummaryTests(unittest.TestCase):
     def test_worker_major_reads_the_version_and_caches_it(self):
         narrative._WORKER_MAJOR_CACHE.clear()
         proc = SimpleNamespace(returncode=0, stdout="2.0.29\n", stderr="")
-        with patch("narrative.subprocess.run", return_value=proc) as run:
+        with patch("ghflow_runner.narrative.subprocess.run", return_value=proc) as run:
             self.assertEqual(narrative.worker_major("opencode"), 2)
             self.assertEqual(narrative.worker_major("opencode"), 2)
         run.assert_called_once()
@@ -113,7 +113,7 @@ class SummaryTests(unittest.TestCase):
 
     def test_worker_major_falls_back_to_one_when_unreadable(self):
         narrative._WORKER_MAJOR_CACHE.clear()
-        with patch("narrative.subprocess.run", side_effect=OSError("missing")):
+        with patch("ghflow_runner.narrative.subprocess.run", side_effect=OSError("missing")):
             self.assertEqual(narrative.worker_major("nope"), 1)
         narrative._WORKER_MAJOR_CACHE.clear()
 
@@ -284,7 +284,7 @@ class DescriptorSummaryTests(unittest.TestCase):
                 {"type": "text", "part": {"type": "text", "text": "- Done."}}) + "\n")
 
         with tempfile.TemporaryDirectory() as tmp, \
-             patch("narrative.worker.resolve_descriptor",
+             patch("ghflow_runner.narrative.worker.resolve_descriptor",
                    side_effect=AssertionError("descriptor must be reused")):
             summary, source = narrative.summarize_session(
                 "implement-issue", "https://github.com/o/r/issues/1", True, "ses_1",

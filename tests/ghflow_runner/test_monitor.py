@@ -6,7 +6,17 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-import monitor
+from ghflow_runner import monitor
+from tests.ghflow_runner import support as _support
+from tests.ghflow_runner.support import *  # noqa: F401,F403
+def setUpModule():
+    _support.setUpModule()
+    # These cases exercise the real capability-aware probe.
+    _support._PROBE_PATCH.stop()
+
+
+def tearDownModule():
+    _support.tearDownModule()
 
 FIXTURE = (Path(__file__).resolve().parents[2] / "tests" / "fixtures"
            / "weekend-2026-11-21.json")
@@ -439,3 +449,119 @@ class WeekendReplayTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class MonitorIntegrationTests(unittest.TestCase):
+
+    def test_main_writes_monitor_reports_and_status_line(self):
+        facts = {
+            "identity": {"login": "MokaGnome", "ready": True},
+            "checkout": {"branch": "main", "head": "a", "dirty": False},
+            "repository": {"local_default_head": "a", "origin_default_head": "a"},
+            "skill_source": {"head": "a", "up_to_date": True},
+            "base_ci": {"commit": "a", "summary": "green",
+                        "checks": [{"name": "check", "state": "passed"}]},
+            "project_facts": {"present": True, "origin": {"present": True, "stale_sources": []}},
+        }
+        state = {"issue": "https://github.com/o/r/issues/7", "number": 7,
+                 "labels": ["triage:ready"],
+                 "pr": {"url": "https://github.com/o/r/pull/8", "head": "abc",
+                        "is_draft": False},
+                 "ci": "green", "pending_review_requests": [],
+                 "review_verdicts": [{"head": "abc", "verdict": "clean"}]}
+        board = {"in_flight": [], "parked": [],
+                 "selection": [{"number": 7, "issue": state["issue"]}]}
+
+        def fake_cli(*args, cwd=None):
+            if args and args[0] == "facts":
+                return facts, 0
+            if args and args[0] == "identity":
+                return {"login": "MokaGnome", "ready": True}, 0
+            if args and args[0] == "exec":
+                return {"login": "MokaGnome"}, 0
+            if args and args[0] == "queue":
+                return {"rows": [{"issue": "o/r#7"}]}, 0
+            return {}, 0
+
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch("ghflow_runner.loop.discover_project", return_value=("o", 12)), \
+             patch("ghflow_runner.loop.acquire_run_lock"), \
+             patch("ghflow_runner.loop.check_active_runs"), \
+             patch("ghflow_runner.loop.observe_board", return_value=board), \
+             patch("ghflow_runner.loop.observe_issue", return_value=state), \
+             patch("ghflow_runner.loop.set_board_status"), \
+             patch("ghflow_runner.loop.monitor_mod.probe_model", return_value=True), \
+             patch("ghflow_runner.loop.run_cli", side_effect=fake_cli):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                ret = runner_cli.main(["--model", "lmstudio/test", "--review-model", "lmstudio/review", "--once", "--no-notebook", "--no-symbol-indexing",
+                                      "--notes-dir", tmp])
+
+            self.assertEqual(ret, 0)
+            report_path = Path(tmp) / "monitor.json"
+            self.assertTrue(report_path.is_file())
+            self.assertTrue((Path(tmp) / "monitor.md").is_file())
+            report = json.loads(report_path.read_text(encoding="utf-8"))
+            self.assertEqual(report["schema"], "ghflow-monitor/1")
+            self.assertTrue(report["checks"])
+            self.assertIn("Monitor:", out.getvalue())
+            self.assertIn("monitor.md", out.getvalue())
+
+    def test_early_park_attributes_the_pending_entry_to_the_originating_step(self):
+        facts = {
+            "identity": {"login": "MokaGnome", "ready": True},
+            "checkout": {"branch": "main", "head": "a", "dirty": False},
+            "repository": {"local_default_head": "a", "origin_default_head": "a"},
+            "skill_source": {"head": "a", "up_to_date": True},
+            "base_ci": {"commit": "a", "summary": "green",
+                        "checks": [{"name": "check", "state": "passed"}]},
+            "project_facts": {"present": True, "origin": {"present": True, "stale_sources": []}},
+        }
+        state = {"issue": "https://github.com/o/r/issues/7", "number": 7,
+                 "title": "Fix it", "body": "", "labels": ["triage:ready"], "pr": None}
+        board = {"in_flight": [], "parked": [],
+                 "selection": [{"number": 7, "issue": state["issue"]}]}
+
+        def fake_cli(*args, cwd=None):
+            if args and args[0] == "facts":
+                return facts, 0
+            if args and args[0] == "identity":
+                return {"login": "MokaGnome", "ready": True}, 0
+            if args and args[0] == "exec":
+                return {"login": "MokaGnome"}, 0
+            if args and args[0] == "queue":
+                return {"rows": [{"issue": "o/r#7"}]}, 0
+            return {}, 0
+
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch("ghflow_runner.loop.discover_project", return_value=("o", 12)), \
+             patch("ghflow_runner.loop.acquire_run_lock"), \
+             patch("ghflow_runner.loop.check_active_runs"), \
+             patch("ghflow_runner.loop.observe_board", return_value=board), \
+             patch("ghflow_runner.loop.observe_issue", return_value=state), \
+             patch("ghflow_runner.loop.prepare_worktree", return_value={
+                 "path": "/tmp/wt", "branch": "issue-7-fix-it", "created": True}), \
+             patch("ghflow_runner.session.run_session", return_value=(False, "boom")), \
+             patch("ghflow_runner.loop.publish_committed", return_value=None), \
+             patch("ghflow_runner.loop.set_board_status"), \
+             patch("ghflow_runner.loop.monitor_mod.probe_model", return_value=True), \
+             patch("ghflow_runner.loop.run_cli", side_effect=fake_cli):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                ret = runner_cli.main(["--model", "lmstudio/test", "--review-model", "lmstudio/review",
+                                      "--once", "--no-notebook", "--no-symbol-indexing",
+                                      "--notes-dir", tmp])
+            report = json.loads((Path(tmp) / "monitor.json").read_text(encoding="utf-8"))
+
+        self.assertEqual(ret, 0)
+        post_step = [check for check in report["checks"] if check.get("phase") == "post-step"]
+        self.assertTrue(post_step, "the early park still records its session outcome")
+        for check in post_step:
+            self.assertEqual(check["evidence"]["step"], "implement-issue")
+            self.assertEqual(check["evidence"]["issue"], state["issue"])
+        session_starts = [event for event in report["events"]
+                          if event.get("event") == "phase_start"
+                          and event.get("name") == "session"]
+        self.assertTrue(session_starts)
+        self.assertTrue(all(event.get("step") == "implement-issue"
+                            for event in session_starts))
