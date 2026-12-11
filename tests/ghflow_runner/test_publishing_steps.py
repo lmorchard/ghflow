@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-sys.path.insert(0, str(Path(__file__).parent))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 
 import runner_action
 import runner_prompts
@@ -34,7 +34,7 @@ class PublishingStepsTests(unittest.TestCase):
         the other is the exact defect this guards.
         """
         from pathlib import Path as _Path
-        skill_dir = str(_Path(__file__).parent.parent)
+        skill_dir = str(_Path(__file__).resolve().parents[2])
         found = set()
         for step in ("implement-issue", "repair-conflict", "address-pr-review",
                      "review-changes", "prepare-project-facts"):
@@ -46,7 +46,7 @@ class PublishingStepsTests(unittest.TestCase):
     def test_every_publishing_step_is_a_first_class_step(self):
         """A publishable step must also be dispatchable, or the guard is inert."""
         from pathlib import Path as _Path
-        skill_dir = str(_Path(__file__).parent.parent)
+        skill_dir = str(_Path(__file__).resolve().parents[2])
         for step in runner_action.PUBLISHING_STEPS:
             directive = runner_prompts.compose_prompt(skill_dir, "HANDOFF", step=step, remote=True)
             self.assertIn(step, directive, f"{step} has no role in the directive map")

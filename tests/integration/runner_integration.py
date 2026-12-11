@@ -16,9 +16,10 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-CLI_DIR = Path(__file__).resolve().parent.parent / "cli"
-if str(CLI_DIR) not in sys.path:
-    sys.path.insert(0, str(CLI_DIR))
+ROOT = Path(__file__).resolve().parents[2]
+for entry in (ROOT / "cli", ROOT / "scripts", ROOT / "tests" / "support"):
+    if str(entry) not in sys.path:
+        sys.path.insert(0, str(entry))
 
 import run_queue  # noqa: E402
 import runner_prompts  # noqa: E402

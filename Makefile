@@ -15,8 +15,7 @@ check: test
 	git -c core.whitespace=blank-at-eol,blank-at-eof,space-before-tab diff --check $(EMPTY_TREE)
 
 test:
-	python3 -m unittest discover -s cli
-	python3 -m unittest discover -s scripts
+	python3 -m unittest discover -s tests -t .
 
 run-scenario:
 	python3 scripts/run_scenario.py $(ARGS)
@@ -28,6 +27,6 @@ run-queue:
 	python3 scripts/run_queue.py $(ARGS)
 
 test-runner-integration:
-	python3 scripts/runner_integration.py -v
+	python3 tests/integration/runner_integration.py -v
 
 queue: run-queue

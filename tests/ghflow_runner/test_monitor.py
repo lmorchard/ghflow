@@ -8,7 +8,8 @@ from unittest.mock import patch
 
 import monitor
 
-FIXTURE = Path(__file__).parent / "fixtures" / "weekend-2026-11-21.json"
+FIXTURE = (Path(__file__).resolve().parents[2] / "tests" / "fixtures"
+           / "weekend-2026-11-21.json")
 
 
 def healthy_facts():

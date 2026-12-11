@@ -30,7 +30,8 @@ os.environ.setdefault("GHFLOW_NO_MODEL_UNLOAD", "1")
 # assertions elsewhere cannot see whitespace or argument drift, so this frozen
 # output is the parity guard for the move into runner_prompts.
 PROMPT_GOLDEN = json.loads(
-    (Path(__file__).parent / "fixtures" / "prompt_composition_golden.json")
+    (Path(__file__).resolve().parents[2] / "tests" / "fixtures"
+     / "prompt_composition_golden.json")
     .read_text(encoding="utf-8"))
 
 
@@ -442,7 +443,8 @@ class NextStepTableTests(unittest.TestCase):
             ])
 
         paths = run_queue.guard_touching_paths(
-            {}, {"session_cwd": str(run_queue.Path(__file__).parent), "review_base": "origin/main"},
+            {}, {"session_cwd": str(run_queue.Path(run_queue.__file__).resolve().parent),
+                 "review_base": "origin/main"},
             git=fake_git)
 
         self.assertIn("src/decafclaw/tools/prompt_tools.py", paths)
