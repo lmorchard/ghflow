@@ -1,7 +1,6 @@
 import argparse
 import contextlib
 import io
-import json
 import subprocess
 import tempfile
 import unittest
@@ -176,26 +175,26 @@ class MergeTrainCoordinatorTests(unittest.TestCase):
     def test_park_conflict_calls_park_with_the_pr_and_blocker_text(self):
         calls = []
 
-        class Proc:
-            returncode = 0
-            stderr = ""
-            stdout = json.dumps({"readback": {"labels": True, "comment": True}})
+        def fake_park(issue_repo, issue_number, pr_repo, pr_number, kind, text_file):
+            calls.append((issue_repo, issue_number, pr_repo, pr_number, kind, text_file))
+            self.assertIn(merge_train.CONFLICT_PARK_REASON, Path(text_file).read_text())
+            return {"readback": {"labels": True, "comment": True}}, 0
 
-        def fake_run(cmd, **kwargs):
-            calls.append(cmd)
-            text_file = Path(cmd[cmd.index("--text") + 1])
-            self.assertIn(merge_train.CONFLICT_PARK_REASON, text_file.read_text())
-            return Proc()
-
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.object(runner_merge_train, "park_delivery", side_effect=fake_park):
             out = runner_merge_train.park_conflict(
                 self._args(), "https://github.com/o/r/issues/100", "o/r#10",
-                merge_train.CONFLICT_PARK_REASON, run=fake_run, notes_dir=tmp,
+                merge_train.CONFLICT_PARK_REASON, notes_dir=tmp,
             )
         self.assertEqual(out["readback"], {"labels": True, "comment": True})
-        self.assertIn("--pr", calls[0])
-        self.assertIn("https://github.com/o/r/pull/10", calls[0])
-        self.assertEqual(calls[0][calls[0].index("--kind") + 1], "blocker")
+        self.assertEqual(calls[0][:5], ("o/r", 100, "o/r", 10, "blocker"))
+
+    def test_train_from_args_keeps_the_old_subprocess_failure_shape(self):
+        with patch.object(merge_train, "run_train", side_effect=RuntimeError("boom")):
+            result, status = merge_train.train_from_args(self._args(), ["10=aaaaaaa"])
+        self.assertEqual(status, 1)
+        self.assertEqual(result["raw"], "")
+        self.assertIn("RuntimeError: boom", result["stderr"])
 
     def test_coordinate_merge_train_defaults_to_correction_limit_attempts(self):
         attempts = []

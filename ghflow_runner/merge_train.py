@@ -8,7 +8,6 @@ core functions in ``ghflow/commands/pr.py``.
 """
 
 import argparse
-import json
 import os
 import subprocess
 import sys
@@ -22,6 +21,9 @@ from ghflow_core.merge_train import (
     pr_number,
     repo_from_cwd,
 )
+from ghflow_core.park import park_delivery
+from ghflow_core.pr import parse_pr
+from ghflow_core.transport import parse_issue
 
 ROOT = Path(__file__).resolve().parent.parent
 CLI = ROOT / "bin" / "ghflow"
@@ -119,8 +121,8 @@ def run_repair(args, issue_url, *, run=subprocess.run, sync_fn=sync_checkout_for
     return run(cmd, env=env).returncode
 
 
-def park_conflict(args, issue_url, pr_ref, reason, *, run=subprocess.run, notes_dir=None):
-    """Park an unsettled conflict through ``ghflow park``: label, comment, read-back."""
+def park_conflict(args, issue_url, pr_ref, reason, *, notes_dir=None):
+    """Park an unsettled conflict in-process: label, comment, read-back."""
     number = pr_number(pr_ref)
     pr_url = f"https://github.com/{args.repo}/pull/{number}"
     root = notes_dir or getattr(args, "notes_dir", None) or os.environ.get("GHFLOW_NOTES_DIR")
@@ -137,19 +139,19 @@ def park_conflict(args, issue_url, pr_ref, reason, *, run=subprocess.run, notes_
         "then run the merge train again. A fresh review must cover the repaired head.\n",
         encoding="utf-8",
     )
-    proc = run(
-        [sys.executable, str(CLI), "park", issue_url, "--pr", pr_url,
-         "--kind", "blocker", "--text", str(text_file)],
-        capture_output=True, text=True,
-    )
     try:
-        out = json.loads(proc.stdout) if proc.stdout.strip() else {}
-    except json.JSONDecodeError:
-        out = {"raw": proc.stdout}
-    if proc.returncode != 0:
-        print(f"[merge-train] park failed for {issue_url} (exit {proc.returncode}): "
-              f"{proc.stderr.strip()}", flush=True)
-    return out
+        issue_repo, issue_number = parse_issue(issue_url, None)
+        pr_repo, pr_number_value = parse_pr(pr_url, None)
+    except SystemExit as error:
+        print(f"[merge-train] park failed for {issue_url} (exit 1): {error}", flush=True)
+        return {}
+    result, status = park_delivery(issue_repo, issue_number, pr_repo, pr_number_value,
+                                   "blocker", str(text_file))
+    if status != 0:
+        detail = "; ".join(str(entry.get("error")) for entry in result.get("errors") or []
+                           if isinstance(entry, dict))
+        print(f"[merge-train] park failed for {issue_url} (exit {status}): {detail}", flush=True)
+    return result
 
 
 def run_from_queue_args(queue_args, *, model, review_model, owner=None, project=None,

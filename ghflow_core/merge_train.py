@@ -259,16 +259,21 @@ def train_from_args(args, items):
     """Run the train from a controller args namespace and PR=HEAD items.
 
     The coordinator always continues past a conflict so the repair loop can
-    settle each one in turn.
+    settle each one in turn. This train used to run as a subprocess, so an
+    unexpected crash became a nonzero status and a raw record instead of
+    propagating into the controller; keep that boundary and its exit code.
     """
-    return run_train(
-        args.repo, parse_train_items(items), args.method, args.authorization,
-        owner=getattr(args, "owner", None), project=getattr(args, "project", None),
-        continue_on_conflict=True,
-        require_auto_label=bool(getattr(args, "require_auto_label", False)),
-        timeout=getattr(args, "timeout", 1800),
-        poll_interval=getattr(args, "poll_interval", 15.0),
-    )
+    try:
+        return run_train(
+            args.repo, parse_train_items(items), args.method, args.authorization,
+            owner=getattr(args, "owner", None), project=getattr(args, "project", None),
+            continue_on_conflict=True,
+            require_auto_label=bool(getattr(args, "require_auto_label", False)),
+            timeout=getattr(args, "timeout", 1800),
+            poll_interval=getattr(args, "poll_interval", 15.0),
+        )
+    except Exception as error:
+        return {"raw": "", "stderr": f"{type(error).__name__}: {error}"}, 1
 
 
 def conflict_issue(repo, ref, *, gh=run_gh):
