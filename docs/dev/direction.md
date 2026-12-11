@@ -29,9 +29,13 @@ An unattended run separates decisions from mechanics. The model decides content:
 
 A mechanic moves into the runner when a trial shows the model can skip it, vary it, or spend its budget on rediscovering it. The [queue runner proposal](../research/queue-runner.md#deterministic-steps) lists the steps the runner owns and the evidence for each. The runner records each mechanic in its log, so a run can be read back without the session transcript.
 
+Deterministic tooling and repository checks (`make check`, CI) carry invariants instead of long worker prompts.
+Skills stay thin inside worker sessions and avoid step-by-step coding habits that compensate for older models.
+When stronger models need less instruction, test shorter prompts in [Skill evaluations](skill-evaluations.md) and remove rules that no longer change behavior.
+
 ## Skill package and delivery
 
-The repository root contains the single `ghflow` skill. Task procedures and shared rules live in `references/`.
+The repository root contains the entry `ghflow` skill, `skills/` holds role skills, and `references/` holds task procedures and shared rules. [Architecture](architecture.md) defines the CLI, controller, and shared library boundaries.
 Personal symbolic links install the checkout root for Claude and Codex. OpenCode uses a separate checkout without worktrees when the source checkout has worktrees, because native discovery follows a root link into worktree copies. [Setup](../setup.md) records both installations, source access, and the nested-worktree discovery limitation.
 
 Individual tasks remain usable directly. Delivery coordinators combine tasks within an explicitly selected issue, parent, or Ready queue.
@@ -89,7 +93,9 @@ An unattended request lets a coordinator take a supported recommendation, record
 
 ## Local-first model policy
 
-The local model is the implementation default. The runner does not use model-fit labels or a per-issue model map. It uses one local implementation model and one local review model. It loads one model at a time. It unloads the previous LM Studio model before it loads a different one.
+The workflow separates interactive problem shaping from unattended execution. Stronger interactive models pay off during [issue definition](../../references/tasks/define-issue.md), [interviews](../../references/tasks/interview-issue.md), and [parent decomposition](../../references/tasks/decompose-parent-issue.md), where research and clear issue boundaries prevent downstream waste. Deterministic code and repository gates then let cheaper or local models handle bounded delivery reliably.
+
+For unattended delivery, the local model is the implementation default. The runner does not use model-fit labels or a per-issue model map. Remote or gateway providers require an explicit `--allow-remote-models` opt-in. It uses one implementation model and one review model per run, and prepares single-slot local servers (LM Studio or `llama.cpp` router) before each session.
 Use a different local model for review when one is available. If the same local model reviews its own work in a fresh session, record the waiver.
 A local delivery that fails records the failure in the park comment. The comment names the next step: fix the preparation, or retry with a different local model or a person. The comment does not suggest a cloud model.
 The [#248 audit](../research/trials/2026-11-24-local-sufficiency/index.md) records the evidence. The labels `impl:local` and `impl:strong` are retired.
