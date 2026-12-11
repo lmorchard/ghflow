@@ -135,28 +135,6 @@ def check_entrypoints(root, manifest):
     return errors
 
 
-def check_deprecated_paths(root, manifest):
-    """Fail on a new file in a ratcheted directory such as cli/ or scripts/."""
-    root = Path(root)
-    errors = []
-    for rel_dir, allowed in sorted(manifest.get("deprecated_paths", {}).items()):
-        base = root / rel_dir
-        if not base.is_dir():
-            continue
-        allowed_set = set(allowed)
-        for path in walk(base):
-            if not path.is_file():
-                continue
-            rel = path.relative_to(root).as_posix()
-            if rel not in allowed_set:
-                errors.append(
-                    f"{rel}: deprecated path: new file under {rel_dir}; production"
-                    f" code belongs in ghflow/, ghflow_runner/, or ghflow_core/,"
-                    f" and maintenance tooling in tools/"
-                )
-    return errors
-
-
 def check_test_placement(root, manifest=None):
     """Fail on a test_*.py file beside production code.
 
@@ -270,14 +248,6 @@ def check_tool_manifest(root, manifest):
     return errors
 
 
-def in_deprecated_path(rel, manifest):
-    for rel_dir in manifest.get("deprecated_paths", {}):
-        prefix = rel_dir if rel_dir.endswith("/") else rel_dir + "/"
-        if rel == prefix[:-1] or rel.startswith(prefix):
-            return True
-    return False
-
-
 def check_naming(root, manifest):
     """Fail on generic dumping names and non-standard file or package names."""
     root = Path(root)
@@ -285,8 +255,6 @@ def check_naming(root, manifest):
     errors = []
     for path in walk(root):
         rel = path.relative_to(root).as_posix()
-        if in_deprecated_path(rel, manifest):
-            continue
         name = path.name
         if path.is_dir():
             if (name in GENERIC_DIRECTORIES and rel not in exceptions
@@ -345,7 +313,6 @@ def check(root=ROOT, manifest=None):
     return (
         check_top_level(root, manifest)
         + check_entrypoints(root, manifest)
-        + check_deprecated_paths(root, manifest)
         + check_test_placement(root, manifest)
         + check_tool_manifest(root, manifest)
         + check_naming(root, manifest)

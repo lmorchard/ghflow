@@ -22,8 +22,6 @@ def add_arguments(commands):
     sess_debrief.add_argument("--json", action="store_true", help="output structured JSON")
 
 def run(args, parser):
-    if session_mod is None:
-        parser.error("cli/session.py module not found.")
     if args.session_command == "tail":
         result, status = session_mod.session_tail(args.log, count=args.turns)
         if not getattr(args, "json", False) and result.get("rendered"):
