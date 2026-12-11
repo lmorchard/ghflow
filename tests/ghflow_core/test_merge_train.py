@@ -3,15 +3,15 @@ import contextlib
 import io
 import json
 import subprocess
-import sys
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
-import merge_train
+from ghflow_core import merge_train
+from ghflow_core.transport import GhError
+from ghflow_runner import merge_train as runner_merge_train
 
 
 def _proc(returncode, stdout, stderr=""):
@@ -46,7 +46,7 @@ class MergeTrainCoordinatorTests(unittest.TestCase):
         self.assertEqual(items, ["10=newhead10", "11=bbbbbbb"])
 
     def test_build_repair_command_forwards_worker_and_provider_flags(self):
-        cmd = merge_train.build_repair_command(self._args(), "https://github.com/o/r/issues/5")
+        cmd = runner_merge_train.build_repair_command(self._args(), "https://github.com/o/r/issues/5")
         self.assertIn("--worker-cmd", cmd)
         self.assertIn("/runner.py", cmd)
         self.assertIn("--worker-skill-dir", cmd)
@@ -62,7 +62,7 @@ class MergeTrainCoordinatorTests(unittest.TestCase):
         self.assertIn("--conflict-repair", cmd)
 
     def test_repair_command_forwards_the_worker_descriptor(self):
-        cmd = merge_train.build_repair_command(
+        cmd = runner_merge_train.build_repair_command(
             self._args(worker_descriptor='{"dialect": "generic"}'),
             "https://github.com/o/r/issues/5")
         self.assertIn("--worker-descriptor", cmd)
@@ -73,13 +73,14 @@ class MergeTrainCoordinatorTests(unittest.TestCase):
                                      pr=["10"], repair_conflicts=True)
         captured = {}
 
-        def fake_coordinate(args, refs):
+        def fake_coordinate(args, refs, **kwargs):
             captured["args"] = args
             captured["refs"] = refs
+            captured["kwargs"] = kwargs
             return 0
 
-        with patch.object(merge_train, "coordinate_merge_train", side_effect=fake_coordinate):
-            status = merge_train.run_from_queue_args(
+        with patch.object(runner_merge_train, "coordinate_merge_train", side_effect=fake_coordinate):
+            status = runner_merge_train.run_from_queue_args(
                 queue_args, model="local/impl", review_model="local/rev",
                 owner="o", project=6, worker_cmd="/custom-worker",
                 worker_descriptor='{"dialect": "generic", "isolation_args": ["--isolated"]}')
@@ -88,7 +89,7 @@ class MergeTrainCoordinatorTests(unittest.TestCase):
         self.assertEqual(args.worker_cmd, "/custom-worker")
         self.assertEqual(args.worker_descriptor,
                          '{"dialect": "generic", "isolation_args": ["--isolated"]}')
-        cmd = merge_train.build_repair_command(args, "https://github.com/o/r/issues/5")
+        cmd = runner_merge_train.build_repair_command(args, "https://github.com/o/r/issues/5")
         self.assertEqual(cmd[cmd.index("--worker-cmd") + 1], "/custom-worker")
         self.assertIn("--worker-descriptor", cmd)
 
@@ -187,7 +188,7 @@ class MergeTrainCoordinatorTests(unittest.TestCase):
             return Proc()
 
         with tempfile.TemporaryDirectory() as tmp:
-            out = merge_train.park_conflict(
+            out = runner_merge_train.park_conflict(
                 self._args(), "https://github.com/o/r/issues/100", "o/r#10",
                 merge_train.CONFLICT_PARK_REASON, run=fake_run, notes_dir=tmp,
             )
@@ -236,7 +237,7 @@ class MergeTrainCoordinatorTests(unittest.TestCase):
 
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
-            root = merge_train.sync_checkout_for_repair(
+            root = runner_merge_train.sync_checkout_for_repair(
                 self._args(), checkout="/repo", run=fake_run)
 
         self.assertEqual(root, "/repo")
@@ -257,7 +258,7 @@ class MergeTrainCoordinatorTests(unittest.TestCase):
 
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
-            root = merge_train.sync_checkout_for_repair(
+            root = runner_merge_train.sync_checkout_for_repair(
                 self._args(), checkout="/repo", run=fake_run)
 
         self.assertIsNone(root)
@@ -280,7 +281,7 @@ class MergeTrainCoordinatorTests(unittest.TestCase):
 
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
-            root = merge_train.sync_checkout_for_repair(
+            root = runner_merge_train.sync_checkout_for_repair(
                 self._args(), checkout="/repo", run=fake_run)
 
         self.assertIsNone(root)
@@ -299,7 +300,7 @@ class MergeTrainCoordinatorTests(unittest.TestCase):
 
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
-            root = merge_train.sync_checkout_for_repair(
+            root = runner_merge_train.sync_checkout_for_repair(
                 self._args(), checkout="/repo", run=fake_run)
 
         self.assertIsNone(root)
@@ -317,7 +318,7 @@ class MergeTrainCoordinatorTests(unittest.TestCase):
 
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
-            rc = merge_train.run_repair(
+            rc = runner_merge_train.run_repair(
                 self._args(), "https://github.com/o/r/issues/5",
                 run=fake_run, sync_fn=fake_sync)
 
@@ -326,75 +327,56 @@ class MergeTrainCoordinatorTests(unittest.TestCase):
 
 
 class BoardDiscoveryTests(unittest.TestCase):
-    class Proc:
-        def __init__(self, rc, out):
-            self.returncode, self.stdout = rc, out
-
     @staticmethod
-    def _queue_select(rows, status=0):
-        return BoardDiscoveryTests.Proc(status, json.dumps({"complete": status == 0, "selection": rows}))
+    def _select(*numbers):
+        return lambda owner, project: [{"number": number, "url": f"https://github.com/o/r/issues/{number}"}
+                                       for number in numbers]
 
     def test_discover_board_prs_selects_only_the_in_review_issues(self):
-        def fake_run(cmd, **kwargs):
-            if cmd[0] == sys.executable and "queue" in cmd:
-                self.assertEqual(cmd[cmd.index("--status") + 1], "In review")
-                return self._queue_select([{"number": 10, "url": "https://github.com/o/r/issues/10"}])
-            if cmd[:3] == ["gh", "pr", "list"]:
-                return self.Proc(0, json.dumps([
+        def fake_gh(args):
+            if args[:2] == ["pr", "list"]:
+                return [
                     {"number": 10, "headRefOid": "h10", "isDraft": False,
                      "closingIssuesReferences": [{"number": 10}]},
                     {"number": 12, "headRefOid": "h12", "isDraft": False,
                      "closingIssuesReferences": [{"number": 12}]},
-                ]))
-            if cmd[:4] == ["gh", "issue", "view", "10"]:
-                return self.Proc(0, json.dumps({"labels": [{"name": "triage:ready"}]}))
-            raise AssertionError(cmd)
+                ]
+            if args[:3] == ["issue", "view", "10"]:
+                return {"labels": [{"name": "triage:ready"}]}
+            raise AssertionError(args)
 
         self.assertEqual(
-            merge_train.discover_board_prs("o/r", "o", 6, run=fake_run), ["10=h10"])
+            merge_train.discover_board_prs("o/r", "o", 6, select_fn=self._select(10), gh=fake_gh),
+            ["10=h10"])
 
     def test_discover_board_prs_refuses_when_board_read_fails(self):
-        def fake_run(cmd, **kwargs):
-            if cmd[0] == sys.executable and "queue" in cmd:
-                return self._queue_select([], status=2)
-            raise AssertionError(cmd)
-
-        self.assertIsNone(merge_train.discover_board_prs("o/r", "o", 6, run=fake_run))
+        self.assertIsNone(merge_train.discover_board_prs(
+            "o/r", "o", 6, select_fn=lambda owner, project: None, gh=lambda args: self.fail(args)))
 
     def test_discover_board_prs_refuses_when_pr_list_fails(self):
-        def fake_run(cmd, **kwargs):
-            if cmd[0] == sys.executable and "queue" in cmd:
-                return self._queue_select([{"number": 10, "url": "https://github.com/o/r/issues/10"}])
-            if cmd[:3] == ["gh", "pr", "list"]:
-                return self.Proc(1, "")
-            raise AssertionError(cmd)
+        def fake_gh(args):
+            raise GhError("gh pr list failed")
 
-        self.assertIsNone(merge_train.discover_board_prs("o/r", "o", 6, run=fake_run))
+        self.assertIsNone(merge_train.discover_board_prs(
+            "o/r", "o", 6, select_fn=self._select(10), gh=fake_gh))
 
     def test_discover_board_prs_refuses_when_in_review_issue_has_no_open_pr(self):
-        def fake_run(cmd, **kwargs):
-            if cmd[0] == sys.executable and "queue" in cmd:
-                return self._queue_select([{"number": 10, "url": "https://github.com/o/r/issues/10"}])
-            if cmd[:3] == ["gh", "pr", "list"]:
-                return self.Proc(0, "[]")
-            raise AssertionError(cmd)
-
-        self.assertIsNone(merge_train.discover_board_prs("o/r", "o", 6, run=fake_run))
+        self.assertIsNone(merge_train.discover_board_prs(
+            "o/r", "o", 6, select_fn=self._select(10), gh=lambda args: []))
 
     def test_discover_board_prs_skips_merge_hold_issues(self):
-        def fake_run(cmd, **kwargs):
-            if cmd[0] == sys.executable and "queue" in cmd:
-                return self._queue_select([{"number": 10, "url": "https://github.com/o/r/issues/10"}])
-            if cmd[:3] == ["gh", "pr", "list"]:
-                return self.Proc(0, json.dumps([
+        def fake_gh(args):
+            if args[:2] == ["pr", "list"]:
+                return [
                     {"number": 10, "headRefOid": "h10", "isDraft": False,
                      "closingIssuesReferences": [{"number": 10}]},
-                ]))
-            if cmd[:4] == ["gh", "issue", "view", "10"]:
-                return self.Proc(0, json.dumps({"labels": [{"name": "merge:hold"}]}))
-            raise AssertionError(cmd)
+                ]
+            if args[:3] == ["issue", "view", "10"]:
+                return {"labels": [{"name": "merge:hold"}]}
+            raise AssertionError(args)
 
-        self.assertEqual(merge_train.discover_board_prs("o/r", "o", 6, run=fake_run), [])
+        self.assertEqual(
+            merge_train.discover_board_prs("o/r", "o", 6, select_fn=self._select(10), gh=fake_gh), [])
 
     def test_run_from_queue_args_refuses_when_board_discovery_fails(self):
         ns = argparse.Namespace(
@@ -404,9 +386,9 @@ class BoardDiscoveryTests(unittest.TestCase):
             worker_skill_dir=None, local_provider=[], allow_remote_models=True,
             no_notebook=False,
         )
-        with patch("merge_train.discover_board_prs", return_value=None), \
-                patch("merge_train.coordinate_merge_train") as coord:
-            rc = merge_train.run_from_queue_args(ns, model="m", review_model="r",
+        with patch("ghflow_runner.merge_train.discover_board_prs", return_value=None), \
+                patch("ghflow_runner.merge_train.coordinate_merge_train") as coord:
+            rc = runner_merge_train.run_from_queue_args(ns, model="m", review_model="r",
                                                  owner="o", project=6)
         self.assertEqual(rc, 1)
         coord.assert_not_called()
@@ -419,8 +401,8 @@ class BoardDiscoveryTests(unittest.TestCase):
             worker_skill_dir=None, local_provider=[], allow_remote_models=True,
             no_notebook=False,
         )
-        with patch("merge_train.coordinate_merge_train") as coord:
-            rc = merge_train.run_from_queue_args(ns, model="m", review_model="r")
+        with patch("ghflow_runner.merge_train.coordinate_merge_train") as coord:
+            rc = runner_merge_train.run_from_queue_args(ns, model="m", review_model="r")
         self.assertEqual(rc, 1)
         coord.assert_not_called()
 
@@ -432,13 +414,85 @@ class BoardDiscoveryTests(unittest.TestCase):
             worker_skill_dir=None, local_provider=[], allow_remote_models=True,
             no_notebook=False,
         )
-        with patch("merge_train.discover_board_prs", return_value=["10=h10"]) as discover, \
-                patch("merge_train.coordinate_merge_train", return_value=0) as coord:
-            rc = merge_train.run_from_queue_args(ns, model="m", review_model="r",
+        with patch("ghflow_runner.merge_train.discover_board_prs", return_value=["10=h10"]) as discover, \
+                patch("ghflow_runner.merge_train.coordinate_merge_train", return_value=0) as coord:
+            rc = runner_merge_train.run_from_queue_args(ns, model="m", review_model="r",
                                                  owner="o", project=6)
         self.assertEqual(rc, 0)
         discover.assert_called_once_with("o/r", "o", 6)
         self.assertEqual(coord.call_args[0][1], ["10=h10"])
+
+
+class SharedImplementationTests(unittest.TestCase):
+    """Both entrypoints must plan and run the train through the same core."""
+
+    def _cli_args(self):
+        return argparse.Namespace(
+            pr_command="merge-train", repo="o/r", method="squash",
+            authorization="User authorized", owner="o", project=6,
+            item=["10=aaaaaaa", "11=bbbbbbb"], timeout=1800, poll_interval=15.0,
+            continue_on_conflict=True, require_auto_label=True)
+
+    def test_cli_and_runner_call_the_same_core_train(self):
+        from ghflow.commands import pr as pr_commands
+        from ghflow_runner import actions as runner_actions
+
+        calls = []
+
+        def fake_run_train(*args, **kwargs):
+            calls.append((args, kwargs))
+            return {"merged": [{"pr": "o/r#10", "merge_commit": "m10"}]}, 0
+
+        out = io.StringIO()
+        with patch.object(merge_train, "run_train", side_effect=fake_run_train):
+            with contextlib.redirect_stdout(out):
+                cli_status = pr_commands.run(self._cli_args(), argparse.ArgumentParser())
+        with patch.object(merge_train, "run_train", side_effect=fake_run_train):
+            runner_result, runner_status = runner_actions._pr([
+                "merge-train", "--repo", "o/r", "--method", "squash",
+                "--authorization", "User authorized", "--owner", "o", "--project", "6",
+                "--item", "10=aaaaaaa", "--item", "11=bbbbbbb",
+                "--continue-on-conflict", "--require-auto-label",
+            ], None)
+
+        self.assertEqual(cli_status, 0)
+        self.assertEqual(runner_status, 0)
+        self.assertEqual(runner_result, {"merged": [{"pr": "o/r#10", "merge_commit": "m10"}]})
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0], calls[1])
+        self.assertEqual(calls[0][0], ("o/r", [{"pr": "10", "head": "aaaaaaa"},
+                                               {"pr": "11", "head": "bbbbbbb"}],
+                                       "squash", "User authorized"))
+
+    def test_plan_matches_for_the_same_items(self):
+        heads = {"10": "aaaaaaa", "11": "bbbbbbb"}
+
+        def fake_gh(args):
+            field = args[args.index("--json") + 1]
+            return {field: {"state": "OPEN", "isDraft": False,
+                            "headRefOid": heads[args[2]]}[field]}
+
+        plan = merge_train.train_plan(
+            "o/r", ["10=aaaaaaa", "11=bbbbbbb"], gh=fake_gh)
+        self.assertEqual(merge_train.parse_train_items(plan),
+                         merge_train.parse_train_items(["10=aaaaaaa", "11=bbbbbbb"]))
+
+    def test_train_plan_without_refs_uses_board_discovery(self):
+        def fake_gh(args):
+            if args[:2] == ["pr", "list"]:
+                return [{"number": 10, "headRefOid": "h10", "isDraft": False,
+                         "closingIssuesReferences": [{"number": 10}]}]
+            if args[:3] == ["issue", "view", "10"]:
+                return {"labels": []}
+            if args[:2] == ["pr", "view"]:
+                field = args[args.index("--json") + 1]
+                return {field: {"state": "OPEN", "isDraft": False, "headRefOid": "h10"}[field]}
+            raise AssertionError(args)
+
+        plan = merge_train.train_plan(
+            "o/r", owner="o", project=6,
+            select_fn=lambda owner, project: [{"number": 10}], gh=fake_gh)
+        self.assertEqual(plan, ["10=h10"])
 
 
 if __name__ == "__main__":

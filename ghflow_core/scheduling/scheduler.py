@@ -55,7 +55,7 @@ def next_step(state, correction_limit=CORRECTION_LIMIT, machine_login="MokaGnome
     veto, because the label it is looking at was applied by the merge train's own
     ``park`` for the very conflict this run set out to repair. Without the waiver
     the repair re-reads the train's park label and parks the issue again, so the
-    train can never repair what it parks. See merge_train.run_repair.
+    train can never repair what it parks. See ghflow_runner.merge_train.run_repair.
     """
     labels = state.get("labels") or []
     if "triage:needs-attention" in labels and not waive_needs_attention:

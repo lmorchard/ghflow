@@ -30,14 +30,14 @@ from ghflow_core import discussion as discussion_core
 from ghflow_core import facts as facts_core
 from ghflow_core import handoff as handoff_core
 from ghflow_core import issue as issue_core
-from ghflow_core import merge as merge_core
+from ghflow_core import merge_train as merge_train_core
 from ghflow_core import observe as observe_core
 from ghflow_core import park as park_core
 from ghflow_core import queue as queue_core
 from ghflow_core import worktree as worktree_core
 from ghflow_core.board import board_set_status as _board_set_status
 from ghflow_core.board import board_set_status_guarded
-from ghflow_core.pr import _open_pr_guard, parse_pr, pr_body, pr_create, pr_ready
+from ghflow_core.pr import parse_pr, pr_body, pr_create, pr_ready
 from ghflow_core.transport import (GhError, bare_gh_login, checkout_repo, guard_primary_checkout,
                                    identity_env, is_git_commit_command, parse_issue, resolve_identity,
                                    resolve_identity_or_none)
@@ -171,17 +171,12 @@ def _pr(words, cwd):
         _, flags = _split_args(rest)
         if bool(flags.get("owner")) != (flags.get("project") is not None):
             return _cli_error("--owner and --project are required together for board updates.")
-        items = []
-        for raw in _as_list(flags.get("item")):
-            ref, head = raw.rsplit("=", 1)
-            items.append({"pr": ref, "head": head})
-        return merge_core.pr_merge_train(
+        items = merge_train_core.parse_train_items(_as_list(flags.get("item")))
+        return merge_train_core.run_train(
             flags["repo"], items, flags["method"], flags["authorization"],
             owner=flags.get("owner"), project=int(flags["project"]) if flags.get("project") is not None else None,
-            open_pr_guard=_open_pr_guard, parse_pr=parse_pr, parse_issue=parse_issue,
-            board_write=_board_set_status, timeout=flags.get("timeout", 1800),
+            timeout=flags.get("timeout", 1800),
             poll_interval=flags.get("poll-interval", 15.0),
-            identity=resolve_identity_or_none(),
             continue_on_conflict=bool(flags.get("continue-on-conflict")),
             require_auto_label=bool(flags.get("require-auto-label")))
     positionals, flags = _split_args(rest)

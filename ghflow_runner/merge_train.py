@@ -1,0 +1,210 @@
+"""Controller adapter for the shared merge train.
+
+The train plan, execution, and repair policy live in ``ghflow_core.merge_train``.
+This module owns only the controller's deployment mechanics: which repair
+subprocess to spawn, the checkout fast-forward before a repair, and parking an
+unsettled conflict through ``ghflow park``. The operations CLI adapts the same
+core functions in ``ghflow/commands/pr.py``.
+"""
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+from ghflow_core.merge_train import (
+    CONFLICT_PARK_REASON,
+    coordinate_merge_train,
+    discover_board_prs,
+    pr_number,
+    repo_from_cwd,
+)
+
+ROOT = Path(__file__).resolve().parent.parent
+CLI = ROOT / "bin" / "ghflow"
+RUNNER = ROOT / "bin" / "ghflow-runner"
+
+
+def build_repair_command(args, issue_url):
+    floor = getattr(args, "floor", None)
+    if floor is None:
+        floor = 15
+    cmd = [sys.executable, str(RUNNER), "--issue", issue_url, "--once",
+           "--conflict-repair",
+           "--model", args.model, "--review-model", args.review_model,
+           "--hours", str(args.hours), "--floor", str(floor),
+           "--step-idle-timeout", str(args.step_idle_timeout),
+           "--session-timeout", str(args.session_timeout),
+           "--context-warn-tokens", str(args.context_warn_tokens),
+           "--skill-dir", str(getattr(args, "skill_dir", None) or ROOT)]
+    if args.owner:
+        cmd += ["--owner", str(args.owner)]
+    if args.project is not None:
+        cmd += ["--project", str(args.project)]
+    if getattr(args, "worker_cmd", None):
+        cmd += ["--worker-cmd", args.worker_cmd]
+    if getattr(args, "worker_descriptor", None):
+        cmd += ["--worker-descriptor", str(args.worker_descriptor)]
+    if getattr(args, "worker_skill_dir", None):
+        cmd += ["--worker-skill-dir", args.worker_skill_dir]
+    for prov in (getattr(args, "local_provider", None) or []):
+        cmd += ["--local-provider", prov]
+    if getattr(args, "allow_remote_models", False):
+        cmd += ["--allow-remote-models"]
+    if getattr(args, "no_notebook", False):
+        cmd += ["--no-notebook"]
+    return cmd
+
+
+def sync_checkout_for_repair(args, *, checkout=None, run=subprocess.run):
+    """Fast-forward the controller checkout to origin before a repair sub-run.
+
+    The merge train advances ``origin/<default>`` by merging PRs, but the
+    controller checkout stays where it was. Every repair is a fresh
+    ``run_queue --issue ... --once`` whose preflight stops on
+    ``checkout_current`` ("The local default branch is not at origin"), so
+    without this the first merge makes every later repair fail preflight and
+    the conflicts park. Fetch, then advance the local default branch only by
+    fast-forward -- a rewrite or a dirty tree is left untouched and reported.
+
+    Returns the checkout path it synced, or None when it could not (the repair
+    then fails preflight exactly as it did before, with the guard's clear
+    reason -- never worse than the pre-fix behaviour).
+    """
+    root = str(checkout or os.getcwd())
+
+    def git(*argv):
+        return run(["git", "-C", root, *argv], capture_output=True, text=True)
+
+    ref = git("symbolic-ref", "--short", "HEAD")
+    branch = ref.stdout.strip() if ref.returncode == 0 else ""
+    if not branch:
+        print(f"[merge-train] checkout sync skipped: no branch at {root}.", flush=True)
+        return None
+
+    dirty = git("status", "--porcelain")
+    if dirty.returncode == 0 and dirty.stdout.strip():
+        print(f"[merge-train] checkout sync skipped: {root} has uncommitted changes.", flush=True)
+        return None
+
+    fetched = git("fetch", "origin")
+    if fetched.returncode != 0:
+        print(f"[merge-train] checkout sync: fetch failed for {root}: "
+              f"{fetched.stderr.strip()}", flush=True)
+        return None
+
+    before = git("rev-parse", "HEAD").stdout.strip()
+    ff = git("merge", "--ff-only", f"origin/{branch}")
+    after = git("rev-parse", "HEAD").stdout.strip()
+    if ff.returncode != 0:
+        print(f"[merge-train] checkout sync: {root} not fast-forwardable to "
+              f"origin/{branch}; repair will run against the current head. "
+              f"{ff.stderr.strip()}", flush=True)
+        return None
+    if before != after:
+        print(f"[merge-train] checkout sync: {root} advanced "
+              f"{before[:12]} -> {after[:12]} (origin/{branch}).", flush=True)
+    return root
+
+
+def run_repair(args, issue_url, *, run=subprocess.run, sync_fn=sync_checkout_for_repair):
+    sync_fn(args, run=run)
+    cmd = build_repair_command(args, issue_url)
+    env = os.environ.copy()
+    env["GHFLOW_CLI"] = str(CLI)
+    print(f"[merge-train] repairing {issue_url}", flush=True)
+    return run(cmd, env=env).returncode
+
+
+def park_conflict(args, issue_url, pr_ref, reason, *, run=subprocess.run, notes_dir=None):
+    """Park an unsettled conflict through ``ghflow park``: label, comment, read-back."""
+    number = pr_number(pr_ref)
+    pr_url = f"https://github.com/{args.repo}/pull/{number}"
+    root = notes_dir or getattr(args, "notes_dir", None) or os.environ.get("GHFLOW_NOTES_DIR")
+    if root:
+        root = Path(root)
+        root.mkdir(parents=True, exist_ok=True)
+        text_file = root / f"merge-train-park-{number}.md"
+    else:
+        root = Path(tempfile.mkdtemp(prefix="ghflow-merge-train-"))
+        text_file = root / f"merge-train-park-{number}.md"
+    text_file.write_text(
+        f"{reason}\n\n"
+        "Next step: read the conflict and both intents in the PR, repair the branch, "
+        "then run the merge train again. A fresh review must cover the repaired head.\n",
+        encoding="utf-8",
+    )
+    proc = run(
+        [sys.executable, str(CLI), "park", issue_url, "--pr", pr_url,
+         "--kind", "blocker", "--text", str(text_file)],
+        capture_output=True, text=True,
+    )
+    try:
+        out = json.loads(proc.stdout) if proc.stdout.strip() else {}
+    except json.JSONDecodeError:
+        out = {"raw": proc.stdout}
+    if proc.returncode != 0:
+        print(f"[merge-train] park failed for {issue_url} (exit {proc.returncode}): "
+              f"{proc.stderr.strip()}", flush=True)
+    return out
+
+
+def run_from_queue_args(queue_args, *, model, review_model, owner=None, project=None,
+                        worker_cmd=None, worker_descriptor=None):
+    """Bridge ``run_queue.py --merge-train`` into the shared coordinator."""
+    repo = getattr(queue_args, "repo", None) or repo_from_cwd()
+    if not repo:
+        print("[merge-train] could not determine repository; pass --repo OWNER/NAME.", file=sys.stderr)
+        return 1
+    refs = list(getattr(queue_args, "pr", None) or [])
+    if not refs:
+        if not owner or project is None:
+            print("[merge-train] no --pr and no project board; cannot discover the In review PRs.",
+                  file=sys.stderr)
+            return 1
+        refs = discover_board_prs(repo, owner, project)
+        if refs is None:
+            print("[merge-train] could not read the board's In review PRs; refusing to run.",
+                  file=sys.stderr)
+            return 1
+        if not refs:
+            print("[merge-train] the board has no open In review PRs.", flush=True)
+            return 0
+    ns = ns_from_queue_args(
+        queue_args, repo=repo, model=model, review_model=review_model,
+        owner=owner, project=project, worker_cmd=worker_cmd,
+        worker_descriptor=worker_descriptor)
+    return coordinate_merge_train(ns, refs, repair_fn=run_repair, park_fn=park_conflict)
+
+
+def ns_from_queue_args(queue_args, *, repo, model, review_model, owner=None, project=None,
+                       worker_cmd=None, worker_descriptor=None):
+    """Build the coordinator's args namespace from the controller's parsed args."""
+    return argparse.Namespace(
+        repo=repo,
+        method=getattr(queue_args, "method", "squash"),
+        authorization=queue_args.authorization,
+        item=list(getattr(queue_args, "pr", None) or []),
+        owner=owner,
+        project=int(project) if project is not None else None,
+        model=model,
+        review_model=review_model,
+        rounds=getattr(queue_args, "rounds", None),
+        repair_conflicts=getattr(queue_args, "repair_conflicts", True),
+        notes_dir=getattr(queue_args, "notes_dir", None),
+        hours=getattr(queue_args, "hours", 2.0),
+        floor=getattr(queue_args, "floor", 15),
+        step_idle_timeout=getattr(queue_args, "step_idle_timeout", 1800),
+        session_timeout=getattr(queue_args, "session_timeout", 5400),
+        context_warn_tokens=getattr(queue_args, "context_warn_tokens", 100000),
+        skill_dir=getattr(queue_args, "skill_dir", str(ROOT)),
+        worker_cmd=worker_cmd,
+        worker_descriptor=worker_descriptor,
+        worker_skill_dir=getattr(queue_args, "worker_skill_dir", None),
+        local_provider=list(getattr(queue_args, "local_provider", None) or []),
+        allow_remote_models=getattr(queue_args, "allow_remote_models", False),
+        no_notebook=getattr(queue_args, "no_notebook", False),
+    )

@@ -3317,11 +3317,8 @@ def run(args, raw_argv, exclude, parser):
     resolved_cmd = descriptor.cmd
     print(f"[{time.strftime('%X')}] {descriptor.diagnostic()}", flush=True)
     if args.merge_train:
-        scripts_dir = str(Path(__file__).resolve().parent.parent / "scripts")
-        if scripts_dir not in sys.path:
-            sys.path.insert(0, scripts_dir)
-        import merge_train as merge_train_mod
-        return merge_train_mod.run_from_queue_args(
+        from . import merge_train as merge_train_runner
+        return merge_train_runner.run_from_queue_args(
             args, model=model, review_model=review_model,
             owner=owner, project=project, worker_cmd=resolved_cmd,
             worker_descriptor=json.dumps(descriptor.as_config()),
