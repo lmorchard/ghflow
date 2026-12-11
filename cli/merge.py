@@ -9,7 +9,9 @@ dependencies, so this module never imports the script entrypoint.
 
 import json
 import re
+import sys
 import time
+from pathlib import Path
 
 try:
     import observe
@@ -17,9 +19,10 @@ except ImportError:
     from cli import observe
 
 try:
-    import transport
+    from ghflow_core import transport
 except ImportError:
-    from cli import transport
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+    from ghflow_core import transport
 
 GhError = transport.GhError
 IdentityError = transport.IdentityError

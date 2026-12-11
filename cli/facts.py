@@ -15,6 +15,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 import time
 from datetime import datetime
 from pathlib import Path
@@ -25,9 +26,10 @@ except ImportError:
     from cli import observe
 
 try:
-    import transport
+    from ghflow_core import transport
 except ImportError:
-    from cli import transport
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+    from ghflow_core import transport
 
 GhError = transport.GhError
 response_type = transport.response_type

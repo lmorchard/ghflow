@@ -8,6 +8,7 @@ runner locks, notebooks, or execution state.
 
 import json
 import re
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -15,10 +16,15 @@ try:
     import observe
     import scheduler
     import state_cache
-    import transport
     import triage
 except ImportError:
-    from cli import observe, scheduler, state_cache, transport, triage
+    from cli import observe, scheduler, state_cache, triage
+
+try:
+    from ghflow_core import transport
+except ImportError:
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+    from ghflow_core import transport
 
 
 SNAPSHOT_VERSION = scheduler.SCHEMA_VERSION

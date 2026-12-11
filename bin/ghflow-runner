@@ -1,0 +1,17 @@
+#!/usr/bin/env python3
+"""Controller CLI entry point.
+
+Adds the checkout root to the import path, then runs the ``ghflow_runner``
+package. No arguments are parsed and no logic lives here.
+"""
+
+import sys
+from pathlib import Path
+
+CHECKOUT_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(CHECKOUT_ROOT))
+
+from ghflow_runner.__main__ import main
+
+if __name__ == "__main__":
+    sys.exit(main())

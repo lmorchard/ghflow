@@ -10,6 +10,7 @@ imports the script entrypoint.
 
 import json
 import re
+import sys
 from pathlib import Path
 
 try:
@@ -18,9 +19,10 @@ except ImportError:
     from cli import facts
 
 try:
-    import transport
+    from ghflow_core import transport
 except ImportError:
-    from cli import transport
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+    from ghflow_core import transport
 
 GhError = transport.GhError
 IdentityError = transport.IdentityError

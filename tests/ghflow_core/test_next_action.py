@@ -11,7 +11,7 @@ from unittest.mock import patch
 import ghflow
 import next_action
 import scheduler
-import transport
+import ghflow_core.transport as transport
 
 
 def make_pr(number=10, head="a" * 40, state="OPEN", is_draft=False, mergeable="MERGEABLE",
