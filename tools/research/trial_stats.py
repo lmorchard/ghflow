@@ -6,7 +6,7 @@ OpenCode 1.x or 2.x schema, and reports per-session times, output tokens,
 largest context, reference reads, shell command categories, amends and force
 pushes, and the coordinator's dispatch timeline. It reads files only.
 
-Usage: python3 scripts/trial_stats.py EXPORT_DIR [--watch TEXT ...] [--json]
+Usage: python3 tools/research/trial_stats.py EXPORT_DIR [--watch TEXT ...] [--json]
 """
 
 import argparse

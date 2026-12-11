@@ -202,7 +202,7 @@ def check_bundles(root=ROOT):
             continue
         actual = path.read_text(encoding="utf-8")
         if actual.strip() != expected.strip():
-            errors.append(f"bundled skill out of date: {path.relative_to(root)} (run python3 scripts/bundle_skill.py --all)")
+            errors.append(f"bundled skill out of date: {path.relative_to(root)} (run python3 tools/bundle_skill.py --all)")
     return errors
 
 

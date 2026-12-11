@@ -1,4 +1,4 @@
-"""Tests for scripts/bundle_skill.py programmatic bundling."""
+"""Tests for tools/bundle_skill.py programmatic bundling."""
 
 from pathlib import Path
 import tempfile
