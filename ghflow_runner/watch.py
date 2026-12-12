@@ -26,6 +26,7 @@ DEFAULT_WIDTH = 120
 DEFAULT_HEIGHT = 40
 ACTIVITY_LIMIT = 40
 STORY_LIMIT = 30
+REPLAY_ACTIVITY_LIMIT = 100000
 
 RUN_LINE = re.compile(r"^\[(\d{2}):(\d{2}):(\d{2})\]\s?(.*)$")
 MONITOR_FIELD = re.compile(r"(\w+)=(\S+)")
@@ -80,6 +81,10 @@ def build_parser():
                         help="seconds without an event before a live STALE banner (default 300)")
     parser.add_argument("--endpoint", metavar="URL",
                         help="optional llama.cpp base URL; reads URL/metrics for generation and cache rates")
+    parser.add_argument("--match", metavar="TEXT",
+                        help="show only activity and story entries containing TEXT (case-insensitive)")
+    parser.add_argument("--replay", type=float, default=0.0, metavar="SECONDS",
+                        help="live only: reveal one activity event every SECONDS; 0 disables")
     parser.add_argument("--no-color", action="store_true",
                         help="do not use ANSI or curses color")
     return parser
@@ -90,8 +95,12 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.width < 0 or args.height < 0 or args.activity < 0 or args.story < 0:
         parser.error("--width, --height, --activity, and --story must be 0 or greater")
+    if args.replay < 0:
+        parser.error("--replay must be 0 or greater")
+    if args.replay > 0 and (args.once or args.json):
+        parser.error("--replay needs the live loop; omit --once and --json")
     if args.once or args.json:
-        view = build_view(args.out, endpoint=args.endpoint)
+        view = build_view(args.out, endpoint=args.endpoint, match=args.match)
         if args.json:
             sys.stdout.write(json.dumps(view, indent=2) + "\n")
         else:
@@ -110,7 +119,9 @@ def main(argv=None):
         parser.error("--stale-after must be 0 or greater")
 
     def build(out):
-        return build_view(out, endpoint=args.endpoint)
+        limit = REPLAY_ACTIVITY_LIMIT if args.replay > 0 else args.activity
+        return build_view(out, endpoint=args.endpoint, match=args.match,
+                          activity_limit=limit)
 
     return live_main(args, build_fn=build)
 
@@ -144,6 +155,9 @@ def _live_loop(screen, args, build_fn=None, clock=time.monotonic, attrs=None):
     """Refresh, draw, and read keys until the operator quits."""
     build_fn = build_fn or build_view
     view = build_fn(args.out)
+    replay_speed = float(getattr(args, "replay", 0.0) or 0.0)
+    replay_started = clock()
+    paused_elapsed = 0.0
     paused = False
     activity = args.activity
     story = args.story
@@ -153,15 +167,25 @@ def _live_loop(screen, args, build_fn=None, clock=time.monotonic, attrs=None):
         if not paused and now >= next_refresh:
             view = build_fn(args.out)
             next_refresh = now + max(0.05, args.interval)
+        elapsed = paused_elapsed if paused else max(0.0, now - replay_started)
+        shown_view = _replay_view(view, elapsed, replay_speed)
         height, width = screen.getmaxyx()
-        _draw(screen, view, width, height, activity, story, paused,
-              args.stale_after, attrs=attrs, color=not args.no_color)
+        _draw(screen, shown_view, width, height, activity, story, paused,
+              args.stale_after, attrs=attrs, color=not args.no_color,
+              status=_replay_status(view, shown_view, replay_speed))
         key = screen.getch()
         if key in (ord("q"), 27):
             break
         if key == ord("p"):
-            paused = not paused
+            if paused:
+                paused = False
+                replay_started = clock() - paused_elapsed
+            else:
+                paused_elapsed = max(0.0, clock() - replay_started)
+                paused = True
         elif key == ord("r"):
+            replay_started = clock()
+            paused_elapsed = 0.0
             next_refresh = 0.0
         elif key in (ord("+"), ord("=")):
             activity = min(activity + 2, 60)
@@ -175,7 +199,7 @@ def _live_loop(screen, args, build_fn=None, clock=time.monotonic, attrs=None):
 
 
 def _draw(screen, view, width, height, activity, story, paused, stale_after,
-          attrs=None, color=True):
+          attrs=None, color=True, status=""):
     """Draw one live frame and its footer."""
     width = max(20, int(width or 0))
     height = max(5, int(height or 0))
@@ -198,6 +222,8 @@ def _draw(screen, view, width, height, activity, story, paused, stale_after,
     footer = "q quit | p pause | r refresh | +/- lines"
     if paused:
         footer += " | PAUSED"
+    if status:
+        footer += f" | {status}"
     _add(screen, height - 1, 0, footer, width, attrs["footer"] if attrs else 0)
     try:
         screen.refresh()
@@ -289,7 +315,7 @@ def _init_colors(curses, enabled):
 
 def build_view(out, now=None, alive=pid_alive,
                activity_limit=ACTIVITY_LIMIT, story_limit=STORY_LIMIT,
-               endpoint=None):
+               endpoint=None, match=None):
     """Build one run view from files, without writing or calling the network."""
     out = Path(out)
     now = float(time.time() if now is None else now)
@@ -338,8 +364,13 @@ def build_view(out, now=None, alive=pid_alive,
         lines = log_text.splitlines()
         view["sources"]["run_log"] = _source(log_path, now, lines=len(lines))
         parsed_log = parse_run_log(lines, day=_run_day(latest), now=now)
-        view["story"] = parsed_log["story"][-story_limit:]
-        view["story_total"] = len(parsed_log["story"])
+        story = parsed_log["story"]
+        view["story_total"] = len(story)
+        if match:
+            story = [event for event in story if _event_matches(event, match)]
+        view["story"] = story[-story_limit:]
+        view["story_meta"] = {"total": view["story_total"], "matched": len(story),
+                              "shown": len(view["story"]), "match": match}
         view["now"].update(parsed_log["now"])
     if log_error:
         view["errors"].append({"part": "run_log", "error": log_error})
@@ -370,8 +401,15 @@ def build_view(out, now=None, alive=pid_alive,
         session = session_log.parse_session_events(session_path)
         view["sources"]["session"] = _source(
             session_path, now, events=len(session["events"]))
-        view["activity"] = session["events"][-activity_limit:]
-        view["activity_total"] = len(session["events"])
+        events = session["events"]
+        view["activity_total"] = len(events)
+        if match:
+            events = [event for event in events if _event_matches(event, match)]
+        view["activity"] = events[-activity_limit:] if activity_limit else events
+        view["activity_meta"] = {"total": view["activity_total"],
+                                 "matched": len(events),
+                                 "shown": len(view["activity"]),
+                                 "match": match}
         view["session"] = {
             key: session.get(key) for key in
             ("session_id", "turns", "tokens", "context_tokens", "last_turn",
@@ -1010,14 +1048,15 @@ def render_frame(view, width=DEFAULT_WIDTH, height=DEFAULT_HEIGHT, color=False,
     now_lines = _now_lines(view, width)
     if now_lines:
         sections.append(("now", [_rule(width), "NOW"] + now_lines))
-    activity_lines = _activity_lines(view.get("activity") or [], width, activity)
-    activity_title = "ACTIVITY"
-    if _previous_session(view):
-        activity_title += " (previous session)"
-    sections.append(("activity", [_rule(width), activity_title] + activity_lines))
-    story_lines = _story_lines(view.get("story") or [], width, story)
+    activity_meta = view.get("activity_meta") or {}
+    activity_lines = _activity_lines(view.get("activity") or [], width, activity,
+                                     match=activity_meta.get("match"))
+    sections.append(("activity", [_rule(width), _activity_title(view)] + activity_lines))
+    story_meta = view.get("story_meta") or {}
+    story_lines = _story_lines(view.get("story") or [], width, story,
+                               match=story_meta.get("match"))
     if story_lines:
-        sections.append(("story", [_rule(width), "STORY"] + story_lines))
+        sections.append(("story", [_rule(width), _story_title(view)] + story_lines))
     model_lines = _model_lines(view, width)
     if model_lines and width >= 80:
         sections.append(("model", [_rule(width), "MODEL"] + model_lines))
@@ -1122,9 +1161,62 @@ def _now_lines(view, width):
     return lines
 
 
-def _activity_lines(events, width, limit):
+def _activity_title(view):
+    title = "ACTIVITY"
+    if _previous_session(view):
+        title += " (previous session)"
+    meta = view.get("activity_meta") or {}
+    match = meta.get("match")
+    if match:
+        title += f'  match "{match}" {meta.get("matched", 0)} of {meta.get("total", 0)} events'
+    return title
+
+
+def _story_title(view):
+    meta = view.get("story_meta") or {}
+    match = meta.get("match")
+    if match:
+        return f'STORY  match "{match}" {meta.get("matched", 0)} of {meta.get("total", 0)} actions'
+    return "STORY"
+
+
+def _event_matches(event, match):
+    needle = str(match or "").strip().lower()
+    if not needle:
+        return True
+    values = []
+    for key in ("kind", "text", "tool", "summary", "result", "detail",
+                "issue", "step", "session", "url", "message"):
+        value = event.get(key)
+        if value is not None:
+            values.append(str(value))
+    return needle in " ".join(values).lower()
+
+
+def _replay_view(view, elapsed, speed):
+    """Return a shallow copy with activity revealed up to elapsed/speed."""
+    if not speed or speed <= 0:
+        return view
+    events = view.get("activity") or []
     if not events:
-        return ["(no session activity yet)"]
+        return view
+    reveal = min(len(events), int(max(0.0, elapsed) / speed) + 1)
+    sliced = dict(view)
+    sliced["activity"] = events[:reveal]
+    return sliced
+
+
+def _replay_status(view, shown_view, speed):
+    if not speed or speed <= 0:
+        return ""
+    total = len(view.get("activity") or [])
+    shown = len(shown_view.get("activity") or [])
+    return f"replay {shown}/{total} @ {speed:g}s/event"
+
+
+def _activity_lines(events, width, limit, match=None):
+    if not events:
+        return [f'(no activity matches "{match}")'] if match else ["(no session activity yet)"]
     selected = events[-limit:] if limit else events
     lines = []
     last_turn = None
@@ -1161,9 +1253,9 @@ def _activity_lines(events, width, limit):
     return lines or ["(no session activity yet)"]
 
 
-def _story_lines(story, width, limit):
+def _story_lines(story, width, limit, match=None):
     if not story:
-        return []
+        return [f'(no actions match "{match}")'] if match else []
     selected = story[-limit:] if limit else story
     lines = []
     for event in selected:

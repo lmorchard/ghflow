@@ -234,6 +234,42 @@ class BuildViewTests(unittest.TestCase):
         self.assertIn("gen 42.1 tok/s", model_text)
         self.assertIn("kv 38%", model_text)
 
+    def test_match_filters_activity_and_story(self):
+        out, _notes, now = _fixture(self.tmp)
+        view = watch.build_view(out, now=now, alive=lambda pid: True,
+                                match="git status")
+        self.assertEqual(view["activity_meta"]["match"], "git status")
+        self.assertEqual(view["activity_meta"]["matched"], 1)
+        self.assertTrue(any("git status" in (event.get("summary") or "")
+                            for event in view["activity"]))
+        frame = watch.render_frame(view, 120, 40, color=False)
+        self.assertIn('match "git status" 1 of', frame)
+
+    def test_match_is_case_insensitive(self):
+        out, _notes, now = _fixture(self.tmp)
+        view = watch.build_view(out, now=now, alive=lambda pid: True,
+                                match="GIT STATUS")
+        self.assertEqual(view["activity_meta"]["matched"], 1)
+
+    def test_match_with_no_results_keeps_the_section(self):
+        out, _notes, now = _fixture(self.tmp)
+        view = watch.build_view(out, now=now, alive=lambda pid: True,
+                                match="no-such-text")
+        frame = watch.render_frame(view, 120, 40, color=False)
+        self.assertIn("no activity matches", frame)
+        self.assertIn("no actions match", frame)
+
+    def test_replay_view_reveals_in_order(self):
+        view = {"activity": [{"kind": "text", "text": f"event {i}"}
+                             for i in range(3)]}
+        self.assertEqual(len(watch._replay_view(view, 0.0, 0.5)["activity"]), 1)
+        self.assertEqual(len(watch._replay_view(view, 0.5, 0.5)["activity"]), 2)
+        self.assertEqual(len(watch._replay_view(view, 5.0, 0.5)["activity"]), 3)
+        self.assertIs(watch._replay_view(view, 1.0, 0), view)
+        shown = watch._replay_view(view, 0.5, 0.5)
+        self.assertEqual(watch._replay_status(view, shown, 0.5),
+                         "replay 2/3 @ 0.5s/event")
+
     def test_endpoint_failure_is_visible(self):
         out, _notes, now = _fixture(self.tmp)
         with patch("ghflow_runner.watch._fetch_metrics",
@@ -303,6 +339,23 @@ class CliTests(unittest.TestCase):
         self.assertEqual(payload["schema"], "ghflow-watch/1")
         self.assertTrue(payload["source_ok"])
         self.assertEqual(payload["now"]["issue_number"], 2287)
+
+    def test_json_includes_filter_meta(self):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            code = watch.main(["--out", str(self.out), "--json",
+                               "--match", "git status"])
+        self.assertEqual(code, 0)
+        payload = json.loads(output.getvalue())
+        self.assertEqual(payload["activity_meta"]["match"], "git status")
+        self.assertEqual(payload["activity_meta"]["matched"], 1)
+
+    def test_replay_requires_live_mode(self):
+        with contextlib.redirect_stderr(io.StringIO()) as error:
+            with self.assertRaises(SystemExit) as caught:
+                watch.main(["--out", str(self.out), "--once", "--replay", "1"])
+        self.assertEqual(caught.exception.code, 2)
+        self.assertIn("--replay", error.getvalue())
 
     def test_json_includes_endpoint_metrics(self):
         metrics = {"generation_tok_s": 42.1, "prompt_tok_s": 812.0,
@@ -374,9 +427,11 @@ class FakeScreen:
         return ord(key) if isinstance(key, str) else key
 
 
-def _live_args(out, interval=0.0, stale_after=300.0, activity=12, story=12):
+def _live_args(out, interval=0.0, stale_after=300.0, activity=12, story=12,
+               replay=0.0, match=None):
     return SimpleNamespace(out=str(out), interval=interval, stale_after=stale_after,
-                           activity=activity, story=story, no_color=True)
+                           activity=activity, story=story, no_color=True,
+                           replay=replay, match=match)
 
 
 class LiveLoopTests(unittest.TestCase):
@@ -406,6 +461,38 @@ class LiveLoopTests(unittest.TestCase):
         self._run(screen)
         self.assertGreaterEqual(len(screen.frames), 2)
         self.assertTrue(all(len(row[2]) <= 50 for row in screen.frames[-1]))
+
+    def test_replay_advances_in_the_loop(self):
+        view = {"source_ok": True, "run": {"state": "completed"}, "now": {},
+                "sources": {}, "story": [], "model": {}, "errors": [],
+                "activity": [{"kind": "text", "at": i * 1000,
+                              "text": f"event {i}"} for i in range(3)],
+                "activity_total": 3}
+
+        class Clock:
+            def __init__(self, values):
+                self.values = iter(values)
+                self.last = 0.0
+
+            def __call__(self):
+                try:
+                    self.last = next(self.values)
+                except StopIteration:
+                    pass
+                return self.last
+
+        screen = FakeScreen(size=(40, 120), keys=(-1, -1, -1, "q"))
+        args = _live_args(self.out, replay=0.5)
+        watch._live_loop(screen, args, build_fn=lambda out: view,
+                         clock=Clock([0.0, 1.0, 0.0, 0.5, 1.0, 1.5]),
+                         attrs=None)
+        self.assertGreaterEqual(len(screen.frames), 3)
+        first = "\n".join(row[2] for row in screen.frames[0])
+        third = "\n".join(row[2] for row in screen.frames[2])
+        self.assertIn("event 0", first)
+        self.assertNotIn("event 2", first)
+        self.assertIn("event 2", third)
+        self.assertIn("replay 3/3", third)
 
     def test_banner_states(self):
         unrecorded = {"source_ok": True, "run": {"state": "unrecorded"},
