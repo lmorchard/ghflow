@@ -1311,9 +1311,11 @@ def render_frame(view, width=DEFAULT_WIDTH, height=DEFAULT_HEIGHT, color=False,
                                match=story_meta.get("match"))
     if story_lines:
         sections.append(("story", [_rule(width), _story_title(view)] + story_lines))
-    model_lines = _model_lines(view, width)
-    if model_lines and width >= 80:
-        sections.append(("model", [_rule(width), "MODEL"] + model_lines))
+    model_target = _model_target(width, height)
+    if model_target:
+        model_lines = _model_lines(view, width, lines=model_target)
+        if model_lines:
+            sections.append(("model", [_rule(width), "MODEL"] + model_lines))
     activity_meta = view.get("activity_meta") or {}
     activity_lines = _activity_lines(view.get("activity") or [], width, activity,
                                      match=activity_meta.get("match"))
@@ -1535,7 +1537,7 @@ def _story_lines(story, width, limit, match=None):
     return lines or ["(no actions yet)"]
 
 
-def _model_lines(view, width):
+def _model_lines(view, width, lines=0):
     model = view.get("model") or {}
     tokens = model.get("tokens") or {}
     endpoint = model.get("endpoint") or {}
@@ -1568,7 +1570,32 @@ def _model_lines(view, width):
         if model.get("max_turns"):
             turn += f"/{model['max_turns']}"
         parts.append(f"turn {turn}")
+    if lines and len(parts) > lines:
+        balanced = []
+        for chunk in _balance_fields(parts, lines):
+            balanced.extend(_pack_fields(chunk, width))
+        if len(balanced) == lines:
+            return balanced
     return _pack_fields(parts, width)
+
+
+def _balance_fields(fields, lines):
+    """Split fields into exactly lines non-empty groups, longest first."""
+    size, extra = divmod(len(fields), lines)
+    groups = []
+    start = 0
+    for index in range(lines):
+        count = size + (1 if index < extra else 0)
+        groups.append(fields[start:start + count])
+        start += count
+    return groups
+
+
+def _model_target(width, height):
+    """Return the number of content lines reserved for model."""
+    if width < 80 or height < 30:
+        return 0
+    return 2 if width >= 115 else 3
 
 
 def _pack_fields(fields, width):
@@ -1597,34 +1624,30 @@ def _pack_fields(fields, width):
 
 
 def _fixed_layout(sections, height, width):
-    """Allocate about half the terminal to activity and a quarter to story."""
+    """Fix header, NOW, and model; size story to content; fill activity."""
     names = {name for name, _lines in sections}
     header_h = 2 if "header" in names else 0
     now_h = ((5 if height >= 30 else 4 if height >= 20 else 3)
              if "now" in names else 0)
     sources_h = 1 if "sources" in names and height >= 24 else 0
     model_h = 0
-    if "model" in names and width >= 80 and height >= 30:
+    if "model" in names and _model_target(width, height):
         section = next(lines for name, lines in sections if name == "model")
-        cap = 4 if width >= 115 else 5
-        model_h = min(cap, max(3, len(section)))
+        model_h = min(2 + _model_target(width, height), len(section))
     fixed = header_h + now_h + sources_h + model_h
     remaining = max(0, height - fixed)
     story_h = 0
     activity_h = 0
-    if "activity" in names and "story" in names:
-        activity_h = max(3, round(remaining * 2 / 3)) if remaining else 0
-        story_h = remaining - activity_h
-        if story_h < 3:
-            story_h = 0
-            activity_h = remaining
-        elif activity_h < 3:
-            activity_h = 3
-            story_h = max(0, remaining - activity_h)
-    elif "activity" in names:
+    if "story" in names:
+        section = next(lines for name, lines in sections if name == "story")
+        cap = max(3, round(remaining / 3)) if "activity" in names else remaining
+        story_h = max(3, min(len(section), cap))
+        if "activity" in names:
+            if remaining - story_h < 3:
+                story_h = max(3, remaining - 3)
+            activity_h = max(0, remaining - story_h)
+    if "activity" in names and "story" not in names:
         activity_h = remaining
-    elif "story" in names:
-        story_h = remaining
     heights = {
         "header": header_h,
         "sources": sources_h,
