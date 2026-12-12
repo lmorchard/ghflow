@@ -23,6 +23,7 @@ from ghflow_core import merge as _merge
 
 SCHEMA_VERSION = 1
 CORRECTION_LIMIT = 2
+RETRYABLE_PARK_LABEL = "triage:agent-error"
 PRIORITY_ORDER = ("P0", "P1")
 SIZE_ORDER = ("XS", "S", "M", "L", "XL")
 REPAIR_STEPS = ("repair-conflict", "address-pr-review")
@@ -56,10 +57,15 @@ def next_step(state, correction_limit=CORRECTION_LIMIT, machine_login="MokaGnome
     ``park`` for the very conflict this run set out to repair. Without the waiver
     the repair re-reads the train's park label and parks the issue again, so the
     train can never repair what it parks. See ghflow_runner.merge_train.run_repair.
+
+    ``triage:agent-error`` is a retryable infrastructure park, not a human veto.
+    It never returns PARKED; the normal transition table retries the item until
+    the park writer escalates it to ``triage:needs-attention``.
     """
     labels = state.get("labels") or []
     if "triage:needs-attention" in labels and not waive_needs_attention:
         return "PARKED"
+    # RETRYABLE_PARK_LABEL is intentionally not terminal; see the docstring.
     pr = state.get("pr")
     if not pr or not pr.get("url"):
         return "implement-issue"

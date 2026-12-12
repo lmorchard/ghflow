@@ -11,7 +11,8 @@ def add_arguments(commands):
     park = commands.add_parser("park", help="Park an unattended delivery: label, issue comment, and a Parked section on the PR, each read back.")
     park.add_argument("issue", help="issue URL, or issue number from the subject checkout")
     park.add_argument("--pr", help="PR URL; omit to park the issue alone")
-    park.add_argument("--kind", required=True, choices=("time", "question", "blocker"), help="why the delivery is parked")
+    park.add_argument("--kind", required=True, choices=("time", "question", "blocker", "agent-error"),
+                      help="why the delivery is parked; agent-error is retryable")
     park.add_argument("--text", required=True, metavar="FILE", help="Markdown with the question or blocker, or the remaining steps for a time park")
 
 

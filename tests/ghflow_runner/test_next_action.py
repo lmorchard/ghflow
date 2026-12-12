@@ -97,6 +97,9 @@ class OracleTests(unittest.TestCase):
         base = {"labels": [], "pr": None}
         self.assertEqual(scheduler.next_step(base), "implement-issue")
         self.assertEqual(scheduler.next_step({**base, "labels": ["triage:needs-attention"]}), "PARKED")
+        self.assertEqual(scheduler.next_step({**base, "labels": ["triage:agent-error"]}), "implement-issue")
+        self.assertEqual(scheduler.next_step({**base, "labels": ["triage:agent-error", "triage:needs-attention"]}),
+                         "PARKED")
         draft = make_pr(is_draft=True)
         self.assertEqual(scheduler.next_step({"labels": [], "pr": draft}), "review-changes")
         draft_approved = make_pr(is_draft=True, reviews=approved_review(), review_summary={"state": "approved"})
@@ -237,6 +240,11 @@ class ScopeAndRefusalTests(unittest.TestCase):
                         exclude_labels=["skip"])
         self.assertEqual(result["chosen"]["number"], 2)
         self.assertTrue(any("excluded label" in reason for reason in reasons(result)))
+
+    def test_agent_error_is_retryable_not_a_refusal(self):
+        result = decide([make_issue(1, labels=["triage:agent-error"]), make_issue(2)])
+        self.assertEqual(result["chosen"]["number"], 1)
+        self.assertFalse(any("agent-error" in reason for reason in reasons(result)))
 
     def test_attention_stop_is_a_refusal(self):
         result = decide([make_issue(1, labels=["triage:needs-attention"]), make_issue(2)])

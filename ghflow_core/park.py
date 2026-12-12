@@ -23,6 +23,9 @@ InputPathError = handoff.InputPathError
 
 
 PARK_MARKER = "## Parked"
+ATTENTION_LABEL = "triage:needs-attention"
+AGENT_ERROR_LABEL = "triage:agent-error"
+AGENT_ERROR_RETRY_LIMIT = 2
 
 
 def park_delivery(issue_repo, issue_number, pr_repo, pr_number, kind, text_file, gh=run_gh, gh_text=run_gh_text,
@@ -31,21 +34,25 @@ def park_delivery(issue_repo, issue_number, pr_repo, pr_number, kind, text_file,
     question or remaining steps on the issue, and, when the delivery has a PR, add a Parked
     section to it. Each write is read back.
 
-    ``kind`` is "time", "question", or "blocker". A PR stays a draft and the board unchanged.
-    A delivery with no PR, such as an implementation that published nothing, still parks: the
-    label and the comment record why, so the item is not retried and silently dropped.
+    ``kind`` is "time", "question", "blocker", or "agent-error". A PR stays a draft and the
+    board unchanged. A delivery with no PR, such as an implementation that published nothing,
+    still parks: the label and the comment record why. ``agent-error`` marks infrastructure or
+    session failure: it keeps triage:ready so the next run retries, until the retry limit is
+    reached. Other kinds apply triage:needs-attention and wait for a person.
     """
     result = {"issue": f"{issue_repo}#{issue_number}",
               "pr": f"{pr_repo}#{pr_number}" if pr_number is not None else None,
-              "kind": kind, "writes": [], "errors": []}
+              "kind": kind, "writes": [], "errors": [], "retryable": False}
     read_errors = (GhError, OSError, json.JSONDecodeError, TypeError, KeyError, ValueError, UnicodeDecodeError, InputPathError)
-    titles = {"time": "Parked (time budget)", "question": "Parked (open question)", "blocker": "Parked (blocker)"}
+    titles = {"time": "Parked (time budget)", "question": "Parked (open question)",
+              "blocker": "Parked (blocker)", "agent-error": "Parked (agent error)"}
     if kind not in titles:
         result["errors"].append({"part": "kind", "error": f"Unknown kind {kind!r}."})
         return result, 1
     try:
         text = assert_agent_input_path(text_file, "--text").read_text(encoding="utf-8").strip()
-        issue = response_type(gh(["issue", "view", str(issue_number), "--repo", issue_repo, "--json", "labels,url"]), dict, "The issue response")
+        issue = response_type(gh(["issue", "view", str(issue_number), "--repo", issue_repo,
+                                  "--json", "labels,url,comments"]), dict, "The issue response")
         pr = None
         if pr_number is not None:
             pr = response_type(gh(["pr", "view", str(pr_number), "--repo", pr_repo, "--json", "body,isDraft,state,headRefOid"]), dict, "The PR response")
@@ -53,7 +60,18 @@ def park_delivery(issue_repo, issue_number, pr_repo, pr_number, kind, text_file,
         result["errors"].append({"part": "read", "error": str(error)})
         return result, 1
     labels = [label.get("name") for label in issue.get("labels") or [] if isinstance(label, dict)]
+    comments = issue.get("comments") or []
+    prior_agent_errors = sum(
+        1 for comment in comments
+        if isinstance(comment, dict) and "**Parked (agent error)**" in str(comment.get("body") or ""))
+    retryable = kind == "agent-error" and prior_agent_errors < AGENT_ERROR_RETRY_LIMIT
+    if ATTENTION_LABEL in labels:
+        retryable = False
+    expected_label = AGENT_ERROR_LABEL if retryable else ATTENTION_LABEL
     result["before"] = {"labels": labels}
+    result["retryable"] = retryable
+    result["retry_count"] = prior_agent_errors
+    result["escalated"] = kind == "agent-error" and not retryable
     if pr is not None:
         result["before"].update({"is_draft": pr.get("isDraft"), "state": pr.get("state"), "head": pr.get("headRefOid")})
         if pr.get("state") != "OPEN":
@@ -68,13 +86,20 @@ def park_delivery(issue_repo, issue_number, pr_repo, pr_number, kind, text_file,
     section = f"{heading}\n\n{text}\n"
     tmp = Path(tempfile.mkdtemp(prefix="ghflow-park-"))
     try:
-        if "triage:needs-attention" not in labels:
+        label_written = False
+        if expected_label not in labels:
             gh_text(["issue", "edit", str(issue_number), "--repo", issue_repo,
-                     "--add-label", "triage:needs-attention"])
-        if "triage:ready" in labels:
+                     "--add-label", expected_label])
+            label_written = True
+        if not retryable and "triage:ready" in labels:
             gh_text(["issue", "edit", str(issue_number), "--repo", issue_repo,
                      "--remove-label", "triage:ready"])
-        if "triage:needs-attention" not in labels or "triage:ready" in labels:
+            label_written = True
+        if not retryable and AGENT_ERROR_LABEL in labels:
+            gh_text(["issue", "edit", str(issue_number), "--repo", issue_repo,
+                     "--remove-label", AGENT_ERROR_LABEL])
+            label_written = True
+        if label_written:
             result["writes"].append("labels")
         comment_file = tmp / "comment.md"
         comment_file.write_text(f"**{titles[kind]}**\n\n{text}\n", encoding="utf-8")
@@ -95,8 +120,11 @@ def park_delivery(issue_repo, issue_number, pr_repo, pr_number, kind, text_file,
         after_labels = [label.get("name") for label in issue_after.get("labels") or [] if isinstance(label, dict)]
         last = (issue_after.get("comments") or [{}])[-1]
         result["after"] = {"labels": after_labels}
+        labels_ok = expected_label in after_labels
+        if not retryable:
+            labels_ok = labels_ok and "triage:ready" not in after_labels
         result["readback"] = {
-            "labels": "triage:needs-attention" in after_labels and "triage:ready" not in after_labels,
+            "labels": labels_ok,
             "comment": titles[kind] in str(last.get("body", "")),
         }
         if pr is not None:

@@ -47,8 +47,9 @@ from tests.support.cli_fixtures import *
 
 
 class FakeParkGitHub:
-    def __init__(self, labels=("triage:ready", "enhancement"), body="Summary.", state="OPEN"):
-        self.labels, self.body, self.state, self.comments, self.writes = list(labels), body, state, [], []
+    def __init__(self, labels=("triage:ready", "enhancement"), body="Summary.", state="OPEN", comments=()):
+        self.labels, self.body, self.state = list(labels), body, state
+        self.comments, self.writes = list(comments), []
 
     def gh(self, args):
         if args[:2] == ["issue", "view"]:
@@ -101,6 +102,31 @@ class ParkTests(unittest.TestCase):
         fake = FakeParkGitHub(state="MERGED")
         result, status = self.park(fake)
         self.assertEqual((status, fake.writes), (3, []))
+
+    def test_agent_error_keeps_ready_and_does_not_need_a_person(self):
+        fake = FakeParkGitHub()
+        result, status = self.park(fake, kind="agent-error")
+        self.assertEqual(status, 0, result["errors"])
+        self.assertIn("triage:agent-error", fake.labels)
+        self.assertIn("triage:ready", fake.labels)
+        self.assertNotIn("triage:needs-attention", fake.labels)
+        self.assertIn("**Parked (agent error)**", fake.comments[-1])
+        self.assertTrue(result["retryable"])
+        self.assertFalse(result["escalated"])
+        self.assertEqual(result["retry_count"], 0)
+        self.assertEqual(result["readback"], {"labels": True, "comment": True, "pr_body": True})
+
+    def test_agent_error_escalates_after_two_retries(self):
+        fake = FakeParkGitHub(
+            comments=["**Parked (agent error)**\n\nfirst",
+                      "**Parked (agent error)**\n\nsecond"])
+        result, status = self.park(fake, kind="agent-error")
+        self.assertEqual(status, 0, result["errors"])
+        self.assertIn("triage:needs-attention", fake.labels)
+        self.assertNotIn("triage:ready", fake.labels)
+        self.assertFalse(result["retryable"])
+        self.assertTrue(result["escalated"])
+        self.assertEqual(result["retry_count"], 2)
 
     def test_park_without_a_pr_labels_and_comments_the_issue(self):
         fake = FakeParkGitHub()
