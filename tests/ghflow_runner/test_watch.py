@@ -349,6 +349,17 @@ class RenderTests(unittest.TestCase):
         self.assertEqual(panels(self._frame(120, 40)), (10, 19))
         self.assertEqual(panels(self._frame(80, 24)), (6, 11))
 
+    def test_no_story_gives_activity_the_remainder(self):
+        view = {"source_ok": True, "run": {"state": "live"}, "now": {},
+                "sources": {}, "story": [], "model": {}, "errors": [],
+                "activity": [{"kind": "text", "at": 0, "text": "one"}],
+                "activity_total": 1}
+        lines = watch.render_frame(view, 120, 40, color=False).split("\n")
+        self.assertEqual(len(lines), 40)
+        activity = next(index for index, line in enumerate(lines)
+                        if line == "ACTIVITY")
+        self.assertEqual(len(lines) - (activity - 1), 33)
+
     def test_activity_fills_the_rest_of_the_frame(self):
         dense = dict(self.view)
         dense["activity"] = self.view["activity"] + [

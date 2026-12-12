@@ -1394,9 +1394,8 @@ def _fixed_layout(sections, height, width):
     remaining = max(0, height - fixed)
     story_h = 0
     activity_h = 0
-    if "activity" in names:
+    if "activity" in names and "story" in names:
         activity_h = max(3, round(remaining * 2 / 3)) if remaining else 0
-    if "story" in names and remaining:
         story_h = remaining - activity_h
         if story_h < 3:
             story_h = 0
@@ -1404,7 +1403,9 @@ def _fixed_layout(sections, height, width):
         elif activity_h < 3:
             activity_h = 3
             story_h = max(0, remaining - activity_h)
-    if "activity" not in names:
+    elif "activity" in names:
+        activity_h = remaining
+    elif "story" in names:
         story_h = remaining
     heights = {
         "header": header_h,
