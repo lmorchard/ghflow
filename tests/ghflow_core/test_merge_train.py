@@ -1,6 +1,7 @@
 import argparse
 import contextlib
 import io
+import json
 import os
 import subprocess
 import tempfile
@@ -11,6 +12,7 @@ from unittest.mock import patch
 
 from ghflow_core import merge as merge_core
 from ghflow_core import merge_train
+from ghflow_core import singleflight
 from ghflow_core.transport import GhError
 from ghflow_runner import merge_train as runner_merge_train
 
@@ -628,6 +630,139 @@ class CarryForwardTests(unittest.TestCase):
         self.assertEqual(record["reviewed_head"], reviewed)
         self.assertEqual(record["head"], current)
         self.assertEqual(merged_heads, [current])
+
+
+class AlreadyMergedTests(unittest.TestCase):
+    """An item merged under the train's feet must not discard the batch."""
+
+    def _train(self, items, observed_by_number, merged_heads):
+        def merge_fn(repo, number, method, head, **kwargs):
+            merged_heads.append(head)
+            return {"merge_commit": "cafe", "merged_at": "now"}, 0
+
+        result, status = merge_core.pr_merge_train(
+            "o/r", items, "squash", "User authorized",
+            open_pr_guard=lambda *args, **kwargs: None,
+            parse_pr=lambda ref, repo: (repo, int(str(ref).split("#")[-1])),
+            parse_issue=lambda ref, repo: (repo, 1),
+            board_write=lambda *args, **kwargs: {},
+            gh=lambda argv: {"closingIssuesReferences": []},
+            gh_text=lambda argv: "",
+            confirm=lambda *args, **kwargs: None,
+            state=lambda repo, number, **kwargs: (observed_by_number[str(number)], 0),
+            merge_fn=merge_fn)
+        return result, status
+
+    def test_train_skips_an_already_merged_item_and_merges_the_rest(self):
+        merged_heads = []
+        result, status = self._train(
+            [{"pr": "10", "head": "aaaaaaa"}, {"pr": "11", "head": "bbbbbbb"}],
+            {"10": {"state": "MERGED", "head": "aaaaaaa", "mergeable": None,
+                    "is_draft": False, "ci": None, "base_behind_by": None,
+                    "review_summary": None},
+             "11": {"state": "OPEN", "head": "bbbbbbb", "is_draft": False,
+                    "mergeable": "MERGEABLE", "ci": "green", "base_behind_by": 0,
+                    "review_summary": {"state": "approved"}, "review_verdicts": []}},
+            merged_heads)
+        self.assertEqual(status, 0)
+        self.assertEqual(merged_heads, ["bbbbbbb"])
+        self.assertEqual(result["merged"], [{"pr": "o/r#11", "merge_commit": "cafe"}])
+        record = result["items"][0]
+        self.assertEqual(record["result"], "already-merged")
+        self.assertIn("already merged", record["reason"])
+
+    def test_train_refuses_a_closed_not_merged_item(self):
+        merged_heads = []
+        result, status = self._train(
+            [{"pr": "10", "head": "aaaaaaa"}],
+            {"10": {"state": "CLOSED", "head": "aaaaaaa", "mergeable": None,
+                    "is_draft": False, "ci": None, "base_behind_by": None,
+                    "review_summary": None}},
+            merged_heads)
+        self.assertEqual(status, 3)
+        self.assertEqual(merged_heads, [])
+        self.assertEqual(result["items"][0]["result"], "refused")
+
+
+class SingleFlightLockTests(unittest.TestCase):
+    """One merge authority per repo at a time; the second refuses clearly."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.lock_dir = Path(self._tmp.name)
+        self.lock_path = singleflight.lock_path("o/r", lock_dir=self.lock_dir)
+        self.merged_heads = []
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _deps(self):
+        def merge_fn(repo, number, method, head, **kwargs):
+            self.merged_heads.append(head)
+            return {"merge_commit": "cafe", "merged_at": "now"}, 0
+
+        return dict(
+            open_pr_guard=lambda *args, **kwargs: None,
+            parse_pr_fn=lambda ref, repo: (repo, int(str(ref).split("#")[-1])),
+            parse_issue_fn=lambda ref, repo: (repo, 1),
+            board_write=lambda *args, **kwargs: {},
+            gh=lambda argv: {"closingIssuesReferences": []},
+            gh_text=lambda argv: "",
+            confirm=lambda *args, **kwargs: None,
+            state=lambda repo, number, **kwargs: (
+                {"state": "OPEN", "head": "aaaaaaa", "is_draft": False,
+                 "mergeable": "MERGEABLE", "ci": "green", "base_behind_by": 0,
+                 "review_summary": {"state": "approved"}, "review_verdicts": []}, 0),
+            merge_fn=merge_fn, identity="MokaGnome")
+
+    def test_run_train_refuses_when_another_authority_holds_the_lock(self):
+        import fcntl
+        self.lock_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(self.lock_path, "a+", encoding="utf-8") as holder:
+            fcntl.flock(holder.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            holder.write(json.dumps({"pid": 4242, "repo": "o/r",
+                                     "operation": "merge-train"}) + "\n")
+            holder.flush()
+            result, status = merge_train.run_train(
+                "o/r", [{"pr": "10", "head": "aaaaaaa"}], "squash", "User authorized",
+                lock_dir=self.lock_dir, **self._deps())
+        self.assertEqual(status, 3)
+        self.assertEqual(result["merged"], [])
+        self.assertEqual(result["errors"][0]["part"], "single-flight")
+        self.assertIn("4242", result["errors"][0]["error"])
+        self.assertEqual(self.merged_heads, [])
+
+    def test_run_train_holds_the_lock_while_it_merges(self):
+        seen = {}
+
+        def merge_fn(repo, number, method, head, **kwargs):
+            seen["holder"] = json.loads(self.lock_path.read_text(encoding="utf-8"))
+            self.merged_heads.append(head)
+            return {"merge_commit": "cafe", "merged_at": "now"}, 0
+
+        deps = self._deps()
+        deps["merge_fn"] = merge_fn
+        result, status = merge_train.run_train(
+            "o/r", [{"pr": "10", "head": "aaaaaaa"}], "squash", "User authorized",
+            lock_dir=self.lock_dir, **deps)
+        self.assertEqual(status, 0)
+        self.assertEqual(seen["holder"]["pid"], os.getpid())
+        self.assertEqual(seen["holder"]["repo"], "o/r")
+
+    def test_two_sequential_trains_do_not_block_each_other(self):
+        deps = self._deps()
+        first, first_status = merge_train.run_train(
+            "o/r", [{"pr": "10", "head": "aaaaaaa"}], "squash", "User authorized",
+            lock_dir=self.lock_dir, **deps)
+        second, second_status = merge_train.run_train(
+            "o/r", [{"pr": "10", "head": "aaaaaaa"}], "squash", "User authorized",
+            lock_dir=self.lock_dir, **deps)
+        self.assertEqual(first_status, 0)
+        self.assertEqual(second_status, 0)
+        self.assertEqual(self.merged_heads, ["aaaaaaa", "aaaaaaa"])
+
+    def test_lock_path_names_the_repo_and_honors_the_lock_dir(self):
+        self.assertEqual(self.lock_path, self.lock_dir / "o+r.lock")
 
 
 if __name__ == "__main__":

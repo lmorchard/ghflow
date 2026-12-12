@@ -482,7 +482,8 @@ def pr_merge_train(repo, items, method, authorization, owner=None, project=None,
     review without the train's own update, local Git may carry the verdict
     across a proven base-only update (see ``carry_reviewed_head``); the record
     then names the carried ``reviewed_head`` and sets ``carried``. It stops at
-    the first failure.
+    the first failure. An item already merged under the train's feet counts as
+    satisfied: the train records ``already-merged`` and continues (#497).
     With ``continue_on_conflict``, a conflicting PR is recorded in ``conflicts``
     and skipped so independent PRs later in the train still merge.
     """
@@ -532,6 +533,16 @@ def pr_merge_train(repo, items, method, authorization, owner=None, project=None,
 
         observed, read_status = state(item["repo"], item["number"], gh=gh,
                                       gh_paginated=gh_paginated, identity=identity)
+        # An authority merged this PR while the train worked through its list
+        # (#497). A merged PR is satisfied: skip it and merge the rest, rather
+        # than discarding the batch at the item that vanished.
+        if isinstance(observed, dict) and observed.get("state") == "MERGED":
+            record.update({"result": "already-merged",
+                           "head": observed.get("head"),
+                           "reason": (f"The PR was already merged at head {observed.get('head')}; "
+                                      "the train counts it as satisfied and moves on.")})
+            result["items"].append(record)
+            continue
         # GitHub recomputes mergeability asynchronously after a base merge; the
         # next item is briefly UNKNOWN. Poll briefly instead of refusing, but
         # still stop with the clear reason if it never settles (#261).

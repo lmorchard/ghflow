@@ -16,7 +16,7 @@ import json
 import time
 
 from ghflow_core import merge as merge_core
-from ghflow_core import observe, transport
+from ghflow_core import observe, singleflight, transport
 from ghflow_core.board import board_set_status as _board_set_status
 from ghflow_core.pr import _open_pr_guard, parse_pr
 from ghflow_core.queue import queue_select
@@ -242,19 +242,43 @@ def run_train(repo, items, method, authorization, *, owner=None, project=None,
               confirm=confirm_write_identity, state=observe.pr_state,
               merge_fn=merge_core.pr_merge, gh_paginated=run_gh_paginated,
               identity=_UNSET, sleep=time.sleep, now=time.time,
-              cwd=None, git_run=None):
-    """Execute the merge train over ``{"pr", "head"}`` items."""
+              cwd=None, git_run=None, lock_dir=None):
+    """Execute the merge train over ``{"pr", "head"}`` items.
+
+    The train holds ``repo``'s single-flight merge lock for the run, so a
+    merge train and an active ``--auto-merge`` burndown cannot merge the same
+    repo at once. When another authority holds the lock, the train refuses
+    with a clear error instead of merging beside it (#497).
+    """
     if identity is _UNSET:
         identity = resolve_identity_or_none()
-    return merge_core.pr_merge_train(
-        repo, items, method, authorization, owner=owner, project=project,
-        open_pr_guard=open_pr_guard, parse_pr=parse_pr_fn,
-        parse_issue=parse_issue_fn, board_write=board_write, gh=gh, gh_text=gh_text,
-        confirm=confirm, state=state, merge_fn=merge_fn, gh_paginated=gh_paginated,
-        identity=identity, timeout=timeout, poll_interval=poll_interval,
-        mergeability_timeout=mergeability_timeout, sleep=sleep, now=now,
-        continue_on_conflict=continue_on_conflict, require_auto_label=require_auto_label,
-        cwd=cwd, git_run=git_run)
+    try:
+        fp = singleflight.acquire(repo, "merge-train", lock_dir=lock_dir)
+    except singleflight.SingleFlightHeld as error:
+        return _lock_refusal(repo, method, authorization, str(error)), 3
+    except OSError as error:
+        return _lock_refusal(repo, method, authorization,
+                             f"The merge lock could not be taken: {error}"), 3
+    try:
+        return merge_core.pr_merge_train(
+            repo, items, method, authorization, owner=owner, project=project,
+            open_pr_guard=open_pr_guard, parse_pr=parse_pr_fn,
+            parse_issue=parse_issue_fn, board_write=board_write, gh=gh, gh_text=gh_text,
+            confirm=confirm, state=state, merge_fn=merge_fn, gh_paginated=gh_paginated,
+            identity=identity, timeout=timeout, poll_interval=poll_interval,
+            mergeability_timeout=mergeability_timeout, sleep=sleep, now=now,
+            continue_on_conflict=continue_on_conflict, require_auto_label=require_auto_label,
+            cwd=cwd, git_run=git_run)
+    finally:
+        fp.close()
+
+
+def _lock_refusal(repo, method, authorization, detail):
+    """Return the refusal result one blocked merge authority reports."""
+    return {"repo": repo, "method": method, "authorization": authorization,
+            "items": [], "merged": [], "conflicts": [], "stopped_at": None,
+            "remaining": [],
+            "errors": [{"part": "single-flight", "error": detail}]}
 
 
 def train_from_args(args, items):
