@@ -65,15 +65,19 @@ def build_parser():
     parser.add_argument("--json", action="store_true",
                         help="print the structured view as JSON")
     parser.add_argument("--width", type=int, default=0,
-                        help="frame width in columns (default: terminal width, or 120)")
+                        help="one-shot frame width in columns (default: terminal width, or 120)")
     parser.add_argument("--height", type=int, default=0,
-                        help="frame height in rows (default: terminal height, or 40)")
+                        help="one-shot frame height in rows (default: terminal height, or 40)")
     parser.add_argument("--activity", type=int, default=12,
                         help="maximum activity lines in the frame (default 12)")
     parser.add_argument("--story", type=int, default=12,
                         help="maximum story lines in the frame (default 12)")
+    parser.add_argument("--interval", type=float, default=1.0,
+                        help="seconds between live refreshes (default 1)")
+    parser.add_argument("--stale-after", type=float, default=300.0,
+                        help="seconds without an event before a live STALE banner (default 300)")
     parser.add_argument("--no-color", action="store_true",
-                        help="do not use ANSI color")
+                        help="do not use ANSI or curses color")
     return parser
 
 
@@ -82,20 +86,194 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.width < 0 or args.height < 0 or args.activity < 0 or args.story < 0:
         parser.error("--width, --height, --activity, and --story must be 0 or greater")
-    if not args.once and not args.json:
-        parser.error("the live loop is not implemented in this slice; pass --once or --json")
+    if args.once or args.json:
+        view = build_view(args.out)
+        if args.json:
+            sys.stdout.write(json.dumps(view, indent=2) + "\n")
+        else:
+            size = shutil.get_terminal_size((DEFAULT_WIDTH, DEFAULT_HEIGHT))
+            width = args.width or (size.columns if sys.stdout.isatty() else DEFAULT_WIDTH)
+            height = args.height or (size.lines if sys.stdout.isatty() else DEFAULT_HEIGHT)
+            color = (not args.no_color) and sys.stdout.isatty()
+            sys.stdout.write(render_frame(view, width, height, color=color,
+                                          activity=args.activity, story=args.story) + "\n")
+        return 0 if view.get("source_ok") else 1
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        parser.error("the live loop needs a terminal; use --once or --json")
+    if args.interval <= 0:
+        parser.error("--interval must be greater than 0")
+    if args.stale_after < 0:
+        parser.error("--stale-after must be 0 or greater")
+    return live_main(args)
 
-    view = build_view(args.out)
-    if args.json:
-        sys.stdout.write(json.dumps(view, indent=2) + "\n")
-    else:
-        size = shutil.get_terminal_size((DEFAULT_WIDTH, DEFAULT_HEIGHT))
-        width = args.width or (size.columns if sys.stdout.isatty() else DEFAULT_WIDTH)
-        height = args.height or (size.lines if sys.stdout.isatty() else DEFAULT_HEIGHT)
-        color = (not args.no_color) and sys.stdout.isatty()
-        sys.stdout.write(render_frame(view, width, height, color=color,
-                                      activity=args.activity, story=args.story) + "\n")
-    return 0 if view.get("source_ok") else 1
+
+def live_main(args, build_fn=None, clock=time.monotonic):
+    """Run the curses loop. The caller has already checked for a terminal."""
+    build_fn = build_fn or build_view
+    try:
+        import curses
+    except ImportError:
+        sys.stderr.write("ghflow-runner watch: curses is not available; use --once or --json\n")
+        return 2
+
+    def run(stdscr):
+        try:
+            curses.curs_set(0)
+        except curses.error:
+            pass
+        stdscr.nodelay(True)
+        stdscr.timeout(250)
+        attrs = _init_colors(curses, not args.no_color)
+        return _live_loop(stdscr, args, build_fn=build_fn, clock=clock, attrs=attrs)
+
+    try:
+        return curses.wrapper(run)
+    except KeyboardInterrupt:
+        return 130
+
+
+def _live_loop(screen, args, build_fn=None, clock=time.monotonic, attrs=None):
+    """Refresh, draw, and read keys until the operator quits."""
+    build_fn = build_fn or build_view
+    view = build_fn(args.out)
+    paused = False
+    activity = args.activity
+    story = args.story
+    next_refresh = clock() + max(0.05, args.interval)
+    while True:
+        now = clock()
+        if not paused and now >= next_refresh:
+            view = build_fn(args.out)
+            next_refresh = now + max(0.05, args.interval)
+        height, width = screen.getmaxyx()
+        _draw(screen, view, width, height, activity, story, paused,
+              args.stale_after, attrs=attrs, color=not args.no_color)
+        key = screen.getch()
+        if key in (ord("q"), 27):
+            break
+        if key == ord("p"):
+            paused = not paused
+        elif key == ord("r"):
+            next_refresh = 0.0
+        elif key in (ord("+"), ord("=")):
+            activity = min(activity + 2, 60)
+            story = min(story + 2, 60)
+            next_refresh = 0.0
+        elif key in (ord("-"), ord("_")):
+            activity = max(3, activity - 2)
+            story = max(3, story - 2)
+            next_refresh = 0.0
+    return 0
+
+
+def _draw(screen, view, width, height, activity, story, paused, stale_after,
+          attrs=None, color=True):
+    """Draw one live frame and its footer."""
+    width = max(20, int(width or 0))
+    height = max(5, int(height or 0))
+    banner = _banner(view, paused, stale_after)
+    top = 0
+    try:
+        screen.erase()
+    except Exception:
+        pass
+    if banner:
+        _add(screen, 0, 0, banner, width, _banner_attr(banner, attrs))
+        top = 1
+    frame = render_frame(view, width, max(1, height - top - 1), color=False,
+                         activity=activity, story=story)
+    for index, line in enumerate(frame.splitlines()):
+        row = top + index
+        if row >= height - 1:
+            break
+        _add(screen, row, 0, line, width, _line_attr(line, attrs))
+    footer = "q quit | p pause | r refresh | +/- lines"
+    if paused:
+        footer += " | PAUSED"
+    _add(screen, height - 1, 0, footer, width, attrs["footer"] if attrs else 0)
+    try:
+        screen.refresh()
+    except Exception:
+        pass
+
+
+def _add(screen, row, col, text, width, attr=0):
+    """Write one line without letting a resize race crash the loop."""
+    if row < 0 or col < 0:
+        return
+    count = max(0, width - col - 1)
+    if count <= 0:
+        return
+    try:
+        screen.addnstr(row, col, str(text)[:count], count, attr)
+    except Exception:
+        pass
+
+
+def _banner(view, paused, stale_after):
+    """Return the one-line freshness or liveness banner, or an empty string."""
+    if paused:
+        return "PAUSED - press p to resume"
+    if not view.get("source_ok"):
+        return f"NO RUN STATE at {view.get('out') or '?'} - waiting"
+    state = (view.get("run") or {}).get("state")
+    if state == "unrecorded":
+        return "EXIT UNRECORDED - dead pid, no stop record"
+    if state == "live":
+        age = (view.get("now") or {}).get("last_event_age_s")
+        if age is not None and age > stale_after:
+            return f"STALE - no event for {_duration(age)}"
+    errors = view.get("errors") or []
+    if errors:
+        return f"{len(errors)} READ ERROR(S) - see --json"
+    return ""
+
+
+def _banner_attr(banner, attrs):
+    if not attrs:
+        return 0
+    if banner.startswith(("EXIT UNRECORDED", "NO RUN STATE")):
+        return attrs["alert"]
+    if banner.startswith(("STALE", "PAUSED", "READ")):
+        return attrs["warn"]
+    return attrs["dim"]
+
+
+def _line_attr(line, attrs):
+    if not attrs:
+        return 0
+    if line.startswith(("ghflow watch", "sources:")):
+        return attrs["bold"] if line.startswith("ghflow watch") else attrs["dim"]
+    if line in ("NOW", "ACTIVITY", "STORY", "MODEL"):
+        return attrs["bold"]
+    if "EXIT UNRECORDED" in line or line.startswith("alert:"):
+        return attrs["alert"]
+    if line.startswith("-- turn"):
+        return attrs["dim"]
+    return 0
+
+
+def _init_colors(curses, enabled):
+    attrs = {
+        "bold": curses.A_BOLD if enabled else 0,
+        "alert": curses.A_BOLD,
+        "warn": curses.A_BOLD,
+        "dim": curses.A_DIM,
+        "footer": curses.A_REVERSE,
+    }
+    if not enabled:
+        return attrs
+    try:
+        curses.start_color()
+        if hasattr(curses, "use_default_colors"):
+            curses.use_default_colors()
+        curses.init_pair(1, curses.COLOR_RED, -1)
+        curses.init_pair(2, curses.COLOR_YELLOW, -1)
+        attrs["alert"] = curses.color_pair(1) | curses.A_BOLD
+        attrs["warn"] = curses.color_pair(2) | curses.A_BOLD
+    except curses.error:
+        pass
+    return attrs
 
 
 # -- view building -----------------------------------------------------
