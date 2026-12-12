@@ -2434,8 +2434,9 @@ class OneActionDispatchTests(unittest.TestCase):
                 "size": "S", "pr": pr, "blocked_by": [], "blocking": [],
                 "evidence_complete": True, "errors": []}
 
-    def snapshot(self, issues, *, complete=True, errors=None, kind="queue", auto_merge=True):
-        return {"schema_version": 1, "captured_at": None,
+    def snapshot(self, issues, *, complete=True, errors=None, kind="queue", auto_merge=True,
+                 board_counts=None):
+        snap = {"schema_version": 1, "captured_at": None,
                 "scope": {"kind": kind, "owner": "o", "project": 12,
                           "exclude": [], "require_labels": [], "exclude_labels": [],
                           "issue": None, "parents": []},
@@ -2443,6 +2444,9 @@ class OneActionDispatchTests(unittest.TestCase):
                 "sources": {"project": {"owner": "o", "number": 12, "pages": 1,
                                         "complete": complete}},
                 "complete": complete, "errors": list(errors or []), "issues": issues}
+        if board_counts is not None:
+            snap["board_counts"] = board_counts
+        return snap
 
     def run_main(self, snapshots, extra_args=(), *, observations=None, merge=None, cli=None):
         pending = list(snapshots)
@@ -2828,6 +2832,83 @@ class OneActionDispatchTests(unittest.TestCase):
         self.assertIn("No executable action", output)
         self.assertIn("Stopped: scope exhausted", output)
 
+    def test_wait_for_ready_picks_up_an_item_promoted_later(self):
+        created = {}
+        sleeps = []
+
+        def fake_sleep(seconds):
+            sleeps.append(seconds)
+            if len(sleeps) >= 3:
+                created["monitor"].stopped = "test end"
+
+        with self.capture_monitor(created), \
+             patch("ghflow_runner.loop.time.sleep", side_effect=fake_sleep):
+            # The wait's poll consumes one promoted snapshot; the boundary
+            # after "work" observes again, so the board holds the item twice.
+            ret, output, steps, _, calls = self.run_main(
+                [self.snapshot([], board_counts={"Ready": 0, "Backlog": 82}),
+                 self.snapshot([self.issue(1)]),
+                 self.snapshot([self.issue(1)])],
+                extra_args=["--wait-for-ready"])
+        self.assertEqual([step for _, step in steps], ["implement-issue"])
+        self.assertEqual([issue for issue, _ in steps], ["https://github.com/o/r/issues/1"])
+        self.assertIn("Idle wait", output)
+        self.assertIn("found work", output)
+        self.assertEqual(len(sleeps), 3, "one sleep per poll; the third ends the wait")
+        self.assertEqual(ret, 1, "a monitor stop ends the run with status 1")
+
+    def test_wait_for_ready_logs_one_line_per_poll(self):
+        created = {}
+        sleeps = []
+
+        def fake_sleep(seconds):
+            sleeps.append(seconds)
+            if len(sleeps) >= 3:
+                created["monitor"].stopped = "test end"
+
+        with self.capture_monitor(created), \
+             patch("ghflow_runner.loop.time.sleep", side_effect=fake_sleep):
+            ret, output, steps, _, calls = self.run_main(
+                [self.snapshot([], board_counts={"Ready": 0, "Backlog": 82})] * 5,
+                extra_args=["--wait-for-ready"])
+        self.assertEqual(steps, [])
+        self.assertIn("poll 1, no executable action (Ready 0, Backlog 82)", output)
+        self.assertIn("poll 2, no executable action (Ready 0, Backlog 82)", output)
+        self.assertIn("next poll in", output)
+
+    def test_scope_exhausted_names_the_backlog_count(self):
+        empty = self.snapshot([], board_counts={"Ready": 0, "Backlog": 82})
+        ret, output, steps, merged, _ = self.run_main([empty])
+        self.assertEqual(ret, 0)
+        self.assertEqual(steps, [])
+        self.assertIn("Stopped: scope exhausted (nothing Ready, 82 in Backlog).", output)
+        self.assertIn('board set-status ISSUE_URL --owner o --project 12 --status "Ready"',
+                      output)
+
+    def test_scope_exhausted_distinguishes_an_empty_board(self):
+        empty = self.snapshot([], board_counts={})
+        ret, output, steps, merged, _ = self.run_main([empty])
+        self.assertEqual(ret, 0)
+        self.assertIn("Stopped: scope exhausted (board empty)", output)
+        self.assertNotIn("board set-status", output)
+
+    def test_scope_exhausted_reports_ready_items_with_no_executable_action(self):
+        waiting = self.snapshot([], board_counts={"Ready": 2, "Backlog": 5})
+        ret, output, steps, merged, _ = self.run_main([waiting])
+        self.assertEqual(ret, 0)
+        self.assertIn("Stopped: scope exhausted (2 Ready, 5 in Backlog, none executable)",
+                      output)
+
+    def test_wait_for_ready_flag_defaults_off_and_parses(self):
+        parser = runner_cli.build_parser()
+        args = parser.parse_args(["--model", "lmstudio/test",
+                                  "--review-model", "lmstudio/review"])
+        self.assertFalse(args.wait_for_ready)
+        args = parser.parse_args(["--model", "lmstudio/test",
+                                  "--review-model", "lmstudio/review",
+                                  "--wait-for-ready"])
+        self.assertTrue(args.wait_for_ready)
+
     def test_once_keeps_the_first_item_as_the_narrowed_scope(self):
         board = self.snapshot([self.issue(1, priority="P0")])
         draft = self.snapshot([self.issue(1, priority="P0",
@@ -2846,6 +2927,102 @@ class OneActionDispatchTests(unittest.TestCase):
         self.assertEqual(calls[1].get("kind"), "issue")
         self.assertEqual(calls[1].get("issue"), "https://github.com/o/r/issues/1")
         self.assertTrue(all(call.get("kind") == "issue" for call in calls[1:]))
+
+
+class WaitForReadyTests(unittest.TestCase):
+    """--wait-for-ready keeps an empty-queue run alive within its budget (#498)."""
+
+    def issue(self, number):
+        return {"repo": "o/r", "number": number,
+                "url": f"https://github.com/o/r/issues/{number}",
+                "title": f"issue {number}", "body": "", "state": "OPEN",
+                "labels": [], "status": "Ready", "priority": "P1", "size": "S",
+                "pr": None, "blocked_by": [], "blocking": [],
+                "evidence_complete": True, "errors": []}
+
+    def snapshot(self, issues, *, complete=True, board_counts=None):
+        snap = {"schema_version": 1, "captured_at": None,
+                "scope": {"kind": "queue", "owner": "o", "project": 12,
+                          "exclude": [], "require_labels": [], "exclude_labels": [],
+                          "issue": None, "parents": []},
+                "policy": {"auto_merge": True, "correction_limit": 2},
+                "sources": {"project": {"owner": "o", "number": 12, "pages": 1,
+                                        "complete": complete}},
+                "complete": complete, "errors": [], "issues": issues}
+        if board_counts is not None:
+            snap["board_counts"] = board_counts
+        return snap
+
+    def test_wait_returns_work_when_an_item_is_promoted(self):
+        empty = self.snapshot([], board_counts={"Ready": 0, "Backlog": 82})
+        promoted = self.snapshot([self.issue(1)], board_counts={"Ready": 1, "Backlog": 81})
+        pending = [empty, promoted]
+        sleeps = []
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            outcome = run_queue.wait_for_ready(
+                lambda: pending.pop(0), deadline_time=100000.0, interval=60,
+                sleep=sleeps.append, now=lambda: 1000.0)
+        self.assertEqual(outcome, "work")
+        self.assertEqual(sleeps, [60, 60], "one sleep per poll before each observation")
+        self.assertIn("found work", out.getvalue())
+
+    def test_wait_ends_at_the_deadline(self):
+        clock = [1000.0]
+
+        def sleep(seconds):
+            clock[0] += seconds
+
+        empty = self.snapshot([], board_counts={"Ready": 0, "Backlog": 82})
+        polls = []
+
+        def observe():
+            polls.append(empty)
+            return empty
+
+        with contextlib.redirect_stdout(io.StringIO()):
+            outcome = run_queue.wait_for_ready(
+                observe, deadline_time=1300.0, interval=60, sleep=sleep,
+                now=lambda: clock[0])
+        self.assertEqual(outcome, "deadline")
+        self.assertEqual(len(polls), 4,
+                         "polls at 1060, 1120, 1180, and 1240; the deadline ends the wait")
+
+    def test_wait_ends_when_the_monitor_stops(self):
+        class StoppedMonitor:
+            stopped = "worker unreachable"
+
+        sleeps = []
+        with contextlib.redirect_stdout(io.StringIO()):
+            outcome = run_queue.wait_for_ready(
+                lambda: self.snapshot([]), deadline_time=100000.0,
+                monitor=StoppedMonitor(), interval=60,
+                sleep=sleeps.append, now=lambda: 1000.0)
+        self.assertEqual(outcome, "monitor stop")
+        self.assertEqual(sleeps, [], "a stopped monitor ends the wait before any poll")
+
+    def test_wait_logs_one_line_per_poll(self):
+        empty = self.snapshot([], board_counts={"Ready": 0, "Backlog": 82})
+        sleeps = []
+        # The deadline is four sleeps out, so polls happen at 1060, 1120, and
+        # 1180; the fourth sleep reaches the deadline and ends the wait.
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            run_queue.wait_for_ready(
+                lambda: empty, deadline_time=1240.0, interval=60,
+                sleep=lambda s: sleeps.append(s), now=lambda: 1000 + len(sleeps) * 60)
+        text = out.getvalue()
+        self.assertIn("poll 1, no executable action (Ready 0, Backlog 82)", text)
+        self.assertIn("poll 2, no executable action (Ready 0, Backlog 82)", text)
+        self.assertIn("poll 3, no executable action (Ready 0, Backlog 82)", text)
+        self.assertIn("next poll in 60s", text)
+
+    def test_scope_exhausted_reason_shapes(self):
+        self.assertEqual(run_queue.scope_exhausted_reason(None), "scope exhausted")
+        self.assertEqual(run_queue.scope_exhausted_reason({}),
+                         "scope exhausted (board empty)")
+        self.assertEqual(run_queue.scope_exhausted_reason({"Ready": 0, "Backlog": 82}),
+                         "scope exhausted (nothing Ready, 82 in Backlog)")
+        self.assertEqual(run_queue.scope_exhausted_reason({"Ready": 2, "Backlog": 5}),
+                         "scope exhausted (2 Ready, 5 in Backlog, none executable)")
 
 
 class RiskObservationTests(unittest.TestCase):

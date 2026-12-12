@@ -54,6 +54,10 @@ DEFAULT_MAX_TURNS = 150
 # module constants so tests can patch the count and a zero delay.
 OBSERVATION_RETRIES = 3
 OBSERVATION_RETRY_DELAY_SECONDS = 30
+# --wait-for-ready (#498): when the queue empties and budget remains, the
+# runner polls the board on this interval instead of exiting. The deadline and
+# a monitor stop bound the wait. A module constant so tests can patch it.
+DEFAULT_IDLE_POLL_SECONDS = 60
 # A local model can take minutes to start a long-context request. In the
 # 2026-11-23 run one issue survived a 629s silence while two others died at
 # 900s and were parked (#245). Local-model steps therefore get a longer idle
@@ -1328,10 +1332,14 @@ def observe_board(owner, project, cli_fn=run_cli, cwd=None):
             st = observe_issue(it.get("url") or it.get("number"), cli_fn=cli_fn, cwd=cwd)
             st["status"] = col
             in_flight.append(st)
+    counts = q_sel.get("status_counts")
     return {
         "in_flight": in_flight,
         "parked": q_sel.get("parked") or [],
         "selection": q_sel.get("selection") or [],
+        # Column counts from the Ready read, so an empty queue can name what
+        # the board held instead of reading as completion (#498).
+        "status_counts": counts if isinstance(counts, dict) else None,
         "complete": complete,
         "errors": errors,
     }
@@ -1499,6 +1507,7 @@ def acquire_runner_snapshot(*, kind, owner=None, project=None, issue=None, paren
     }
     board_fields = {}
     blocker_cache = {}
+    board_counts = None
     if kind == "issue":
         state = cached(issue) or observe_issue_fn(issue, cli_fn=cli_fn, cwd=cwd)
         issues.append(scheduler_issue_record(state, cli_fn=cli_fn, cwd=cwd,
@@ -1526,6 +1535,9 @@ def acquire_runner_snapshot(*, kind, owner=None, project=None, issue=None, paren
         board = observe_board_fn(owner, project, cli_fn=cli_fn, cwd=cwd)
         complete = bool(board.get("complete", True))
         errors.extend(board.get("errors") or [])
+        counts = board.get("status_counts")
+        if isinstance(counts, dict):
+            board_counts = counts
         board_fields = board_index_fn(owner, project, cli_fn=cli_fn) if owner and project else {}
         seen = set()
         for item in ((board.get("in_flight") or []) + (board.get("parked") or [])):
@@ -1572,6 +1584,9 @@ def acquire_runner_snapshot(*, kind, owner=None, project=None, issue=None, paren
         "errors": errors,
         "issues": issues,
         "children": children,
+        # Queue scope only: the board's column counts, so a stop can name what
+        # the board held when the queue ran out (#498).
+        "board_counts": board_counts,
     }
     if cache_path and complete:
         try:
@@ -3383,13 +3398,15 @@ class RiskObserver:
 
 def format_run_summary(records, park_failures, notes_dir, start_time, cwd=None, facts_refresh=None,
                        session_monitor=None, model_note=None, remote_workspace=False,
-                       board_reconcile=None, stop_reason=None):
+                       board_reconcile=None, stop_reason=None, queue_note=None):
     """Render the run's deliveries, parked items, worktree state, and token totals."""
     lines = ["", "## Run summary", ""]
     if model_note:
         lines += [f"- Model: {model_note}.", ""]
     if stop_reason:
         lines += [f"- Stopped: {stop_reason}.", ""]
+    if queue_note:
+        lines += [f"- {queue_note}", ""]
     if session_monitor is not None:
         snapshot = session_monitor.snapshot()
         lines += ["## Monitor", "",
@@ -3704,6 +3721,82 @@ def observation_error_message(decision):
         f"{(error.get('part') + ': ') if isinstance(error, dict) and error.get('part') else ''}"
         f"{error.get('error') if isinstance(error, dict) else error}"
         for error in decision.get("errors") or []) or "the observation is incomplete"
+
+
+def wait_for_ready(observe, *, deadline_time, monitor=None, interval=None,
+                   sleep=None, now=None):
+    """Poll the board while the queue is empty and budget remains (#498).
+
+    ``observe`` performs one fresh queue observation and returns its snapshot.
+    The wait ends at the first complete observation that yields an executable
+    action ("work"), when the deadline passes ("deadline"), or when the monitor
+    stops ("monitor stop"). Each poll logs one line and refreshes the monitor
+    and heartbeat files. ``interval``, ``sleep``, and ``now`` are injectable so
+    tests drive the wait without real time; when omitted they resolve to the
+    module's values at call time.
+    """
+    if interval is None:
+        interval = DEFAULT_IDLE_POLL_SECONDS
+    if sleep is None:
+        sleep = time.sleep
+    if now is None:
+        now = time.time
+    poll = 0
+    while True:
+        if monitor is not None and monitor.stopped:
+            return "monitor stop"
+        if now() >= deadline_time:
+            return "deadline"
+        sleep(interval)
+        if monitor is not None and monitor.stopped:
+            return "monitor stop"
+        if now() >= deadline_time:
+            return "deadline"
+        poll += 1
+        snapshot = observe()
+        decision = scheduler.decide(snapshot)
+        chosen = decision.get("chosen")
+        if decision.get("complete") and chosen:
+            print(f"[{time.strftime('%X')}] Idle wait: poll {poll} found work "
+                  f"{chosen.get('repo')}#{chosen.get('number')} {chosen.get('step')}.",
+                  flush=True)
+            return "work"
+        if monitor is not None:
+            monitor.write(force=True)
+        counts = snapshot.get("board_counts")
+        detail = ""
+        if isinstance(counts, dict) and counts:
+            detail = (f" (Ready {counts.get('Ready') or 0}, "
+                      f"Backlog {counts.get('Backlog') or 0})")
+        elif not decision.get("complete"):
+            detail = " (board read incomplete)"
+        remaining = max((deadline_time - now()) / 60, 0.0)
+        print(f"[{time.strftime('%X')}] Idle wait: poll {poll}, no executable "
+              f"action{detail}; {remaining:.1f}m of budget left; next poll in "
+              f"{interval}s.", flush=True)
+
+
+def scope_exhausted_reason(counts):
+    """Name what the board held when the queue ran out (#498).
+
+    An unattended stop must read as "nothing Ready", not as completion:
+    ``scope exhausted (nothing Ready, 82 in Backlog)`` says the queue was
+    empty because nothing was promoted, and ``scope exhausted (board empty)``
+    says the board itself held no items. Unknown counts keep the plain reason.
+    """
+    if not isinstance(counts, dict):
+        return "scope exhausted"
+    if not counts:
+        return "scope exhausted (board empty)"
+
+    def number(name):
+        value = counts.get(name)
+        return value if isinstance(value, int) and not isinstance(value, bool) else 0
+
+    ready, backlog = number("Ready"), number("Backlog")
+    if ready == 0:
+        return f"scope exhausted (nothing Ready, {backlog} in Backlog)"
+    return f"scope exhausted ({ready} Ready, {backlog} in Backlog, none executable)"
 
 
 def run(args, raw_argv, exclude, parser):
@@ -4088,6 +4181,11 @@ def run(args, raw_argv, exclude, parser):
     # them again while other authorized work continues.
     stopped_issues = set()
     run_stop_reason = None
+    # #498: the last queue-scope board column counts, for the closing note;
+    # and a flag that makes the observation after an idle-wait pickup fresh,
+    # so a warm state cache cannot hide the promoted item.
+    last_queue_counts = None
+    fresh_observation = False
     while True:
         if session_monitor.stopped:
             run_stop_reason = "monitor stop"
@@ -4116,14 +4214,18 @@ def run(args, raw_argv, exclude, parser):
             parent_ref = None
             active_issue = None
 
-        def observe_scope(prefetch):
+        def observe_scope(prefetch, use_cache=None):
+            nonlocal fresh_observation
+            if use_cache is None:
+                use_cache = not fresh_observation
+            fresh_observation = False
             return acquire_runner_snapshot(
                 kind=kind, owner=owner, project=project,
                 exclude=set(exclude) | stopped_issues,
                 require_labels=require_labels, exclude_labels=exclude_labels,
                 auto_merge=args.auto_merge, correction_limit=CORRECTION_LIMIT,
                 cwd=options.get("cwd"), prefetched=prefetch,
-                cache_path=args.state_cache, **scope_args)
+                cache_path=args.state_cache if use_cache else None, **scope_args)
 
         def note_scope(state):
             remember_scope(state.get("issues") or [])
@@ -4146,6 +4248,8 @@ def run(args, raw_argv, exclude, parser):
         prefetched = {}
         final_snapshot = snapshot
         note_scope(snapshot)
+        if kind == "queue":
+            last_queue_counts = snapshot.get("board_counts")
 
         decision = scheduler.decide(snapshot)
         if not decision.get("complete"):
@@ -4221,9 +4325,21 @@ def run(args, raw_argv, exclude, parser):
                       "moving to the next parent.", flush=True)
                 parent_index += 1
                 continue
+            if kind == "queue" and args.wait_for_ready:
+                # The queue is empty but budget remains: poll the board for
+                # promoted work instead of exiting (#498). Polls read fresh,
+                # so a warm state cache cannot hide a later promotion.
+                outcome = wait_for_ready(lambda: observe_scope({}, use_cache=False),
+                                         deadline_time=deadline_time,
+                                         monitor=session_monitor)
+                if outcome == "work":
+                    fresh_observation = True
+                    continue
+                run_stop_reason = run_stop_reason or outcome
+                break
             print(f"[{time.strftime('%X')}] No executable action for this complete observation.",
                   flush=True)
-            run_stop_reason = run_stop_reason or "scope exhausted"
+            run_stop_reason = run_stop_reason or scope_exhausted_reason(snapshot.get("board_counts"))
             break
 
         issue_ref = chosen.get("url") or f"{chosen['repo']}#{chosen['number']}"
@@ -4685,11 +4801,23 @@ def run(args, raw_argv, exclude, parser):
     print(session_monitor.status_line(), flush=True)
 
     model_note = f"implementation `{model}`, review `{review_model}`"
+    # Name the backlog and the promotion command when the queue ran out with
+    # nothing Ready, so an unattended stop reads as "nothing Ready" rather
+    # than completion (#498).
+    queue_note = None
+    if (run_stop_reason or "").startswith("scope exhausted") and owner and project:
+        counts = last_queue_counts if isinstance(last_queue_counts, dict) else {}
+        backlog = counts.get("Backlog") or 0
+        if backlog > 0 and not (counts.get("Ready") or 0):
+            queue_note = (f"Queue empty: {backlog} in Backlog. Promote an item "
+                          f"with: \"$GHFLOW_CLI\" board set-status ISSUE_URL --owner {owner} "
+                          f"--project {project} --status \"Ready\"")
     print(format_run_summary(delivery_records, park_failures, notes_dir, start_time,
                              options.get("cwd"), facts_refresh=facts_refresh,
                              session_monitor=session_monitor, model_note=model_note,
                              remote_workspace=worker_owns_workspace(options),
-                             board_reconcile=reconcile, stop_reason=run_stop_reason),
+                             board_reconcile=reconcile, stop_reason=run_stop_reason,
+                             queue_note=queue_note),
           flush=True)
     notebook.finish(delivered, park_failures, stop_reason=run_stop_reason,
                     toil_report=toil_report)
