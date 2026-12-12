@@ -160,5 +160,38 @@ class ActivityEventTests(unittest.TestCase):
         self.assertEqual(parsed["events"], [])
 
 
+class SessionTailTests(unittest.TestCase):
+    def test_incremental_append_keeps_partial_lines(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "session.log"
+            start = {"type": "step_start", "part": {"type": "step-start"}}
+            text = {"type": "text", "part": {"type": "text", "text": "hello"}}
+            log.write_text(json.dumps(start) + "\n")
+            tail = session.SessionTail(log)
+            parsed = tail.refresh()
+            self.assertEqual(len(parsed["events"]), 1)
+
+            with open(log, "a", encoding="utf-8") as handle:
+                handle.write(json.dumps(text) + "\n")
+            parsed = tail.refresh()
+            self.assertEqual(len(parsed["events"]), 2)
+
+            with open(log, "a", encoding="utf-8") as handle:
+                handle.write('{"type":"text","part":{"type":"text","text":"partial"')
+            parsed = tail.refresh()
+            self.assertEqual(len(parsed["events"]), 2)
+
+            with open(log, "a", encoding="utf-8") as handle:
+                handle.write("}}\n")
+            parsed = tail.refresh()
+            self.assertEqual(len(parsed["events"]), 3)
+            self.assertEqual(parsed["events"][-1]["text"], "partial")
+
+            log.write_text(json.dumps(start) + "\n")
+            parsed = tail.refresh()
+            self.assertEqual(len(parsed["events"]), 1)
+            self.assertEqual(parsed["turns"], 1)
+
+
 if __name__ == "__main__":
     unittest.main()

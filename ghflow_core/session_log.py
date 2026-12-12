@@ -490,16 +490,9 @@ def tool_result(state):
     return lines[0][:200]
 
 
-def parse_session_events(log_path):
-    """Parse one OpenCode JSON stream into an ordered, read-only activity list.
-
-    ``parse_session_log`` keeps telemetry totals and tool counts. This parser
-    keeps what a live view needs: every text part, each tool input and result,
-    timestamps, and step durations. Unknown events are ignored and an unreadable
-    final line does not fail the read.
-    """
+def _empty_session_result(log_path):
     path = Path(log_path)
-    result = {
+    return {
         "log_path": str(path),
         "session_id": None,
         "turns": 0,
@@ -515,98 +508,148 @@ def parse_session_events(log_path):
         "abort_reason": None,
         "error": None,
     }
-    if not path.is_file():
-        result["error"] = f"Log file not found: {path}"
-        return result
 
-    turn = 0
-    turn_start = {}
-    try:
-        with open(path, "r", encoding="utf-8", errors="replace") as handle:
-            for line in handle:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    event = json.loads(line)
-                except (json.JSONDecodeError, TypeError, ValueError):
-                    continue
-                if not isinstance(event, dict):
-                    continue
-                at = _event_ms(event)
-                if at is not None:
-                    result["last_event_ms"] = at
-                    if result["started_ms"] is None:
-                        result["started_ms"] = at
-                part = event.get("part") or {}
-                if not isinstance(part, dict):
-                    part = {}
-                event_type = event.get("type")
-                part_type = part.get("type")
-                session_id = event.get("sessionID") or part.get("sessionID")
-                if session_id and not result["session_id"]:
-                    result["session_id"] = session_id
 
-                if event_type == "step_start" or part_type == "step-start":
-                    turn += 1
-                    turn_start[turn] = at
-                    result["events"].append({"kind": "step_start", "turn": turn, "at": at})
-                elif event_type == "text" or part_type == "text":
-                    text = str(part.get("text") or "").strip()
-                    if text:
-                        result["events"].append(
-                            {"kind": "text", "turn": turn, "at": at, "text": text})
-                elif event_type == "tool_use" or part_type == "tool":
-                    state = part.get("state") if isinstance(part.get("state"), dict) else {}
-                    tool = part.get("tool") or part.get("name") or "tool"
-                    result["events"].append({
-                        "kind": "tool",
-                        "turn": turn,
-                        "at": at,
-                        "tool": tool,
-                        "input": state.get("input") if isinstance(state.get("input"), dict) else {},
-                        "summary": tool_summary(tool, state.get("input")),
-                        "status": state.get("status"),
-                        "result": tool_result(state),
-                    })
-                elif event_type == "step_finish" or part_type == "step-finish":
-                    tokens = normalize_event_tokens(part.get("tokens"))
-                    for name in result["tokens"]:
-                        result["tokens"][name] += tokens[name]
-                    context = tokens["input"] + tokens["cache_read"] + tokens["cache_write"]
-                    result["context_tokens"] = context
-                    result["last_turn"] = turn
-                    result["last_tokens"] = tokens
-                    start = turn_start.get(turn)
-                    duration = (at - start) if at is not None and start is not None else None
-                    if duration is not None:
-                        result["durations_ms"].append(duration)
-                    result["events"].append({
-                        "kind": "step_finish",
-                        "turn": turn,
-                        "at": at,
-                        "tokens": tokens,
-                        "context_tokens": context,
-                        "stop": part.get("stop") or part.get("reason"),
-                        "duration_ms": duration,
-                    })
-                elif event_type == "error":
-                    error = event.get("error") or part.get("error") or {}
-                    message = error.get("message") if isinstance(error, dict) else str(error or "")
-                    if message:
-                        result["events"].append(
-                            {"kind": "error", "turn": turn, "at": at, "message": str(message)})
-                elif event_type == "runner_abort":
-                    reason = event.get("reason") or part.get("reason") or ""
-                    result["abort_reason"] = str(reason)
-                    result["events"].append(
-                        {"kind": "abort", "turn": turn, "at": at, "message": str(reason)})
-                elif event_type == "runner_warning":
-                    reason = event.get("reason") or part.get("reason") or ""
-                    if reason:
-                        result["events"].append(
-                            {"kind": "warning", "turn": turn, "at": at, "message": str(reason)})
-    except OSError as error:
-        result["error"] = str(error)
-    result["turns"] = turn
-    return result
+def _new_session_state():
+    return {"turn": 0, "turn_start": {}}
+
+
+def _consume_session_event(result, event, state):
+    at = _event_ms(event)
+    if at is not None:
+        result["last_event_ms"] = at
+        if result["started_ms"] is None:
+            result["started_ms"] = at
+    part = event.get("part") or {}
+    if not isinstance(part, dict):
+        part = {}
+    event_type = event.get("type")
+    part_type = part.get("type")
+    session_id = event.get("sessionID") or part.get("sessionID")
+    if session_id and not result["session_id"]:
+        result["session_id"] = session_id
+    turn = state["turn"]
+
+    if event_type == "step_start" or part_type == "step-start":
+        turn += 1
+        state["turn"] = turn
+        state["turn_start"][turn] = at
+        result["events"].append({"kind": "step_start", "turn": turn, "at": at})
+    elif event_type == "text" or part_type == "text":
+        text = str(part.get("text") or "").strip()
+        if text:
+            result["events"].append({"kind": "text", "turn": turn, "at": at, "text": text})
+    elif event_type == "tool_use" or part_type == "tool":
+        tool_state = part.get("state") if isinstance(part.get("state"), dict) else {}
+        tool = part.get("tool") or part.get("name") or "tool"
+        result["events"].append({
+            "kind": "tool",
+            "turn": turn,
+            "at": at,
+            "tool": tool,
+            "input": tool_state.get("input") if isinstance(tool_state.get("input"), dict) else {},
+            "summary": tool_summary(tool, tool_state.get("input")),
+            "status": tool_state.get("status"),
+            "result": tool_result(tool_state),
+        })
+    elif event_type == "step_finish" or part_type == "step-finish":
+        tokens = normalize_event_tokens(part.get("tokens"))
+        for name in result["tokens"]:
+            result["tokens"][name] += tokens[name]
+        context = tokens["input"] + tokens["cache_read"] + tokens["cache_write"]
+        result["context_tokens"] = context
+        result["last_turn"] = turn
+        result["last_tokens"] = tokens
+        start = state["turn_start"].get(turn)
+        duration = (at - start) if at is not None and start is not None else None
+        if duration is not None:
+            result["durations_ms"].append(duration)
+        result["events"].append({
+            "kind": "step_finish",
+            "turn": turn,
+            "at": at,
+            "tokens": tokens,
+            "context_tokens": context,
+            "stop": part.get("stop") or part.get("reason"),
+            "duration_ms": duration,
+        })
+    elif event_type == "error":
+        error = event.get("error") or part.get("error") or {}
+        message = error.get("message") if isinstance(error, dict) else str(error or "")
+        if message:
+            result["events"].append(
+                {"kind": "error", "turn": turn, "at": at, "message": str(message)})
+    elif event_type == "runner_abort":
+        reason = event.get("reason") or part.get("reason") or ""
+        result["abort_reason"] = str(reason)
+        result["events"].append(
+            {"kind": "abort", "turn": turn, "at": at, "message": str(reason)})
+    elif event_type == "runner_warning":
+        reason = event.get("reason") or part.get("reason") or ""
+        if reason:
+            result["events"].append(
+                {"kind": "warning", "turn": turn, "at": at, "message": str(reason)})
+
+
+class SessionTail:
+    """Parse one JSONL session incrementally, keeping a file offset."""
+
+    def __init__(self, log_path):
+        self.path = Path(log_path)
+        self.reset()
+
+    def reset(self):
+        self.result = _empty_session_result(self.path)
+        self.state = _new_session_state()
+        self.offset = 0
+        self.partial = b""
+
+    def refresh(self, final=False):
+        self.result["error"] = None
+        if not self.path.is_file():
+            self.result["error"] = f"Log file not found: {self.path}"
+            return self.result
+        try:
+            size = self.path.stat().st_size
+        except OSError as error:
+            self.result["error"] = str(error)
+            return self.result
+        if size < self.offset:
+            self.reset()
+        try:
+            with open(self.path, "rb") as handle:
+                handle.seek(self.offset)
+                data = handle.read()
+        except OSError as error:
+            self.result["error"] = str(error)
+            return self.result
+        self.offset += len(data)
+        data = self.partial + data
+        chunks = data.split(b"\n")
+        if data.endswith(b"\n"):
+            self.partial = b""
+        else:
+            self.partial = chunks.pop()
+        for raw in chunks:
+            self._feed(raw)
+        if final and self.partial:
+            self._feed(self.partial)
+            self.partial = b""
+        self.result["turns"] = self.state["turn"]
+        return self.result
+
+    def _feed(self, raw):
+        line = raw.decode("utf-8", errors="replace").strip()
+        if not line:
+            return
+        try:
+            event = json.loads(line)
+        except (json.JSONDecodeError, TypeError, ValueError):
+            return
+        if isinstance(event, dict):
+            _consume_session_event(self.result, event, self.state)
+
+
+def parse_session_events(log_path):
+    """Parse one OpenCode JSON stream into an ordered, read-only activity list."""
+    return SessionTail(log_path).refresh(final=True)
