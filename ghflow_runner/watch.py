@@ -72,8 +72,8 @@ def build_parser():
                         help="one-shot frame width in columns (default: terminal width, or 120)")
     parser.add_argument("--height", type=int, default=0,
                         help="one-shot frame height in rows (default: terminal height, or 40)")
-    parser.add_argument("--activity", type=int, default=12,
-                        help="maximum activity lines in the frame (default 12)")
+    parser.add_argument("--activity", type=int, default=0,
+                        help="maximum activity lines (default 0: fill the panel)")
     parser.add_argument("--story", type=int, default=12,
                         help="maximum story lines in the frame (default 12)")
     parser.add_argument("--interval", type=float, default=1.0,
@@ -101,7 +101,8 @@ def main(argv=None):
     if args.replay > 0 and (args.once or args.json):
         parser.error("--replay needs the live loop; omit --once and --json")
     if args.once or args.json:
-        view = build_view(args.out, endpoint=args.endpoint, match=args.match)
+        view = build_view(args.out, endpoint=args.endpoint, match=args.match,
+                          activity_limit=args.activity or ACTIVITY_LIMIT)
         if args.json:
             sys.stdout.write(json.dumps(view, indent=2) + "\n")
         else:
@@ -189,11 +190,14 @@ def _live_loop(screen, args, build_fn=None, clock=time.monotonic, attrs=None):
             paused_elapsed = 0.0
             next_refresh = 0.0
         elif key in (ord("+"), ord("=")):
-            activity = min(activity + 2, 60)
+            if activity:
+                activity = min(activity + 2, 60)
+                if activity >= 60:
+                    activity = 0
             story = min(story + 2, 60)
             next_refresh = 0.0
         elif key in (ord("-"), ord("_")):
-            activity = max(3, activity - 2)
+            activity = max(3, activity - 2) if activity else 12
             story = max(3, story - 2)
             next_refresh = 0.0
     return 0
@@ -1057,7 +1061,7 @@ def _issue_number(value):
 
 
 def render_frame(view, width=DEFAULT_WIDTH, height=DEFAULT_HEIGHT, color=False,
-                 activity=14, story=10):
+                 activity=0, story=10):
     """Render one text frame at a fixed size and return it as a string."""
     width = max(40, int(width or DEFAULT_WIDTH))
     height = max(10, int(height or DEFAULT_HEIGHT))

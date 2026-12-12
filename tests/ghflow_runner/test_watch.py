@@ -302,6 +302,20 @@ class RenderTests(unittest.TestCase):
                      "ACTIVITY", "MODEL", "STORY"):
             self.assertIn(text, frame)
 
+    def test_activity_fills_the_rest_of_the_frame(self):
+        dense = dict(self.view)
+        dense["activity"] = self.view["activity"] + [
+            {"kind": "text", "at": index, "text": f"extra event {index}"}
+            for index in range(40)
+        ]
+        frame = watch.render_frame(dense, 120, 40, color=False,
+                                   activity=0, story=10)
+        lines = frame.split("\n")
+        start = next(index for index, line in enumerate(lines)
+                     if line == "ACTIVITY") + 1
+        self.assertEqual(len(lines) - start, 16)
+        self.assertTrue(all(line for line in lines[start:]))
+
     def test_panel_positions_do_not_move_with_content(self):
         dense = dict(self.view)
         dense["activity"] = self.view["activity"] + [
