@@ -170,6 +170,93 @@ class RunnerActionTests(unittest.TestCase):
         self.assertEqual(events, ["session", "publish", "session", "publish"])
         self.assertEqual(captured[1]["extra_text"], "RETRY")
 
+    def test_publishing_step_success_without_publication_parks(self):
+        # #493: "Session finished (success=True)" must imply a published change
+        # or an explicit no-change record. A publishing step whose session
+        # succeeded but published nothing parks with the no-change record
+        # instead of reading as a delivery.
+        deps = self.deps(run_session=lambda *a, **k: (True, "ses_1"),
+                         publish_committed=lambda *a, **k: {"outcome": "nothing"})
+        with tempfile.TemporaryDirectory() as tmp:
+            mon = monitor.Monitor(Path(tmp), write=False)
+            result = self.run_step(deps, mon)
+
+        self.assertEqual(result.outcome, "park")
+        self.assertIn("published no change", result.failure)
+        self.assertIn("implement-issue", result.failure)
+
+    def test_retry_publish_no_change_parks_with_the_no_change_record(self):
+        # The same rule guards the retry attempt: a first failure followed by a
+        # successful-but-unpublished retry still parks with the no-change record.
+        runs = [(False, "boom"), (True, "ses_ok")]
+
+        def session(step, issue, notes, options, log_hook=None, cli_fn=None):
+            return runs.pop(0)
+
+        deps = self.deps(run_session=session,
+                         publish_committed=lambda *a, **k: {"outcome": "nothing"})
+        with tempfile.TemporaryDirectory() as tmp:
+            mon = monitor.Monitor(Path(tmp), write=False)
+            result = self.run_step(deps, mon)
+
+        self.assertEqual(result.outcome, "park")
+        self.assertIn("published no change", result.failure)
+
+    def test_no_change_guard_is_limited_to_publishing_steps(self):
+        # A non-publishing step (review-changes) that published nothing is not
+        # parked by the guard: it has no commits to publish by design.
+        deps = self.deps(run_session=lambda *a, **k: (True, "ses_1"),
+                         publish_committed=lambda *a, **k: {"outcome": "nothing"})
+        with tempfile.TemporaryDirectory() as tmp:
+            mon = monitor.Monitor(Path(tmp), write=False)
+            result = self.run_step(deps, mon, step="review-changes")
+
+        self.assertEqual(result.outcome, "continue")
+
+    def test_no_change_guard_stays_out_when_a_pr_head_existed(self):
+        # With a PR head on record, the unchanged-head guard owns the no-commit
+        # case; the new no-change guard must not fire beside it.
+        state = self.state(pr={"url": self.pr, "number": 9, "head": "abc1234",
+                               "head_branch": "issue-1-fix", "state": "OPEN"})
+        deps = self.deps(run_session=lambda *a, **k: (True, "ses_1"),
+                         publish_committed=lambda *a, **k: {"outcome": "nothing"},
+                         observe_issue=lambda ref: dict(state))
+        with tempfile.TemporaryDirectory() as tmp:
+            mon = monitor.Monitor(Path(tmp), write=False)
+            result = self.run_step(deps, mon, state=state)
+
+        self.assertEqual(result.outcome, "continue")
+        self.assertNotIn("published no change", result.failure or "")
+        self.assertNotIn("published no change", result.observation_error or "")
+
+    def test_implement_issue_options_carry_the_tail_stall_rule(self):
+        # The directive tells the worker what to do at the threshold, and the
+        # session options turn enforcement on for publishing steps only.
+        captured = {}
+
+        def session(step, issue, notes, options, log_hook=None, cli_fn=None):
+            captured.update(options)
+            return True, "ses_1"
+
+        deps = self.deps(run_session=session,
+                         publish_committed=lambda *a, **k: {"url": self.pr, "head": "new1"})
+        with tempfile.TemporaryDirectory() as tmp:
+            mon = monitor.Monitor(Path(tmp), write=False)
+            self.run_step(deps, mon)
+
+        self.assertIs(captured.get("enforce_tail_stall"), True)
+        directive = captured.get("extra_text") or ""
+        self.assertIn("no-mutation tail", directive)
+        self.assertIn("20 turns", directive)
+
+        captured = {}
+        with tempfile.TemporaryDirectory() as tmp:
+            mon = monitor.Monitor(Path(tmp), write=False)
+            self.run_step(deps, mon, step="review-changes")
+
+        self.assertIs(captured.get("enforce_tail_stall"), False)
+        self.assertNotIn("no-mutation tail", captured.get("extra_text") or "")
+
     def test_model_not_running_prepares_once_and_retries(self):
         runs = [(False, "model name=qwen/qwen3.5-35b-a3b is not running"), (True, "ses_1")]
         prepared = []

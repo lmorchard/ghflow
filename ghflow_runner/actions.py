@@ -42,6 +42,7 @@ from ghflow_core.transport import (GhError, bare_gh_login, checkout_repo, guard_
                                    identity_env, is_git_commit_command, parse_issue, resolve_identity,
                                    resolve_identity_or_none)
 
+from . import monitor as monitor_mod
 from . import narrative
 from . import records as runner_records
 
@@ -422,6 +423,9 @@ def _run_level_options(step, options, max_turns, selected_models, local_provider
     """Build the per-step option dict for one selected action."""
     step_options = dict(options)
     step_options["max_turns"] = deps.issue_turn_limit(max_turns)
+    # A publishing step's session must land commits: stop it at the tail-stall
+    # threshold so a read-only tail ends as a step failure, not a success (#493).
+    step_options["enforce_tail_stall"] = step in PUBLISHING_STEPS
     if selected_models:
         step_options["model"] = (selected_models["review"] if step == "review-changes"
                                  else selected_models["implementation"])
@@ -448,6 +452,27 @@ def _flush_entry(monitor, entry, state):
                            info=entry["info"], published=entry["published"],
                            worktree=entry["worktree"])
         monitor.write(force=True)
+
+
+def no_published_change(step, success, before_head, published_attempt):
+    """Return the no-change record when a publishing step published nothing.
+
+    ``Session finished (success=True)`` must imply a published change or an
+    explicit no-change record (#493). A publishing step whose session reported
+    success but left no PR head to publish has neither: the step would read as
+    a delivery and the runner would move on as if work had landed. Park with a
+    record that names the no-change instead. Only a known no-op
+    (``outcome == "nothing"``) triggers the record, so an unknown or failed
+    publication keeps its own path, and a PR head that existed before the
+    action is left to the unchanged-head guard.
+    """
+    if not (success and step in PUBLISHING_STEPS and not before_head):
+        return None
+    if not (isinstance(published_attempt, dict)
+            and published_attempt.get("outcome") == "nothing"):
+        return None
+    return (f"{step} published no change: the session ended with no commits to publish "
+            "and no pull request was opened; recorded as no-change")
 
 
 def run_action(state, step, *, issue_ref, options, deps, monitor, notebook, owner=None,
@@ -903,6 +928,12 @@ def run_action(state, step, *, issue_ref, options, deps, monitor, notebook, owne
             " Commit a checkpoint as soon as the change is coherent and the focused tests pass, "
             "before the full gate run. If the full gate finds a fix, make a follow-up commit."
         )
+        directive += (
+            f" Write-free tail rule: the runner stops this step's session "
+            f"{monitor_mod.TAIL_STALL_TURNS} turns after its last write (a no-mutation tail). "
+            "When your last write is done, finish the coherent change and commit it, or park "
+            "with your blocker; a session that ends in a read-only tail fails the step."
+        )
         if generated_paths:
             directive += (
                 " The project facts list generated paths: " + ", ".join(generated_paths) +
@@ -1041,6 +1072,12 @@ def run_action(state, step, *, issue_ref, options, deps, monitor, notebook, owne
                            evidence=reason, release_required=True,
                            publication=(f"failed: {reason}" if "failed to publish" in reason
                                         else f"unchanged: {reason}"))
+    reason = no_published_change(step, success, before_head, published_attempt)
+    if reason:
+        print(f"[{time.strftime('%X')}] {reason}", flush=True)
+        return finish_park(reason, limit="no published change",
+                           evidence=runner_records.describe_attempts(attempts),
+                           publication=f"unchanged: {reason}")
     if not success:
         if deps.model_not_running(info):
             # The router idle-unloaded the model or another model took its
@@ -1092,6 +1129,12 @@ def run_action(state, step, *, issue_ref, options, deps, monitor, notebook, owne
                                evidence=reason, release_required=True,
                                publication=(f"failed: {reason}" if "failed to publish" in reason
                                             else f"unchanged: {reason}"))
+        reason = no_published_change(step, success, before_head, published_attempt)
+        if reason:
+            print(f"[{time.strftime('%X')}] {reason}", flush=True)
+            return finish_park(reason, limit="no published change",
+                               evidence=runner_records.describe_attempts(attempts),
+                               publication=f"unchanged: {reason}")
         if not success:
             lost_worker = deps.worker_unreachable_reason(info)
             if lost_worker:

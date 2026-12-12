@@ -1725,6 +1725,8 @@ FAILURE_CAUSES = (
      "the step reached its context limit"),
     ("turn limit", "turn limit",
      "the step reached its turn limit"),
+    ("no-mutation tail", "write-free tail",
+     "the session was stopped after too many turns without a write"),
     ("output limit", "output limit",
      "the model response was truncated"),
     ("reasoning loop", "reasoning loop",

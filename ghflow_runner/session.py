@@ -44,7 +44,9 @@ DEFAULT_MAX_CONTEXT_TOKENS = 0
 SLOW_STEP_WARN_SECONDS = 120
 MAX_DEGENERATE_REASONING = 10000
 # Tool calls that change the worktree. A session's remaining turns after the
-# last one are verification or re-reading; the monitor measures that tail (#419).
+# last one are verification or re-reading; the monitor measures that tail (#419),
+# and a session that opts in with ``enforce_tail_stall`` is stopped when the
+# tail reaches the threshold (#493).
 MUTATING_TOOLS = ("edit", "write")
 
 SESSION_HOOK = "prepare-commit-msg"
@@ -460,6 +462,10 @@ def run_session(step, issue_url, notes_dir, options, cli_fn=None, log_hook=None,
     session_id = None
     step_num = 0
     max_turns = options.get("max_turns") or deps.default_max_turns
+    # A publishing step's session opts into the tail-stall stop (#493): turns
+    # spent reading after the last write no longer count as progress, so the
+    # session stops at the threshold instead of ending in a read-only tail.
+    enforce_tail_stall = bool(options.get("enforce_tail_stall"))
     timeout_sec = options.get("session_timeout", DEFAULT_SESSION_TIMEOUT)
     step_idle_timeout = options.get("step_idle_timeout", DEFAULT_STEP_IDLE_TIMEOUT)
     start_ts = time.time()
@@ -536,6 +542,16 @@ def run_session(step, issue_url, notes_dir, options, cli_fn=None, log_hook=None,
             if step_num > max_turns:
                 abort_reason = f"Session exceeded turn limit ({max_turns})"
                 tail["cap_hit"] = True
+            elif (enforce_tail_stall and not abort_reason
+                    and tail["last_mutation_turn"] is not None
+                    and step_num - tail["last_mutation_turn"] >= monitor_mod.TAIL_STALL_TURNS):
+                # The tail reached the threshold: stop the session here so a
+                # read-only run cannot end as a delivery (#493). The monitor
+                # records the stall from the closing observation.
+                since = step_num - tail["last_mutation_turn"]
+                abort_reason = (f"Session stopped: no-mutation tail ({since} non-mutating turns "
+                                f"since turn {tail['last_mutation_turn']}; "
+                                f"threshold {monitor_mod.TAIL_STALL_TURNS})")
         elif ev_type == "background_wait":
             background_jobs = [job for job in (event.get("jobs") or []) if isinstance(job, dict)]
             last_event_background_wait = True

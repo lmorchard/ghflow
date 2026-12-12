@@ -561,6 +561,84 @@ class ProgressRuleAndLoopTests(unittest.TestCase):
             self.assertEqual(names["session_tail_stall"]["state"], monitor.FAIL)
             self.assertNotIn("turn cap", names["session_tail_stall"]["message"])
 
+    def test_tail_stall_stop_ends_a_session_at_the_threshold(self):
+        # #493: a publishing step's session (enforce_tail_stall) stops at the
+        # threshold. A mutation at turn 1, then 20 read-only turns.
+        mock_proc = MagicMock()
+        mock_proc.stdout = [
+            '{"type": "step_start", "sessionID": "ses_tail"}\n',
+            '{"type": "tool", "part": {"type": "tool", "tool": "edit", "state": {"input": {"path": "a"}}}}\n',
+        ] + ['{"type": "step_start"}\n'] * 20
+        mock_proc.returncode = 0
+        with tempfile.TemporaryDirectory() as tmp:
+            notes_dir = Path(tmp)
+            running = monitor.Monitor(tmp, write=False)
+            options = {"skill_dir": str(notes_dir), "monitor": running,
+                       "enforce_tail_stall": True}
+            with patch("subprocess.Popen", return_value=mock_proc), \
+                 patch("subprocess.run"):
+                ok, reason = run_session("implement-issue", "https://github.com/o/r/issues/1",
+                                         notes_dir, options, cli_fn=lambda *a, **k: ({}, 0))
+            self.assertFalse(ok)
+            self.assertIn("no-mutation tail", reason)
+            self.assertIn("20 non-mutating turns", reason)
+            mock_proc.terminate.assert_called()
+            record = running.snapshot()["sessions"][0]
+            self.assertEqual(record["turns_since_last_mutation"], 20)
+            names = {entry["name"]: entry for entry in running.checks}
+            self.assertEqual(names["session_tail_stall"]["state"], monitor.FAIL)
+            self.assertEqual(names["session_tail_stall"]["evidence"]["turns_since_last_mutation"], 20)
+
+    def test_tail_stall_stop_leaves_a_tail_below_the_threshold_running(self):
+        # One turn short of the threshold: 19 read-only turns after the mutation.
+        mock_proc = MagicMock()
+        mock_proc.stdout = [
+            '{"type": "step_start", "sessionID": "ses_tail"}\n',
+            '{"type": "tool", "part": {"type": "tool", "tool": "edit", "state": {"input": {"path": "a"}}}}\n',
+        ] + ['{"type": "step_start"}\n'] * 19
+        mock_proc.returncode = 0
+        with tempfile.TemporaryDirectory() as tmp:
+            notes_dir = Path(tmp)
+            running = monitor.Monitor(tmp, write=False)
+            options = {"skill_dir": str(notes_dir), "monitor": running,
+                       "enforce_tail_stall": True}
+            with patch("subprocess.Popen", return_value=mock_proc), \
+                 patch("subprocess.run"):
+                ok, info = run_session("implement-issue", "https://github.com/o/r/issues/1",
+                                       notes_dir, options, cli_fn=lambda *a, **k: ({}, 0))
+            self.assertTrue(ok)
+            self.assertEqual(info, "ses_tail")
+            mock_proc.terminate.assert_not_called()
+            record = running.snapshot()["sessions"][0]
+            self.assertEqual(record["turns_since_last_mutation"], 19)
+            names = {entry["name"]: entry for entry in running.checks}
+            self.assertNotIn("session_tail_stall", names)
+
+    def test_tail_stall_stop_does_not_touch_a_never_mutating_session(self):
+        # A session that never writes (a review shape) is not stopped by the
+        # tail rule: enforcement needs a mutation whose tail grows.
+        mock_proc = MagicMock()
+        mock_proc.stdout = ['{"type": "step_start", "sessionID": "ses_tail"}\n'] * 25
+        mock_proc.returncode = 0
+        with tempfile.TemporaryDirectory() as tmp:
+            notes_dir = Path(tmp)
+            running = monitor.Monitor(tmp, write=False)
+            options = {"skill_dir": str(notes_dir), "monitor": running,
+                       "enforce_tail_stall": True}
+            with patch("subprocess.Popen", return_value=mock_proc), \
+                 patch("subprocess.run"):
+                ok, info = run_session("review-changes", "https://github.com/o/r/issues/1",
+                                       notes_dir, options, cli_fn=lambda *a, **k: ({}, 0))
+            self.assertTrue(ok)
+            self.assertEqual(info, "ses_tail")
+            mock_proc.terminate.assert_not_called()
+
+    def test_describe_session_failure_names_a_write_free_tail(self):
+        cause, _detail = run_queue.describe_session_failure(
+            "Session stopped: no-mutation tail (20 non-mutating turns since turn 1; "
+            "threshold 20); session ses_tail")
+        self.assertEqual(cause, "write-free tail")
+
     def test_run_session_aborts_on_stalled_reasoning_loop(self):
         mock_proc = MagicMock()
         mock_proc.stdout = [
