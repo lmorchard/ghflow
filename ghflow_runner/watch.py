@@ -42,6 +42,30 @@ CYAN = "\x1b[36m"
 MAGENTA = "\x1b[35m"
 DIM = "\x1b[2m"
 
+ICONS = {
+    "step": "\uf085",
+    "turn": "\uf021",
+    "age": "\uf017",
+    "alerts": "\uf071",
+    "head": "\uf126",
+    "ci": "\uf00c",
+    "review": "\uf05a",
+    "idle": "\uf017",
+    "ctx": "\uf0c9",
+    "in": "\uf063",
+    "cache": "\uf1c0",
+    "out": "\uf061",
+    "tok/s": "\uf0e7",
+    "cache_hit": "\uf080",
+    "p50": "\uf01750",
+    "p95": "\uf01795",
+}
+
+
+def _icon(key, text, icons):
+    return ICONS.get(key, text) if icons else text
+
+
 STORY_LABELS = {
     "selected": "selected",
     "skipped": "skipped",
@@ -88,6 +112,8 @@ def build_parser():
                         help="live only: reveal one activity event every SECONDS; 0 disables")
     parser.add_argument("--no-color", action="store_true",
                         help="do not use ANSI or curses color")
+    parser.add_argument("--icons", action=argparse.BooleanOptionalAction, default=None,
+                        help="Nerd Font glyphs for compact labels (default: when stdout is a terminal)")
     return parser
 
 
@@ -100,6 +126,7 @@ def main(argv=None):
         parser.error("--replay must be 0 or greater")
     if args.replay > 0 and (args.once or args.json):
         parser.error("--replay needs the live loop; omit --once and --json")
+    icons = args.icons if args.icons is not None else sys.stdout.isatty()
     if args.once or args.json:
         view = build_view(args.out, endpoint=args.endpoint, match=args.match,
                           activity_limit=args.activity or ACTIVITY_LIMIT,
@@ -112,7 +139,8 @@ def main(argv=None):
             height = args.height or (size.lines if sys.stdout.isatty() else DEFAULT_HEIGHT)
             color = (not args.no_color) and sys.stdout.isatty()
             sys.stdout.write(render_frame(view, width, height, color=color,
-                                          activity=args.activity, story=args.story) + "\n")
+                                          activity=args.activity, story=args.story,
+                                          icons=icons) + "\n")
         return 0 if view.get("source_ok") else 1
     if not (sys.stdin.isatty() and sys.stdout.isatty()):
         parser.error("the live loop needs a terminal; use --once or --json")
@@ -120,6 +148,8 @@ def main(argv=None):
         parser.error("--interval must be greater than 0")
     if args.stale_after < 0:
         parser.error("--stale-after must be 0 or greater")
+
+    args.icons = icons
 
     def build(out):
         limit = REPLAY_ACTIVITY_LIMIT if args.replay > 0 else args.activity
@@ -176,7 +206,8 @@ def _live_loop(screen, args, build_fn=None, clock=time.monotonic, attrs=None):
         height, width = screen.getmaxyx()
         _draw(screen, shown_view, width, height, activity, story, paused,
               args.stale_after, attrs=attrs, color=not args.no_color,
-              status=_replay_status(view, shown_view, replay_speed))
+              status=_replay_status(view, shown_view, replay_speed),
+              icons=bool(getattr(args, "icons", False)))
         key = screen.getch()
         if key in (ord("q"), 27):
             break
@@ -195,7 +226,7 @@ def _live_loop(screen, args, build_fn=None, clock=time.monotonic, attrs=None):
 
 
 def _draw(screen, view, width, height, activity, story, paused, stale_after,
-          attrs=None, color=True, status=""):
+          attrs=None, color=True, status="", icons=False):
     """Draw one live frame and its footer."""
     width = max(20, int(width or 0))
     height = max(5, int(height or 0))
@@ -209,7 +240,7 @@ def _draw(screen, view, width, height, activity, story, paused, stale_after,
         _add(screen, 0, 0, banner, width, _banner_attr(banner, attrs))
         top = 1
     frame = render_frame(view, width, max(1, height - top - 1), color=False,
-                         activity=activity, story=story)
+                         activity=activity, story=story, icons=icons)
     for index, line in enumerate(frame.splitlines()):
         row = top + index
         if row >= height - 1:
@@ -1052,7 +1083,7 @@ def _issue_number(value):
 
 
 def render_frame(view, width=DEFAULT_WIDTH, height=DEFAULT_HEIGHT, color=False,
-                 activity=0, story=0):
+                 activity=0, story=0, icons=False):
     """Render one text frame at a fixed size and return it as a string."""
     width = max(40, int(width or DEFAULT_WIDTH))
     height = max(10, int(height or DEFAULT_HEIGHT))
@@ -1063,10 +1094,10 @@ def render_frame(view, width=DEFAULT_WIDTH, height=DEFAULT_HEIGHT, color=False,
     source_line = _source_line(view)
     if source_line and height >= 20:
         sections.append(("sources", [source_line]))
-    model_lines = _model_lines(view, width)
+    model_lines = _model_lines(view, width, icons=icons)
     if model_lines and width >= 80:
         sections.append(("model", [_rule(width), "MODEL"] + model_lines))
-    now_lines = _now_lines(view, width)
+    now_lines = _now_lines(view, width, icons=icons)
     if now_lines:
         sections.append(("now", [_rule(width), "NOW"] + now_lines))
     story_meta = view.get("story_meta") or {}
@@ -1128,7 +1159,7 @@ def _source_line(view):
     return "sources: " + " | ".join(parts) if parts else ""
 
 
-def _now_lines(view, width):
+def _now_lines(view, width, icons=False):
     now = view.get("now") or {}
     lines = []
     number = now.get("issue_number")
@@ -1137,35 +1168,31 @@ def _now_lines(view, width):
     lines.append(f"{label}  {title}".rstrip())
     meta = []
     if now.get("step"):
-        meta.append(f"step {now['step']}")
-    if now.get("session"):
-        session = f"session {_short(str(now['session']), 14)}"
-        if _previous_session(view):
-            session += " (previous)"
-        meta.append(session)
+        meta.append(f"{_icon('step', 'step', icons)} {now['step']}")
     if now.get("turn") is not None:
-        turn = f"turn {now['turn']}"
+        turn = f"{now['turn']}"
         if now.get("max_turns"):
             turn += f"/{now['max_turns']}"
-        meta.append(turn)
+        meta.append(f"{_icon('turn', 'turn', icons)} {turn}")
     if now.get("step_age_s") is not None:
-        meta.append(f"step {_duration(now['step_age_s'])}")
-    if now.get("idle_s") is not None:
-        meta.append(f"idle {_duration(now['idle_s'])}")
-    if now.get("head"):
-        meta.append(f"head {_short(now['head'], 7)}")
-    if now.get("ci"):
-        meta.append(f"ci {now['ci']}")
-    if now.get("review"):
-        meta.append(f"review {now['review']}")
+        meta.append(f"{_icon('age', 'age', icons)} {_duration(now['step_age_s'])}")
     if now.get("alert_count"):
-        meta.append(f"run alerts {now['alert_count']}")
+        meta.append(f"{_icon('alerts', 'alerts', icons)} {now['alert_count']}")
+    if now.get("head"):
+        meta.append(f"{_icon('head', 'head', icons)} {_short(now['head'], 7)}")
+    if now.get("ci"):
+        meta.append(f"{_icon('ci', 'ci', icons)} {now['ci']}")
+    if now.get("review"):
+        meta.append(f"{_icon('review', 'review', icons)} {now['review']}")
+    if now.get("idle_s") is not None:
+        meta.append(f"{_icon('idle', 'idle', icons)} {_duration(now['idle_s'])}")
     if meta:
         lines.append(" | ".join(meta))
     alerts = _current_alerts(now)
     if alerts:
         first = alerts[-1]
-        lines.append(f"alert: {first.get('name') or '?'}: {first.get('message') or ''}")
+        label = ICONS["alerts"] if icons else "alert:"
+        lines.append(f"{label} {first.get('name') or '?'}: {first.get('message') or ''}")
     if now.get("last_text"):
         lines.extend(_summary_lines("last: " + now["last_text"], width, 2))
     tool = now.get("last_tool")
@@ -1298,7 +1325,7 @@ def _story_lines(story, width, limit, match=None):
     return lines or ["(no actions yet)"]
 
 
-def _model_lines(view, width):
+def _model_lines(view, width, icons=False):
     model = view.get("model") or {}
     tokens = model.get("tokens") or {}
     endpoint = model.get("endpoint") or {}
@@ -1306,21 +1333,22 @@ def _model_lines(view, width):
         return []
     parts = []
     if model.get("context_tokens") is not None:
-        parts.append(f"ctx {_tokens(model['context_tokens'])}")
+        parts.append(f"{_icon('ctx', 'ctx', icons)} {_tokens(model['context_tokens'])}")
     if tokens:
-        parts.append(f"in {_tokens(tokens.get('input'))}")
-        parts.append(f"cache {_tokens(tokens.get('cache_read'))}")
-        parts.append(f"out {_tokens(tokens.get('output'))}")
-        parts.append(f"think {_tokens(tokens.get('reasoning'))}")
+        parts.append(f"{_icon('in', 'in', icons)} {_tokens(tokens.get('input'))}")
+        parts.append(f"{_icon('cache', 'cache', icons)} {_tokens(tokens.get('cache_read'))}")
+        parts.append(f"{_icon('out', 'out', icons)} {_tokens(tokens.get('output'))}")
     if model.get("output_rate") is not None:
-        parts.append(f"{model['output_rate']:.1f} out tok/s wall")
+        rate = f"{model['output_rate']:.1f}"
+        parts.append(f"{ICONS['tok/s']} {rate}" if icons else f"{rate} tok/s")
     if model.get("cache_hit") is not None:
-        parts.append(f"{model['cache_hit']:.1f}% cache hit")
+        hit = f"{model['cache_hit']:.1f}%"
+        parts.append(f"{_icon('cache_hit', 'cache', icons)} {hit}")
     latency = model.get("turn_latency") or {}
     if latency.get("p50_ms") is not None:
-        parts.append(f"p50 {_milliseconds(latency['p50_ms'])}")
+        parts.append(f"{_icon('p50', 'p50', icons)} {_milliseconds(latency['p50_ms'])}")
         if latency.get("p95_ms") is not None:
-            parts.append(f"p95 {_milliseconds(latency['p95_ms'])}")
+            parts.append(f"{_icon('p95', 'p95', icons)} {_milliseconds(latency['p95_ms'])}")
     if endpoint.get("generation_tok_s") is not None:
         parts.append(f"gen {endpoint['generation_tok_s']:.1f} tok/s")
     if endpoint.get("prompt_tok_s") is not None:
@@ -1328,10 +1356,10 @@ def _model_lines(view, width):
     if endpoint.get("kv_cache_percent") is not None:
         parts.append(f"kv {endpoint['kv_cache_percent']:.0f}%")
     if model.get("turns") is not None:
-        turn = f"turn {model['turns']}"
+        turn = f"{model['turns']}"
         if model.get("max_turns"):
             turn += f"/{model['max_turns']}"
-        parts.append(turn)
+        parts.append(f"{_icon('turn', 'turn', icons)} {turn}")
     return _pack_fields(parts, width)
 
 
@@ -1364,14 +1392,17 @@ def _fixed_layout(sections, height, width):
     """Allocate about half the terminal to activity and a quarter to story."""
     names = {name for name, _lines in sections}
     header_h = 2 if "header" in names else 0
-    now_h = (4 if height >= 30 else 3) if "now" in names else 0
+    now_h = ((5 if height >= 30 else 4 if height >= 20 else 3)
+             if "now" in names else 0)
     sources_h = 1 if "sources" in names and height >= 24 else 0
     model_h = 0
-    if "model" in names and width >= 80:
-        if height >= 36:
+    if "model" in names and width >= 80 and height >= 30:
+        if width >= 115:
+            model_h = 3
+        elif height >= 36:
             model_h = 5 if width < 110 else 4
         else:
-            model_h = 4 if height >= 30 else 0
+            model_h = 4
     fixed = header_h + now_h + sources_h + model_h
     remaining = max(0, height - fixed)
     story_h = 0
@@ -1515,7 +1546,7 @@ def _now_segments(text):
     match = re.match(r"^(#\d+)(\s+)(.*)$", text)
     if match:
         return [(match.group(1), "cyan"), (match.group(2), None), (match.group(3), None)]
-    if text.startswith("alert:"):
+    if text.startswith(("alert:", ICONS["alerts"])):
         return [(text, "red")]
     if text.startswith("last tool:"):
         return [("last tool:", "dim"), (text[10:], "cyan")]
@@ -1581,6 +1612,13 @@ def _model_segments(text):
             continue
         style = {"gen": "green", "prompt": "green", "kv": "cyan",
                  "p50": "yellow", "p95": "yellow"}.get(key)
+        if style is None:
+            if key == ICONS["cache_hit"]:
+                style = "cyan"
+            elif key in (ICONS["p50"], ICONS["p95"]):
+                style = "yellow"
+            elif key == ICONS["tok/s"]:
+                style = "green"
         segments.append((key, "dim"))
         segments.append((separator, None))
         segments.append((value, style))

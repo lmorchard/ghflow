@@ -180,7 +180,7 @@ class BuildViewTests(unittest.TestCase):
         self.assertIsNone(view["now"]["head"])
         self.assertIsNone(view["now"]["ci"])
         frame = watch.render_frame(view, 120, 40, color=False)
-        self.assertIn("(previous)", frame)
+        self.assertIn("previous session", frame)
         self.assertNotIn("session_tail_stall", frame)
 
     def test_missing_out_is_not_a_crash(self):
@@ -217,12 +217,31 @@ class BuildViewTests(unittest.TestCase):
         self.assertEqual(watch._metric_url("http://127.0.0.1:1235/"),
                          "http://127.0.0.1:1235/metrics")
 
+    def test_icons_compact_labels(self):
+        out, _notes, now = _fixture(self.tmp)
+        view = watch.build_view(out, now=now, alive=lambda pid: True)
+        model = watch._model_lines(view, 120, icons=True)
+        self.assertEqual(len(model), 1)
+        self.assertIn(watch.ICONS["ctx"], model[0])
+        self.assertIn(watch.ICONS["turn"], model[0])
+        frame = watch.render_frame(view, 80, 24, color=False, icons=True)
+        self.assertIn(watch.ICONS["step"], frame)
+        self.assertIn(watch.ICONS["review"], frame)
+
+    def test_icons_off_keeps_text_labels(self):
+        out, _notes, now = _fixture(self.tmp)
+        view = watch.build_view(out, now=now, alive=lambda pid: True)
+        model = watch._model_lines(view, 120, icons=False)
+        self.assertIn("ctx ", " ".join(model))
+        frame = watch.render_frame(view, 80, 24, color=False, icons=False)
+        self.assertIn("step ", frame)
+
     def test_model_keeps_fields_whole(self):
         out, _notes, now = _fixture(self.tmp)
         view = watch.build_view(out, now=now, alive=lambda pid: True)
         lines = watch._model_lines(view, 80)
-        self.assertTrue(any("6.7 out tok/s wall" in line for line in lines))
-        self.assertTrue(any("90.0% cache hit" in line for line in lines))
+        self.assertTrue(any("6.7 tok/s" in line for line in lines))
+        self.assertTrue(any("cache 90.0%" in line for line in lines))
         self.assertTrue(any("p50 3.0s" in line for line in lines))
 
     def test_endpoint_metrics_join_the_model_line(self):
@@ -321,7 +340,7 @@ class RenderTests(unittest.TestCase):
         story = next(index for index, line in enumerate(narrow) if line == "STORY")
         activity = next(index for index, line in enumerate(narrow) if line == "ACTIVITY")
         self.assertEqual(activity - story, 6)
-        self.assertEqual(len(narrow) - (activity - 1), 12)
+        self.assertEqual(len(narrow) - (activity - 1), 11)
 
     def test_activity_fills_the_rest_of_the_frame(self):
         dense = dict(self.view)
@@ -424,6 +443,16 @@ class CliTests(unittest.TestCase):
         self.assertTrue(payload["source_ok"])
         self.assertEqual(payload["now"]["issue_number"], 2287)
 
+    def test_once_icons(self):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            code = watch.main(["--out", str(self.out), "--once",
+                               "--icons", "--no-color", "--width", "120",
+                               "--height", "40"])
+        self.assertEqual(code, 0)
+        self.assertIn(watch.ICONS["ctx"], output.getvalue())
+        self.assertIn(watch.ICONS["review"], output.getvalue())
+
     def test_json_includes_filter_meta(self):
         output = io.StringIO()
         with contextlib.redirect_stdout(output):
@@ -512,10 +541,10 @@ class FakeScreen:
 
 
 def _live_args(out, interval=0.0, stale_after=300.0, activity=12, story=12,
-               replay=0.0, match=None):
+               replay=0.0, match=None, icons=False):
     return SimpleNamespace(out=str(out), interval=interval, stale_after=stale_after,
                            activity=activity, story=story, no_color=True,
-                           replay=replay, match=match)
+                           replay=replay, match=match, icons=icons)
 
 
 class LiveLoopTests(unittest.TestCase):
