@@ -90,6 +90,8 @@ def build_parser():
                         help=f"run state root (default: {DEFAULT_STATE_ROOT})")
     parser.add_argument("--latest", action="store_true",
                         help="select the newest live run (default when --out is omitted)")
+    parser.add_argument("--list", action="store_true",
+                        help="list readable runs and exit")
     parser.add_argument("--once", action="store_true",
                         help="print one text frame and exit")
     parser.add_argument("--json", action="store_true",
@@ -128,10 +130,27 @@ def build_parser():
 def main(argv=None):
     parser = build_parser()
     args = parser.parse_args(argv)
+    run_root = args.root or (str(Path(args.out).parent) if args.out else None)
+    if args.list:
+        runs = discover_runs(run_root, extra=args.out)
+        if not runs:
+            parser.error(f"no run state under {run_root or DEFAULT_STATE_ROOT}")
+        views = [build_view(run, activity_limit=1, story_limit=1) for run in runs]
+        if args.json:
+            sys.stdout.write(json.dumps([
+                {"out": str(view.get("out")), "state": (view.get("run") or {}).get("state"),
+                 "issue": (view.get("now") or {}).get("issue_number"),
+                 "step": (view.get("now") or {}).get("step"),
+                 "last_event_age_s": (view.get("now") or {}).get("last_event_age_s")}
+                for view in views], indent=2) + "\n")
+        else:
+            sys.stdout.write(render_run_list(views) + "\n")
+        return 0
     out, out_error = resolve_run_dir(args.out, root=args.root)
     if out_error:
         parser.error(out_error)
     args.out = str(out)
+    args.runs = [str(path) for path in discover_runs(run_root, extra=out)]
     if args.width < 0 or args.height < 0 or args.activity < 0 or args.story < 0:
         parser.error("--width, --height, --activity, and --story must be 0 or greater")
     if args.replay < 0:
@@ -200,6 +219,60 @@ def main(argv=None):
     return live_main(args, build_fn=build)
 
 
+def discover_runs(root=None, extra=None, alive=pid_alive):
+    """Return readable run directories under root, newest live run first."""
+    state_root = Path(root) if root else DEFAULT_STATE_ROOT
+    candidates = []
+    try:
+        entries = list(state_root.iterdir())
+    except OSError:
+        entries = []
+    for run_dir in entries:
+        if not run_dir.is_dir():
+            continue
+        if not any((run_dir / name).exists()
+                   for name in ("latest.json", "run.log", "run.pid")):
+            continue
+        updated = 0.0
+        for name in ("latest.json", "run.log", "run.pid"):
+            try:
+                updated = max(updated, (run_dir / name).stat().st_mtime)
+            except OSError:
+                pass
+        running = False
+        try:
+            data = json.loads((run_dir / "latest.json").read_text(encoding="utf-8"))
+            running = bool(alive(data.get("pid"))) if isinstance(data, dict) else False
+        except (OSError, UnicodeError, ValueError):
+            pass
+        candidates.append((running, updated, run_dir))
+    candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    runs = [run_dir for _running, _updated, run_dir in candidates]
+    if extra is not None:
+        extra = Path(extra)
+        runs = [run for run in runs if run != extra]
+        runs.insert(0, extra)
+    return runs
+
+
+def render_run_list(views):
+    """Render a one-line-per-run overview table."""
+    rows = [("RUN", "STATE", "ISSUE", "STEP", "LAST EVENT")]
+    for view in views:
+        run = view.get("run") or {}
+        now = view.get("now") or {}
+        state = run.get("state") or ("unread" if not view.get("source_ok") else "unknown")
+        issue = now.get("issue_number")
+        step = now.get("step") or "—"
+        age = now.get("last_event_age_s")
+        rows.append((Path(view.get("out") or "").name or "—", state,
+                     f"#{issue}" if issue else "—", step,
+                     _duration(age) if age is not None else "—"))
+    widths = [max(len(row[index]) for row in rows) for index in range(5)]
+    return "\n".join("  ".join(cell.ljust(widths[index]) for index, cell in enumerate(row))
+                     .rstrip() for row in rows)
+
+
 def resolve_run_dir(out=None, root=None, alive=pid_alive):
     """Return the explicit run dir or the newest run under root."""
     if out:
@@ -260,6 +333,9 @@ def _live_loop(screen, args, build_fn=None, clock=time.monotonic, attrs=None):
     """Refresh, draw, and read keys until the operator quits."""
     build_fn = build_fn or (lambda out, match: build_view(out, match=match))
     match = getattr(args, "match", None)
+    runs = [str(run) for run in (getattr(args, "runs", None) or [args.out])]
+    if args.out not in runs:
+        runs.insert(0, args.out)
     view = build_fn(args.out, match)
     replay_speed = float(getattr(args, "replay", 0.0) or 0.0)
     replay_started = clock()
@@ -284,7 +360,7 @@ def _live_loop(screen, args, build_fn=None, clock=time.monotonic, attrs=None):
             _draw(screen, shown_view, width, height, activity, story, paused,
                   args.stale_after, attrs=attrs, color=not args.no_color,
                   status=_replay_status(view, shown_view, replay_speed),
-                  icons=bool(getattr(args, "icons", False)))
+                  icons=bool(getattr(args, "icons", False)), runs=runs)
         key = screen.getch()
         if key == ord("q"):
             break
@@ -317,11 +393,20 @@ def _live_loop(screen, args, build_fn=None, clock=time.monotonic, attrs=None):
             replay_step = 0
             paused_elapsed = 0.0
             next_refresh = 0.0
+        elif key == ord("n") and len(runs) > 1:
+            current = runs.index(args.out) if args.out in runs else -1
+            args.out = runs[(current + 1) % len(runs)]
+            view = build_fn(args.out, match)
+            replay_started = clock()
+            replay_step = 0
+            paused_elapsed = 0.0
+            paused = False
+            next_refresh = clock() + max(0.05, args.interval)
     return 0
 
 
 def _draw(screen, view, width, height, activity, story, paused, stale_after,
-          attrs=None, color=True, status="", icons=False):
+          attrs=None, color=True, status="", icons=False, runs=()):
     """Draw one live frame and its footer."""
     width = max(20, int(width or 0))
     height = max(5, int(height or 0))
@@ -342,6 +427,8 @@ def _draw(screen, view, width, height, activity, story, paused, stale_after,
             break
         _add(screen, row, 0, line, width, _line_attr(line, attrs))
     footer = "q quit | p pause | r refresh | / filter | ? help"
+    if len(runs) > 1:
+        footer += " | n next run"
     if paused:
         footer += " | PAUSED"
     if status:
@@ -361,6 +448,7 @@ HELP_LINES = (
     "/ filter",
     "? close help",
     "left/right step replay",
+    "n next run (when several are readable)",
 )
 
 
@@ -800,6 +888,9 @@ def _apply_session(view, session, now):
     if session.get("last_tokens") is not None:
         view["model"]["last_tokens"] = session["last_tokens"]
     view["model"]["output_rate"] = _output_rate(session.get("events") or [])
+    spark = _spark_values(session.get("events") or [])
+    if spark:
+        view["model"]["spark"] = {"metric": "out tok/s", "values": spark}
     view["model"]["cache_hit"] = _cache_hit(session.get("last_tokens"))
     durations = session.get("durations_ms") or []
     p50, p95 = _percentiles(durations)
@@ -1198,6 +1289,37 @@ def _last_activity(events):
         if text is not None and tool is not None:
             break
     return text, tool
+
+
+def _spark_values(events):
+    """Return recent per-turn output rates for the model sparkline."""
+    rates = []
+    for event in events:
+        if event.get("kind") != "step_finish":
+            continue
+        duration = event.get("duration_ms")
+        tokens = event.get("tokens")
+        if not duration or not isinstance(tokens, dict):
+            continue
+        rates.append(round(tokens.get("output", 0) / (duration / 1000), 1))
+    return rates[-12:]
+
+
+def _sparkline(values, ascii=False):
+    """Render numeric values as a compact sparkline with an ASCII fallback."""
+    if not values:
+        return ""
+    glyphs = ".:-=+*#%@" if ascii else "▁▂▃▄▅▆▇█"
+    if not ascii:
+        try:
+            glyphs.encode(sys.stdout.encoding or "utf-8")
+        except (UnicodeEncodeError, LookupError):
+            glyphs = ".:-=+*#%@"
+    low, high = min(values), max(values)
+    if high == low:
+        return glyphs[len(glyphs) // 2] * len(values)
+    return "".join(glyphs[round((value - low) / (high - low) * (len(glyphs) - 1))]
+                   for value in values)
 
 
 def _output_rate(events):
@@ -1654,6 +1776,10 @@ def _model_lines(view, width, lines=0):
         if model.get("max_turns"):
             turn += f"/{model['max_turns']}"
         parts.append(f"turn {turn}")
+    spark = model.get("spark") or {}
+    values = spark.get("values") or []
+    if values:
+        parts.append(f"spark {_sparkline(values)}")
     if lines and len(parts) > lines:
         balanced = []
         for chunk in _balance_fields(parts, lines):
