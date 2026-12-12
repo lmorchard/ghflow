@@ -94,6 +94,12 @@ def build_parser():
                         help="print one text frame and exit")
     parser.add_argument("--json", action="store_true",
                         help="print the structured view as JSON")
+    parser.add_argument("--snapshot", metavar="PATH",
+                        help="write one plain text frame atomically and exit")
+    parser.add_argument("--markdown", metavar="PATH",
+                        help="write one bounded Markdown summary atomically and exit")
+    parser.add_argument("--force", action="store_true",
+                        help="overwrite an existing snapshot or Markdown file")
     parser.add_argument("--width", type=int, default=0,
                         help="one-shot frame width in columns (default: terminal width, or 120)")
     parser.add_argument("--height", type=int, default=0,
@@ -130,23 +136,49 @@ def main(argv=None):
         parser.error("--width, --height, --activity, and --story must be 0 or greater")
     if args.replay < 0:
         parser.error("--replay must be 0 or greater")
-    if args.replay > 0 and (args.once or args.json):
-        parser.error("--replay needs the live loop; omit --once and --json")
+    artifact = bool(args.snapshot or args.markdown)
+    if args.replay > 0 and (args.once or args.json or artifact):
+        parser.error("--replay needs the live loop; omit --once, --json, --snapshot, and --markdown")
     icons = args.icons if args.icons is not None else sys.stdout.isatty()
-    if args.once or args.json:
+    if args.once or args.json or artifact:
         view = build_view(args.out, endpoint=args.endpoint, match=args.match,
                           activity_limit=args.activity or ACTIVITY_LIMIT,
                           story_limit=args.story or STORY_LIMIT)
+        size = shutil.get_terminal_size((DEFAULT_WIDTH, DEFAULT_HEIGHT))
+        width = args.width or (size.columns if sys.stdout.isatty() else DEFAULT_WIDTH)
+        height = args.height or (size.lines if sys.stdout.isatty() else DEFAULT_HEIGHT)
+        frame = render_frame(view, width, height, color=False,
+                             activity=args.activity, story=args.story,
+                             icons=icons)
         if args.json:
             sys.stdout.write(json.dumps(view, indent=2) + "\n")
-        else:
-            size = shutil.get_terminal_size((DEFAULT_WIDTH, DEFAULT_HEIGHT))
-            width = args.width or (size.columns if sys.stdout.isatty() else DEFAULT_WIDTH)
-            height = args.height or (size.lines if sys.stdout.isatty() else DEFAULT_HEIGHT)
+        elif args.once:
             color = (not args.no_color) and sys.stdout.isatty()
             sys.stdout.write(render_frame(view, width, height, color=color,
                                           activity=args.activity, story=args.story,
                                           icons=icons) + "\n")
+        if artifact:
+            targets = [Path(path) for path in (args.snapshot, args.markdown) if path]
+            for path in targets:
+                if path.exists() and not args.force:
+                    print(f"ghflow watch: {path} exists; use --force to replace it",
+                          file=sys.stderr)
+                    return 1
+            if args.snapshot:
+                error = write_text_atomic(Path(args.snapshot), frame + "\n")
+                if error:
+                    print(f"ghflow watch: cannot write {args.snapshot}: {error}",
+                          file=sys.stderr)
+                    return 1
+            if args.markdown:
+                markdown = render_markdown(view, width=max(40, args.width or DEFAULT_WIDTH),
+                                           activity=args.activity,
+                                           story=args.story)
+                error = write_text_atomic(Path(args.markdown), markdown)
+                if error:
+                    print(f"ghflow watch: cannot write {args.markdown}: {error}",
+                          file=sys.stderr)
+                    return 1
         return 0 if view.get("source_ok") else 1
     if not (sys.stdin.isatty() and sys.stdout.isatty()):
         parser.error("the live loop needs a terminal; use --once or --json")
@@ -1330,6 +1362,58 @@ def render_frame(view, width=DEFAULT_WIDTH, height=DEFAULT_HEIGHT, color=False,
     if not lines:
         lines.append(_clip("ghflow watch: no run state", width))
     return "\n".join(lines[:height])
+
+
+def render_markdown(view, width=DEFAULT_WIDTH, activity=0, story=0):
+    """Render one bounded Markdown summary with no ANSI codes."""
+    lines = ["# ghflow watch", "", f"Generated: {view.get('generated') or '—'}"]
+    header = _header_lines(view)
+    if header:
+        lines.extend(header)
+    source = _source_line(view)
+    if source:
+        lines.extend(["", "## Sources", source])
+    now = _now_lines(view, width, icons=False)
+    if now:
+        lines.extend(["", "## Now"] + now)
+    story_meta = view.get("story_meta") or {}
+    story_lines = _story_lines(view.get("story") or [], width,
+                               story or STORY_LIMIT,
+                               match=story_meta.get("match"))
+    if story_lines:
+        lines.extend(["", "## Story", "```text"] + story_lines + ["```"])
+    model = _model_lines(view, width)
+    if model:
+        lines.extend(["", "## Model", "```text"] + model + ["```"])
+    activity_meta = view.get("activity_meta") or {}
+    activity_lines = _activity_lines(view.get("activity") or [], width,
+                                     activity or ACTIVITY_LIMIT,
+                                     match=activity_meta.get("match"))
+    if activity_lines:
+        lines.extend(["", "## Activity", "```text"] + activity_lines + ["```"])
+    errors = view.get("errors") or []
+    if errors:
+        lines.extend(["", "## Read errors"])
+        for error in errors[:10]:
+            lines.append(f"- {error.get('part') or 'read'}: {error.get('error') or 'unknown'}")
+    return "\n".join(_clip(line, width) for line in lines).rstrip() + "\n"
+
+
+def write_text_atomic(path, text):
+    """Write text through a sibling temporary file; return an error string or None."""
+    path = Path(path)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(f".{path.name}.tmp-{os.getpid()}")
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(tmp, path)
+    except OSError as error:
+        try:
+            tmp.unlink()
+        except (OSError, UnboundLocalError):
+            pass
+        return str(error)
+    return None
 
 
 def _header_lines(view):
