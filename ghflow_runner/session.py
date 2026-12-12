@@ -53,7 +53,9 @@ SESSION_HOOK = "prepare-commit-msg"
 SESSION_HOOK_SCRIPT = """#!/bin/sh
 # Add the ghflow session trailer and keep the repository's own hooks.
 original="${GHFLOW_ORIGINAL_HOOKS_PATH:-}"
-if [ -n "$original" ] && [ -x "$original/prepare-commit-msg" ]; then
+here="$(CDPATH= cd -- "$(dirname -- "$0")" 2>/dev/null && pwd)"
+if [ -n "$original" ] && [ -x "$original/prepare-commit-msg" ] \\
+        && [ "$(CDPATH= cd -- "$original" 2>/dev/null && pwd)" != "$here" ]; then
     "$original/prepare-commit-msg" "$@" || exit $?
 fi
 [ -n "${GHFLOW_SESSION:-}" ] || exit 0
@@ -187,8 +189,14 @@ def session_reference(notes_dir, session_log):
     return str(relative.with_suffix(""))
 
 
-def original_hooks_path(session_cwd):
-    """Return the repository's hook directory before the session override."""
+def original_hooks_path(session_cwd, exclude=None):
+    """Return the repository's hook directory before the session override.
+
+    ``exclude`` names the session hook directory. When the repository's own
+    config already points there, an earlier session installed it, so the
+    configured value is the override itself: fall back to the common
+    directory's hooks instead of wrapping the session hooks in themselves.
+    """
     if not session_cwd or not Path(session_cwd).is_dir():
         return None
     configured = git_output(["config", "--get", "core.hooksPath"], cwd=session_cwd)
@@ -198,10 +206,36 @@ def original_hooks_path(session_cwd):
             root = git_output(["rev-parse", "--show-toplevel"], cwd=session_cwd)
             if root:
                 path = Path(root) / path
-        return str(path)
-    common = git_output(["rev-parse", "--path-format=absolute", "--git-common-dir"], cwd=session_cwd)
-    if common:
-        return str(Path(common) / "hooks")
+        if exclude is not None and Path(path).resolve() == Path(exclude).resolve():
+            configured = ""
+    if not configured:
+        common = git_output(["rev-parse", "--path-format=absolute", "--git-common-dir"], cwd=session_cwd)
+        if common:
+            return str(Path(common) / "hooks")
+        return None
+    return str(path)
+
+
+def install_session_hooks_path(session_cwd, hooks_dir):
+    """Point the session worktree's own git config at the session hooks.
+
+    Returns an error string when the config write fails, else None. A
+    process-environment override (GIT_CONFIG_*) would leak into every git
+    command the worker spawns -- tests, gate runs, and throwaway
+    repositories alike -- so the hook is reached through the repository's
+    local config instead (#496). In a linked worktree, ``--local`` writes
+    the shared repository config, which is what keeps
+    ``git config --local core.hooksPath`` resolving to the runner's hooks.
+    """
+    if not session_cwd or not Path(session_cwd).is_dir():
+        return "no session working directory"
+    try:
+        proc = subprocess.run(["git", "config", "--local", "core.hooksPath", str(Path(hooks_dir).resolve())],
+                              cwd=session_cwd, capture_output=True, text=True)
+    except OSError as error:
+        return str(error)
+    if proc.returncode != 0:
+        return (proc.stderr or proc.stdout or "").strip() or f"git config exited {proc.returncode}"
     return None
 
 
@@ -228,18 +262,28 @@ def write_session_hooks(notes_dir, original_hooks=None):
 
 
 def session_git_environment(notes_dir, session_log, session_cwd):
-    """Build the git environment that adds the session trailer to session commits."""
+    """Build the git environment that adds the session trailer to session commits.
+
+    The trailer hook is reached through the worktree's own git config, not
+    through GIT_CONFIG_* environment variables: an environment override
+    leaks into every git command the worker spawns -- tests, gate runs,
+    and throwaway repositories alike -- and agents burn turns unwinding
+    it (#496). The worker keeps GHFLOW_SESSION and
+    GHFLOW_ORIGINAL_HOOKS_PATH, which the hook script reads.
+    """
     env = {"GHFLOW_SESSION": session_reference(notes_dir, session_log)}
-    original = original_hooks_path(session_cwd)
+    if not session_cwd or not Path(session_cwd).is_dir():
+        return env
+    hooks_dir = Path(notes_dir) / "hooks"
+    original = original_hooks_path(session_cwd, exclude=hooks_dir)
     if not original:
         return env
-    hooks_dir = write_session_hooks(notes_dir, original)
-    env.update({
-        "GHFLOW_ORIGINAL_HOOKS_PATH": original,
-        "GIT_CONFIG_COUNT": "1",
-        "GIT_CONFIG_KEY_0": "core.hooksPath",
-        "GIT_CONFIG_VALUE_0": str(hooks_dir),
-    })
+    write_session_hooks(notes_dir, original)
+    error = install_session_hooks_path(session_cwd, hooks_dir)
+    if error:
+        print(f"[{time.strftime('%X')}] Could not point {session_cwd} at the session hooks "
+              f"({error}); its commits will not carry the session trailer", flush=True)
+    env["GHFLOW_ORIGINAL_HOOKS_PATH"] = original
     return env
 
 
