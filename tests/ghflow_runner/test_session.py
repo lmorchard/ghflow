@@ -322,7 +322,25 @@ class WorkerReapingTests(unittest.TestCase):
             runner_session._live_workers.clear()
 
 
-class SessionTrailerTests(unittest.TestCase):
+class _NoGitConfigEnvMixin:
+    """Hide inherited GIT_CONFIG_* overrides so tests read only repository config.
+
+    A worker session's own environment carries the runner's hooks override
+    (#496). Without this, every git command in these tests would inherit
+    it, and a hook that names its own directory would exec itself.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self._saved_git_config_env = {key: os.environ.pop(key)
+                                      for key in list(os.environ) if key.startswith("GIT_CONFIG")}
+
+    def tearDown(self):
+        os.environ.update(self._saved_git_config_env)
+        super().tearDown()
+
+
+class SessionTrailerTests(_NoGitConfigEnvMixin, unittest.TestCase):
     """A runner session commit carries a trailer that names its session log."""
 
     def make_repo(self, tmp):
@@ -372,11 +390,148 @@ class SessionTrailerTests(unittest.TestCase):
             self.assertIn(reference, trailer)
             self.assertTrue((notes.parent / f"{reference}.log").is_file())
 
+            # A commit whose environment carries no session reference keeps
+            # the repository's own hooks but gains no trailer. The env is
+            # built explicitly: inside a worker session the test process
+            # itself inherits GHFLOW_SESSION, which would stamp the trailer
+            # and hide a regression.
+            plain_env = {key: value for key, value in env.items() if key != "GHFLOW_SESSION"}
             subprocess.run(["git", "commit", "--allow-empty", "-m", "plain"],
-                           cwd=repo, check=True, capture_output=True, text=True)
+                           cwd=repo, check=True, capture_output=True, text=True, env=plain_env)
             plain = run("log", "-1", "--format=%B").stdout
             self.assertIn("Original: yes", plain)
             self.assertNotIn("Ghflow-Session", plain)
+
+
+class SessionHookInstallTests(_NoGitConfigEnvMixin, unittest.TestCase):
+    """The trailer hook is installed in the worktree's git config, not the environment (#496).
+
+    The process-environment form (GIT_CONFIG_*) leaked into every git
+    command a worker spawned -- tests, gate runs, and throwaway
+    repositories alike -- and agents burned turns unwinding it. The hook
+    must be reachable only inside the session's own worktree.
+    """
+
+    def make_repo(self, tmp, name="repo"):
+        repo = Path(tmp) / name
+        repo.mkdir()
+        run = lambda *args: subprocess.run(["git", *args], cwd=repo, check=True,
+                                           capture_output=True, text=True)
+        run("init", "-q", "-b", "main")
+        run("config", "user.email", "t@example.com")
+        run("config", "user.name", "Test")
+        (repo / "file.txt").write_text("one\n", encoding="utf-8")
+        run("add", "file.txt")
+        run("commit", "-q", "-m", "one")
+        hooks = repo / ".git" / "hooks"
+        hooks.mkdir(exist_ok=True)
+        prepare = hooks / "prepare-commit-msg"
+        prepare.write_text("#!/bin/sh\necho 'Original: yes' >> \"$1\"\n", encoding="utf-8")
+        prepare.chmod(0o755)
+        return repo, run
+
+    def make_notes(self, tmp):
+        notes = Path(tmp) / "notes" / "runner-20261212-104635"
+        notes.mkdir(parents=True)
+        log = notes / "session-implement-issue-20261212-143818.log"
+        log.write_text("log\n", encoding="utf-8")
+        return notes, log
+
+    def test_worker_environment_carries_no_git_config_override(self):
+        """The env a worker receives must not redirect git through GIT_CONFIG_*."""
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, _ = self.make_repo(tmp)
+            notes, log = self.make_notes(tmp)
+            env = runner_session.session_git_environment(notes, log, repo)
+            self.assertEqual([key for key in env if key.startswith("GIT_CONFIG")], [])
+            self.assertTrue(env.get("GHFLOW_SESSION"))
+
+    def test_worktree_local_config_resolves_to_the_session_hooks(self):
+        """The hook stays reachable inside the worktree via its own local config."""
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, run = self.make_repo(tmp)
+            notes, log = self.make_notes(tmp)
+            env = runner_session.session_git_environment(notes, log, repo)
+            configured = run("config", "--local", "--get", "core.hooksPath").stdout.strip()
+            self.assertEqual(Path(configured).resolve(), (notes / "hooks").resolve())
+            subprocess.run(["git", "commit", "--allow-empty", "-m", "trailer test"],
+                           cwd=repo, check=True, capture_output=True, text=True, env=env)
+            message = run("log", "-1", "--format=%B").stdout
+            self.assertIn("Original: yes", message)
+            self.assertIn("Ghflow-Session:", message)
+
+    def test_the_hook_does_not_follow_the_worker_outside_its_worktree(self):
+        """A commit in another repository must not see the session hook.
+
+        This fails when the GIT_CONFIG_* environment form returns: the
+        override would reach every repository the worker touches, and this
+        commit would carry the trailer.
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, _ = self.make_repo(tmp, "session-worktree")
+            other, run_other = self.make_repo(tmp, "other-repo")
+            notes, log = self.make_notes(tmp)
+            env = runner_session.session_git_environment(notes, log, repo)
+            subprocess.run(["git", "commit", "--allow-empty", "-m", "trailer test"],
+                           cwd=repo, check=True, capture_output=True, text=True, env=env)
+            self.assertIn("Ghflow-Session:",
+                          subprocess.run(["git", "log", "-1", "--format=%B"], cwd=repo,
+                                         check=True, capture_output=True, text=True).stdout)
+            subprocess.run(["git", "commit", "--allow-empty", "-m", "plain"],
+                           cwd=other, check=True, capture_output=True, text=True, env=env)
+            plain = run_other("log", "-1", "--format=%B").stdout
+            self.assertNotIn("Ghflow-Session", plain)
+
+    def test_run_session_hands_the_worker_a_clean_git_environment(self):
+        """The worker process the runner launches must not carry GIT_CONFIG_*."""
+
+        class FakeStdout:
+            def fileno(self):
+                return 0
+
+            def __iter__(self):
+                return iter(())
+
+            def readline(self):
+                return ""
+
+            def close(self):
+                pass
+
+        captured = {}
+        real_popen = subprocess.Popen
+
+        def fake_popen(cmd, **kwargs):
+            if cmd and cmd[0] == "git":
+                # Let the runner's real git reads (config, status) run.
+                return real_popen(cmd, **kwargs)
+            captured["env"] = kwargs.get("env")
+            return SimpleNamespace(stdout=FakeStdout(), poll=MagicMock(return_value=0),
+                                   wait=MagicMock(return_value=0), returncode=0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            notes = Path(tmp) / "notes"
+            notes.mkdir()
+            skill = notes / "skill"
+            skill.mkdir()
+            (skill / "SKILL.md").write_text("# skill\n", encoding="utf-8")
+            repo, run = self.make_repo(tmp, "worktree")
+            options = {"cwd": str(notes), "session_cwd": str(repo), "skill_dir": str(skill),
+                       "model": None}
+
+            def fake_cli(*args, cwd=None):
+                return {"dispatch_prompt": "do it"}, 0
+
+            with patch("ghflow_runner.loop.worker_major", return_value=1), \
+                 patch("ghflow_runner.session.subprocess.Popen", side_effect=fake_popen), \
+                 contextlib.redirect_stdout(io.StringIO()):
+                run_session("implement-issue", "https://github.com/o/r/issues/1",
+                              notes, options, cli_fn=fake_cli)
+            env = captured.get("env") or {}
+            self.assertEqual([key for key in env if key.startswith("GIT_CONFIG")], [])
+            self.assertTrue(env.get("GHFLOW_SESSION"))
+            configured = run("config", "--local", "--get", "core.hooksPath").stdout.strip()
+            self.assertEqual(Path(configured).resolve(), (notes / "hooks").resolve())
 
 
 class LocalModelTests(unittest.TestCase):
