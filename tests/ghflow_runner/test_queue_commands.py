@@ -4,7 +4,9 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
+import time
 import unittest
 from datetime import datetime
 from pathlib import Path
@@ -221,6 +223,16 @@ class QueueStatusTests(unittest.TestCase):
         data.update(overrides)
         (self.out / "latest.json").write_text(json.dumps(data), encoding="utf-8")
 
+    def write_heartbeat(self, age=0.0):
+        path = self.out / "heartbeat.json"
+        path.write_text(json.dumps({"schema": "ghflow-heartbeat/1", "pid": 4242,
+                                    "time": "2026-12-08T10:00:00+0000"}),
+                        encoding="utf-8")
+        if age:
+            then = time.time() - age
+            os.utime(path, (then, then))
+        return path
+
     def test_reports_a_running_process_and_a_bounded_tail(self):
         self.write_latest()
         proc = self.out / "proc"
@@ -241,6 +253,65 @@ class QueueStatusTests(unittest.TestCase):
         self.assertEqual(result["state"], "exited")
         self.assertEqual(result["outcome"], "completed")
         self.assertEqual(result["tail"], ["two", "three", "four"])
+
+    def test_stale_heartbeat_records_abnormal_stop(self):
+        self.write_latest()
+        self.write_heartbeat(age=1000)
+        empty = self.out / "emptyproc"
+        empty.mkdir()
+        result, status = queue_status(self.out, tail=0, run=self.fake_run(),
+                                      proc_root=empty, stale_after=60)
+        self.assertEqual(status, 0)
+        self.assertFalse(result["running"])
+        self.assertEqual(result["outcome"], "abnormal")
+        self.assertEqual(result["stop_reason"], "abnormal")
+        self.assertTrue(result["heartbeat_stale"])
+        self.assertGreater(result["heartbeat_age_s"], 60)
+        latest = json.loads((self.out / "latest.json").read_text(encoding="utf-8"))
+        self.assertEqual(latest["stop_reason"], "abnormal")
+        self.assertIsNotNone(latest["stop_time"])
+
+    def test_fresh_heartbeat_does_not_repair_an_exited_run(self):
+        self.write_latest()
+        self.write_heartbeat(age=0)
+        empty = self.out / "emptyproc"
+        empty.mkdir()
+        result, _ = queue_status(self.out, tail=0, run=self.fake_run(),
+                                 proc_root=empty, stale_after=60)
+        self.assertEqual(result["outcome"], "unknown")
+        self.assertIsNone(result["stop_time"])
+        self.assertFalse(result["heartbeat_stale"])
+
+    def test_stale_heartbeat_does_not_mark_a_live_run(self):
+        self.write_latest()
+        self.write_heartbeat(age=1000)
+        proc = self.out / "proc"
+        (proc / "4242").mkdir(parents=True)
+        result, _ = queue_status(self.out, tail=0, run=self.fake_run(),
+                                 proc_root=proc, stale_after=60)
+        self.assertTrue(result["running"])
+        self.assertIsNone(result["stop_time"])
+        latest = json.loads((self.out / "latest.json").read_text(encoding="utf-8"))
+        self.assertIsNone(latest["stop_time"])
+
+    def test_sigkill_repairs_latest(self):
+        process = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+        try:
+            self.write_latest(pid=process.pid)
+            self.write_heartbeat(age=1)
+            process.kill()
+            process.wait(timeout=10)
+            result, status = queue_status(self.out, tail=0, run=self.fake_run(),
+                                          stale_after=0)
+            self.assertEqual(status, 0)
+            self.assertEqual(result["outcome"], "abnormal")
+            latest = json.loads((self.out / "latest.json").read_text(encoding="utf-8"))
+            self.assertEqual(latest["stop_reason"], "abnormal")
+            self.assertIsNotNone(latest["stop_time"])
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=10)
 
     def test_an_exit_without_a_code_is_unknown(self):
         self.write_latest()

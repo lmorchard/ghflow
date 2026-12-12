@@ -3391,6 +3391,15 @@ def launch_detached(argv, out, log_path=None, *, model, review_model, hours, flo
         out_dir.mkdir(parents=True, exist_ok=True)
     except OSError as error:
         return {"started": False, "errors": [{"part": "out", "error": str(error)}]}, 1
+    from .queue_commands import reconcile_abnormal_run
+
+    repaired = reconcile_abnormal_run(out_dir, run=run)
+    if repaired:
+        archive = out_dir / f"abnormal-{repaired.get('pid') or 'run'}.json"
+        try:
+            archive.write_text(json.dumps(repaired, indent=2) + "\n", encoding="utf-8")
+        except OSError:
+            pass
     live = active_pid_files(out_dir, run=run)
     if live:
         return {"started": False,
@@ -3598,7 +3607,13 @@ def run(args, raw_argv, exclude, parser):
     scope_states = {}
     visited = []
 
-    session_monitor = monitor_mod.Monitor(notes_dir)
+    run_out = os.environ.get(DETACH_ENV)
+    heartbeat_path = Path(run_out) / "heartbeat.json" if run_out else None
+    session_monitor = monitor_mod.Monitor(
+        notes_dir,
+        heartbeat_path=heartbeat_path,
+        pid=os.getpid() if heartbeat_path else None,
+    )
     options["monitor"] = session_monitor
     options["monitor_interval"] = args.monitor_interval
     risk_observer = None

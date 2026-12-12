@@ -244,6 +244,29 @@ class SessionTailTests(unittest.TestCase):
             self.assertIn("| no |", text)
 
 
+class HeartbeatTests(unittest.TestCase):
+    def test_write_records_heartbeat_and_monitor_reference(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            heartbeat = Path(tmp) / "heartbeat.json"
+            running = monitor.Monitor(tmp, write=True, heartbeat_path=heartbeat,
+                                      pid=1234)
+            running.phase = "issue"
+            running.context = {"step": "implement-issue",
+                               "issue": "https://github.com/o/r/issues/1"}
+            running.write(force=True)
+
+            record = json.loads(heartbeat.read_text(encoding="utf-8"))
+            self.assertEqual(record["schema"], "ghflow-heartbeat/1")
+            self.assertEqual(record["pid"], 1234)
+            self.assertEqual(record["phase"], "issue")
+            self.assertEqual(record["step"], "implement-issue")
+            self.assertEqual(record["issue"], "https://github.com/o/r/issues/1")
+
+            report = json.loads((Path(tmp) / "monitor.json").read_text(encoding="utf-8"))
+            self.assertEqual(report["heartbeat"]["path"], str(heartbeat))
+            self.assertEqual(report["heartbeat"]["pid"], 1234)
+
+
 class TokenTests(unittest.TestCase):
     def test_tokens_accumulate_per_issue_and_run(self):
         running = monitor.Monitor(".", write=False)

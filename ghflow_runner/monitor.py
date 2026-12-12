@@ -10,6 +10,7 @@ interval during a session, and after each session. The report is also the
 replay input: ``replay`` feeds an observation fixture through the same checks.
 """
 import json
+import os
 import re
 import subprocess
 import time
@@ -201,9 +202,12 @@ def probe_endpoint(base_url, timeout=3):
 class Monitor:
     """Collect checks and write the run's monitor report."""
 
-    def __init__(self, notes_dir, clock=time.time, write=True):
+    def __init__(self, notes_dir, clock=time.time, write=True, heartbeat_path=None,
+                 pid=None):
         self.notes_dir = Path(notes_dir)
         self.clock = clock
+        self.heartbeat_path = Path(heartbeat_path) if heartbeat_path else None
+        self.pid = pid
         self.started = clock()
         self.checks = []
         self.events = []
@@ -850,7 +854,7 @@ class Monitor:
 
     def snapshot(self):
         alerts = self.alerts()
-        return {
+        snapshot = {
             "schema": SCHEMA,
             "started": _iso(self.started),
             "updated": _now(self.clock),
@@ -875,6 +879,14 @@ class Monitor:
                 "markdown": str(self.notes_dir / MARKDOWN_NAME),
             },
         }
+        if self.heartbeat_path is not None:
+            snapshot["heartbeat"] = {
+                "path": str(self.heartbeat_path),
+                "pid": self.pid or os.getpid(),
+                "time": _iso(self.clock()),
+                "age_s": 0.0,
+            }
+        return snapshot
 
     def render_markdown(self):
         snapshot = self.snapshot()
@@ -986,11 +998,34 @@ class Monitor:
         if not force and now - self._last_write < 1:
             return None
         self.notes_dir.mkdir(parents=True, exist_ok=True)
+        self._write_heartbeat(now)
         (self.notes_dir / JSON_NAME).write_text(
             json.dumps(self.snapshot(), indent=2) + "\n", encoding="utf-8")
         (self.notes_dir / MARKDOWN_NAME).write_text(self.render_markdown(), encoding="utf-8")
         self._last_write = now
         return str(self.notes_dir / JSON_NAME)
+
+    def _write_heartbeat(self, now):
+        if self.heartbeat_path is None:
+            return
+        record = {
+            "schema": "ghflow-heartbeat/1",
+            "pid": self.pid or os.getpid(),
+            "time": _iso(now),
+            "phase": self.phase,
+            "step": self.context.get("step"),
+            "issue": self.context.get("issue"),
+        }
+        try:
+            self.heartbeat_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.heartbeat_path.with_name(self.heartbeat_path.name + ".tmp")
+            tmp.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
+            os.replace(tmp, self.heartbeat_path)
+        except OSError:
+            try:
+                tmp.unlink()
+            except (OSError, UnboundLocalError):
+                pass
 
 
 def replay(observations):

@@ -318,6 +318,25 @@ class DetachLaunchTests(unittest.TestCase):
         self.assertNotIn("--out", self.command)
         self.assertIn("--project", self.command)
 
+    def test_archives_an_abnormal_record_before_relaunch(self):
+        self.out.mkdir(parents=True)
+        (self.out / "latest.json").write_text(json.dumps({
+            "pid": 9999, "stop_time": None, "exit_code": None,
+        }), encoding="utf-8")
+        heartbeat = self.out / "heartbeat.json"
+        heartbeat.write_text(json.dumps({"pid": 9999}), encoding="utf-8")
+        old = time.time() - 1000
+        os.utime(heartbeat, (old, old))
+
+        _, status = self.launch()
+        self.assertEqual(status, 0)
+        archive = self.out / "abnormal-9999.json"
+        self.assertTrue(archive.is_file())
+        self.assertEqual(json.loads(archive.read_text(encoding="utf-8"))["stop_reason"],
+                         "abnormal")
+        latest = json.loads((self.out / "latest.json").read_text(encoding="utf-8"))
+        self.assertEqual(latest["pid"], 4242)
+
     def test_default_log_is_dated_in_the_state_directory(self):
         _, status = self.launch()
         self.assertEqual(status, 0)
