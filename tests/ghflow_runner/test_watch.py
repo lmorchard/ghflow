@@ -605,6 +605,64 @@ class CliTests(unittest.TestCase):
         self.assertTrue(payload["source_ok"])
         self.assertEqual(payload["now"]["issue_number"], 2287)
 
+    def test_snapshot_writes_the_plain_frame_and_refuses_overwrite(self):
+        path = Path(self.tmp) / "snapshot.txt"
+        with contextlib.redirect_stdout(io.StringIO()):
+            code = watch.main(["--out", str(self.out), "--snapshot", str(path),
+                               "--width", "120", "--height", "40"])
+        self.assertEqual(code, 0)
+        text = path.read_text(encoding="utf-8")
+        self.assertEqual(len(text.splitlines()), 40)
+        self.assertNotIn("\x1b", text)
+        path.write_text("keep\n", encoding="utf-8")
+        with contextlib.redirect_stderr(io.StringIO()) as error:
+            code = watch.main(["--out", str(self.out), "--snapshot", str(path)])
+        self.assertEqual(code, 1)
+        self.assertIn("--force", error.getvalue())
+        self.assertEqual(path.read_text(encoding="utf-8"), "keep\n")
+        with contextlib.redirect_stdout(io.StringIO()):
+            code = watch.main(["--out", str(self.out), "--snapshot", str(path),
+                               "--force"])
+        self.assertEqual(code, 0)
+        self.assertIn("ghflow watch", path.read_text(encoding="utf-8"))
+
+    def test_snapshot_with_once_prints_the_same_visible_text(self):
+        path = Path(self.tmp) / "snapshot.txt"
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            code = watch.main(["--out", str(self.out), "--once", "--no-color",
+                               "--snapshot", str(path), "--width", "80",
+                               "--height", "24"])
+        self.assertEqual(code, 0)
+        self.assertEqual(output.getvalue().rstrip("\n"),
+                         path.read_text(encoding="utf-8").rstrip("\n"))
+
+    def test_markdown_is_bounded_and_names_context(self):
+        path = Path(self.tmp) / "summary.md"
+        with contextlib.redirect_stdout(io.StringIO()):
+            code = watch.main(["--out", str(self.out), "--markdown", str(path),
+                               "--width", "80"])
+        self.assertEqual(code, 0)
+        text = path.read_text(encoding="utf-8")
+        self.assertIn("# ghflow watch", text)
+        self.assertIn("## Now", text)
+        self.assertIn("#2287", text)
+        self.assertIn("d792019", text)
+        self.assertIn("sources:", text)
+        self.assertNotIn("\x1b", text)
+        self.assertLessEqual(len(text.splitlines()), 120)
+        self.assertTrue(all(len(line) <= 80 for line in text.splitlines()))
+
+    def test_markdown_names_a_missing_source(self):
+        path = Path(self.tmp) / "missing.md"
+        with contextlib.redirect_stdout(io.StringIO()):
+            code = watch.main(["--out", str(Path(self.tmp) / "missing"),
+                               "--markdown", str(path)])
+        self.assertEqual(code, 1)
+        text = path.read_text(encoding="utf-8")
+        self.assertIn("## Read errors", text)
+        self.assertIn("latest", text)
+
     def test_once_icons(self):
         output = io.StringIO()
         with contextlib.redirect_stdout(output):
