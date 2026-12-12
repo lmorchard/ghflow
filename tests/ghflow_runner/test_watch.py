@@ -416,7 +416,7 @@ class RenderTests(unittest.TestCase):
                      "ACTIVITY", "MODEL", "STORY"):
             self.assertIn(text, frame)
 
-    def test_activity_and_story_use_proportional_heights(self):
+    def test_story_uses_its_content_and_activity_fills_the_slack(self):
         def panels(frame):
             lines = frame.split("\n")
             story = next(index for index, line in enumerate(lines) if line == "STORY")
@@ -426,8 +426,30 @@ class RenderTests(unittest.TestCase):
             next_rule = (model - 1) if model is not None else (activity - 1)
             return next_rule - (story - 1), len(lines) - (activity - 1)
 
-        self.assertEqual(panels(self._frame(120, 40)), (10, 19))
+        self.assertEqual(panels(self._frame(120, 40)), (9, 19))
         self.assertEqual(panels(self._frame(80, 24)), (6, 11))
+        self.assertEqual(panels(self._frame(40, 15)), (3, 7))
+        sparse = dict(self.view)
+        sparse["story"] = self.view["story"][:1]
+        frame = watch.render_frame(sparse, 120, 40, color=False)
+        self.assertEqual(panels(frame), (3, 25))
+        lines = frame.split("\n")
+        story = lines.index("STORY")
+        activity = lines.index("ACTIVITY")
+        self.assertTrue(all(lines[index] for index in
+                            range(story + 1, activity - 1)))
+
+    def test_model_uses_fixed_content_lines(self):
+        def model_lines(frame):
+            lines = frame.split("\n")
+            title = lines.index("MODEL")
+            end = next(index for index in range(title + 1, len(lines))
+                       if set(lines[index]) == {"-"})
+            return lines[title + 1:end]
+
+        self.assertEqual(len(model_lines(self._frame(120, 40))), 2)
+        self.assertTrue(all(line for line in model_lines(self._frame(120, 40))))
+        self.assertEqual(len(model_lines(self._frame(80, 40))), 3)
 
     def test_no_story_gives_activity_the_remainder(self):
         view = {"source_ok": True, "run": {"state": "live"}, "now": {},
@@ -454,7 +476,7 @@ class RenderTests(unittest.TestCase):
         self.assertEqual(len(lines) - start, 17)
         self.assertTrue(all(line for line in lines[start:]))
 
-    def test_panel_positions_do_not_move_with_content(self):
+    def test_dense_story_moves_model_and_activity_not_their_headers(self):
         dense = dict(self.view)
         dense["activity"] = self.view["activity"] + [
             {"kind": "text", "at": index, "text": f"extra event {index}"}
@@ -465,7 +487,9 @@ class RenderTests(unittest.TestCase):
              "issue": "https://github.com/o/r/issues/2400",
              "step": "implement-issue"} for _index in range(12)
         ]
-        base = watch.render_frame(self.view, 120, 40, color=False,
+        sparse = dict(self.view)
+        sparse["story"] = self.view["story"][:1]
+        base = watch.render_frame(sparse, 120, 40, color=False,
                                   activity=14, story=10)
         busy = watch.render_frame(dense, 120, 40, color=False,
                                   activity=14, story=10)
@@ -478,7 +502,10 @@ class RenderTests(unittest.TestCase):
                         found.setdefault(title, index)
             return found
 
-        self.assertEqual(positions(base), positions(busy))
+        self.assertEqual(positions(base)["NOW"], positions(busy)["NOW"])
+        self.assertEqual(positions(base)["STORY"], positions(busy)["STORY"])
+        self.assertLess(positions(base)["MODEL"], positions(busy)["MODEL"])
+        self.assertLess(positions(base)["ACTIVITY"], positions(busy)["ACTIVITY"])
         self.assertEqual(len(busy.split("\n")), 40)
 
     def test_activity_is_the_last_section(self):
