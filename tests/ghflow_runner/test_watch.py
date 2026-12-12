@@ -3,6 +3,7 @@
 import contextlib
 import io
 import json
+import os
 import re
 import shutil
 import sys
@@ -292,6 +293,9 @@ class BuildViewTests(unittest.TestCase):
         self.assertEqual(len(watch._replay_view(view, 0.0, 0.5)["activity"]), 1)
         self.assertEqual(len(watch._replay_view(view, 0.5, 0.5)["activity"]), 2)
         self.assertEqual(len(watch._replay_view(view, 5.0, 0.5)["activity"]), 3)
+        self.assertEqual(len(watch._replay_view(view, 0.0, 0.5, step=-1)["activity"]), 0)
+        self.assertEqual(len(watch._replay_view(view, 0.0, 0.5, step=-2)["activity"]), 0)
+        self.assertEqual(len(watch._replay_view(view, 0.5, 0.5, step=1)["activity"]), 3)
         self.assertIs(watch._replay_view(view, 1.0, 0), view)
         shown = watch._replay_view(view, 0.5, 0.5)
         self.assertEqual(watch._replay_status(view, shown, 0.5),
@@ -306,6 +310,82 @@ class BuildViewTests(unittest.TestCase):
         self.assertTrue(any(error["part"] == "endpoint"
                             for error in view["errors"]))
         self.assertNotIn("endpoint", view["model"])
+
+
+class CacheTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def test_log_reads_only_appended_bytes(self):
+        path = Path(self.tmp) / "run.log"
+        path.write_text("one\n", encoding="utf-8")
+        cache = watch.ViewCache()
+        text, error = cache.log(path)
+        self.assertIsNone(error)
+        self.assertEqual(text, "one\n")
+        first = cache.bytes_read
+        with open(path, "a", encoding="utf-8") as handle:
+            handle.write("two\n")
+        text, error = cache.log(path)
+        self.assertIsNone(error)
+        self.assertEqual(text, "one\ntwo\n")
+        self.assertEqual(cache.bytes_read - first, len("two\n"))
+
+    def test_json_reloads_after_rewrite(self):
+        path = Path(self.tmp) / "latest.json"
+        path.write_text('{"pid": 1}\n', encoding="utf-8")
+        cache = watch.ViewCache()
+        data, error = cache.json(path)
+        self.assertIsNone(error)
+        self.assertEqual(data["pid"], 1)
+        path.write_text('{"pid": 2}\n', encoding="utf-8")
+        data, error = cache.json(path)
+        self.assertIsNone(error)
+        self.assertEqual(data["pid"], 2)
+
+
+class DiscoveryTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def _run(self, name, pid, updated):
+        run = Path(self.tmp) / name
+        run.mkdir()
+        latest = run / "latest.json"
+        latest.write_text(json.dumps({"pid": pid}), encoding="utf-8")
+        os.utime(latest, (updated, updated))
+        return run
+
+    def test_live_run_wins(self):
+        live = self._run("live", "100", 1000)
+        self._run("dead", "200", 2000)
+        out, error = watch.resolve_run_dir(root=self.tmp,
+                                           alive=lambda pid: pid == "100")
+        self.assertIsNone(error)
+        self.assertEqual(out, live)
+
+    def test_newest_stopped_run_wins(self):
+        self._run("old", "100", 1000)
+        new = self._run("new", "200", 2000)
+        out, error = watch.resolve_run_dir(root=self.tmp, alive=lambda pid: False)
+        self.assertIsNone(error)
+        self.assertEqual(out, new)
+
+    def test_no_runs_is_an_error(self):
+        out, error = watch.resolve_run_dir(root=self.tmp, alive=lambda pid: False)
+        self.assertIsNone(out)
+        self.assertIn("no run state", error)
+
+    def test_cli_uses_root_when_out_is_omitted(self):
+        out, _notes, _now = _fixture(self.tmp)
+        output = io.StringIO()
+        with patch("ghflow_runner.watch.pid_alive", return_value=True), \
+             contextlib.redirect_stdout(output):
+            code = watch.main(["--root", str(self.tmp), "--json"])
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(output.getvalue())["out"], str(out))
 
 
 class RenderTests(unittest.TestCase):
@@ -410,6 +490,43 @@ class RenderTests(unittest.TestCase):
         self.assertLess(now, story)
         self.assertLess(story, model)
         self.assertLess(model, activity)
+
+    def test_control_sequences_are_stripped(self):
+        view = dict(self.view)
+        view["activity"] = [
+            {"kind": "text", "at": 0, "text": "bad\x1b[2Jtext\x07"}
+        ]
+        frame = watch.render_frame(view, 120, 40, color=False)
+        self.assertNotIn("\x1b", frame)
+        self.assertNotIn("\x07", frame)
+        self.assertIn("badtext", frame)
+
+    def test_footer_is_dim(self):
+        class FakeCurses:
+            A_BOLD = 1
+            A_DIM = 2
+            A_REVERSE = 4
+            COLOR_RED = 1
+            COLOR_YELLOW = 2
+            COLOR_CYAN = 3
+            COLOR_GREEN = 4
+            COLOR_MAGENTA = 5
+            error = Exception
+
+            def start_color(self):
+                pass
+
+            def use_default_colors(self):
+                pass
+
+            def init_pair(self, *_args):
+                pass
+
+            def color_pair(self, number):
+                return number << 8
+
+        attrs = watch._init_colors(FakeCurses, True)
+        self.assertEqual(attrs["footer"], FakeCurses.A_DIM)
 
     def test_color_adds_ansi_without_changing_text(self):
         plain = self._frame(120, 40)
@@ -576,7 +693,7 @@ class LiveLoopTests(unittest.TestCase):
     def _run(self, screen):
         return watch._live_loop(
             screen, _live_args(self.out),
-            build_fn=lambda out: self.view, clock=lambda: 0.0, attrs=None)
+            build_fn=lambda out, match: self.view, clock=lambda: 0.0, attrs=None)
 
     def test_quits_and_pauses(self):
         screen = FakeScreen(keys=("p", "q"))
@@ -587,6 +704,24 @@ class LiveLoopTests(unittest.TestCase):
                             for frame in screen.frames for row in frame))
         self.assertTrue(any("PAUSED" in row[2]
                             for frame in screen.frames for row in frame))
+
+    def test_help_overlay(self):
+        screen = FakeScreen(keys=("?", "q"))
+        self._run(screen)
+        self.assertTrue(any("ghflow watch keys" in row[2]
+                            for frame in screen.frames for row in frame))
+
+    def test_filter_prompt_updates_match(self):
+        seen = []
+        screen = FakeScreen(keys=("/", "g", "i", "t", "\n", "q"))
+
+        def build(out, match):
+            seen.append(match)
+            return self.view
+
+        watch._live_loop(screen, _live_args(self.out), build_fn=build,
+                         clock=lambda: 0.0, attrs=None)
+        self.assertIn("git", seen)
 
     def test_resize_reclips(self):
         screen = FakeScreen(keys=(-1, "q"), sizes=[(24, 100), (12, 50)])
@@ -615,7 +750,7 @@ class LiveLoopTests(unittest.TestCase):
 
         screen = FakeScreen(size=(40, 120), keys=(-1, -1, -1, "q"))
         args = _live_args(self.out, replay=0.5)
-        watch._live_loop(screen, args, build_fn=lambda out: view,
+        watch._live_loop(screen, args, build_fn=lambda out, match: view,
                          clock=Clock([0.0, 1.0, 0.0, 0.5, 1.0, 1.5]),
                          attrs=None)
         self.assertGreaterEqual(len(screen.frames), 3)

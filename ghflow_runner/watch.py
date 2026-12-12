@@ -7,6 +7,7 @@ a model, read GitHub, or change run state. ``--once`` prints one text frame;
 
 import argparse
 import json
+import os
 import re
 import shutil
 import statistics
@@ -24,6 +25,9 @@ from .queue_commands import pid_alive
 SCHEMA = "ghflow-watch/1"
 DEFAULT_WIDTH = 120
 DEFAULT_HEIGHT = 40
+DEFAULT_STATE_ROOT = Path.home() / ".local/state/ghflow"
+KEY_LEFT = 260
+KEY_RIGHT = 261
 ACTIVITY_LIMIT = 40
 STORY_LIMIT = 30
 REPLAY_ACTIVITY_LIMIT = 100000
@@ -32,6 +36,8 @@ RUN_LINE = re.compile(r"^\[(\d{2}):(\d{2}):(\d{2})\]\s?(.*)$")
 MONITOR_FIELD = re.compile(r"(\w+)=(\S+)")
 SUBJECT_LINE = re.compile(r"(\S+)\s+\((.*?)\)\s+in\s+(.+?)(?:;|$)")
 ISSUE_NUMBER = re.compile(r"/(?:issues|pull)/(\d+)")
+CONTROL_SEQUENCE = re.compile(
+    r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b[@-_]|[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
 
 RESET = "\x1b[0m"
 BOLD = "\x1b[1m"
@@ -78,8 +84,12 @@ def build_parser():
     parser = argparse.ArgumentParser(
         prog="ghflow-runner watch",
         description="Print a read-only view of one controller run.")
-    parser.add_argument("--out", required=True,
+    parser.add_argument("--out",
                         help="state directory holding latest.json, run.log, and run.pid")
+    parser.add_argument("--root",
+                        help=f"run state root (default: {DEFAULT_STATE_ROOT})")
+    parser.add_argument("--latest", action="store_true",
+                        help="select the newest live run (default when --out is omitted)")
     parser.add_argument("--once", action="store_true",
                         help="print one text frame and exit")
     parser.add_argument("--json", action="store_true",
@@ -112,6 +122,10 @@ def build_parser():
 def main(argv=None):
     parser = build_parser()
     args = parser.parse_args(argv)
+    out, out_error = resolve_run_dir(args.out, root=args.root)
+    if out_error:
+        parser.error(out_error)
+    args.out = str(out)
     if args.width < 0 or args.height < 0 or args.activity < 0 or args.story < 0:
         parser.error("--width, --height, --activity, and --story must be 0 or greater")
     if args.replay < 0:
@@ -142,14 +156,47 @@ def main(argv=None):
         parser.error("--stale-after must be 0 or greater")
 
     args.icons = icons
+    cache = ViewCache()
 
-    def build(out):
+    def build(out, match):
         limit = REPLAY_ACTIVITY_LIMIT if args.replay > 0 else args.activity
-        return build_view(out, endpoint=args.endpoint, match=args.match,
+        return build_view(out, endpoint=args.endpoint, match=match,
                           activity_limit=limit,
-                          story_limit=args.story or STORY_LIMIT)
+                          story_limit=args.story or STORY_LIMIT,
+                          cache=cache)
 
     return live_main(args, build_fn=build)
+
+
+def resolve_run_dir(out=None, root=None, alive=pid_alive):
+    """Return the explicit run dir or the newest run under root."""
+    if out:
+        return Path(out), None
+    state_root = Path(root) if root else DEFAULT_STATE_ROOT
+    candidates = []
+    try:
+        entries = list(state_root.iterdir())
+    except OSError as error:
+        return None, f"cannot read run state root {state_root}: {error}"
+    for run_dir in entries:
+        latest_path = run_dir / "latest.json"
+        try:
+            data = json.loads(latest_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, ValueError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        pid = data.get("pid")
+        running = bool(alive(pid)) if pid is not None else False
+        try:
+            updated = latest_path.stat().st_mtime
+        except OSError:
+            updated = 0.0
+        candidates.append((running, updated, run_dir))
+    if not candidates:
+        return None, f"no run state under {state_root}"
+    candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    return candidates[0][2], None
 
 
 def live_main(args, build_fn=None, clock=time.monotonic):
@@ -179,31 +226,54 @@ def live_main(args, build_fn=None, clock=time.monotonic):
 
 def _live_loop(screen, args, build_fn=None, clock=time.monotonic, attrs=None):
     """Refresh, draw, and read keys until the operator quits."""
-    build_fn = build_fn or build_view
-    view = build_fn(args.out)
+    build_fn = build_fn or (lambda out, match: build_view(out, match=match))
+    match = getattr(args, "match", None)
+    view = build_fn(args.out, match)
     replay_speed = float(getattr(args, "replay", 0.0) or 0.0)
     replay_started = clock()
+    replay_step = 0
     paused_elapsed = 0.0
     paused = False
+    show_help = False
     activity = args.activity
     story = args.story
     next_refresh = clock() + max(0.05, args.interval)
     while True:
         now = clock()
         if not paused and now >= next_refresh:
-            view = build_fn(args.out)
+            view = build_fn(args.out, match)
             next_refresh = now + max(0.05, args.interval)
         elapsed = paused_elapsed if paused else max(0.0, now - replay_started)
-        shown_view = _replay_view(view, elapsed, replay_speed)
+        shown_view = _replay_view(view, elapsed, replay_speed, step=replay_step)
         height, width = screen.getmaxyx()
-        _draw(screen, shown_view, width, height, activity, story, paused,
-              args.stale_after, attrs=attrs, color=not args.no_color,
-              status=_replay_status(view, shown_view, replay_speed),
-              icons=bool(getattr(args, "icons", False)))
+        if show_help:
+            _draw_help(screen, width, height, attrs)
+        else:
+            _draw(screen, shown_view, width, height, activity, story, paused,
+                  args.stale_after, attrs=attrs, color=not args.no_color,
+                  status=_replay_status(view, shown_view, replay_speed),
+                  icons=bool(getattr(args, "icons", False)))
         key = screen.getch()
-        if key in (ord("q"), 27):
+        if key == ord("q"):
             break
-        if key == ord("p"):
+        if key == 27:
+            if show_help:
+                show_help = False
+            else:
+                break
+        elif key == ord("?"):
+            show_help = not show_help
+        elif key == ord("/"):
+            typed = _read_filter(screen, width, height, match, attrs)
+            if typed is not None:
+                match = typed or None
+                next_refresh = 0.0
+        elif key in (KEY_LEFT, KEY_RIGHT) and replay_speed:
+            if not paused:
+                paused_elapsed = max(0.0, clock() - replay_started)
+                paused = True
+            replay_step += -1 if key == KEY_LEFT else 1
+        elif key == ord("p"):
             if paused:
                 paused = False
                 replay_started = clock() - paused_elapsed
@@ -212,6 +282,7 @@ def _live_loop(screen, args, build_fn=None, clock=time.monotonic, attrs=None):
                 paused = True
         elif key == ord("r"):
             replay_started = clock()
+            replay_step = 0
             paused_elapsed = 0.0
             next_refresh = 0.0
     return 0
@@ -238,7 +309,7 @@ def _draw(screen, view, width, height, activity, story, paused, stale_after,
         if row >= height - 1:
             break
         _add(screen, row, 0, line, width, _line_attr(line, attrs))
-    footer = "q quit | p pause | r refresh"
+    footer = "q quit | p pause | r refresh | / filter | ? help"
     if paused:
         footer += " | PAUSED"
     if status:
@@ -248,6 +319,65 @@ def _draw(screen, view, width, height, activity, story, paused, stale_after,
         screen.refresh()
     except Exception:
         pass
+
+
+HELP_LINES = (
+    "ghflow watch keys",
+    "q quit",
+    "p pause",
+    "r refresh / restart replay",
+    "/ filter",
+    "? close help",
+    "left/right step replay",
+)
+
+
+def _draw_help(screen, width, height, attrs):
+    width = max(20, int(width or 0))
+    height = max(5, int(height or 0))
+    try:
+        screen.erase()
+    except Exception:
+        pass
+    for row, line in enumerate(HELP_LINES):
+        if row >= height - 1:
+            break
+        _add(screen, row, 0, line, width,
+             attrs["bold"] if attrs and row == 0 else 0)
+    _add(screen, height - 1, 0, "? close | q quit", width,
+         attrs["footer"] if attrs else 0)
+    try:
+        screen.refresh()
+    except Exception:
+        pass
+
+
+def _read_filter(screen, width, height, current, attrs):
+    text = list(str(current or ""))
+    while True:
+        try:
+            screen.erase()
+        except Exception:
+            pass
+        _add(screen, height - 1, 0, "filter: " + "".join(text), width,
+             attrs["footer"] if attrs else 0)
+        try:
+            screen.refresh()
+        except Exception:
+            pass
+        key = screen.getch()
+        if key in (-1, None):
+            continue
+        if key in (10, 13):
+            return "".join(text)
+        if key in (27, 3):
+            return None
+        if key in (8, 127):
+            if text:
+                text.pop()
+            continue
+        if 32 <= key < 127:
+            text.append(chr(key))
 
 
 def _add(screen, row, col, text, width, attr=0):
@@ -328,7 +458,7 @@ def _init_colors(curses, enabled):
         "tool": 0,
         "good": 0,
         "label": 0,
-        "footer": curses.A_REVERSE,
+        "footer": curses.A_DIM,
     }
     if not enabled:
         return attrs
@@ -356,10 +486,18 @@ def _init_colors(curses, enabled):
 
 def build_view(out, now=None, alive=pid_alive,
                activity_limit=ACTIVITY_LIMIT, story_limit=STORY_LIMIT,
-               endpoint=None, match=None):
+               endpoint=None, match=None, cache=None):
     """Build one run view from files, without writing or calling the network."""
     out = Path(out)
     now = float(time.time() if now is None else now)
+
+    def read_json(path):
+        return cache.json(path) if cache is not None else _read_json(path)
+
+    def read_text(path, append=False):
+        if cache is None:
+            return _read_text(path)
+        return cache.log(path) if append else cache.text(path)
     view = {
         "schema": SCHEMA,
         "generated": _iso(now),
@@ -378,7 +516,7 @@ def build_view(out, now=None, alive=pid_alive,
     }
 
     latest_path = out / "latest.json"
-    latest, latest_error = _read_json(latest_path)
+    latest, latest_error = read_json(latest_path)
     if latest_error:
         view["errors"].append({"part": "latest", "error": latest_error})
     elif latest is not None:
@@ -387,10 +525,10 @@ def build_view(out, now=None, alive=pid_alive,
     log_path = out / "run.log"
     if latest and isinstance(latest.get("log_path"), str) and latest["log_path"]:
         log_path = Path(latest["log_path"])
-    log_text, log_error = _read_text(log_path)
+    log_text, log_error = read_text(log_path, append=True)
     if log_text is None and log_path != out / "run.log":
         fallback = out / "run.log"
-        fallback_text, fallback_error = _read_text(fallback)
+        fallback_text, fallback_error = read_text(fallback, append=True)
         if fallback_text is not None:
             log_path, log_text, log_error = fallback, fallback_text, fallback_error
     view["source_ok"] = latest is not None or log_text is not None
@@ -418,7 +556,7 @@ def build_view(out, now=None, alive=pid_alive,
 
     notes_dir = parsed_log.get("notes_dir")
     if notes_dir:
-        monitor, monitor_error = _read_json(notes_dir / "monitor.json")
+        monitor, monitor_error = read_json(notes_dir / "monitor.json")
         if monitor is not None:
             _apply_monitor(view, monitor, now, notes_dir)
         elif monitor_error:
@@ -427,7 +565,7 @@ def build_view(out, now=None, alive=pid_alive,
         handoff = _newest_handoff(notes_dir, view["now"].get("step"),
                                   view["now"].get("issue"))
         if handoff is not None:
-            handoff_text, handoff_error = _read_text(handoff)
+            handoff_text, handoff_error = read_text(handoff)
             if handoff_text is not None:
                 view["sources"]["handoff"] = _source(handoff, now)
                 _apply_handoff(view, handoff_text)
@@ -439,7 +577,8 @@ def build_view(out, now=None, alive=pid_alive,
         candidates = _newest(Path(notes_dir).glob("session-*.log"))
         session_path = candidates[0] if candidates else None
     if session_path is not None and Path(session_path).is_file():
-        session = session_log.parse_session_events(session_path)
+        session = (cache.session(session_path) if cache is not None
+                   else session_log.parse_session_events(session_path))
         view["sources"]["session"] = _source(
             session_path, now, events=len(session["events"]))
         events = session["events"]
@@ -462,7 +601,7 @@ def build_view(out, now=None, alive=pid_alive,
     elif session_path is not None:
         view["errors"].append({"part": "session", "error": f"{session_path} does not exist"})
 
-    heartbeat, heartbeat_error = _read_json(out / "heartbeat.json")
+    heartbeat, heartbeat_error = read_json(out / "heartbeat.json")
     if heartbeat is not None:
         view["sources"]["heartbeat"] = _source(out / "heartbeat.json", now)
         age = _heartbeat_age(heartbeat, now)
@@ -829,6 +968,81 @@ def _read_text(path):
         return None, f"{path} does not exist"
     except OSError as error:
         return None, str(error)
+
+
+class ViewCache:
+    """Cache unchanged files and read only appended log bytes."""
+
+    def __init__(self):
+        self._logs = {}
+        self._texts = {}
+        self._jsons = {}
+        self._sessions = {}
+        self.bytes_read = 0
+
+    @staticmethod
+    def _signature(path):
+        try:
+            stat = path.stat()
+        except OSError:
+            return None
+        return (stat.st_ino, stat.st_size, stat.st_mtime_ns)
+
+    def log(self, path):
+        path = Path(path)
+        signature = self._signature(path)
+        if signature is None:
+            return _read_text(path)
+        entry = self._logs.get(path)
+        if entry and entry["signature"] == signature:
+            return entry["text"], None
+        if (entry and entry["signature"][0] == signature[0]
+                and signature[1] > entry["signature"][1]):
+            try:
+                with open(path, "rb") as handle:
+                    handle.seek(entry["signature"][1])
+                    data = handle.read()
+            except OSError as error:
+                return None, str(error)
+            self.bytes_read += len(data)
+            text = entry["text"] + data.decode("utf-8", errors="replace")
+            self._logs[path] = {"signature": signature, "text": text}
+            return text, None
+        text, error = _read_text(path)
+        if text is not None:
+            self.bytes_read += len(text.encode("utf-8"))
+            self._logs[path] = {"signature": signature, "text": text}
+        return text, error
+
+    def text(self, path):
+        path = Path(path)
+        signature = self._signature(path)
+        entry = self._texts.get(path)
+        if entry and entry["signature"] == signature:
+            return entry["text"], None
+        text, error = _read_text(path)
+        if signature is not None:
+            self._texts[path] = {"signature": signature, "text": text}
+        return text, error
+
+    def json(self, path):
+        path = Path(path)
+        signature = self._signature(path)
+        entry = self._jsons.get(path)
+        if entry and entry["signature"] == signature:
+            return entry["data"], entry["error"]
+        data, error = _read_json(path)
+        if signature is not None:
+            self._jsons[path] = {"signature": signature, "data": data, "error": error}
+        return data, error
+
+    def session(self, path):
+        path = Path(path)
+        tail = self._sessions.get(path)
+        if tail is None:
+            tail = session_log.SessionTail(path)
+            self._sessions[path] = tail
+        return tail.refresh()
 
 
 def _source(path, now, **extra):
@@ -1230,14 +1444,15 @@ def _event_matches(event, match):
     return needle in " ".join(values).lower()
 
 
-def _replay_view(view, elapsed, speed):
+def _replay_view(view, elapsed, speed, step=0):
     """Return a shallow copy with activity revealed up to elapsed/speed."""
     if not speed or speed <= 0:
         return view
     events = view.get("activity") or []
     if not events:
         return view
-    reveal = min(len(events), int(max(0.0, elapsed) / speed) + 1)
+    reveal = int(max(0.0, elapsed) / speed) + 1 + step
+    reveal = max(0, min(len(events), reveal))
     sliced = dict(view)
     sliced["activity"] = events[:reveal]
     return sliced
@@ -1648,7 +1863,7 @@ def _paint(text, section, color):
 
 
 def _clip(text, width):
-    text = str(text).replace("\t", "    ").rstrip()
+    text = CONTROL_SEQUENCE.sub("", str(text)).replace("\t", "    ").rstrip()
     if len(text) <= width:
         return text
     if width <= 1:
