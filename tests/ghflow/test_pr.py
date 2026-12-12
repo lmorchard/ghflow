@@ -30,7 +30,8 @@ from ghflow_core.handoff import (InputPathError, PREAMBLE_TOKEN_BUDGET, READ_ERR
                                  estimate_tokens, notes_root, preamble_text, write_handoff)
 from ghflow_core.merge import (merge_block_reason, merge_hold_reason, pr_merge, pr_merge_batch, pr_merge_train,
                                review_covers_head)
-from ghflow_core.observe import (parse_review_verdicts, pr_changed_files, pr_state, review_summary, verify_commit)
+from ghflow_core.observe import (ci_failure_evidence, parse_review_verdicts, pr_changed_files,
+                                 pr_state, review_summary, verify_commit)
 from ghflow_core.park import park_delivery
 from ghflow_core.pr import _open_pr_guard, pr_body, pr_comment, pr_create, pr_ready, pr_review_post
 from ghflow_core.review import review_inspect, review_verdict
@@ -136,6 +137,133 @@ class CiTests(unittest.TestCase):
                 self.assertEqual(result["checks"], checks)
                 self.assertEqual(result["errors"][0]["part"], "required_checks")
                 self.assertIn("HTTP 403", result["errors"][0]["error"])
+
+
+class CiFailureEvidenceTests(unittest.TestCase):
+    """Best-effort CI failure evidence a retry directive carries (#494)."""
+
+    def gh_for(self, check_runs=None, runs=None, fail_api=False, fail_list=False):
+        def gh(args):
+            if args[:1] == ["api"]:
+                if fail_api:
+                    raise GhError("HTTP 403")
+                return {"check_runs": check_runs or []}
+            if args[:2] == ["run", "list"]:
+                if fail_list:
+                    raise GhError("HTTP 500")
+                return runs or []
+            raise AssertionError(f"Unexpected gh call: {args}")
+        return gh
+
+    def test_evidence_names_failing_checks_and_quotes_the_log_tail(self):
+        log = "noise\n" * 2000 + "TypeError: boom at the end\n"
+        fetched = []
+
+        def gh_text(args):
+            fetched.append(args)
+            return log
+
+        evidence = ci_failure_evidence(
+            "o/r", "headabc",
+            checks=[{"name": "lint", "state": "failed"},
+                    {"name": "docs", "state": "passed"}],
+            gh=self.gh_for(runs=[{"databaseId": 42, "name": "test",
+                                  "conclusion": "failure",
+                                  "url": "https://github.com/o/r/actions/runs/42"}]),
+            gh_text=gh_text)
+        self.assertEqual(fetched, [["run", "view", "42", "--repo", "o/r", "--log-failed"]])
+        self.assertIn("Failing checks: lint.", evidence)
+        self.assertIn("Failed run test (https://github.com/o/r/actions/runs/42)", evidence)
+        self.assertIn("TypeError: boom at the end", evidence)
+        self.assertNotIn("docs", evidence, "a passing check is not evidence")
+
+    def test_excerpt_keeps_the_tail_within_the_bound(self):
+        log = "HEAD-MARKER" + ("x" * 500) + "TAIL-FAILURE"
+        evidence = ci_failure_evidence(
+            "o/r", "headabc", checks=[{"name": "lint", "state": "failed"}],
+            gh=self.gh_for(runs=[{"databaseId": 42, "name": "test",
+                                  "conclusion": "failure"}]),
+            gh_text=lambda args: log, max_chars=50)
+        self.assertIn("TAIL-FAILURE", evidence)
+        self.assertNotIn("HEAD-MARKER", evidence)
+        excerpt = evidence.split("log excerpt:\n", 1)[1]
+        self.assertLessEqual(len(excerpt), 53, "'...' plus the bound")
+
+    def test_failing_names_are_read_from_check_runs_when_checks_are_absent(self):
+        evidence = ci_failure_evidence(
+            "o/r", "headabc", checks=None,
+            gh=self.gh_for(check_runs=[
+                {"__typename": "CheckRun", "name": "lint", "status": "COMPLETED",
+                 "conclusion": "FAILURE"},
+                {"__typename": "CheckRun", "name": "docs", "status": "COMPLETED",
+                 "conclusion": "SUCCESS"},
+                {"__typename": "CheckRun", "name": "nightly", "status": "IN_PROGRESS",
+                 "conclusion": None},
+            ]))
+        self.assertEqual(evidence, "Failing checks: lint.")
+
+    def test_unreadable_log_is_named_and_never_raised(self):
+        def gh_text(args):
+            raise GhError("log fetch failed")
+
+        evidence = ci_failure_evidence(
+            "o/r", "headabc", checks=[{"name": "lint", "state": "failed"}],
+            gh=self.gh_for(runs=[{"databaseId": 42, "name": "test",
+                                  "conclusion": "failure"}]),
+            gh_text=gh_text)
+        self.assertIn("Failing checks: lint.", evidence)
+        self.assertIn("log could not be read.", evidence)
+
+    def test_empty_log_is_named(self):
+        evidence = ci_failure_evidence(
+            "o/r", "headabc", checks=[{"name": "lint", "state": "failed"}],
+            gh=self.gh_for(runs=[{"databaseId": 42, "name": "test",
+                                  "conclusion": "failure"}]),
+            gh_text=lambda args: "   \n")
+        self.assertIn("log was empty.", evidence)
+
+    def test_nothing_failing_returns_empty(self):
+        evidence = ci_failure_evidence(
+            "o/r", "headabc",
+            checks=[{"name": "lint", "state": "passed"}],
+            gh=self.gh_for(runs=[{"databaseId": 42, "name": "test",
+                                  "conclusion": "success"}]))
+        self.assertEqual(evidence, "")
+        self.assertEqual(ci_failure_evidence("", "headabc", checks=[]), "")
+        self.assertEqual(ci_failure_evidence("o/r", None, checks=[]), "")
+
+    def test_unreadable_run_list_keeps_the_names(self):
+        evidence = ci_failure_evidence(
+            "o/r", "headabc", checks=[{"name": "lint", "state": "failed"}],
+            gh=self.gh_for(fail_list=True))
+        self.assertEqual(evidence, "Failing checks: lint.")
+
+    def test_run_reads_are_bounded_and_unreadable_reads_stay_empty(self):
+        fetched = []
+
+        def gh_text(args):
+            fetched.append(args)
+            return "log"
+
+        runs = [{"databaseId": i, "name": f"run-{i}", "conclusion": "failure"}
+                for i in (1, 2, 3)]
+        evidence = ci_failure_evidence(
+            "o/r", "headabc", checks=[{"name": "lint", "state": "failed"}],
+            gh=self.gh_for(runs=runs), gh_text=gh_text, max_runs=2)
+        self.assertEqual(len(fetched), 2, "the log reads are bounded")
+        self.assertIn("run-2", evidence)
+        self.assertNotIn("run-3", evidence)
+        self.assertEqual(
+            ci_failure_evidence("o/r", "headabc", checks=None,
+                                gh=self.gh_for(fail_api=True, fail_list=True),
+                                gh_text=gh_text),
+            "", "unreadable reads are an empty result, not an error")
+        # A failed check-run read still lets the failed runs' logs through.
+        evidence = ci_failure_evidence(
+            "o/r", "headabc", checks=None,
+            gh=self.gh_for(fail_api=True, runs=runs), gh_text=gh_text, max_runs=1)
+        self.assertIn("Failed run run-1", evidence)
+        self.assertNotIn("Failing checks:", evidence)
 
 
 class ChangedFilesTests(unittest.TestCase):

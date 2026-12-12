@@ -39,6 +39,7 @@ from .workspace import (
     worktree_snapshot,
     worktree_status,
 )
+from ghflow_core import observe as observe_core
 from ghflow_core.facts import strip_jsonc
 from ghflow_core.scheduling import scheduler, state_cache
 from ghflow_core.scheduling.scheduler import auto_merge_eligible, is_verdict_blocking, next_step
@@ -204,6 +205,7 @@ def action_deps():
         published_pr_state=published_pr_state,
         session_token_totals=runner_session.session_token_totals,
         observe_issue=observe_issue,
+        ci_failure_evidence=ci_failure_evidence,
         run_cli=run_cli,
     )
 
@@ -1195,6 +1197,9 @@ def observe_issue(issue_ref, cli_fn=run_cli, cwd=None):
             "mergeable": pr_st.get("mergeable"),
             "base_behind_by": pr_st.get("base_behind_by"),
             "unresolved_threads": bool(pr_st.get("unresolved_threads")),
+            # Carry the observed check states so the failure token and the
+            # retry directive can name the failing checks (#494).
+            "checks": pr_st.get("checks") or [],
         }
         state["reviews"] = pr_st.get("reviews") or []
         state["review_summary"] = pr_st.get("review_summary") or {}
@@ -2781,6 +2786,64 @@ def record_repeated_stop(issue_ref, prior, state, cause, cli_fn=run_cli, cwd=Non
     return error
 
 
+# Two earlier retries may face the same failure state; a third session would
+# repeat it instead of changing anything (#494). A person's release record
+# resets the count, and a new commit changes the token and earns a fresh
+# allowance.
+IDENTICAL_FAILURE_LIMIT = 2
+
+
+def ci_failure_evidence(state):
+    """Return best-effort CI failure evidence for the state's PR head, or "".
+
+    The read is advisory: an unexpected error becomes a named note in the
+    evidence text, never a failed dispatch.
+    """
+    pr = state.get("pr") or {}
+    head = pr.get("head")
+    repo = state.get("repo") or repo_from_github_url(state.get("issue") or "")
+    try:
+        return observe_core.ci_failure_evidence(repo, head,
+                                                checks=pr.get("checks") or [])
+    except Exception as error:  # evidence never blocks a dispatch
+        return f"CI evidence could not be read: {error}"
+
+
+def record_identical_failure_stop(issue_ref, state, token, evidence,
+                                  cli_fn=run_cli, cwd=None):
+    """Record the stop for a retry whose failure state already failed twice."""
+    pr = state.get("pr") or {}
+    head = pr.get("head")
+    stop = runner_records.stop_details(
+        "Two earlier address-pr-review attempts ended in the same CI failure "
+        "state; a third session would repeat it.",
+        limit=f"identical failure limit {IDENTICAL_FAILURE_LIMIT}",
+        evidence=(f"failure state `{token}`; "
+                  + (evidence or "CI evidence unavailable")),
+        next_action=("Read the CI evidence, fix the failure or change the "
+                     "approach, then record a release comment naming this "
+                     "action and the authorization before the attention "
+                     "label is replaced."),
+        release_required=True)
+    text = runner_records.format_completion(
+        state.get("issue") or issue_ref, "address-pr-review",
+        repo=state.get("repo"), pr=pr or None, branch=pr.get("head_branch"),
+        base=pr.get("base"), initial_pr=pr, initial_head=head,
+        final_pr=pr, final_head=head, failure_state=token,
+        initial_evidence=f"CI failure state `{token}`",
+        final_evidence=(f"parked without a new session; identical failure "
+                        f"state `{token}`"),
+        attempts=[{"success": False,
+                   "reason": "no third session dispatched; the failure state "
+                             "was unchanged"}],
+        publication="not attempted: identical failure limit reached before dispatch",
+        stop=stop)
+    _url, error = runner_records.post_required(
+        cli_fn, state.get("issue") or issue_ref, text,
+        "identical-failure stop checkpoint", cwd=cwd)
+    return error
+
+
 def release_required_stop(recovery):
     """Return the exhausted stop that still waits for a person's release."""
     for record in reversed((recovery or {}).get("stops") or []):
@@ -4221,6 +4284,50 @@ def run(args, raw_argv, exclude, parser):
                     session_monitor.write(force=True)
                     print(f"[{time.strftime('%X')}] HALT: unchanged-action attention stop write "
                           "failed.", flush=True)
+                    return 1
+                record_result(issue_ref, pr=pr_url, endpoint="parked")
+                remember_state(state)
+                stopped_issues.add(chosen["number"])
+                print(f"[{time.strftime('%X')}] {issue_ref} stopped: {cause}", flush=True)
+                if args.once or direct_issue:
+                    break
+                continue
+
+        if step == "address-pr-review":
+            # Two retries against the same head + failing-check set already
+            # happened: a third session would repeat the failure, so park
+            # with the CI evidence attached instead (#494).
+            token = runner_records.failure_token(state.get("pr") or {})
+            prior_attempts = runner_records.identical_failure_count(
+                (recovery or {}).get("records") or [], token)
+            if token and prior_attempts >= IDENTICAL_FAILURE_LIMIT:
+                cause = (f"address-pr-review already retried the same CI failure "
+                         f"state ({token}) twice; a third session would repeat it.")
+                evidence = ci_failure_evidence(state)
+                error = record_identical_failure_stop(issue_ref, state, token, evidence,
+                                                      cli_fn=run_cli, cwd=options.get("cwd"))
+                if error:
+                    session_monitor.add("record_write", "issue", monitor_mod.STOP,
+                                        monitor_mod.FAIL,
+                                        f"Identical-failure stop record failed: {error}",
+                                        {"issue": issue_ref})
+                    session_monitor.write(force=True)
+                    print(f"[{time.strftime('%X')}] HALT: identical-failure stop record "
+                          f"failed: {error}", flush=True)
+                    return 1
+                pr_url = parked_pr_url(state, published_pr, cli_fn=run_cli,
+                                       cwd=options.get("cwd"))
+                code = record_park(state["issue"], pr_url,
+                                   cause + " " + (evidence or "CI evidence unavailable"),
+                                   kind="blocker")
+                if code != 0:
+                    session_monitor.add("record_write", "issue", monitor_mod.STOP,
+                                        monitor_mod.FAIL,
+                                        "Identical-failure attention stop write failed.",
+                                        {"issue": issue_ref})
+                    session_monitor.write(force=True)
+                    print(f"[{time.strftime('%X')}] HALT: identical-failure attention stop "
+                          "write failed.", flush=True)
                     return 1
                 record_result(issue_ref, pr=pr_url, endpoint="parked")
                 remember_state(state)
