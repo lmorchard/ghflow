@@ -54,6 +54,11 @@ def build_parser():
     parser.add_argument("--hours", type=float, default=8.0, help="maximum run duration in hours (default 8)")
     parser.add_argument("--floor", type=int, default=DEFAULT_FLOOR_MINUTES, help="minimum minutes required to start a new issue")
     parser.add_argument("--once", action="store_true", help="drive exactly one item to desired state and exit")
+    parser.add_argument("--wait-for-ready", action="store_true",
+                        help="when the queue empties and budget remains, poll the board "
+                             "every 60 seconds for promoted Ready work instead of exiting "
+                             "scope-exhausted; one log line per poll, and the deadline "
+                             "bounds the wait")
     parser.add_argument("--conflict-repair", action="store_true", dest="conflict_repair",
                         help="this run is a merge-train conflict repair: waive the "
                              "triage:needs-attention veto, since that label was applied by the "
