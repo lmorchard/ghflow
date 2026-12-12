@@ -1,5 +1,7 @@
 """Controller loop unit tests (split from test_run_queue.py)."""
 
+from ghflow_runner.providers import worker
+
 from tests.ghflow_runner import support as _support
 from tests.ghflow_runner.support import *  # noqa: F401,F403
 
@@ -3835,6 +3837,83 @@ class SummaryCoverageTests(unittest.TestCase):
         summary = run_queue.build_summary_rows(records, cli_fn=fake_cli)
         self.assertEqual(len(summary["rows"]), 1)
         self.assertIn("No board configured", summary["message"])
+
+
+class ModelProbeFallbackTests(unittest.TestCase):
+    """#495: the model probe runs on the sessions' worker invocation, with a
+    provider ``/v1/models`` fallback, so a provider defined only in
+    ``OPENCODE_CONFIG`` produces no false preflight alert."""
+
+    def _config_env(self, base_url="http://127.0.0.1:1234/v1"):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        path = Path(tmp.name) / "opencode.json"
+        path.write_text(json.dumps(
+            {"provider": {"splash": {"options": {"baseURL": base_url}}}}),
+            encoding="utf-8")
+        return {"OPENCODE_CONFIG": str(path)}
+
+    @staticmethod
+    def _urlopen(model_ids):
+        response = MagicMock()
+        response.read.return_value = json.dumps({"data": [{"id": m} for m in model_ids]}).encode()
+        urlopen = MagicMock()
+        urlopen.return_value.__enter__.return_value = response
+        return urlopen
+
+    def _descriptor(self):
+        return worker.build_descriptor(
+            "opencode", {}, run_flags=lambda cmd: ["--standalone"],
+            version_text="2.0.29")
+
+    def test_worker_command_runs_with_standalone_argv_and_env(self):
+        # The acceptance case: the 2.x sessions argv carries --standalone, and
+        # the probe must use the same argv and environment as the sessions.
+        env = self._config_env()
+        with patch.object(run_queue.monitor_mod, "probe_model", return_value=True) as probe:
+            available, invocations = run_queue.probe_model_with_fallback(
+                "splash/qwen4", self._descriptor(), env=env)
+        self.assertTrue(available)
+        self.assertEqual(probe.call_args[0][1], ["opencode", "models"])
+        self.assertEqual(probe.call_args[1]["extra_args"], ["--standalone"])
+        self.assertEqual(probe.call_args[1]["env"], {"OPENCODE_DISABLE_AUTOUPDATE": "1"})
+        self.assertEqual(invocations, ["opencode models --standalone"])
+
+    def test_fallback_confirms_a_model_the_worker_command_cannot_list(self):
+        env = self._config_env()
+        with patch.object(run_queue.monitor_mod, "probe_model", return_value=None), \
+             patch.object(run_queue.urllib.request, "urlopen", self._urlopen(["splash/qwen4"])):
+            available, invocations = run_queue.probe_model_with_fallback(
+                "splash/qwen4", None, env=env)
+        self.assertTrue(available)
+        self.assertIn("GET http://127.0.0.1:1234/v1/models", invocations)
+
+    def test_fallback_still_alerts_on_a_genuinely_missing_model(self):
+        env = self._config_env()
+        with patch.object(run_queue.monitor_mod, "probe_model", return_value=None), \
+             patch.object(run_queue.urllib.request, "urlopen",
+                          self._urlopen(["other/model", "splash/qwen3"])):
+            available, invocations = run_queue.probe_model_with_fallback(
+                "splash/qwen4", None, env=env)
+        self.assertFalse(available)
+
+    def test_unreachable_fallback_stays_unknown_and_names_both_invocations(self):
+        env = self._config_env()
+        with patch.object(run_queue.monitor_mod, "probe_model", return_value=None), \
+             patch.object(run_queue.urllib.request, "urlopen",
+                          side_effect=OSError("connection refused")):
+            available, invocations = run_queue.probe_model_with_fallback(
+                "splash/qwen4", None, env=env)
+        self.assertIsNone(available)
+        self.assertEqual(len(invocations), 1)
+        self.assertIn("GET http://127.0.0.1:1234/v1/models", invocations[0])
+
+    def test_no_provider_base_url_is_named_in_the_invocations(self):
+        with patch.object(run_queue.monitor_mod, "probe_model", return_value=None):
+            available, invocations = run_queue.probe_model_with_fallback(
+                "splash/qwen4", None, env={}, home="/nonexistent-home")
+        self.assertIsNone(available)
+        self.assertIn("no base URL configured", invocations[-1])
 
 
 if __name__ == "__main__":

@@ -48,6 +48,51 @@ class CapabilityAwareModelTests(unittest.TestCase):
             self.assertTrue(monitor.probe_model("local/model", ["myagent", "models"]))
         self.assertEqual(run.call_args[0][0], ["myagent", "models"])
 
+    def test_probe_model_uses_the_session_invocation_flags(self):
+        # #495: sessions launch the worker with the isolation flags
+        # (--standalone on OpenCode 2.x) and the descriptor environment. A
+        # probe without them reads the daemon's cached provider list and
+        # misses a provider that only OPENCODE_CONFIG defines.
+        proc = SimpleNamespace(returncode=0, stdout="splash/qwen4\n", stderr="")
+        with patch.object(monitor.subprocess, "run", return_value=proc) as run:
+            self.assertTrue(monitor.probe_model(
+                "splash/qwen4", ["opencode", "models"],
+                extra_args=["--standalone"], env={"OPENCODE_CONFIG": "/tmp/opencode.json"}))
+        self.assertEqual(run.call_args[0][0], ["opencode", "models", "--standalone"])
+        self.assertEqual(run.call_args[1]["env"]["OPENCODE_CONFIG"], "/tmp/opencode.json")
+
+    def test_probe_model_without_extra_flags_inherits_the_environment(self):
+        proc = SimpleNamespace(returncode=0, stdout="local/model\n", stderr="")
+        with patch.object(monitor.subprocess, "run", return_value=proc) as run:
+            self.assertTrue(monitor.probe_model("local/model", ["myagent", "models"]))
+        self.assertIsNone(run.call_args[1]["env"])
+
+    def test_preflight_miss_names_both_invocations(self):
+        running = monitor.Monitor(".", write=False)
+        running.preflight(healthy_facts(),
+                          identity={"login": "MokaGnome", "ready": True},
+                          exec_login="MokaGnome", lock={"pid": 1},
+                          model="splash/qwen4", model_available=False,
+                          model_invocations=["opencode models --standalone",
+                                             "GET http://127.0.0.1:1234/v1/models"])
+        entry = {check["name"]: check for check in running.checks}["model"]
+        self.assertEqual(entry["state"], monitor.FAIL)
+        self.assertIn("opencode models --standalone", entry["message"])
+        self.assertIn("GET http://127.0.0.1:1234/v1/models", entry["message"])
+
+    def test_preflight_unknown_names_both_invocations(self):
+        running = monitor.Monitor(".", write=False)
+        running.preflight(healthy_facts(),
+                          identity={"login": "MokaGnome", "ready": True},
+                          exec_login="MokaGnome", lock={"pid": 1},
+                          model="splash/qwen4", model_available=None,
+                          model_invocations=["opencode models --standalone",
+                                             "provider /v1/models (no base URL configured)"])
+        entry = {check["name"]: check for check in running.checks}["model"]
+        self.assertEqual(entry["state"], monitor.UNKNOWN)
+        self.assertIn("opencode models --standalone", entry["message"])
+        self.assertIn("no base URL configured", entry["message"])
+
     def test_preflight_text_names_no_agent(self):
         running = monitor.Monitor(".", write=False)
         running.preflight(healthy_facts(),
