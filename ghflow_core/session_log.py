@@ -509,6 +509,7 @@ def parse_session_events(log_path):
         "context_tokens": 0,
         "last_turn": None,
         "last_tokens": None,
+        "durations_ms": [],
         "started_ms": None,
         "last_event_ms": None,
         "abort_reason": None,
@@ -578,6 +579,8 @@ def parse_session_events(log_path):
                     result["last_tokens"] = tokens
                     start = turn_start.get(turn)
                     duration = (at - start) if at is not None and start is not None else None
+                    if duration is not None:
+                        result["durations_ms"].append(duration)
                     result["events"].append({
                         "kind": "step_finish",
                         "turn": turn,

@@ -188,6 +188,62 @@ class BuildViewTests(unittest.TestCase):
         self.assertFalse(view["source_ok"])
         self.assertTrue(view["errors"])
 
+    def test_turn_latency_uses_step_durations(self):
+        out, _notes, now = _fixture(self.tmp)
+        view = watch.build_view(out, now=now, alive=lambda pid: True)
+        self.assertEqual(view["model"]["turn_latency"]["p50_ms"], 3000)
+        self.assertEqual(view["model"]["turn_latency"]["p95_ms"], 3000)
+        frame = watch.render_frame(view, 120, 40, color=False)
+        self.assertIn("p50 3.0s", frame)
+
+    def test_parse_llamacpp_metrics(self):
+        text = "\n".join([
+            "# HELP llamacpp:prompt_tokens_total prompt tokens",
+            "llamacpp:prompt_tokens_total 12000",
+            "llamacpp:prompt_seconds_total 15",
+            "llamacpp:tokens_predicted_total 800",
+            "llamacpp:tokens_predicted_seconds_total 40",
+            "llamacpp:kv_cache_usage_ratio 0.375",
+            "llamacpp:requests_processing 1",
+            "llamacpp:requests_deferred 0",
+        ])
+        metrics = watch._parse_llamacpp_metrics(text)
+        self.assertEqual(metrics["generation_tok_s"], 20.0)
+        self.assertEqual(metrics["prompt_tok_s"], 800.0)
+        self.assertEqual(metrics["kv_cache_percent"], 37.5)
+        self.assertEqual(metrics["requests_processing"], 1)
+        self.assertIsNone(watch._parse_llamacpp_metrics("nothing here"))
+        self.assertEqual(watch._metric_url("http://127.0.0.1:1235/"),
+                         "http://127.0.0.1:1235/metrics")
+
+    def test_endpoint_metrics_join_the_model_line(self):
+        out, _notes, now = _fixture(self.tmp)
+        metrics = {"generation_tok_s": 42.1, "prompt_tok_s": 812.0,
+                   "kv_cache_percent": 38.0, "requests_processing": 1,
+                   "requests_deferred": 0, "predicted_tokens_total": 800,
+                   "prompt_tokens_total": 12000}
+        with patch("ghflow_runner.watch._fetch_metrics",
+                   return_value=(metrics, None)):
+            view = watch.build_view(out, now=now, alive=lambda pid: True,
+                                    endpoint="http://127.0.0.1:1235")
+        self.assertEqual(view["model"]["endpoint"]["generation_tok_s"], 42.1)
+        self.assertIn("endpoint", view["sources"])
+        frame = watch.render_frame(view, 120, 40, color=False)
+        self.assertIn("MODEL", frame)
+        model_text = " ".join(watch._model_lines(view, 120))
+        self.assertIn("gen 42.1 tok/s", model_text)
+        self.assertIn("kv 38%", model_text)
+
+    def test_endpoint_failure_is_visible(self):
+        out, _notes, now = _fixture(self.tmp)
+        with patch("ghflow_runner.watch._fetch_metrics",
+                   return_value=(None, "http://x/metrics: boom")):
+            view = watch.build_view(out, now=now, alive=lambda pid: True,
+                                    endpoint="http://x")
+        self.assertTrue(any(error["part"] == "endpoint"
+                            for error in view["errors"]))
+        self.assertNotIn("endpoint", view["model"])
+
 
 class RenderTests(unittest.TestCase):
     def setUp(self):
@@ -247,6 +303,21 @@ class CliTests(unittest.TestCase):
         self.assertEqual(payload["schema"], "ghflow-watch/1")
         self.assertTrue(payload["source_ok"])
         self.assertEqual(payload["now"]["issue_number"], 2287)
+
+    def test_json_includes_endpoint_metrics(self):
+        metrics = {"generation_tok_s": 42.1, "prompt_tok_s": 812.0,
+                   "kv_cache_percent": 38.0, "requests_processing": 1,
+                   "requests_deferred": 0, "predicted_tokens_total": 800,
+                   "prompt_tokens_total": 12000}
+        output = io.StringIO()
+        with patch("ghflow_runner.watch._fetch_metrics",
+                   return_value=(metrics, None)):
+            with contextlib.redirect_stdout(output):
+                code = watch.main(["--out", str(self.out), "--json",
+                                   "--endpoint", "http://127.0.0.1:1235"])
+        self.assertEqual(code, 0)
+        payload = json.loads(output.getvalue())
+        self.assertEqual(payload["model"]["endpoint"]["generation_tok_s"], 42.1)
 
     def test_live_mode_requires_a_terminal(self):
         with patch.object(sys.stdin, "isatty", return_value=False), \

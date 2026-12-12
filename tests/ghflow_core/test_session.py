@@ -149,6 +149,7 @@ class ActivityEventTests(unittest.TestCase):
                       if event["kind"] == "step_finish")
         self.assertEqual(finish["duration_ms"], 400)
         self.assertEqual(finish["context_tokens"], 1005)
+        self.assertEqual(parsed["durations_ms"], [400])
         self.assertEqual(parsed["tokens"]["cache_read"], 900)
         self.assertEqual(parsed["last_event_ms"], 1500)
 
