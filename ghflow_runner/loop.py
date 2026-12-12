@@ -529,6 +529,88 @@ def _provider_block(config, provider):
     return block if isinstance(block, dict) else {}
 
 
+def provider_models_url(model, env=None, home=None, config=None):
+    """Return the model list URL for a model's provider, or "" when unset.
+
+    The provider comes from the model's prefix and the base URL from the
+    OpenCode provider block the worker sessions use (``options.baseURL``,
+    reached through ``OPENCODE_CONFIG`` or the global config). A ``/v1``
+    suffix on the base URL resolves ``/models`` from the server root.
+    """
+    if not model or "/" not in str(model):
+        return ""
+    env = os.environ if env is None else env
+    if config is None:
+        config = _opencode_config(env, home)
+    block = _provider_block(config, str(model).split("/", 1)[0])
+    options = block.get("options") if isinstance(block.get("options"), dict) else {}
+    base_url = str(options.get("baseURL") or "").strip().rstrip("/")
+    if not base_url:
+        return ""
+    if base_url.endswith("/v1"):
+        return base_url + "/models"
+    return base_url + "/v1/models"
+
+
+def probe_provider_models(model, env=None, home=None, config=None, timeout=5):
+    """Return whether the model's provider endpoint lists the model, or None.
+
+    The fallback check for #495: when the worker's model command cannot
+    confirm the model, read the provider's model list (``/v1/models``) from
+    the OpenCode config the sessions use. ``None`` means no provider base URL
+    is configured or the endpoint did not answer; an empty or unusable list
+    is also unknown, never a success.
+    """
+    url = provider_models_url(model, env=env, home=home, config=config)
+    if not url:
+        return None
+    env = os.environ if env is None else env
+    if config is None:
+        config = _opencode_config(env, home)
+    block = _provider_block(config, str(model).split("/", 1)[0])
+    options = block.get("options") if isinstance(block.get("options"), dict) else {}
+    request = urllib.request.Request(url)
+    api_key = str(options.get("apiKey") or "").strip()
+    if api_key:
+        request.add_header("Authorization", f"Bearer {api_key}")
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+    except (urllib.error.URLError, OSError, ValueError):
+        return None
+    entries = payload.get("data") if isinstance(payload, dict) else None
+    names = [str(entry.get("id")) for entry in entries
+             if isinstance(entry, dict) and entry.get("id")] if isinstance(entries, list) else []
+    if not names:
+        return None
+    return any(name == model or name.endswith(model) or model.endswith(name)
+               for name in names)
+
+
+def probe_model_with_fallback(model, descriptor=None, env=None, home=None):
+    """Validate a model through the same worker invocation sessions use.
+
+    The worker's model command runs with the sessions' isolation flags
+    (``--standalone`` on OpenCode 2.x) and environment, so a provider that
+    only ``OPENCODE_CONFIG`` defines is listed (#495). When the command
+    cannot confirm the model, the provider's ``/v1/models`` endpoint is the
+    fallback. Returns ``(available, invocations)``; ``invocations`` names
+    both checks so a miss is reported as a warning that says what ran.
+    """
+    command = descriptor.command("models") if descriptor is not None else None
+    extra = list(descriptor.isolation_args) if descriptor is not None else []
+    worker_env = descriptor.env if descriptor is not None else None
+    argv = list(command or []) + extra
+    available = monitor_mod.probe_model(model, command, extra_args=extra, env=worker_env)
+    invocations = [" ".join(argv)] if argv else []
+    if available is not True:
+        url = provider_models_url(model, env=env, home=home)
+        invocations.append(f"GET {url}" if url else "provider /v1/models (no base URL configured)")
+        if available is None:
+            available = probe_provider_models(model, env=env, home=home)
+    return available, invocations
+
+
 def llama_cpp_router_settings(model, env=None, home=None, config=None):
     """Return (router base URL, API key, router model ID) for a ``llama.cpp/`` model.
 
@@ -3827,14 +3909,16 @@ def run(args, raw_argv, exclude, parser):
     identity_out, _ = run_cli("identity", cwd=options.get("cwd"))
     exec_user, _ = run_cli("exec", "--", "gh", "api", "user", cwd=options.get("cwd"))
     exec_login = exec_user.get("login") if isinstance(exec_user, dict) else None
-    model_available = monitor_mod.probe_model(model, descriptor.command("models"))
-    review_available = monitor_mod.probe_model(review_model, descriptor.command("models"))
+    model_available, model_invocations = probe_model_with_fallback(model, descriptor)
+    review_available, review_model_invocations = probe_model_with_fallback(review_model, descriptor)
     endpoint_url = os.environ.get("LLAMA_CPP_BASE_URL") if args.monitor_endpoint else None
     endpoint_ok = monitor_mod.probe_endpoint(endpoint_url) if endpoint_url else None
     session_monitor.preflight(facts_out, identity=identity_out, exec_login=exec_login,
                               lock=lock_info, model=model, model_available=model_available,
                               review_model=review_model, review_available=review_available,
-                              endpoint_configured=endpoint_url, endpoint_ok=endpoint_ok)
+                              endpoint_configured=endpoint_url, endpoint_ok=endpoint_ok,
+                              model_invocations=model_invocations,
+                              review_model_invocations=review_model_invocations)
     session_monitor.budget.update({"hours": args.hours, "floor_minutes": args.floor,
                                    "remaining_minutes": round((deadline_time - time.time()) / 60, 1)})
     session_monitor.write(force=True)

@@ -161,19 +161,37 @@ def _issue_number(value):
     return int(match.group(1)) if match else None
 
 
-def probe_model(model, command=None, timeout=20):
+def _invocation_note(invocations):
+    """Render the checked worker invocations for a preflight message, or ""."""
+    names = [str(text) for text in (invocations or []) if text]
+    return f" (checked: {'; '.join(names)})" if names else ""
+
+
+def probe_model(model, command=None, timeout=20, extra_args=(), env=None):
     """Return whether the worker's declared model command lists the model.
 
     ``command`` is the resolved adapter argv, or ``None`` when the descriptor
     declares no model-list operation.  ``None`` means the check could not run:
     no command was declared, the executable is missing, the command failed, or
     the output is unusable.  A skipped check is unknown, never a success.
+
+    ``extra_args`` and ``env`` keep the probe on the invocation the worker
+    sessions use: sessions add the isolation flags (``--standalone`` on
+    OpenCode 2.x) and the descriptor environment, and a probe without them
+    reads the daemon's cached provider list, which can miss a provider that
+    only ``OPENCODE_CONFIG`` defines (#495).
     """
     if not model or not command:
         return None
+    argv = list(command) + list(extra_args or ())
+    run_env = None
+    if env:
+        run_env = dict(os.environ)
+        run_env.update({str(key): str(value) for key, value in env.items()})
     try:
-        proc = subprocess.run(list(command), stdin=subprocess.DEVNULL,
-                              capture_output=True, text=True, timeout=timeout)
+        proc = subprocess.run(argv, stdin=subprocess.DEVNULL,
+                              capture_output=True, text=True, timeout=timeout,
+                              env=run_env)
     except (OSError, subprocess.SubprocessError):
         return None
     if proc.returncode != 0:
@@ -276,7 +294,8 @@ class Monitor:
 
     def preflight(self, facts, identity=None, exec_login=None, lock=None, model=None,
                   model_available=None, review_model=None, review_available=None,
-                  endpoint_configured=None, endpoint_ok=None):
+                  endpoint_configured=None, endpoint_ok=None,
+                  model_invocations=None, review_model_invocations=None):
         """Record the checks that run before the first issue."""
         self.phase = "preflight"
         facts = facts or {}
@@ -308,9 +327,10 @@ class Monitor:
                      {"login": configured})
 
         if model:
+            note = _invocation_note(model_invocations)
             if model_available is None:
                 self.add("model", "preflight", ALERT, UNKNOWN,
-                         f"The requested model `{model}` was not checked.",
+                         f"The requested model `{model}` was not checked.{note}",
                          {"model": model})
             elif model_available:
                 self.add("model", "preflight", ALERT, PASS,
@@ -318,16 +338,17 @@ class Monitor:
                          {"model": model})
             else:
                 self.add("model", "preflight", ALERT, FAIL,
-                         f"The requested model `{model}` is not listed by the worker's model command.",
+                         f"The requested model `{model}` is not listed by the worker's model command.{note}",
                          {"model": model})
         else:
             self.add("model", "preflight", ALERT, SKIP,
                      "No model was requested; the runtime default applies.")
 
         if review_model:
+            note = _invocation_note(review_model_invocations)
             if review_available is None:
                 self.add("review_model", "preflight", ALERT, UNKNOWN,
-                         f"The review model `{review_model}` was not checked.",
+                         f"The review model `{review_model}` was not checked.{note}",
                          {"review_model": review_model})
             elif review_available:
                 self.add("review_model", "preflight", ALERT, PASS,
@@ -335,7 +356,7 @@ class Monitor:
                          {"review_model": review_model})
             else:
                 self.add("review_model", "preflight", ALERT, FAIL,
-                         f"The review model `{review_model}` is not listed by the worker's model command.",
+                         f"The review model `{review_model}` is not listed by the worker's model command.{note}",
                          {"review_model": review_model})
 
         if lock is None:
