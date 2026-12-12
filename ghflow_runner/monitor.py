@@ -38,8 +38,11 @@ SKIP = "skip"
 TOKEN_FIELDS = ("input", "cache_read", "cache_write", "output", "reasoning")
 
 # A session that ends this many turns after its last mutating tool call is a
-# read-only tail: verification and re-reading, not output (#419). The threshold
-# is a reporting constant. It changes no turn cap, stop rule, or retry.
+# read-only tail: verification and re-reading, not output (#419). The monitor
+# records a tail that reaches it as a failed step check, and a session that
+# opts in with ``enforce_tail_stall`` is stopped at it (#493): the runner's
+# publishing steps pass that option, so a read-only tail ends as a step
+# failure instead of a reported success.
 TAIL_STALL_TURNS = 20
 
 
