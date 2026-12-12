@@ -350,6 +350,23 @@ class DiscoveryTests(unittest.TestCase):
         self.tmp = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.tmp, True)
 
+    def test_live_run_comes_before_a_newer_stopped_run(self):
+        live = self._run("live", "100", 1000)
+        stopped = self._run("stopped", "200", 2000)
+        runs = watch.discover_runs(self.tmp, alive=lambda pid: pid == "100")
+        self.assertEqual(runs, [live, stopped])
+
+    def test_render_run_list_shows_state_issue_step_and_age(self):
+        table = watch.render_run_list([
+            {"out": "/runs/live", "source_ok": True, "run": {"state": "live"},
+             "now": {"issue_number": 7, "step": "review-changes",
+                     "last_event_age_s": 5}}])
+        self.assertIn("RUN", table)
+        self.assertIn("live", table)
+        self.assertIn("#7", table)
+        self.assertIn("review-changes", table)
+        self.assertIn("5s", table)
+
     def _run(self, name, pid, updated):
         run = Path(self.tmp) / name
         run.mkdir()
@@ -438,6 +455,19 @@ class RenderTests(unittest.TestCase):
         activity = lines.index("ACTIVITY")
         self.assertTrue(all(lines[index] for index in
                             range(story + 1, activity - 1)))
+
+    def test_sparkline_is_compact_and_has_an_ascii_fallback(self):
+        self.assertEqual(watch._sparkline([]), "")
+        self.assertEqual(watch._sparkline([1, 1, 1], ascii=True), "+++")
+        values = [1, 2, 3]
+        self.assertEqual(len(watch._sparkline(values, ascii=True)), 3)
+        self.assertEqual(watch._spark_values([
+            {"kind": "step_finish", "duration_ms": 1000,
+             "tokens": {"output": 10}}]), [10.0])
+        model = dict(self.view["model"])
+        model["spark"] = {"metric": "out tok/s", "values": values}
+        rendered = watch._model_lines({"model": model}, 120)
+        self.assertTrue(any("spark " in line for line in rendered))
 
     def test_model_uses_fixed_content_lines(self):
         def model_lines(frame):
@@ -594,6 +624,20 @@ class CliTests(unittest.TestCase):
                                "--width", "120", "--height", "40"])
         self.assertEqual(code, 0)
         self.assertIn("ghflow watch", output.getvalue())
+
+    def test_list_prints_runs_and_supports_json(self):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            code = watch.main(["--out", str(self.out), "--list"])
+        self.assertEqual(code, 0)
+        self.assertIn("RUN", output.getvalue())
+        self.assertIn("overnight-test", output.getvalue())
+        with contextlib.redirect_stdout(output := io.StringIO()):
+            code = watch.main(["--out", str(self.out), "--list", "--json"])
+        self.assertEqual(code, 0)
+        rows = json.loads(output.getvalue())
+        self.assertEqual(rows[0]["out"], str(self.out))
+        self.assertEqual(rows[0]["issue"], 2287)
 
     def test_json_prints_the_structured_view(self):
         output = io.StringIO()
@@ -813,6 +857,21 @@ class LiveLoopTests(unittest.TestCase):
         self._run(screen)
         self.assertGreaterEqual(len(screen.frames), 2)
         self.assertTrue(all(len(row[2]) <= 50 for row in screen.frames[-1]))
+
+    def test_next_run_switches_and_resets_replay(self):
+        second = Path(self.tmp) / "second-run"
+        args = _live_args(self.out)
+        args.runs = [str(self.out), str(second)]
+        calls = []
+
+        def build(out, match):
+            calls.append(out)
+            return self.view
+
+        screen = FakeScreen(size=(24, 120), keys=("n", "q"))
+        watch._live_loop(screen, args, build_fn=build, clock=lambda: 0.0, attrs=None)
+        self.assertEqual(calls, [str(self.out), str(second)])
+        self.assertEqual(args.out, str(second))
 
     def test_replay_advances_in_the_loop(self):
         view = {"source_ok": True, "run": {"state": "completed"}, "now": {},
