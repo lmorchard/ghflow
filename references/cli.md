@@ -124,9 +124,15 @@ first failure, reporting `merged`, `stopped_at`, and `remaining`. Pass `--requir
 recorded in `conflicts` and skipped, the remaining PRs still merge, and the
 command exits 3 while a conflict remains. Resolve a conflict with
 [repair-conflict](tasks/repair-conflict.md), then review the new head and run
-the train again. With the board options it moves each closed issue to Done. It
-does not compare attribution; check `author` and `commit_authors` before the
-train.
+the train again. With the board options it moves each closed issue to Done.
+An item that another authority already merged counts as satisfied. The train
+records `already-merged` for it and continues with the remaining items.
+The train holds one merge lock per repository while it runs, so a merge train
+and an active `--auto-merge` burndown cannot merge the same repo at once. When
+another merge authority holds the lock, the train refuses with a clear error
+and writes nothing. The lock file lives under `~/.local/state/ghflow/merge-locks/`.
+Set `GHFLOW_MERGE_LOCK_DIR` to name another directory. It does not compare
+attribution; check `author` and `commit_authors` before the train.
 
 ## Pruning merged worktrees
 
