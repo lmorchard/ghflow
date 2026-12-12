@@ -3,6 +3,7 @@
 import contextlib
 import io
 import json
+import re
 import shutil
 import sys
 import tempfile
@@ -179,7 +180,7 @@ class BuildViewTests(unittest.TestCase):
         self.assertIsNone(view["now"]["head"])
         self.assertIsNone(view["now"]["ci"])
         frame = watch.render_frame(view, 120, 40, color=False)
-        self.assertIn("(previous)", frame)
+        self.assertIn("previous session", frame)
         self.assertNotIn("session_tail_stall", frame)
 
     def test_missing_out_is_not_a_crash(self):
@@ -216,6 +217,32 @@ class BuildViewTests(unittest.TestCase):
         self.assertEqual(watch._metric_url("http://127.0.0.1:1235/"),
                          "http://127.0.0.1:1235/metrics")
 
+    def test_icons_compact_now_labels(self):
+        out, _notes, now = _fixture(self.tmp)
+        view = watch.build_view(out, now=now, alive=lambda pid: True)
+        model = watch._model_lines(view, 120)
+        self.assertEqual(len(model), 1)
+        self.assertIn("ctx ", model[0])
+        frame = watch.render_frame(view, 80, 24, color=False, icons=True)
+        self.assertIn(watch.ICONS["step"], frame)
+        self.assertIn(watch.ICONS["review"], frame)
+
+    def test_icons_off_keeps_text_labels(self):
+        out, _notes, now = _fixture(self.tmp)
+        view = watch.build_view(out, now=now, alive=lambda pid: True)
+        model = watch._model_lines(view, 120)
+        self.assertIn("ctx ", " ".join(model))
+        frame = watch.render_frame(view, 80, 24, color=False, icons=False)
+        self.assertIn("step ", frame)
+
+    def test_model_keeps_fields_whole(self):
+        out, _notes, now = _fixture(self.tmp)
+        view = watch.build_view(out, now=now, alive=lambda pid: True)
+        lines = watch._model_lines(view, 80)
+        self.assertTrue(any("6.7 tok/s" in line for line in lines))
+        self.assertTrue(any("cache 90.0%" in line for line in lines))
+        self.assertTrue(any("p50 3.0s" in line for line in lines))
+
     def test_endpoint_metrics_join_the_model_line(self):
         out, _notes, now = _fixture(self.tmp)
         metrics = {"generation_tok_s": 42.1, "prompt_tok_s": 812.0,
@@ -230,9 +257,9 @@ class BuildViewTests(unittest.TestCase):
         self.assertIn("endpoint", view["sources"])
         frame = watch.render_frame(view, 120, 40, color=False)
         self.assertIn("MODEL", frame)
-        model_text = " ".join(watch._model_lines(view, 120))
-        self.assertIn("gen 42.1 tok/s", model_text)
-        self.assertIn("kv 38%", model_text)
+        model_lines = watch._model_lines(view, 120)
+        self.assertTrue(any("gen 42.1 tok/s" in line for line in model_lines))
+        self.assertTrue(any("kv 38%" in line for line in model_lines))
 
     def test_match_filters_activity_and_story(self):
         out, _notes, now = _fixture(self.tmp)
@@ -292,26 +319,120 @@ class RenderTests(unittest.TestCase):
         return watch.render_frame(self.view, width, height, color=False,
                                   activity=14, story=10)
 
+    def test_model_section_has_no_blank_rows(self):
+        frame = watch.render_frame(self.view, 80, 40, color=False)
+        lines = frame.split("\n")
+        title = lines.index("MODEL")
+        end = next(index for index in range(title + 1, len(lines))
+                   if set(lines[index]) == {"-"})
+        self.assertTrue(all(line for line in lines[title + 1:end]))
+
     def test_fits_120_by_40(self):
         frame = self._frame(120, 40)
-        lines = frame.splitlines()
-        self.assertLessEqual(len(lines), 40)
+        lines = frame.split("\n")
+        self.assertEqual(len(lines), 40)
         self.assertTrue(all(len(line) <= 120 for line in lines))
         for text in ("#2287", "implement-issue", "git status", "draft PR",
                      "ACTIVITY", "MODEL", "STORY"):
             self.assertIn(text, frame)
 
+    def test_activity_and_story_use_proportional_heights(self):
+        def panels(frame):
+            lines = frame.split("\n")
+            story = next(index for index, line in enumerate(lines) if line == "STORY")
+            activity = next(index for index, line in enumerate(lines) if line == "ACTIVITY")
+            model = next((index for index, line in enumerate(lines) if line == "MODEL"),
+                         None)
+            next_rule = (model - 1) if model is not None else (activity - 1)
+            return next_rule - (story - 1), len(lines) - (activity - 1)
+
+        self.assertEqual(panels(self._frame(120, 40)), (10, 19))
+        self.assertEqual(panels(self._frame(80, 24)), (6, 11))
+
+    def test_no_story_gives_activity_the_remainder(self):
+        view = {"source_ok": True, "run": {"state": "live"}, "now": {},
+                "sources": {}, "story": [], "model": {}, "errors": [],
+                "activity": [{"kind": "text", "at": 0, "text": "one"}],
+                "activity_total": 1}
+        lines = watch.render_frame(view, 120, 40, color=False).split("\n")
+        self.assertEqual(len(lines), 40)
+        activity = next(index for index, line in enumerate(lines)
+                        if line == "ACTIVITY")
+        self.assertEqual(len(lines) - (activity - 1), 33)
+
+    def test_activity_fills_the_rest_of_the_frame(self):
+        dense = dict(self.view)
+        dense["activity"] = self.view["activity"] + [
+            {"kind": "text", "at": index, "text": f"extra event {index}"}
+            for index in range(40)
+        ]
+        frame = watch.render_frame(dense, 120, 40, color=False,
+                                   activity=0, story=10)
+        lines = frame.split("\n")
+        start = next(index for index, line in enumerate(lines)
+                     if line == "ACTIVITY") + 1
+        self.assertEqual(len(lines) - start, 17)
+        self.assertTrue(all(line for line in lines[start:]))
+
+    def test_panel_positions_do_not_move_with_content(self):
+        dense = dict(self.view)
+        dense["activity"] = self.view["activity"] + [
+            {"kind": "text", "at": index, "text": f"extra event {index}"}
+            for index in range(30)
+        ]
+        dense["story"] = self.view["story"] + [
+            {"kind": "selected", "time": "23:59",
+             "issue": "https://github.com/o/r/issues/2400",
+             "step": "implement-issue"} for _index in range(12)
+        ]
+        base = watch.render_frame(self.view, 120, 40, color=False,
+                                  activity=14, story=10)
+        busy = watch.render_frame(dense, 120, 40, color=False,
+                                  activity=14, story=10)
+
+        def positions(frame):
+            found = {}
+            for index, line in enumerate(frame.splitlines()):
+                for title in ("NOW", "STORY", "MODEL", "ACTIVITY"):
+                    if line == title or line.startswith(title + "  "):
+                        found.setdefault(title, index)
+            return found
+
+        self.assertEqual(positions(base), positions(busy))
+        self.assertEqual(len(busy.split("\n")), 40)
+
+    def test_activity_is_the_last_section(self):
+        frame = self._frame(120, 40)
+        now = frame.index("NOW")
+        story = frame.index("STORY")
+        model = frame.index("MODEL")
+        activity = frame.index("ACTIVITY")
+        self.assertLess(now, story)
+        self.assertLess(story, model)
+        self.assertLess(model, activity)
+
+    def test_color_adds_ansi_without_changing_text(self):
+        plain = self._frame(120, 40)
+        colored = watch.render_frame(self.view, 120, 40, color=True,
+                                     activity=14, story=10)
+        self.assertIn("\x1b[", colored)
+        stripped = re.sub(r"\x1b\[[0-9;]*m", "", colored)
+        self.assertEqual(stripped, plain)
+        self.assertIn("\x1b[36m", colored)
+        self.assertIn("\x1b[2m", colored)
+        self.assertTrue(all(len(line) <= 120 for line in stripped.splitlines()))
+
     def test_fits_80_by_24(self):
         frame = self._frame(80, 24)
-        lines = frame.splitlines()
-        self.assertLessEqual(len(lines), 24)
+        lines = frame.split("\n")
+        self.assertEqual(len(lines), 24)
         self.assertTrue(all(len(line) <= 80 for line in lines))
         self.assertIn("ghflow watch", frame)
 
     def test_fits_40_by_15(self):
         frame = self._frame(40, 15)
-        lines = frame.splitlines()
-        self.assertLessEqual(len(lines), 15)
+        lines = frame.split("\n")
+        self.assertEqual(len(lines), 15)
         self.assertTrue(all(len(line) <= 40 for line in lines))
         self.assertIn("ghflow watch", frame)
 
@@ -339,6 +460,17 @@ class CliTests(unittest.TestCase):
         self.assertEqual(payload["schema"], "ghflow-watch/1")
         self.assertTrue(payload["source_ok"])
         self.assertEqual(payload["now"]["issue_number"], 2287)
+
+    def test_once_icons(self):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            code = watch.main(["--out", str(self.out), "--once",
+                               "--icons", "--no-color", "--width", "120",
+                               "--height", "40"])
+        self.assertEqual(code, 0)
+        self.assertIn(watch.ICONS["step"], output.getvalue())
+        self.assertIn(watch.ICONS["review"], output.getvalue())
+        self.assertIn("ctx ", output.getvalue())
 
     def test_json_includes_filter_meta(self):
         output = io.StringIO()
@@ -428,10 +560,10 @@ class FakeScreen:
 
 
 def _live_args(out, interval=0.0, stale_after=300.0, activity=12, story=12,
-               replay=0.0, match=None):
+               replay=0.0, match=None, icons=False):
     return SimpleNamespace(out=str(out), interval=interval, stale_after=stale_after,
                            activity=activity, story=story, no_color=True,
-                           replay=replay, match=match)
+                           replay=replay, match=match, icons=icons)
 
 
 class LiveLoopTests(unittest.TestCase):

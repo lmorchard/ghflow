@@ -39,7 +39,24 @@ RED = "\x1b[31m"
 GREEN = "\x1b[32m"
 YELLOW = "\x1b[33m"
 CYAN = "\x1b[36m"
+MAGENTA = "\x1b[35m"
 DIM = "\x1b[2m"
+
+ICONS = {
+    "step": "\uf085",
+    "turn": "\uf021",
+    "age": "\uf017",
+    "alerts": "\uf071",
+    "head": "\uf126",
+    "ci": "\uf00c",
+    "review": "\uf05a",
+    "idle": "\uf017",
+}
+
+
+def _icon(key, text, icons):
+    return ICONS.get(key, text) if icons else text
+
 
 STORY_LABELS = {
     "selected": "selected",
@@ -71,10 +88,10 @@ def build_parser():
                         help="one-shot frame width in columns (default: terminal width, or 120)")
     parser.add_argument("--height", type=int, default=0,
                         help="one-shot frame height in rows (default: terminal height, or 40)")
-    parser.add_argument("--activity", type=int, default=12,
-                        help="maximum activity lines in the frame (default 12)")
-    parser.add_argument("--story", type=int, default=12,
-                        help="maximum story lines in the frame (default 12)")
+    parser.add_argument("--activity", type=int, default=0,
+                        help="maximum activity lines (default 0: fill the panel)")
+    parser.add_argument("--story", type=int, default=0,
+                        help="maximum story lines (default 0: fill the panel)")
     parser.add_argument("--interval", type=float, default=1.0,
                         help="seconds between live refreshes (default 1)")
     parser.add_argument("--stale-after", type=float, default=300.0,
@@ -87,6 +104,8 @@ def build_parser():
                         help="live only: reveal one activity event every SECONDS; 0 disables")
     parser.add_argument("--no-color", action="store_true",
                         help="do not use ANSI or curses color")
+    parser.add_argument("--icons", action=argparse.BooleanOptionalAction, default=None,
+                        help="Nerd Font glyphs for compact labels (default: when stdout is a terminal)")
     return parser
 
 
@@ -99,8 +118,11 @@ def main(argv=None):
         parser.error("--replay must be 0 or greater")
     if args.replay > 0 and (args.once or args.json):
         parser.error("--replay needs the live loop; omit --once and --json")
+    icons = args.icons if args.icons is not None else sys.stdout.isatty()
     if args.once or args.json:
-        view = build_view(args.out, endpoint=args.endpoint, match=args.match)
+        view = build_view(args.out, endpoint=args.endpoint, match=args.match,
+                          activity_limit=args.activity or ACTIVITY_LIMIT,
+                          story_limit=args.story or STORY_LIMIT)
         if args.json:
             sys.stdout.write(json.dumps(view, indent=2) + "\n")
         else:
@@ -109,7 +131,8 @@ def main(argv=None):
             height = args.height or (size.lines if sys.stdout.isatty() else DEFAULT_HEIGHT)
             color = (not args.no_color) and sys.stdout.isatty()
             sys.stdout.write(render_frame(view, width, height, color=color,
-                                          activity=args.activity, story=args.story) + "\n")
+                                          activity=args.activity, story=args.story,
+                                          icons=icons) + "\n")
         return 0 if view.get("source_ok") else 1
     if not (sys.stdin.isatty() and sys.stdout.isatty()):
         parser.error("the live loop needs a terminal; use --once or --json")
@@ -118,10 +141,13 @@ def main(argv=None):
     if args.stale_after < 0:
         parser.error("--stale-after must be 0 or greater")
 
+    args.icons = icons
+
     def build(out):
         limit = REPLAY_ACTIVITY_LIMIT if args.replay > 0 else args.activity
         return build_view(out, endpoint=args.endpoint, match=args.match,
-                          activity_limit=limit)
+                          activity_limit=limit,
+                          story_limit=args.story or STORY_LIMIT)
 
     return live_main(args, build_fn=build)
 
@@ -172,7 +198,8 @@ def _live_loop(screen, args, build_fn=None, clock=time.monotonic, attrs=None):
         height, width = screen.getmaxyx()
         _draw(screen, shown_view, width, height, activity, story, paused,
               args.stale_after, attrs=attrs, color=not args.no_color,
-              status=_replay_status(view, shown_view, replay_speed))
+              status=_replay_status(view, shown_view, replay_speed),
+              icons=bool(getattr(args, "icons", False)))
         key = screen.getch()
         if key in (ord("q"), 27):
             break
@@ -187,19 +214,11 @@ def _live_loop(screen, args, build_fn=None, clock=time.monotonic, attrs=None):
             replay_started = clock()
             paused_elapsed = 0.0
             next_refresh = 0.0
-        elif key in (ord("+"), ord("=")):
-            activity = min(activity + 2, 60)
-            story = min(story + 2, 60)
-            next_refresh = 0.0
-        elif key in (ord("-"), ord("_")):
-            activity = max(3, activity - 2)
-            story = max(3, story - 2)
-            next_refresh = 0.0
     return 0
 
 
 def _draw(screen, view, width, height, activity, story, paused, stale_after,
-          attrs=None, color=True, status=""):
+          attrs=None, color=True, status="", icons=False):
     """Draw one live frame and its footer."""
     width = max(20, int(width or 0))
     height = max(5, int(height or 0))
@@ -213,13 +232,13 @@ def _draw(screen, view, width, height, activity, story, paused, stale_after,
         _add(screen, 0, 0, banner, width, _banner_attr(banner, attrs))
         top = 1
     frame = render_frame(view, width, max(1, height - top - 1), color=False,
-                         activity=activity, story=story)
+                         activity=activity, story=story, icons=icons)
     for index, line in enumerate(frame.splitlines()):
         row = top + index
         if row >= height - 1:
             break
         _add(screen, row, 0, line, width, _line_attr(line, attrs))
-    footer = "q quit | p pause | r refresh | +/- lines"
+    footer = "q quit | p pause | r refresh"
     if paused:
         footer += " | PAUSED"
     if status:
@@ -278,12 +297,25 @@ def _line_attr(line, attrs):
         return 0
     if line.startswith(("ghflow watch", "sources:")):
         return attrs["bold"] if line.startswith("ghflow watch") else attrs["dim"]
-    if line in ("NOW", "ACTIVITY", "STORY", "MODEL"):
+    if line.startswith(("NOW", "ACTIVITY", "STORY", "MODEL")):
         return attrs["bold"]
-    if "EXIT UNRECORDED" in line or line.startswith("alert:"):
+    if "EXIT UNRECORDED" in line or line.startswith("alert:") or "FAIL" in line:
         return attrs["alert"]
-    if line.startswith("-- turn"):
+    if any(word in line for word in ("STALE", "PAUSED", "warning", "skipped", "park")):
+        return attrs["warn"]
+    if set(line) == {"-"} or line.startswith("-- turn"):
         return attrs["dim"]
+    if "  -> " in line:
+        return attrs["tool"]
+    if line.lstrip().startswith("<-"):
+        return attrs["dim"]
+    if re.match(r"^\d{2}:\d{2}  ", line):
+        if " draft PR " in line or " publish " in line or " merge " in line:
+            return attrs["good"]
+        if " selected " in line or " session " in line:
+            return attrs["tool"]
+        if " worktree " in line:
+            return attrs["label"]
     return 0
 
 
@@ -293,6 +325,9 @@ def _init_colors(curses, enabled):
         "alert": curses.A_BOLD,
         "warn": curses.A_BOLD,
         "dim": curses.A_DIM,
+        "tool": 0,
+        "good": 0,
+        "label": 0,
         "footer": curses.A_REVERSE,
     }
     if not enabled:
@@ -303,8 +338,14 @@ def _init_colors(curses, enabled):
             curses.use_default_colors()
         curses.init_pair(1, curses.COLOR_RED, -1)
         curses.init_pair(2, curses.COLOR_YELLOW, -1)
+        curses.init_pair(3, curses.COLOR_CYAN, -1)
+        curses.init_pair(4, curses.COLOR_GREEN, -1)
+        curses.init_pair(5, curses.COLOR_MAGENTA, -1)
         attrs["alert"] = curses.color_pair(1) | curses.A_BOLD
         attrs["warn"] = curses.color_pair(2) | curses.A_BOLD
+        attrs["tool"] = curses.color_pair(3) | curses.A_BOLD
+        attrs["good"] = curses.color_pair(4)
+        attrs["label"] = curses.color_pair(5)
     except curses.error:
         pass
     return attrs
@@ -1034,7 +1075,7 @@ def _issue_number(value):
 
 
 def render_frame(view, width=DEFAULT_WIDTH, height=DEFAULT_HEIGHT, color=False,
-                 activity=14, story=10):
+                 activity=0, story=0, icons=False):
     """Render one text frame at a fixed size and return it as a string."""
     width = max(40, int(width or DEFAULT_WIDTH))
     height = max(10, int(height or DEFAULT_HEIGHT))
@@ -1045,13 +1086,9 @@ def render_frame(view, width=DEFAULT_WIDTH, height=DEFAULT_HEIGHT, color=False,
     source_line = _source_line(view)
     if source_line and height >= 20:
         sections.append(("sources", [source_line]))
-    now_lines = _now_lines(view, width)
+    now_lines = _now_lines(view, width, icons=icons)
     if now_lines:
         sections.append(("now", [_rule(width), "NOW"] + now_lines))
-    activity_meta = view.get("activity_meta") or {}
-    activity_lines = _activity_lines(view.get("activity") or [], width, activity,
-                                     match=activity_meta.get("match"))
-    sections.append(("activity", [_rule(width), _activity_title(view)] + activity_lines))
     story_meta = view.get("story_meta") or {}
     story_lines = _story_lines(view.get("story") or [], width, story,
                                match=story_meta.get("match"))
@@ -1060,8 +1097,12 @@ def render_frame(view, width=DEFAULT_WIDTH, height=DEFAULT_HEIGHT, color=False,
     model_lines = _model_lines(view, width)
     if model_lines and width >= 80:
         sections.append(("model", [_rule(width), "MODEL"] + model_lines))
+    activity_meta = view.get("activity_meta") or {}
+    activity_lines = _activity_lines(view.get("activity") or [], width, activity,
+                                     match=activity_meta.get("match"))
+    sections.append(("activity", [_rule(width), _activity_title(view)] + activity_lines))
 
-    sections = _fit_sections(sections, height)
+    sections = _fixed_layout(sections, height, width)
     lines = []
     for name, content in sections:
         for text in content:
@@ -1110,7 +1151,7 @@ def _source_line(view):
     return "sources: " + " | ".join(parts) if parts else ""
 
 
-def _now_lines(view, width):
+def _now_lines(view, width, icons=False):
     now = view.get("now") or {}
     lines = []
     number = now.get("issue_number")
@@ -1119,35 +1160,31 @@ def _now_lines(view, width):
     lines.append(f"{label}  {title}".rstrip())
     meta = []
     if now.get("step"):
-        meta.append(f"step {now['step']}")
-    if now.get("session"):
-        session = f"session {_short(str(now['session']), 14)}"
-        if _previous_session(view):
-            session += " (previous)"
-        meta.append(session)
+        meta.append(f"{_icon('step', 'step', icons)} {now['step']}")
     if now.get("turn") is not None:
-        turn = f"turn {now['turn']}"
+        turn = f"{now['turn']}"
         if now.get("max_turns"):
             turn += f"/{now['max_turns']}"
-        meta.append(turn)
+        meta.append(f"{_icon('turn', 'turn', icons)} {turn}")
     if now.get("step_age_s") is not None:
-        meta.append(f"step {_duration(now['step_age_s'])}")
-    if now.get("idle_s") is not None:
-        meta.append(f"idle {_duration(now['idle_s'])}")
-    if now.get("head"):
-        meta.append(f"head {_short(now['head'], 7)}")
-    if now.get("ci"):
-        meta.append(f"ci {now['ci']}")
-    if now.get("review"):
-        meta.append(f"review {now['review']}")
+        meta.append(f"{_icon('age', 'age', icons)} {_duration(now['step_age_s'])}")
     if now.get("alert_count"):
-        meta.append(f"run alerts {now['alert_count']}")
+        meta.append(f"{_icon('alerts', 'alerts', icons)} {now['alert_count']}")
+    if now.get("head"):
+        meta.append(f"{_icon('head', 'head', icons)} {_short(now['head'], 7)}")
+    if now.get("ci"):
+        meta.append(f"{_icon('ci', 'ci', icons)} {now['ci']}")
+    if now.get("review"):
+        meta.append(f"{_icon('review', 'review', icons)} {now['review']}")
+    if now.get("idle_s") is not None:
+        meta.append(f"{_icon('idle', 'idle', icons)} {_duration(now['idle_s'])}")
     if meta:
         lines.append(" | ".join(meta))
     alerts = _current_alerts(now)
     if alerts:
         first = alerts[-1]
-        lines.append(f"alert: {first.get('name') or '?'}: {first.get('message') or ''}")
+        label = ICONS["alerts"] if icons else "alert:"
+        lines.append(f"{label} {first.get('name') or '?'}: {first.get('message') or ''}")
     if now.get("last_text"):
         lines.extend(_summary_lines("last: " + now["last_text"], width, 2))
     tool = now.get("last_tool")
@@ -1293,11 +1330,10 @@ def _model_lines(view, width):
         parts.append(f"in {_tokens(tokens.get('input'))}")
         parts.append(f"cache {_tokens(tokens.get('cache_read'))}")
         parts.append(f"out {_tokens(tokens.get('output'))}")
-        parts.append(f"think {_tokens(tokens.get('reasoning'))}")
     if model.get("output_rate") is not None:
-        parts.append(f"{model['output_rate']:.1f} out tok/s wall")
+        parts.append(f"{model['output_rate']:.1f} tok/s")
     if model.get("cache_hit") is not None:
-        parts.append(f"{model['cache_hit']:.1f}% cache hit")
+        parts.append(f"cache {model['cache_hit']:.1f}%")
     latency = model.get("turn_latency") or {}
     if latency.get("p50_ms") is not None:
         parts.append(f"p50 {_milliseconds(latency['p50_ms'])}")
@@ -1310,56 +1346,94 @@ def _model_lines(view, width):
     if endpoint.get("kv_cache_percent") is not None:
         parts.append(f"kv {endpoint['kv_cache_percent']:.0f}%")
     if model.get("turns") is not None:
-        turn = f"turn {model['turns']}"
+        turn = f"{model['turns']}"
         if model.get("max_turns"):
             turn += f"/{model['max_turns']}"
-        parts.append(turn)
-    return _wrap(" | ".join(parts), width)
+        parts.append(f"turn {turn}")
+    return _pack_fields(parts, width)
 
 
-def _fit_sections(sections, height):
-    """Trim low-priority content so every section survives or drops whole."""
-    sections = [(name, list(lines)) for name, lines in sections]
-    total = sum(len(lines) for _, lines in sections)
-    while total > height:
-        changed = False
-        for index, (name, lines) in enumerate(sections):
-            if name == "activity" and len(lines) > 4:
-                kept = lines[:2] + lines[3:]
-                while len(kept) > 2 and not _starts_event(kept[2]):
-                    kept.pop(2)
-                total -= len(lines) - len(kept)
-                sections[index] = (name, kept)
-                changed = True
-                break
-        if changed:
+def _pack_fields(fields, width):
+    """Pack whole fields onto lines before breaking any field."""
+    lines = []
+    current = ""
+    for field in fields:
+        field = " ".join(str(field or "").split())
+        if not field:
             continue
-        for index, (name, lines) in enumerate(sections):
-            if name == "story" and len(lines) > 4:
-                sections[index] = (name, lines[:2] + lines[3:])
-                total -= 1
-                changed = True
-                break
-        if changed:
+        candidate = f"{current} | {field}" if current else field
+        if len(candidate) <= width:
+            current = candidate
             continue
-        for index, (name, lines) in enumerate(sections):
-            if name == "sources":
-                total -= len(lines)
-                sections.pop(index)
-                changed = True
-                break
-        if changed:
-            continue
-        for index, (name, lines) in enumerate(sections):
-            if name == "model":
-                total -= len(lines)
-                sections.pop(index)
-                changed = True
-                break
-        if changed:
-            continue
-        break
-    return sections
+        if current:
+            lines.append(current)
+        if len(field) <= width:
+            current = field
+        else:
+            chunks = _wrap(field, width)
+            lines.extend(chunks[:-1])
+            current = chunks[-1]
+    if current:
+        lines.append(current)
+    return lines or [""]
+
+
+def _fixed_layout(sections, height, width):
+    """Allocate about half the terminal to activity and a quarter to story."""
+    names = {name for name, _lines in sections}
+    header_h = 2 if "header" in names else 0
+    now_h = ((5 if height >= 30 else 4 if height >= 20 else 3)
+             if "now" in names else 0)
+    sources_h = 1 if "sources" in names and height >= 24 else 0
+    model_h = 0
+    if "model" in names and width >= 80 and height >= 30:
+        section = next(lines for name, lines in sections if name == "model")
+        cap = 4 if width >= 115 else 5
+        model_h = min(cap, max(3, len(section)))
+    fixed = header_h + now_h + sources_h + model_h
+    remaining = max(0, height - fixed)
+    story_h = 0
+    activity_h = 0
+    if "activity" in names and "story" in names:
+        activity_h = max(3, round(remaining * 2 / 3)) if remaining else 0
+        story_h = remaining - activity_h
+        if story_h < 3:
+            story_h = 0
+            activity_h = remaining
+        elif activity_h < 3:
+            activity_h = 3
+            story_h = max(0, remaining - activity_h)
+    elif "activity" in names:
+        activity_h = remaining
+    elif "story" in names:
+        story_h = remaining
+    heights = {
+        "header": header_h,
+        "sources": sources_h,
+        "now": now_h,
+        "story": story_h,
+        "model": model_h,
+        "activity": activity_h,
+    }
+    laid_out = []
+    for name, lines in sections:
+        target = heights.get(name, 0)
+        if target:
+            laid_out.append((name, _fixed_section(name, lines, target)))
+    return laid_out
+
+
+def _fixed_section(name, lines, target):
+    """Pad or trim one panel to exactly target rows."""
+    lines = list(lines)
+    if len(lines) > target:
+        if name in ("activity", "story") and target >= 3:
+            lines = lines[:2] + lines[2:][-(target - 2):]
+        else:
+            lines = lines[:target]
+    elif len(lines) < target:
+        lines = lines + [""] * (target - len(lines))
+    return lines
 
 
 def _current_alerts(now):
@@ -1385,33 +1459,192 @@ def _previous_session(view):
                 and now["session_issue"] != now["issue"])
 
 
-def _starts_event(text):
-    """Report whether an activity line starts a new event or turn."""
-    return bool(re.match(r"^\d{2}:\d{2}:\d{2}\s", text)
-                or text.startswith(("-- turn ", "(no ")))
+
+
+STYLE_CODES = {
+    "bold": BOLD,
+    "dim": DIM,
+    "red": RED,
+    "green": GREEN,
+    "yellow": YELLOW,
+    "cyan": CYAN,
+    "magenta": MAGENTA,
+}
+
+STORY_STYLES = {
+    "selected": "cyan",
+    "session": "cyan",
+    "draft PR": "green",
+    "publish": "green",
+    "merge": "green",
+    "worktree": "magenta",
+    "skipped": "yellow",
+    "park": "yellow",
+    "warning": "red",
+}
+
+
+def _status_style(value):
+    words = set(re.split(r"[^a-z0-9]+", str(value or "").lower()))
+    if words & {"fail", "failed", "failure", "error", "unrecorded",
+                "abort", "aborted"}:
+        return "red"
+    if words & {"pending", "queue", "queued", "stale", "warn", "warning",
+                "skipped", "parked", "stopped"}:
+        return "yellow"
+    if words & {"ok", "good", "success", "successful", "pass", "passed",
+                "green", "live", "merged", "completed", "running"}:
+        return "green"
+    return None
+
+
+def _field_segments(text, status=False):
+    segments = []
+    for index, part in enumerate(text.split(" | ")):
+        if index:
+            segments.append((" | ", "dim"))
+        key, separator, value = part.partition(" ")
+        if not separator:
+            segments.append((part, None))
+            continue
+        segments.append((key, "dim"))
+        segments.append((separator, None))
+        segments.append((value, _status_style(value) if status else None))
+    return segments
+
+
+def _header_segments(text):
+    match = re.match(r"^(ghflow watch)(\s+)(\S+)(\s+)(\[[^\]]+\])(.*)$", text)
+    if not match:
+        return _field_segments(text)
+    state = match.group(5)
+    if "UNRECORDED" in state:
+        style = "red"
+    elif "live" in state or "completed" in state:
+        style = "green"
+    else:
+        style = "yellow"
+    tail = match.group(6)
+    return [(match.group(1), "bold"), (match.group(2), None),
+            (match.group(3), None), (match.group(4), None),
+            (state, style), (tail, "dim" if tail.strip() else None)]
+
+
+def _now_segments(text):
+    match = re.match(r"^(#\d+)(\s+)(.*)$", text)
+    if match:
+        return [(match.group(1), "cyan"), (match.group(2), None), (match.group(3), None)]
+    if text.startswith(("alert:", ICONS["alerts"])):
+        return [(text, "red")]
+    if text.startswith("last tool:"):
+        return [("last tool:", "dim"), (text[10:], "cyan")]
+    if text.startswith("last:"):
+        return [("last:", "dim"), (text[5:], None)]
+    if text.startswith(("  ", "    ")):
+        return [(text, "dim")]
+    return _field_segments(text, status=True)
+
+
+def _activity_rest(text):
+    match = re.match(r"^(->)(\s+)(\S+)(\s+)(.*)$", text)
+    if match:
+        return [(match.group(1), "cyan"), (match.group(2), None),
+                (match.group(3), "bold"), (match.group(4), None),
+                (match.group(5), None)]
+    match = re.match(r"^(\*)(\s+)(.*)$", text)
+    if match:
+        return [(match.group(1), "cyan"), (match.group(2), None),
+                (match.group(3), None)]
+    if text.startswith(("! ", "FAIL")):
+        return [(text, "red")]
+    if text.startswith("= turn ") or text.startswith("(no "):
+        return [(text, "dim")]
+    return [(text, None)]
+
+
+def _activity_segments(text):
+    match = re.match(r"^(\d{2}:\d{2}:\d{2})(\s{2})(.*)$", text)
+    if match:
+        return [(match.group(1), "dim"), (match.group(2), None)] + _activity_rest(match.group(3))
+    if text.startswith("-- turn "):
+        return [(text, "bold")]
+    if text.startswith("          ") and not text.startswith("            "):
+        return [(text, "dim")]
+    if text.startswith("(no "):
+        return [(text, "dim")]
+    return [(text, None)]
+
+
+def _story_segments(text):
+    match = re.match(r"^(\d{2}:\d{2})(\s{2})(.{10})( )(.*)$", text)
+    if not match:
+        return [(text, None)]
+    label = match.group(3).strip()
+    detail = match.group(5)
+    style = STORY_STYLES.get(label)
+    detail_style = _status_style(detail) if label in ("session", "draft PR",
+                                                     "publish", "merge") else None
+    return [(match.group(1), "dim"), (match.group(2), None),
+            (match.group(3), style), (match.group(4), None),
+            (detail, detail_style)]
+
+
+def _model_segments(text):
+    segments = []
+    for index, part in enumerate(text.split(" | ")):
+        if index:
+            segments.append((" | ", "dim"))
+        key, separator, value = part.partition(" ")
+        if not separator:
+            segments.append((part, None))
+            continue
+        style = {"gen": "green", "prompt": "green", "kv": "cyan",
+                 "p50": "yellow", "p95": "yellow"}.get(key)
+        segments.append((key, "dim"))
+        segments.append((separator, None))
+        segments.append((value, style))
+    return segments
+
+
+def _styled_segments(text, section):
+    if not text:
+        return []
+    if set(text) == {"-"}:
+        return [(text, "dim")]
+    if text.startswith(("NOW", "ACTIVITY", "STORY", "MODEL")):
+        rest = text.split("  ", 1)
+        if len(rest) == 2:
+            return [(rest[0], "bold"), ("  " + rest[1], "dim")]
+        return [(text, "bold")]
+    if section == "header":
+        return _header_segments(text)
+    if section == "sources":
+        return [(text, "dim")]
+    if section == "now":
+        return _now_segments(text)
+    if section == "activity":
+        return _activity_segments(text)
+    if section == "story":
+        return _story_segments(text)
+    if section == "model":
+        return _model_segments(text)
+    return [(text, None)]
 
 
 def _paint(text, section, color):
     if not color or not text:
         return text
-    code = ""
-    if section == "header":
-        code = BOLD
-        if "EXIT UNRECORDED" in text:
-            code = RED
-        elif "[live]" in text:
-            code = GREEN
-    elif "EXIT UNRECORDED" in text or "FAIL" in text or "  ! " in text:
-        code = RED
-    elif "skipped" in text or "warning" in text:
-        code = YELLOW
-    elif text.startswith(("ACTIVITY", "STORY", "MODEL", "NOW")):
-        code = BOLD
-    elif section == "activity" and text.startswith(("  <- ", "        ")):
-        code = DIM
-    elif section == "story" and text.startswith(("  selected", "  draft PR")):
-        code = CYAN
-    return f"{code}{text}{RESET}" if code else text
+    segments = _styled_segments(text, section)
+    if not segments or all(style is None for _chunk, style in segments):
+        return text
+    painted = []
+    for chunk, style in segments:
+        code = STYLE_CODES.get(style, "")
+        if code:
+            painted.extend((code, chunk, RESET))
+        else:
+            painted.append(chunk)
+    return "".join(painted)
 
 
 def _clip(text, width):
