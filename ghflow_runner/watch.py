@@ -74,8 +74,8 @@ def build_parser():
                         help="one-shot frame height in rows (default: terminal height, or 40)")
     parser.add_argument("--activity", type=int, default=0,
                         help="maximum activity lines (default 0: fill the panel)")
-    parser.add_argument("--story", type=int, default=12,
-                        help="maximum story lines in the frame (default 12)")
+    parser.add_argument("--story", type=int, default=0,
+                        help="maximum story lines (default 0: fill the panel)")
     parser.add_argument("--interval", type=float, default=1.0,
                         help="seconds between live refreshes (default 1)")
     parser.add_argument("--stale-after", type=float, default=300.0,
@@ -102,7 +102,8 @@ def main(argv=None):
         parser.error("--replay needs the live loop; omit --once and --json")
     if args.once or args.json:
         view = build_view(args.out, endpoint=args.endpoint, match=args.match,
-                          activity_limit=args.activity or ACTIVITY_LIMIT)
+                          activity_limit=args.activity or ACTIVITY_LIMIT,
+                          story_limit=args.story or STORY_LIMIT)
         if args.json:
             sys.stdout.write(json.dumps(view, indent=2) + "\n")
         else:
@@ -123,7 +124,8 @@ def main(argv=None):
     def build(out):
         limit = REPLAY_ACTIVITY_LIMIT if args.replay > 0 else args.activity
         return build_view(out, endpoint=args.endpoint, match=args.match,
-                          activity_limit=limit)
+                          activity_limit=limit,
+                          story_limit=args.story or STORY_LIMIT)
 
     return live_main(args, build_fn=build)
 
@@ -189,17 +191,6 @@ def _live_loop(screen, args, build_fn=None, clock=time.monotonic, attrs=None):
             replay_started = clock()
             paused_elapsed = 0.0
             next_refresh = 0.0
-        elif key in (ord("+"), ord("=")):
-            if activity:
-                activity = min(activity + 2, 60)
-                if activity >= 60:
-                    activity = 0
-            story = min(story + 2, 60)
-            next_refresh = 0.0
-        elif key in (ord("-"), ord("_")):
-            activity = max(3, activity - 2) if activity else 12
-            story = max(3, story - 2)
-            next_refresh = 0.0
     return 0
 
 
@@ -224,7 +215,7 @@ def _draw(screen, view, width, height, activity, story, paused, stale_after,
         if row >= height - 1:
             break
         _add(screen, row, 0, line, width, _line_attr(line, attrs))
-    footer = "q quit | p pause | r refresh | +/- lines"
+    footer = "q quit | p pause | r refresh"
     if paused:
         footer += " | PAUSED"
     if status:
@@ -1061,7 +1052,7 @@ def _issue_number(value):
 
 
 def render_frame(view, width=DEFAULT_WIDTH, height=DEFAULT_HEIGHT, color=False,
-                 activity=0, story=10):
+                 activity=0, story=0):
     """Render one text frame at a fixed size and return it as a string."""
     width = max(40, int(width or DEFAULT_WIDTH))
     height = max(10, int(height or DEFAULT_HEIGHT))
@@ -1072,6 +1063,9 @@ def render_frame(view, width=DEFAULT_WIDTH, height=DEFAULT_HEIGHT, color=False,
     source_line = _source_line(view)
     if source_line and height >= 20:
         sections.append(("sources", [source_line]))
+    model_lines = _model_lines(view, width)
+    if model_lines and width >= 80:
+        sections.append(("model", [_rule(width), "MODEL"] + model_lines))
     now_lines = _now_lines(view, width)
     if now_lines:
         sections.append(("now", [_rule(width), "NOW"] + now_lines))
@@ -1080,15 +1074,12 @@ def render_frame(view, width=DEFAULT_WIDTH, height=DEFAULT_HEIGHT, color=False,
                                match=story_meta.get("match"))
     if story_lines:
         sections.append(("story", [_rule(width), _story_title(view)] + story_lines))
-    model_lines = _model_lines(view, width)
-    if model_lines and width >= 80:
-        sections.append(("model", [_rule(width), "MODEL"] + model_lines))
     activity_meta = view.get("activity_meta") or {}
     activity_lines = _activity_lines(view.get("activity") or [], width, activity,
                                      match=activity_meta.get("match"))
     sections.append(("activity", [_rule(width), _activity_title(view)] + activity_lines))
 
-    sections = _fixed_layout(sections, height, width, story)
+    sections = _fixed_layout(sections, height, width)
     lines = []
     for name, content in sections:
         for text in content:
@@ -1341,48 +1332,70 @@ def _model_lines(view, width):
         if model.get("max_turns"):
             turn += f"/{model['max_turns']}"
         parts.append(turn)
-    return _wrap(" | ".join(parts), width)
+    return _pack_fields(parts, width)
 
 
-def _fixed_layout(sections, height, width, story_limit):
-    """Give each panel a fixed height for this terminal size and user caps."""
-    names = {name for name, _lines in sections}
-    heights = {
-        "header": 2 if "header" in names else 0,
-        "sources": 1 if "sources" in names and height >= 20 else 0,
-        "now": 5 if "now" in names else 0,
-        "model": 4 if "model" in names and width >= 80 else 0,
-        "story": 0,
-        "activity": 3 if "activity" in names else 0,
-    }
-    if "story" in names:
-        share = max(4, height // 4)
-        cap = (story_limit + 2) if story_limit else share
-        heights["story"] = min(cap, share)
-    total = sum(heights.values())
-    for name in ("sources", "model", "story"):
-        if total <= height:
-            break
-        if heights.get(name):
-            total -= heights[name]
-            heights[name] = 0
-    while total > height:
-        if heights["now"] > 3:
-            total -= heights["now"] - 3
-            heights["now"] = 3
-        elif heights["header"] > 1:
-            total -= heights["header"] - 1
-            heights["header"] = 1
-        elif heights["activity"] > 3:
-            total -= heights["activity"] - 3
-            heights["activity"] = 3
+def _pack_fields(fields, width):
+    """Pack whole fields onto lines before breaking any field."""
+    lines = []
+    current = ""
+    for field in fields:
+        field = " ".join(str(field or "").split())
+        if not field:
+            continue
+        candidate = f"{current} | {field}" if current else field
+        if len(candidate) <= width:
+            current = candidate
+            continue
+        if current:
+            lines.append(current)
+        if len(field) <= width:
+            current = field
         else:
-            break
-    if total > height:
-        heights["activity"] = max(0, heights["activity"] - (total - height))
-        total = sum(heights.values())
-    if total < height and heights["activity"]:
-        heights["activity"] += height - total
+            chunks = _wrap(field, width)
+            lines.extend(chunks[:-1])
+            current = chunks[-1]
+    if current:
+        lines.append(current)
+    return lines or [""]
+
+
+def _fixed_layout(sections, height, width):
+    """Allocate about half the terminal to activity and a quarter to story."""
+    names = {name for name, _lines in sections}
+    header_h = 2 if "header" in names else 0
+    now_h = (4 if height >= 30 else 3) if "now" in names else 0
+    sources_h = 1 if "sources" in names and height >= 24 else 0
+    model_h = 0
+    if "model" in names and width >= 80:
+        if height >= 36:
+            model_h = 5 if width < 110 else 4
+        else:
+            model_h = 4 if height >= 30 else 0
+    fixed = header_h + now_h + sources_h + model_h
+    remaining = max(0, height - fixed)
+    story_h = 0
+    activity_h = 0
+    if "activity" in names:
+        activity_h = max(3, round(remaining * 2 / 3)) if remaining else 0
+    if "story" in names and remaining:
+        story_h = remaining - activity_h
+        if story_h < 3:
+            story_h = 0
+            activity_h = remaining
+        elif activity_h < 3:
+            activity_h = 3
+            story_h = max(0, remaining - activity_h)
+    if "activity" not in names:
+        story_h = remaining
+    heights = {
+        "header": header_h,
+        "sources": sources_h,
+        "now": now_h,
+        "story": story_h,
+        "model": model_h,
+        "activity": activity_h,
+    }
     laid_out = []
     for name, lines in sections:
         target = heights.get(name, 0)

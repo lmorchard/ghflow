@@ -217,6 +217,14 @@ class BuildViewTests(unittest.TestCase):
         self.assertEqual(watch._metric_url("http://127.0.0.1:1235/"),
                          "http://127.0.0.1:1235/metrics")
 
+    def test_model_keeps_fields_whole(self):
+        out, _notes, now = _fixture(self.tmp)
+        view = watch.build_view(out, now=now, alive=lambda pid: True)
+        lines = watch._model_lines(view, 80)
+        self.assertTrue(any("6.7 out tok/s wall" in line for line in lines))
+        self.assertTrue(any("90.0% cache hit" in line for line in lines))
+        self.assertTrue(any("p50 3.0s" in line for line in lines))
+
     def test_endpoint_metrics_join_the_model_line(self):
         out, _notes, now = _fixture(self.tmp)
         metrics = {"generation_tok_s": 42.1, "prompt_tok_s": 812.0,
@@ -231,9 +239,9 @@ class BuildViewTests(unittest.TestCase):
         self.assertIn("endpoint", view["sources"])
         frame = watch.render_frame(view, 120, 40, color=False)
         self.assertIn("MODEL", frame)
-        model_text = " ".join(watch._model_lines(view, 120))
-        self.assertIn("gen 42.1 tok/s", model_text)
-        self.assertIn("kv 38%", model_text)
+        model_lines = watch._model_lines(view, 120)
+        self.assertTrue(any("gen 42.1 tok/s" in line for line in model_lines))
+        self.assertTrue(any("kv 38%" in line for line in model_lines))
 
     def test_match_filters_activity_and_story(self):
         out, _notes, now = _fixture(self.tmp)
@@ -302,6 +310,19 @@ class RenderTests(unittest.TestCase):
                      "ACTIVITY", "MODEL", "STORY"):
             self.assertIn(text, frame)
 
+    def test_activity_and_story_use_proportional_heights(self):
+        wide = self._frame(120, 40).split("\n")
+        story = next(index for index, line in enumerate(wide) if line == "STORY")
+        activity = next(index for index, line in enumerate(wide) if line == "ACTIVITY")
+        self.assertEqual(activity - story, 10)
+        self.assertEqual(len(wide) - (activity - 1), 19)
+
+        narrow = self._frame(80, 24).split("\n")
+        story = next(index for index, line in enumerate(narrow) if line == "STORY")
+        activity = next(index for index, line in enumerate(narrow) if line == "ACTIVITY")
+        self.assertEqual(activity - story, 6)
+        self.assertEqual(len(narrow) - (activity - 1), 12)
+
     def test_activity_fills_the_rest_of_the_frame(self):
         dense = dict(self.view)
         dense["activity"] = self.view["activity"] + [
@@ -313,7 +334,7 @@ class RenderTests(unittest.TestCase):
         lines = frame.split("\n")
         start = next(index for index, line in enumerate(lines)
                      if line == "ACTIVITY") + 1
-        self.assertEqual(len(lines) - start, 16)
+        self.assertEqual(len(lines) - start, 17)
         self.assertTrue(all(line for line in lines[start:]))
 
     def test_panel_positions_do_not_move_with_content(self):
@@ -345,11 +366,13 @@ class RenderTests(unittest.TestCase):
 
     def test_activity_is_the_last_section(self):
         frame = self._frame(120, 40)
-        story = frame.index("STORY")
         model = frame.index("MODEL")
+        now = frame.index("NOW")
+        story = frame.index("STORY")
         activity = frame.index("ACTIVITY")
-        self.assertLess(story, model)
-        self.assertLess(model, activity)
+        self.assertLess(model, now)
+        self.assertLess(now, story)
+        self.assertLess(story, activity)
 
     def test_color_adds_ansi_without_changing_text(self):
         plain = self._frame(120, 40)
