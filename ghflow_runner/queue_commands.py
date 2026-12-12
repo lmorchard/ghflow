@@ -24,6 +24,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -307,12 +308,65 @@ def queue_preflight(owner, project, checkout, out, worker_cmd=None, fast_forward
     return result, 0
 
 
+HEARTBEAT_STALE_SECONDS = 600
+
+
+def _heartbeat_state(out_path, now):
+    """Return the heartbeat object and its file age, or (None, None)."""
+    path = Path(out_path) / "heartbeat.json"
+    try:
+        age = max(0.0, now - path.stat().st_mtime)
+    except OSError:
+        return None, None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, ValueError):
+        data = None
+    return (data if isinstance(data, dict) else None), age
+
+
+def _write_json_atomic(path, data):
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def reconcile_abnormal_run(out, stale_after=HEARTBEAT_STALE_SECONDS, now=None,
+                           run=subprocess.run, proc_root=None):
+    """Stamp a dead run with an abnormal stop when its heartbeat is stale."""
+    now = time.time() if now is None else float(now)
+    latest_path = Path(out) / "latest.json"
+    try:
+        data = json.loads(latest_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, ValueError):
+        return None
+    if not isinstance(data, dict) or data.get("stop_time"):
+        return None
+    if pid_alive(data.get("pid"), proc_root=proc_root, run=run):
+        return None
+    _heartbeat, age = _heartbeat_state(out, now)
+    if age is None or age <= stale_after:
+        return None
+    data["stop_time"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+    data["stop_reason"] = "abnormal"
+    data["outcome"] = "abnormal"
+    try:
+        _write_json_atomic(latest_path, data)
+    except OSError:
+        return None
+    return data
+
+
 def queue_status(out, tail=50, owner=None, project=None, select_fn=None,
-                 run=subprocess.run, proc_root=None):
+                 run=subprocess.run, proc_root=None,
+                 stale_after=HEARTBEAT_STALE_SECONDS, now=None):
     """Report a detached run's liveness, bounded log tail, and optional board counts."""
     select_fn = select_fn or queue_select
     out_path = Path(out)
     latest_path = out_path / "latest.json"
+    now = time.time() if now is None else float(now)
+    reconcile_abnormal_run(out_path, stale_after=stale_after, now=now,
+                           run=run, proc_root=proc_root)
     result = {"out": str(out_path), "latest": str(latest_path), "errors": []}
     try:
         data = json.loads(latest_path.read_text(encoding="utf-8"))
@@ -329,10 +383,16 @@ def queue_status(out, tail=50, owner=None, project=None, select_fn=None,
     running = pid_alive(pid, proc_root=proc_root, run=run)
     exit_code = data.get("exit_code")
     log_path = data.get("log_path")
+    heartbeat, heartbeat_age = _heartbeat_state(out_path, now)
     result.update({
         "pid": pid, "running": running, "state": "running" if running else "exited",
         "start_time": data.get("start_time"), "stop_time": data.get("stop_time"),
         "exit_code": exit_code, "log_path": log_path,
+        "stop_reason": data.get("stop_reason"),
+        "heartbeat": heartbeat,
+        "heartbeat_age_s": round(heartbeat_age, 1) if heartbeat_age is not None else None,
+        "heartbeat_stale": (heartbeat_age is not None
+                            and heartbeat_age > stale_after),
         "tail": tail_lines(log_path, tail) if isinstance(log_path, str) and log_path else [],
     })
     if not running:

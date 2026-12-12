@@ -403,9 +403,12 @@ def _banner(view, paused, stale_after):
     if state == "unrecorded":
         return "EXIT UNRECORDED - dead pid, no stop record"
     if state == "live":
-        age = (view.get("now") or {}).get("last_event_age_s")
+        now = view.get("now") or {}
+        heartbeat = now.get("heartbeat_age_s")
+        age = heartbeat if heartbeat is not None else now.get("last_event_age_s")
         if age is not None and age > stale_after:
-            return f"STALE - no event for {_duration(age)}"
+            source = "heartbeat" if heartbeat is not None else "event"
+            return f"STALE - no {source} for {_duration(age)}"
     errors = view.get("errors") or []
     if errors:
         return f"{len(errors)} READ ERROR(S) - see --json"

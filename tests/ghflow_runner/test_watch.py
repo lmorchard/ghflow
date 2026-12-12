@@ -768,6 +768,12 @@ class LiveLoopTests(unittest.TestCase):
         live = {"source_ok": True, "run": {"state": "live"},
                 "now": {"last_event_age_s": 301}, "errors": []}
         self.assertIn("STALE", watch._banner(live, False, 300))
+        heartbeat = {"source_ok": True, "run": {"state": "live"},
+                     "now": {"heartbeat_age_s": 301, "last_event_age_s": 0},
+                     "errors": []}
+        banner = watch._banner(heartbeat, False, 300)
+        self.assertIn("STALE", banner)
+        self.assertIn("heartbeat", banner)
         self.assertIn("PAUSED", watch._banner(live, True, 300))
         missing = {"source_ok": False, "out": "/missing", "run": {},
                    "now": {}, "errors": []}
