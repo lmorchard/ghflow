@@ -1469,7 +1469,7 @@ class ParentSubIssueTests(unittest.TestCase):
                 if args[:1] == ("facts",):
                     return {"project_facts": {"present": True, "stale_sources": []}}, 0
                 if args[:3] == ("exec", "--", "git"):
-                    if "push" in args:
+                    if "fetch" in args or "push" in args:
                         return {}, 0
                     subprocess.run(["git", *args[3:]], cwd=root, check=True,
                                    capture_output=True, text=True)
@@ -3466,10 +3466,14 @@ class AutoMergeTests(unittest.TestCase):
                     facts, {"cwd": str(primary_root)}, Path(tmp), cli_fn=fake_cli)
 
             self.assertEqual(record["status"], "refreshed", record)
-            self.assertEqual(len(exec_cwds), 3)
-            for _, used_cwd in exec_cwds:
-                self.assertEqual(used_cwd, record["path"])
-                self.assertNotEqual(used_cwd, str(primary_root))
+            writes = [args for args, _ in exec_cwds
+                      if any(operation in args for operation in ("add", "commit", "push"))]
+            self.assertEqual(len(writes), 3)
+            for args, used_cwd in exec_cwds:
+                if "fetch" in args:
+                    self.assertIn(used_cwd, (str(primary_root), record["path"]))
+                else:
+                    self.assertEqual(used_cwd, record["path"])
 
 
 class BoardReconcileTests(unittest.TestCase):

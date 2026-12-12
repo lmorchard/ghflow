@@ -1898,8 +1898,8 @@ FACTS_REFRESH_BRANCH_PREFIX = "facts-refresh-"
 FACTS_REFRESH_TITLE = "chore(ghflow): refresh project facts"
 FACTS_REFRESH_COMMIT = "chore(ghflow): refresh project facts source hashes"
 # Only the required-PR / required-check refusal is a protected default branch.
-# A bare GH013, a network or auth failure, or a non-fast-forward rejection is
-# not: opening a PR cannot repair it, so it stays an error (ghflow#362).
+# A non-fast-forward rejection is a refresh race: fetch and retry. A bare GH013,
+# a network failure, or an auth failure is not repairable here (ghflow#362).
 PROTECTED_BRANCH_REFUSAL_MARKERS = (
     "changes must be made through a pull request",
     "required status check",
@@ -1918,6 +1918,59 @@ def is_protected_branch_refusal(output):
     """Return True only for the required-PR / required-check refusal text."""
     text = push_refusal_text(output).lower()
     return any(marker in text for marker in PROTECTED_BRANCH_REFUSAL_MARKERS)
+
+
+NON_FAST_FORWARD_MARKERS = (
+    "non-fast-forward",
+    "fetch first",
+    "failed to push some refs",
+    "[rejected]",
+)
+
+
+def is_non_fast_forward_refusal(output):
+    """Return True for a push rejected because the remote branch moved."""
+    text = push_refusal_text(output).lower()
+    return (any(marker in text for marker in NON_FAST_FORWARD_MARKERS)
+            and not is_protected_branch_refusal(output))
+
+
+def refresh_facts_base(worktree_path, default_branch, cli_fn=run_cli):
+    """Fetch origin and rebase the facts refresh worktree onto it."""
+    fetched, code = cli_fn("exec", "--", "git", "fetch", "origin", cwd=worktree_path)
+    if code != 0:
+        return f"fetch failed: {fetched}"
+    rebased, code = cli_fn("exec", "--", "git", "rebase", f"origin/{default_branch}",
+                           cwd=worktree_path)
+    if code != 0:
+        cli_fn("exec", "--", "git", "rebase", "--abort", cwd=worktree_path)
+        return f"rebase failed: {rebased}"
+    return None
+
+
+def retry_facts_push(worktree_path, default_branch, cli_fn=run_cli):
+    """Rebase onto the moved origin, refresh again, and retry one push."""
+    base_error = refresh_facts_base(worktree_path, default_branch, cli_fn=cli_fn)
+    if base_error:
+        return None, base_error
+    refreshed, code = cli_fn("facts", "refresh", "--path", worktree_path, cwd=worktree_path)
+    if code != 0:
+        return None, f"the refresh failed after rebase: {refreshed}"
+    if isinstance(refreshed, dict) and refreshed.get("changed"):
+        staged, code = cli_fn("exec", "--", "git", "add", "--", ".ghflow/project.md",
+                              cwd=worktree_path)
+        if code != 0:
+            return None, f"staging after rebase failed: {staged}"
+        amended, code = cli_fn("exec", "--", "git", "commit", "--amend", "--no-edit",
+                               cwd=worktree_path)
+        if code != 0:
+            return None, f"amending after rebase failed: {amended}"
+    pushed, code = cli_fn("exec", "--", "git", "push", "origin",
+                          f"HEAD:{default_branch}", cwd=worktree_path)
+    if code != 0:
+        return None, f"the retry push failed: {pushed}"
+    head = git_output(["rev-parse", "HEAD"], cwd=worktree_path)
+    return {"head": head, "push": pushed}, None
 
 
 def read_facts_at_ref(ref, cwd):
@@ -2163,6 +2216,9 @@ def prepare_facts_worktree(repo_root, default_branch, cli_fn=run_cli):
     stamp = time.strftime("%Y%m%d-%H%M%S")
     branch = f"facts-refresh-{stamp}"
     path = Path(repo_root) / ".claude" / "worktrees" / branch
+    fetched, fetch_code = cli_fn("exec", "--", "git", "fetch", "origin", cwd=repo_root)
+    if fetch_code != 0:
+        print(f"[{time.strftime('%X')}] Facts refresh fetch warning: {fetched}", flush=True)
     out, code = cli_fn("exec", "--", "git", "worktree", "add", "-b", branch, str(path),
                        f"origin/{default_branch}", cwd=repo_root)
     if code != 0:
@@ -2209,6 +2265,10 @@ def dispatch_facts_refresh(facts_out, options, notes_dir, cli_fn=run_cli, sessio
         record["reason"] = "The runner could not create the refresh worktree."
         return record, None
     record.update(branch=worktree["branch"], path=worktree["path"])
+    base_error = refresh_facts_base(worktree["path"], default_branch, cli_fn=cli_fn)
+    if base_error:
+        record["reason"] = f"The refresh base could not be updated: {base_error}"
+        return record, None
 
     # The refresh rewrites frontmatter hashes only; the body prose is unchanged.
     # That is a deterministic edit, so it runs as code instead of a model session
@@ -2276,6 +2336,17 @@ def dispatch_facts_refresh(facts_out, options, notes_dir, cli_fn=run_cli, sessio
         print(f"[{time.strftime('%X')}] Project facts refreshed and pushed to {default_branch} at {head[:8]}.",
               flush=True)
         return record, str(refreshed)
+    if is_non_fast_forward_refusal(pushed):
+        retried, error = retry_facts_push(worktree["path"], default_branch, cli_fn=cli_fn)
+        if retried:
+            record.update(status="refreshed", head=retried["head"], mode="direct",
+                          recovery="rebase-retry")
+            print(f"[{time.strftime('%X')}] Facts refresh push raced origin; rebased and retried "
+                  f"at {(retried['head'] or 'unknown')[:8]}.", flush=True)
+            return record, str(refreshed)
+        record["reason"] = (f"The refresh push raced origin/{default_branch} and the rebase retry "
+                            f"failed: {error}")
+        return record, None
     if not is_protected_branch_refusal(pushed):
         record["reason"] = f"The refresh could not push to {default_branch}: {pushed}"
         return record, None

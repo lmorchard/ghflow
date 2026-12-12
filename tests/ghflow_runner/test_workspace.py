@@ -164,6 +164,16 @@ class FactsRefreshProtectedBranchTests(unittest.TestCase):
                          "headRefOid": self._remote_head(remote, root, "facts-refresh-old")}],
                 "urls": {url: "facts-refresh-old"}}
 
+    def test_non_fast_forward_is_its_own_refusal(self):
+        self.assertTrue(run_queue.is_non_fast_forward_refusal(
+            {"stderr": "! [rejected] main -> main (fetch first)"}))
+        self.assertTrue(run_queue.is_non_fast_forward_refusal(
+            {"stderr": " ! [rejected] HEAD -> main (non-fast-forward)"}))
+        self.assertFalse(run_queue.is_non_fast_forward_refusal(
+            {"stderr": "fatal: Authentication failed"}))
+        self.assertFalse(run_queue.is_non_fast_forward_refusal(
+            {"stderr": "Changes must be made through a pull request."}))
+
     def test_only_the_required_pr_or_check_text_is_a_protected_refusal(self):
         self.assertTrue(run_queue.is_protected_branch_refusal(
             {"stderr": "Changes must be made through a pull request."}))
@@ -370,9 +380,41 @@ class FactsRefreshProtectedBranchTests(unittest.TestCase):
             self.assertIn("fallback also failed", record["reason"])
             self.assertIn("could not be pushed", record["reason"])
 
+    def test_non_fast_forward_push_is_retried_after_rebase(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            primary, remote = self._repo(tmp)
+            state = {"prs": [], "urls": {}}
+            base = self._cli(remote, root, state, refusal=None)
+            raced = {"advanced": False, "push": False}
+
+            def cli(*args, cwd=None):
+                if args[:2] == ("facts", "refresh") and not raced["advanced"]:
+                    self._git(["commit", "--allow-empty", "-m", "origin raced"], primary)
+                    self._git(["push", "origin", "main"], primary)
+                    raced["advanced"] = True
+                if args[:3] == ("exec", "--", "git") and "HEAD:main" in args:
+                    if not raced["push"]:
+                        raced["push"] = True
+                        return {"stderr": "! [rejected] main -> main (fetch first)"}, 1
+                    proc = subprocess.run(["git", *args[3:]], cwd=cwd,
+                                          capture_output=True, text=True)
+                    return {"raw": proc.stdout}, proc.returncode
+                return base(*args, cwd=cwd)
+
+            record, path = run_queue.dispatch_facts_refresh(
+                self._facts(primary), {"cwd": str(primary)}, Path(tmp), cli_fn=cli)
+
+            self.assertEqual(record["status"], "refreshed", record)
+            self.assertEqual(record["recovery"], "rebase-retry")
+            self.assertEqual(record["mode"], "direct")
+            self.assertIsNotNone(path)
+            remote_facts = self._git(["--git-dir", str(remote), "show",
+                                      "main:.ghflow/project.md"], root)
+            self.assertEqual(remote_facts, self.NEW.strip())
+
     def test_unrelated_push_errors_do_not_invoke_the_fallback(self):
-        for refusal in ("! [rejected] main -> main (non-fast-forward)",
-                        "fatal: Authentication failed for 'https://github.com/o/r'",
+        for refusal in ("fatal: Authentication failed for 'https://github.com/o/r'",
                         "error: GH013: Repository rule violations found for refs/heads/main.",
                         "fatal: unable to access remote: Could not resolve host"):
             with tempfile.TemporaryDirectory() as tmp:
