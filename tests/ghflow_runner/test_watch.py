@@ -3,6 +3,7 @@
 import contextlib
 import io
 import json
+import re
 import shutil
 import sys
 import tempfile
@@ -294,24 +295,70 @@ class RenderTests(unittest.TestCase):
 
     def test_fits_120_by_40(self):
         frame = self._frame(120, 40)
-        lines = frame.splitlines()
-        self.assertLessEqual(len(lines), 40)
+        lines = frame.split("\n")
+        self.assertEqual(len(lines), 40)
         self.assertTrue(all(len(line) <= 120 for line in lines))
         for text in ("#2287", "implement-issue", "git status", "draft PR",
                      "ACTIVITY", "MODEL", "STORY"):
             self.assertIn(text, frame)
 
+    def test_panel_positions_do_not_move_with_content(self):
+        dense = dict(self.view)
+        dense["activity"] = self.view["activity"] + [
+            {"kind": "text", "at": index, "text": f"extra event {index}"}
+            for index in range(30)
+        ]
+        dense["story"] = self.view["story"] + [
+            {"kind": "selected", "time": "23:59",
+             "issue": "https://github.com/o/r/issues/2400",
+             "step": "implement-issue"} for _index in range(12)
+        ]
+        base = watch.render_frame(self.view, 120, 40, color=False,
+                                  activity=14, story=10)
+        busy = watch.render_frame(dense, 120, 40, color=False,
+                                  activity=14, story=10)
+
+        def positions(frame):
+            found = {}
+            for index, line in enumerate(frame.splitlines()):
+                for title in ("NOW", "STORY", "MODEL", "ACTIVITY"):
+                    if line == title or line.startswith(title + "  "):
+                        found.setdefault(title, index)
+            return found
+
+        self.assertEqual(positions(base), positions(busy))
+        self.assertEqual(len(busy.split("\n")), 40)
+
+    def test_activity_is_the_last_section(self):
+        frame = self._frame(120, 40)
+        story = frame.index("STORY")
+        model = frame.index("MODEL")
+        activity = frame.index("ACTIVITY")
+        self.assertLess(story, model)
+        self.assertLess(model, activity)
+
+    def test_color_adds_ansi_without_changing_text(self):
+        plain = self._frame(120, 40)
+        colored = watch.render_frame(self.view, 120, 40, color=True,
+                                     activity=14, story=10)
+        self.assertIn("\x1b[", colored)
+        stripped = re.sub(r"\x1b\[[0-9;]*m", "", colored)
+        self.assertEqual(stripped, plain)
+        self.assertIn("\x1b[36m", colored)
+        self.assertIn("\x1b[2m", colored)
+        self.assertTrue(all(len(line) <= 120 for line in stripped.splitlines()))
+
     def test_fits_80_by_24(self):
         frame = self._frame(80, 24)
-        lines = frame.splitlines()
-        self.assertLessEqual(len(lines), 24)
+        lines = frame.split("\n")
+        self.assertEqual(len(lines), 24)
         self.assertTrue(all(len(line) <= 80 for line in lines))
         self.assertIn("ghflow watch", frame)
 
     def test_fits_40_by_15(self):
         frame = self._frame(40, 15)
-        lines = frame.splitlines()
-        self.assertLessEqual(len(lines), 15)
+        lines = frame.split("\n")
+        self.assertEqual(len(lines), 15)
         self.assertTrue(all(len(line) <= 40 for line in lines))
         self.assertIn("ghflow watch", frame)
 
