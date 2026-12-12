@@ -4,11 +4,14 @@ import contextlib
 import io
 import json
 import shutil
+import sys
 import tempfile
 import time
 import unittest
 from datetime import datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 from ghflow_runner import cli as runner_cli
 from ghflow_runner import watch
@@ -245,11 +248,14 @@ class CliTests(unittest.TestCase):
         self.assertTrue(payload["source_ok"])
         self.assertEqual(payload["now"]["issue_number"], 2287)
 
-    def test_requires_once_or_json(self):
-        with contextlib.redirect_stderr(io.StringIO()):
+    def test_live_mode_requires_a_terminal(self):
+        with patch.object(sys.stdin, "isatty", return_value=False), \
+             patch.object(sys.stdout, "isatty", return_value=False), \
+             contextlib.redirect_stderr(io.StringIO()) as error:
             with self.assertRaises(SystemExit) as caught:
                 watch.main(["--out", str(self.out)])
         self.assertEqual(caught.exception.code, 2)
+        self.assertIn("terminal", error.getvalue())
 
     def test_missing_run_returns_one(self):
         output = io.StringIO()
@@ -264,6 +270,83 @@ class CliTests(unittest.TestCase):
             code = runner_cli.main(["watch", "--out", str(self.out), "--json"])
         self.assertEqual(code, 0)
         self.assertEqual(json.loads(output.getvalue())["schema"], "ghflow-watch/1")
+
+
+class FakeScreen:
+    """A curses-shaped screen that records frames and replays keys."""
+
+    def __init__(self, size=(24, 100), keys=("q",), sizes=None):
+        self.size = size
+        self.sizes = list(sizes or [])
+        self.keys = list(keys)
+        self.rows = []
+        self.frames = []
+
+    def getmaxyx(self):
+        if self.sizes:
+            self.size = self.sizes.pop(0)
+        return self.size
+
+    def erase(self):
+        self.rows = []
+
+    def addnstr(self, row, col, text, count, attr=0):
+        self.rows.append((row, col, str(text)[:count], attr))
+
+    def refresh(self):
+        self.frames.append(list(self.rows))
+
+    def getch(self):
+        if not self.keys:
+            return ord("q")
+        key = self.keys.pop(0)
+        return ord(key) if isinstance(key, str) else key
+
+
+def _live_args(out, interval=0.0, stale_after=300.0, activity=12, story=12):
+    return SimpleNamespace(out=str(out), interval=interval, stale_after=stale_after,
+                           activity=activity, story=story, no_color=True)
+
+
+class LiveLoopTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.out, _notes, now = _fixture(self.tmp)
+        self.view = watch.build_view(self.out, now=now, alive=lambda pid: True)
+
+    def _run(self, screen):
+        return watch._live_loop(
+            screen, _live_args(self.out),
+            build_fn=lambda out: self.view, clock=lambda: 0.0, attrs=None)
+
+    def test_quits_and_pauses(self):
+        screen = FakeScreen(keys=("p", "q"))
+        code = self._run(screen)
+        self.assertEqual(code, 0)
+        self.assertTrue(screen.frames)
+        self.assertTrue(any("ghflow watch" in row[2]
+                            for frame in screen.frames for row in frame))
+        self.assertTrue(any("PAUSED" in row[2]
+                            for frame in screen.frames for row in frame))
+
+    def test_resize_reclips(self):
+        screen = FakeScreen(keys=(-1, "q"), sizes=[(24, 100), (12, 50)])
+        self._run(screen)
+        self.assertGreaterEqual(len(screen.frames), 2)
+        self.assertTrue(all(len(row[2]) <= 50 for row in screen.frames[-1]))
+
+    def test_banner_states(self):
+        unrecorded = {"source_ok": True, "run": {"state": "unrecorded"},
+                      "now": {}, "errors": []}
+        self.assertIn("EXIT UNRECORDED", watch._banner(unrecorded, False, 300))
+        live = {"source_ok": True, "run": {"state": "live"},
+                "now": {"last_event_age_s": 301}, "errors": []}
+        self.assertIn("STALE", watch._banner(live, False, 300))
+        self.assertIn("PAUSED", watch._banner(live, True, 300))
+        missing = {"source_ok": False, "out": "/missing", "run": {},
+                   "now": {}, "errors": []}
+        self.assertIn("NO RUN STATE", watch._banner(missing, False, 300))
 
 
 if __name__ == "__main__":
