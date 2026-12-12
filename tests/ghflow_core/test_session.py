@@ -106,5 +106,58 @@ class TagsSignalTests(unittest.TestCase):
         self.assertEqual(parsed["tool_signals"].get("tags", 0), 0)
 
 
+class ActivityEventTests(unittest.TestCase):
+    """The read-only view keeps prose, tool results, and timestamps."""
+
+    def test_events_keep_text_tools_results_and_times(self):
+        events = [
+            {"type": "step_start", "timestamp": 1000, "sessionID": "ses_x",
+             "part": {"type": "step-start"}},
+            {"type": "text", "timestamp": 1100,
+             "part": {"type": "text", "text": "First prose."}},
+            {"type": "text", "timestamp": 1200,
+             "part": {"type": "text", "text": "Second prose."}},
+            {"type": "tool_use", "timestamp": 1300,
+             "part": {"type": "tool", "tool": "shell",
+                      "state": {"status": "completed",
+                                "input": {"command": "cd /work/tree && git status"},
+                                "output": "On branch main\nnothing to commit"}}},
+            {"type": "step_finish", "timestamp": 1400,
+             "part": {"type": "step-finish",
+                      "tokens": {"input": 100, "output": 20, "reasoning": 0,
+                                 "cache": {"read": 900, "write": 5}},
+                      "stop": "stop"}},
+            {"type": "future_event", "timestamp": 1500,
+             "part": {"type": "future"}},
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "session-activity.log"
+            log.write_text("\n".join(json.dumps(event) for event in events)
+                           + "\n" + '{"type":"text"')
+            parsed = session.parse_session_events(log)
+
+        self.assertEqual(parsed["session_id"], "ses_x")
+        self.assertEqual(parsed["turns"], 1)
+        self.assertEqual(
+            [event["text"] for event in parsed["events"] if event["kind"] == "text"],
+            ["First prose.", "Second prose."])
+        tool = next(event for event in parsed["events"] if event["kind"] == "tool")
+        self.assertEqual(tool["summary"], "git status")
+        self.assertEqual(tool["result"], "On branch main")
+        self.assertEqual(tool["status"], "completed")
+        finish = next(event for event in parsed["events"]
+                      if event["kind"] == "step_finish")
+        self.assertEqual(finish["duration_ms"], 400)
+        self.assertEqual(finish["context_tokens"], 1005)
+        self.assertEqual(parsed["tokens"]["cache_read"], 900)
+        self.assertEqual(parsed["last_event_ms"], 1500)
+
+    def test_missing_log_reports_an_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            parsed = session.parse_session_events(Path(tmp) / "missing.log")
+        self.assertIn("not found", parsed["error"])
+        self.assertEqual(parsed["events"], [])
+
+
 if __name__ == "__main__":
     unittest.main()

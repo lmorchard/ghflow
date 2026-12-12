@@ -1,0 +1,1096 @@
+"""Read-only one-shot view of a controller run.
+
+The view reads the run's existing artifacts and never writes. It does not call
+a model, read GitHub, or change run state. ``--once`` prints one text frame;
+``--json`` prints the same data as a structured object.
+"""
+
+import argparse
+import json
+import re
+import shutil
+import sys
+import textwrap
+import time
+from datetime import datetime
+from pathlib import Path
+
+from ghflow_core import session_log
+
+from .queue_commands import pid_alive
+
+SCHEMA = "ghflow-watch/1"
+DEFAULT_WIDTH = 120
+DEFAULT_HEIGHT = 40
+ACTIVITY_LIMIT = 40
+STORY_LIMIT = 30
+
+RUN_LINE = re.compile(r"^\[(\d{2}):(\d{2}):(\d{2})\]\s?(.*)$")
+MONITOR_FIELD = re.compile(r"(\w+)=(\S+)")
+SUBJECT_LINE = re.compile(r"(\S+)\s+\((.*?)\)\s+in\s+(.+?)(?:;|$)")
+ISSUE_NUMBER = re.compile(r"/(?:issues|pull)/(\d+)")
+
+RESET = "\x1b[0m"
+BOLD = "\x1b[1m"
+RED = "\x1b[31m"
+GREEN = "\x1b[32m"
+YELLOW = "\x1b[33m"
+CYAN = "\x1b[36m"
+DIM = "\x1b[2m"
+
+STORY_LABELS = {
+    "selected": "selected",
+    "skipped": "skipped",
+    "session_start": "session",
+    "session_end": "session",
+    "pr": "draft PR",
+    "worktree": "worktree",
+    "publish": "publish",
+    "merge": "merge",
+    "park": "park",
+    "warning": "warning",
+    "info": "info",
+    "abort": "abort",
+}
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(
+        prog="ghflow-runner watch",
+        description="Print a read-only view of one controller run.")
+    parser.add_argument("--out", required=True,
+                        help="state directory holding latest.json, run.log, and run.pid")
+    parser.add_argument("--once", action="store_true",
+                        help="print one text frame and exit")
+    parser.add_argument("--json", action="store_true",
+                        help="print the structured view as JSON")
+    parser.add_argument("--width", type=int, default=0,
+                        help="frame width in columns (default: terminal width, or 120)")
+    parser.add_argument("--height", type=int, default=0,
+                        help="frame height in rows (default: terminal height, or 40)")
+    parser.add_argument("--activity", type=int, default=12,
+                        help="maximum activity lines in the frame (default 12)")
+    parser.add_argument("--story", type=int, default=12,
+                        help="maximum story lines in the frame (default 12)")
+    parser.add_argument("--no-color", action="store_true",
+                        help="do not use ANSI color")
+    return parser
+
+
+def main(argv=None):
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.width < 0 or args.height < 0 or args.activity < 0 or args.story < 0:
+        parser.error("--width, --height, --activity, and --story must be 0 or greater")
+    if not args.once and not args.json:
+        parser.error("the live loop is not implemented in this slice; pass --once or --json")
+
+    view = build_view(args.out)
+    if args.json:
+        sys.stdout.write(json.dumps(view, indent=2) + "\n")
+    else:
+        size = shutil.get_terminal_size((DEFAULT_WIDTH, DEFAULT_HEIGHT))
+        width = args.width or (size.columns if sys.stdout.isatty() else DEFAULT_WIDTH)
+        height = args.height or (size.lines if sys.stdout.isatty() else DEFAULT_HEIGHT)
+        color = (not args.no_color) and sys.stdout.isatty()
+        sys.stdout.write(render_frame(view, width, height, color=color,
+                                      activity=args.activity, story=args.story) + "\n")
+    return 0 if view.get("source_ok") else 1
+
+
+# -- view building -----------------------------------------------------
+
+
+def build_view(out, now=None, alive=pid_alive,
+               activity_limit=ACTIVITY_LIMIT, story_limit=STORY_LIMIT):
+    """Build one run view from files, without writing or calling the network."""
+    out = Path(out)
+    now = float(time.time() if now is None else now)
+    view = {
+        "schema": SCHEMA,
+        "generated": _iso(now),
+        "out": str(out),
+        "source_ok": False,
+        "sources": {},
+        "run": {},
+        "now": {},
+        "model": {},
+        "story": [],
+        "story_total": 0,
+        "activity": [],
+        "activity_total": 0,
+        "session": {},
+        "errors": [],
+    }
+
+    latest_path = out / "latest.json"
+    latest, latest_error = _read_json(latest_path)
+    if latest_error:
+        view["errors"].append({"part": "latest", "error": latest_error})
+    elif latest is not None:
+        view["sources"]["latest"] = _source(latest_path, now)
+
+    log_path = out / "run.log"
+    if latest and isinstance(latest.get("log_path"), str) and latest["log_path"]:
+        log_path = Path(latest["log_path"])
+    log_text, log_error = _read_text(log_path)
+    if log_text is None and log_path != out / "run.log":
+        fallback = out / "run.log"
+        fallback_text, fallback_error = _read_text(fallback)
+        if fallback_text is not None:
+            log_path, log_text, log_error = fallback, fallback_text, fallback_error
+    view["source_ok"] = latest is not None or log_text is not None
+
+    if latest:
+        _fill_run(view["run"], latest, now, alive)
+    else:
+        view["run"].update({"state": "unknown", "pid": None, "running": None})
+
+    parsed_log = {"story": [], "now": {}, "notes_dir": None, "last_session_log": None}
+    if log_text is not None:
+        lines = log_text.splitlines()
+        view["sources"]["run_log"] = _source(log_path, now, lines=len(lines))
+        parsed_log = parse_run_log(lines, day=_run_day(latest), now=now)
+        view["story"] = parsed_log["story"][-story_limit:]
+        view["story_total"] = len(parsed_log["story"])
+        view["now"].update(parsed_log["now"])
+    if log_error:
+        view["errors"].append({"part": "run_log", "error": log_error})
+
+    notes_dir = parsed_log.get("notes_dir")
+    if notes_dir:
+        monitor, monitor_error = _read_json(notes_dir / "monitor.json")
+        if monitor is not None:
+            _apply_monitor(view, monitor, now, notes_dir)
+        elif monitor_error:
+            view["errors"].append({"part": "monitor", "error": monitor_error})
+
+        handoff = _newest_handoff(notes_dir, view["now"].get("step"),
+                                  view["now"].get("issue"))
+        if handoff is not None:
+            handoff_text, handoff_error = _read_text(handoff)
+            if handoff_text is not None:
+                view["sources"]["handoff"] = _source(handoff, now)
+                _apply_handoff(view, handoff_text)
+            elif handoff_error:
+                view["errors"].append({"part": "handoff", "error": handoff_error})
+
+    session_path = parsed_log.get("last_session_log")
+    if session_path is None and notes_dir and Path(notes_dir).is_dir():
+        candidates = _newest(Path(notes_dir).glob("session-*.log"))
+        session_path = candidates[0] if candidates else None
+    if session_path is not None and Path(session_path).is_file():
+        session = session_log.parse_session_events(session_path)
+        view["sources"]["session"] = _source(
+            session_path, now, events=len(session["events"]))
+        view["activity"] = session["events"][-activity_limit:]
+        view["activity_total"] = len(session["events"])
+        view["session"] = {
+            key: session.get(key) for key in
+            ("session_id", "turns", "tokens", "context_tokens", "last_turn",
+             "last_tokens", "started_ms", "last_event_ms", "abort_reason", "error")
+        }
+        if session.get("error"):
+            view["errors"].append({"part": "session", "error": session["error"]})
+        _apply_session(view, session, now)
+    elif session_path is not None:
+        view["errors"].append({"part": "session", "error": f"{session_path} does not exist"})
+
+    heartbeat, heartbeat_error = _read_json(out / "heartbeat.json")
+    if heartbeat is not None:
+        view["sources"]["heartbeat"] = _source(out / "heartbeat.json", now)
+        age = _heartbeat_age(heartbeat, now)
+        if age is not None:
+            view["now"]["heartbeat_age_s"] = age
+    elif heartbeat_error:
+        # A missing heartbeat is normal until #459 lands; any other read error
+        # belongs in the report.
+        if not heartbeat_error.endswith("does not exist"):
+            view["errors"].append({"part": "heartbeat", "error": heartbeat_error})
+
+    _finish_view(view, now)
+    return view
+
+
+def _finish_view(view, now):
+    now_fields = view["now"]
+    run = view["run"]
+    issue = now_fields.get("issue")
+    if issue:
+        now_fields["issue_number"] = _issue_number(issue)
+    if not now_fields.get("issue_title"):
+        now_fields["issue_title"] = None
+
+    ages = []
+    for key in ("run_log", "session"):
+        source = view["sources"].get(key)
+        if source and source.get("age_s") is not None:
+            ages.append(source["age_s"])
+    if ages:
+        now_fields["last_event_age_s"] = min(ages)
+
+    if now_fields.get("alert_count") is None:
+        now_fields["alert_count"] = None
+    if run.get("remaining_s") is None and now_fields.get("remaining_minutes") is not None:
+        run["remaining_s"] = int(float(now_fields["remaining_minutes"]) * 60)
+
+
+def _fill_run(run, latest, now, alive):
+    pid = latest.get("pid")
+    run.update({
+        "pid": pid,
+        "start_time": latest.get("start_time"),
+        "stop_time": latest.get("stop_time"),
+        "exit_code": latest.get("exit_code"),
+        "hours": latest.get("hours"),
+        "floor_minutes": latest.get("floor_minutes"),
+        "model": latest.get("model"),
+        "review_model": latest.get("review_model"),
+        "checkout": latest.get("controller_checkout"),
+        "checkout_head": latest.get("checkout_head"),
+        "ready_depth": latest.get("ready_depth_at_launch"),
+    })
+    running = None
+    if pid:
+        try:
+            running = bool(alive(pid))
+        except (OSError, TypeError, ValueError):
+            running = None
+    run["running"] = running
+    exit_code = latest.get("exit_code")
+    stop = _parse_iso(latest.get("stop_time"))
+    if running:
+        state = "live"
+    elif stop is not None or exit_code is not None:
+        state = "completed" if exit_code == 0 else "stopped"
+    elif pid:
+        state = "unrecorded"
+    else:
+        state = "unknown"
+    run["state"] = state
+    start = _parse_iso(latest.get("start_time"))
+    if start is not None:
+        end = stop.timestamp() if stop is not None else now
+        run["elapsed_s"] = max(0, int(end - start.timestamp()))
+    hours = latest.get("hours")
+    if isinstance(hours, (int, float)) and run.get("elapsed_s") is not None:
+        run["remaining_s"] = max(0, int(float(hours) * 3600 - run["elapsed_s"]))
+
+
+def _apply_monitor(view, monitor, now, notes_dir):
+    view["sources"]["monitor"] = _source(
+        Path(notes_dir) / "monitor.json", now, updated=monitor.get("updated"))
+    now_fields = view["now"]
+    monitor_issue = monitor.get("issue")
+    same_issue = (not monitor_issue or not now_fields.get("issue")
+                  or monitor_issue == now_fields.get("issue"))
+    for key in ("phase", "issue", "step", "head", "ci", "review"):
+        value = monitor.get(key)
+        if key in ("head", "ci", "review"):
+            if same_issue:
+                now_fields[key] = value if value not in (None, "-") else None
+            continue
+        if value in (None, "-"):
+            continue
+        if key in ("issue", "step") and now_fields.get(key):
+            continue
+        now_fields[key] = value
+    remaining = monitor.get("remaining_minutes")
+    if remaining is None:
+        remaining = (monitor.get("budget") or {}).get("remaining_minutes")
+    if remaining is not None:
+        now_fields["remaining_minutes"] = remaining
+        view["run"]["remaining_s"] = int(float(remaining) * 60)
+    alerts = [item for item in monitor.get("alerts") or []
+              if isinstance(item, dict) and item.get("state") == "alert"]
+    now_fields["alerts"] = alerts
+    now_fields["alert_count"] = len(alerts)
+
+    tokens = monitor.get("tokens") or {}
+    if isinstance(tokens.get("run"), dict):
+        view["model"]["tokens"] = tokens["run"]
+    sessions = monitor.get("sessions")
+    if isinstance(sessions, list) and sessions:
+        last = sessions[-1] if isinstance(sessions[-1], dict) else {}
+        view["model"]["sessions"] = sessions
+        if last.get("total_turns") is not None:
+            view["model"]["turns"] = last["total_turns"]
+        if last.get("max_turns") is not None:
+            view["model"]["max_turns"] = last["max_turns"]
+            now_fields["max_turns"] = last["max_turns"]
+        if last.get("context_tokens") is not None:
+            view["model"]["context_tokens"] = last["context_tokens"]
+        if isinstance(last.get("tokens"), dict):
+            view["model"]["last_tokens"] = last["tokens"]
+        if last.get("session"):
+            now_fields["session"] = last["session"]
+        if last.get("turns_since_last_mutation") is not None:
+            now_fields["turns_since_last_mutation"] = last["turns_since_last_mutation"]
+
+
+def _apply_handoff(view, text):
+    subject = _handoff_subject(text)
+    if subject:
+        if subject.get("title"):
+            view["now"]["issue_title"] = subject["title"]
+        if subject.get("url") and not view["now"].get("issue"):
+            view["now"]["issue"] = subject["url"]
+        if subject.get("checkout") and not view["run"].get("checkout"):
+            view["run"]["checkout"] = subject["checkout"]
+    deadline = _handoff_deadline(text)
+    if deadline:
+        view["now"]["deadline"] = deadline
+
+
+def _apply_session(view, session, now):
+    tokens = session.get("tokens") or {}
+    view["model"]["tokens"] = tokens if any(tokens.values()) else view["model"].get("tokens")
+    if session.get("context_tokens") is not None:
+        view["model"]["context_tokens"] = session["context_tokens"]
+    if session.get("turns"):
+        view["model"]["turns"] = session["turns"]
+    if session.get("last_tokens") is not None:
+        view["model"]["last_tokens"] = session["last_tokens"]
+    view["model"]["output_rate"] = _output_rate(session.get("events") or [])
+    view["model"]["cache_hit"] = _cache_hit(session.get("last_tokens"))
+
+    now_fields = view["now"]
+    if session.get("session_id"):
+        now_fields["session"] = session["session_id"]
+    if session.get("turns"):
+        now_fields["turn"] = session["turns"]
+    last_event = session.get("last_event_ms")
+    started = session.get("started_ms")
+    if last_event is not None:
+        now_fields["last_event_age_s"] = max(0.0, round(now - last_event / 1000, 1))
+        if started is not None:
+            end = now * 1000 if view["run"].get("state") == "live" else last_event
+            now_fields["step_age_s"] = max(0.0, round((end - started) / 1000, 1))
+        if view["run"].get("state") in ("unrecorded", "stopped", "completed"):
+            start = _parse_iso(view["run"].get("start_time"))
+            if start is not None:
+                view["run"]["elapsed_s"] = max(0, int(last_event / 1000 - start.timestamp()))
+
+    last_text, last_tool = _last_activity(session.get("events") or [])
+    if last_text:
+        now_fields["last_text"] = last_text
+    if last_tool:
+        now_fields["last_tool"] = last_tool
+
+
+# -- run log parsing ---------------------------------------------------
+
+
+def parse_run_log(lines, day=None, now=None):
+    """Parse the runner log into orchestration events and current fields."""
+    story = []
+    now_fields = {}
+    notes_dir = None
+    last_session_log = None
+    current_at = None
+    previous_at = None
+    for line in lines:
+        match = RUN_LINE.match(line)
+        if match:
+            hour, minute, second = (int(match.group(index)) for index in (1, 2, 3))
+            message = match.group(4).strip()
+            current_at = _combine(day, hour, minute, second, previous_at, now)
+            if current_at is not None:
+                previous_at = current_at
+            if message.startswith("Logging session output to "):
+                last_session_log = Path(message[len("Logging session output to "):].strip())
+                notes_dir = last_session_log.parent
+            kind, fields = _classify(message)
+            if kind:
+                record = {"time": f"{hour:02d}:{minute:02d}:{second:02d}", "kind": kind}
+                if current_at is not None:
+                    record["at"] = _iso(current_at)
+                record.update(fields)
+                story.append(record)
+                if kind == "selected":
+                    old_issue = now_fields.get("issue")
+                    if fields.get("issue"):
+                        now_fields["issue"] = fields["issue"]
+                        if old_issue and old_issue != fields["issue"]:
+                            now_fields["head"] = None
+                            now_fields["ci"] = None
+                            now_fields["review"] = None
+                    if fields.get("step"):
+                        now_fields["step"] = fields["step"]
+                elif kind == "session_start":
+                    now_fields["session_issue"] = fields.get("issue")
+                    now_fields["session_step"] = fields.get("step")
+            continue
+        if line.startswith("Monitor:"):
+            values = dict(MONITOR_FIELD.findall(line))
+            for key, value in _monitor_values(values).items():
+                if key in ("head", "ci", "review"):
+                    now_fields[key] = value
+                    continue
+                if value is None:
+                    continue
+                if key in ("issue", "step") and now_fields.get(key):
+                    continue
+                now_fields[key] = value
+            if current_at is not None:
+                now_fields["monitor_at"] = _iso(current_at)
+                if now is not None:
+                    now_fields["monitor_age_s"] = max(0.0, round(now - current_at, 1))
+    return {
+        "story": story,
+        "now": now_fields,
+        "notes_dir": notes_dir,
+        "last_session_log": last_session_log,
+    }
+
+
+def _classify(message):
+    text = message.strip()
+    if not text:
+        return None, {}
+    if text.startswith(("[turn ", "Session ID:", "Session cwd:")):
+        return None, {}
+    if text.startswith("Selected action:"):
+        rest = text.split(":", 1)[1].strip()
+        parts = rest.split()
+        return "selected", {
+            "issue": parts[0] if parts else None,
+            "step": parts[1] if len(parts) > 1 else None,
+            "detail": rest,
+        }
+    if "exhausted-action stop" in text:
+        return "skipped", {"detail": text}
+    match = re.match(r"Starting (.+?) session for (.+?)\.\.\.$", text)
+    if match:
+        return "session_start", {"step": match.group(1), "issue": match.group(2)}
+    match = re.match(r"Session finished \(success=(True|False), id=([^)]+)\)", text)
+    if match:
+        return "session_end", {"success": match.group(1) == "True",
+                               "session": match.group(2)}
+    match = re.match(r"Opened draft PR (\S+) at (\S+)", text)
+    if match:
+        return "pr", {"url": match.group(1), "head": match.group(2)}
+    if text.startswith("Worktree created at "):
+        return "worktree", {"detail": text[len("Worktree created at "):]}
+    if text.startswith("Publishing "):
+        return "publish", {"detail": text}
+    if text.startswith(("Merging ", "Merged ")):
+        return "merge", {"detail": text}
+    if text.startswith("Parked") or text.lower().startswith("park "):
+        return "park", {"detail": text}
+    if "Terminating session" in text or "exceeded" in text:
+        return "abort", {"detail": text}
+    if text.startswith(("Warning:", "Error:", "Could not ")):
+        return "warning", {"detail": text}
+    if text.startswith("Observing queue scope"):
+        return "observe", {}
+    if text.startswith(("Review model ", "review model ", "Worker ",
+                        "Stale unattended", "Symbol index:")):
+        return "info", {"detail": text}
+    return None, {}
+
+
+def _monitor_values(fields):
+    result = {}
+    for key in ("phase", "issue", "step", "head", "ci", "review"):
+        value = fields.get(key)
+        result[key] = None if value in (None, "-") else value
+    alerts = fields.get("alerts")
+    if alerts is not None:
+        try:
+            result["alert_count"] = int(alerts)
+        except ValueError:
+            result["alert_count"] = None
+    remaining = fields.get("remaining")
+    if remaining:
+        try:
+            result["remaining_minutes"] = float(remaining.rstrip("m"))
+        except ValueError:
+            pass
+    return result
+
+
+def _combine(day, hour, minute, second, previous_at, now):
+    if day is None:
+        return None
+    try:
+        value = datetime(day.year, day.month, day.day, hour, minute, second).timestamp()
+    except (OSError, ValueError):
+        return None
+    if previous_at is not None and value < previous_at - 12 * 3600:
+        value += 86400
+    if now is not None and value > now + 3600:
+        value -= 86400
+    return value
+
+
+# -- source helpers ----------------------------------------------------
+
+
+def _read_json(path):
+    try:
+        text = Path(path).read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None, f"{path} does not exist"
+    except (OSError, UnicodeError) as error:
+        return None, str(error)
+    try:
+        data = json.loads(text)
+    except (json.JSONDecodeError, TypeError, ValueError) as error:
+        return None, f"{path} is not valid JSON: {error}"
+    if not isinstance(data, dict):
+        return None, f"{path} is not a JSON object"
+    return data, None
+
+
+def _read_text(path):
+    try:
+        return Path(path).read_text(encoding="utf-8", errors="replace"), None
+    except FileNotFoundError:
+        return None, f"{path} does not exist"
+    except OSError as error:
+        return None, str(error)
+
+
+def _source(path, now, **extra):
+    path = Path(path)
+    try:
+        age = max(0.0, round(now - path.stat().st_mtime, 1))
+    except OSError:
+        age = None
+    entry = {"path": str(path), "age_s": age}
+    entry.update(extra)
+    return entry
+
+
+def _newest(paths):
+    items = []
+    for path in paths:
+        try:
+            items.append((path.stat().st_mtime, path))
+        except OSError:
+            continue
+    items.sort(key=lambda item: item[0], reverse=True)
+    return [path for _, path in items]
+
+
+def _newest_handoff(notes_dir, step, issue=None):
+    notes_dir = Path(notes_dir)
+    if not notes_dir.is_dir():
+        return None
+    try:
+        candidates = _newest(notes_dir.glob(f"handoff-{step}-*.md")) if step else []
+        if not candidates:
+            candidates = _newest(notes_dir.glob("handoff-*.md"))
+    except OSError:
+        return None
+    if issue is None:
+        return candidates[0] if candidates else None
+    for path in candidates:
+        text, _error = _read_text(path)
+        if text is None:
+            continue
+        subject = _handoff_subject(text)
+        if subject and subject.get("url") == issue:
+            return path
+    return None
+
+
+def _handoff_subject(text):
+    for line in text.splitlines():
+        if not line.startswith("Subject:"):
+            continue
+        rest = line[len("Subject:"):].strip()
+        match = SUBJECT_LINE.match(rest)
+        if match:
+            return {"url": match.group(1), "title": match.group(2),
+                    "checkout": match.group(3)}
+        return {"url": rest.split()[0] if rest else None, "title": None,
+                "checkout": None}
+    return None
+
+
+def _handoff_deadline(text):
+    for line in text.splitlines():
+        if line.startswith("Deadline:"):
+            return line[len("Deadline:"):].strip()
+    return None
+
+
+def _run_day(latest):
+    start = _parse_iso(latest.get("start_time")) if latest else None
+    return start.date() if start is not None else None
+
+
+def _parse_iso(value):
+    if not isinstance(value, str) or not value.strip():
+        return None
+    text = value.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+0000"
+    for pattern in ("%Y-%m-%dT%H:%M:%S%z", "%Y-%m-%dT%H:%M:%S.%f%z",
+                    "%Y-%m-%d %H:%M:%S%z"):
+        try:
+            return datetime.strptime(text, pattern)
+        except ValueError:
+            continue
+    try:
+        return datetime.fromisoformat(text)
+    except ValueError:
+        return None
+
+
+def _iso(epoch):
+    return datetime.fromtimestamp(epoch).strftime("%Y-%m-%dT%H:%M:%S%z")
+
+
+def _heartbeat_age(heartbeat, now):
+    for key in ("at", "timestamp", "time"):
+        value = heartbeat.get(key)
+        if value is None:
+            continue
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            seconds = value / 1000 if value > 10_000_000_000 else value
+            return max(0.0, round(now - seconds, 1))
+        parsed = _parse_iso(str(value))
+        if parsed is not None:
+            return max(0.0, round(now - parsed.timestamp(), 1))
+    return None
+
+
+def _last_activity(events):
+    text = None
+    tool = None
+    for event in reversed(events):
+        if event.get("kind") == "text" and text is None:
+            text = event.get("text")
+        if event.get("kind") == "tool" and tool is None:
+            tool = {key: event.get(key) for key in
+                    ("tool", "summary", "result", "status", "at", "turn")}
+        if text is not None and tool is not None:
+            break
+    return text, tool
+
+
+def _output_rate(events):
+    finishes = [event for event in events
+                if event.get("kind") == "step_finish"
+                and event.get("duration_ms")
+                and isinstance(event.get("tokens"), dict)]
+    if not finishes:
+        return None
+    recent = finishes[-5:]
+    output = sum(event["tokens"].get("output", 0) for event in recent)
+    seconds = sum(event["duration_ms"] for event in recent) / 1000
+    return round(output / seconds, 1) if seconds > 0 else None
+
+
+def _cache_hit(tokens):
+    tokens = tokens if isinstance(tokens, dict) else {}
+    denominator = (tokens.get("input", 0) + tokens.get("cache_read", 0)
+                   + tokens.get("cache_write", 0))
+    if not denominator:
+        return None
+    return round(tokens.get("cache_read", 0) / denominator * 100, 1)
+
+
+def _issue_number(value):
+    match = ISSUE_NUMBER.search(str(value or ""))
+    return int(match.group(1)) if match else None
+
+
+# -- rendering ---------------------------------------------------------
+
+
+def render_frame(view, width=DEFAULT_WIDTH, height=DEFAULT_HEIGHT, color=False,
+                 activity=14, story=10):
+    """Render one text frame at a fixed size and return it as a string."""
+    width = max(40, int(width or DEFAULT_WIDTH))
+    height = max(10, int(height or DEFAULT_HEIGHT))
+    sections = []
+    header = _header_lines(view)
+    if header:
+        sections.append(("header", header))
+    source_line = _source_line(view)
+    if source_line and height >= 20:
+        sections.append(("sources", [source_line]))
+    now_lines = _now_lines(view, width)
+    if now_lines:
+        sections.append(("now", [_rule(width), "NOW"] + now_lines))
+    activity_lines = _activity_lines(view.get("activity") or [], width, activity)
+    activity_title = "ACTIVITY"
+    if _previous_session(view):
+        activity_title += " (previous session)"
+    sections.append(("activity", [_rule(width), activity_title] + activity_lines))
+    story_lines = _story_lines(view.get("story") or [], width, story)
+    if story_lines:
+        sections.append(("story", [_rule(width), "STORY"] + story_lines))
+    model_lines = _model_lines(view, width)
+    if model_lines and width >= 80:
+        sections.append(("model", [_rule(width), "MODEL"] + model_lines))
+
+    sections = _fit_sections(sections, height)
+    lines = []
+    for name, content in sections:
+        for text in content:
+            clipped = _clip(text, width)
+            lines.append(_paint(clipped, name, color))
+    if not lines:
+        lines.append(_clip("ghflow watch: no run state", width))
+    return "\n".join(lines[:height])
+
+
+def _header_lines(view):
+    run = view.get("run") or {}
+    now = view.get("now") or {}
+    state = run.get("state") or "unknown"
+    label = {"live": "live", "unrecorded": "EXIT UNRECORDED",
+             "completed": "completed", "stopped": "stopped"}.get(state, state)
+    run_id = Path(view.get("out") or "").name or "-"
+    first = f"ghflow watch  {run_id}  [{label}]"
+    age = now.get("heartbeat_age_s")
+    if age is None:
+        age = now.get("last_event_age_s")
+    if age is not None:
+        first += f"  last event {_duration(age)}"
+    elapsed = _duration(run.get("elapsed_s"))
+    if elapsed != "—":
+        first += f"  elapsed {elapsed}"
+    remaining = _duration(run.get("remaining_s"))
+    if remaining != "—":
+        first += f"  left {remaining}"
+    second = (f"pid {run.get('pid') or '—'} | {run.get('checkout') or '—'} @ "
+              f"{_short(run.get('checkout_head'), 7)} | phase {now.get('phase') or '—'}"
+              f" | {run.get('model') or '—'}")
+    return [first, second]
+
+
+def _source_line(view):
+    parts = []
+    for key in ("latest", "run_log", "monitor", "session", "handoff", "heartbeat"):
+        source = (view.get("sources") or {}).get(key)
+        if source is not None:
+            name = "launch" if key == "latest" else key
+            parts.append(f"{name} {_duration(source.get('age_s'))}")
+    errors = view.get("errors") or []
+    if errors:
+        parts.append(f"{len(errors)} read error{'s' if len(errors) != 1 else ''}")
+    return "sources: " + " | ".join(parts) if parts else ""
+
+
+def _now_lines(view, width):
+    now = view.get("now") or {}
+    lines = []
+    number = now.get("issue_number")
+    label = f"#{number}" if number is not None else (now.get("issue") or "—")
+    title = now.get("issue_title") or ""
+    lines.append(f"{label}  {title}".rstrip())
+    meta = []
+    if now.get("step"):
+        meta.append(f"step {now['step']}")
+    if now.get("session"):
+        session = f"session {_short(str(now['session']), 14)}"
+        if _previous_session(view):
+            session += " (previous)"
+        meta.append(session)
+    if now.get("turn") is not None:
+        turn = f"turn {now['turn']}"
+        if now.get("max_turns"):
+            turn += f"/{now['max_turns']}"
+        meta.append(turn)
+    if now.get("step_age_s") is not None:
+        meta.append(f"step {_duration(now['step_age_s'])}")
+    if now.get("idle_s") is not None:
+        meta.append(f"idle {_duration(now['idle_s'])}")
+    if now.get("head"):
+        meta.append(f"head {_short(now['head'], 7)}")
+    if now.get("ci"):
+        meta.append(f"ci {now['ci']}")
+    if now.get("review"):
+        meta.append(f"review {now['review']}")
+    if now.get("alert_count"):
+        meta.append(f"run alerts {now['alert_count']}")
+    if meta:
+        lines.append(" | ".join(meta))
+    alerts = _current_alerts(now)
+    if alerts:
+        first = alerts[-1]
+        lines.append(f"alert: {first.get('name') or '?'}: {first.get('message') or ''}")
+    if now.get("last_text"):
+        lines.extend(_summary_lines("last: " + now["last_text"], width, 2))
+    tool = now.get("last_tool")
+    if tool and tool.get("tool"):
+        detail = f"last tool: {tool.get('tool')}"
+        if tool.get("summary"):
+            detail += f"  {tool['summary']}"
+        lines.append(detail)
+        if tool.get("result"):
+            lines.append(f"  {tool['result']}")
+    return lines
+
+
+def _activity_lines(events, width, limit):
+    if not events:
+        return ["(no session activity yet)"]
+    selected = events[-limit:] if limit else events
+    lines = []
+    last_turn = None
+    for event in selected:
+        kind = event.get("kind")
+        clock = _clock(event.get("at"))
+        if kind == "step_start":
+            turn = event.get("turn")
+            if turn != last_turn:
+                lines.append(f"-- turn {turn} --")
+                last_turn = turn
+        elif kind == "text":
+            for index, chunk in enumerate(
+                    _summary_lines(event.get("text") or "", width - 11, 4)):
+                prefix = f"{clock}  * " if index == 0 else " " * 8 + "    "
+                lines.append(prefix + chunk)
+        elif kind == "tool":
+            tool = event.get("tool") or "tool"
+            summary = event.get("summary") or ""
+            lines.append(f"{clock}  -> {tool}  {summary}".rstrip())
+            result = event.get("result")
+            if result:
+                for chunk in _summary_lines("<- " + result, width - 11, 2):
+                    lines.append(" " * 10 + chunk)
+        elif kind == "step_finish":
+            tokens = event.get("tokens") or {}
+            duration = (event.get("duration_ms") or 0) / 1000
+            lines.append(
+                f"{clock}  = turn {event.get('turn')} in {tokens.get('input', 0)}"
+                f" out {tokens.get('output', 0)} ctx {_tokens(event.get('context_tokens'))}"
+                f" {_duration(duration)}")
+        elif kind in ("error", "abort", "warning"):
+            lines.append(f"{clock}  ! {event.get('message') or kind}")
+    return lines or ["(no session activity yet)"]
+
+
+def _story_lines(story, width, limit):
+    if not story:
+        return []
+    selected = story[-limit:] if limit else story
+    lines = []
+    for event in selected:
+        kind = event.get("kind")
+        if kind in ("observe", "info"):
+            continue
+        clock = (event.get("time") or "--:--:--")[:5]
+        label = STORY_LABELS.get(kind, kind or "-")
+        if kind == "selected":
+            detail = f"{_issue_label(event.get('issue'))} {event.get('step') or ''}".strip()
+        elif kind == "session_start":
+            detail = f"{event.get('step') or '-'} {_issue_label(event.get('issue'))}"
+        elif kind == "session_end":
+            detail = ("ok" if event.get("success") else "FAIL")
+            if event.get("session"):
+                detail += f" {_short(event['session'], 14)}"
+        elif kind == "pr":
+            detail = f"{event.get('url') or '-'} @ {_short(event.get('head'), 7)}"
+        else:
+            detail = event.get("detail") or ""
+        lines.append(f"{clock}  {label:<10} {detail}".rstrip())
+    return lines or ["(no actions yet)"]
+
+
+def _model_lines(view, width):
+    model = view.get("model") or {}
+    tokens = model.get("tokens") or {}
+    if not tokens and model.get("context_tokens") is None:
+        return []
+    parts = []
+    if model.get("context_tokens") is not None:
+        parts.append(f"ctx {_tokens(model['context_tokens'])}")
+    if tokens:
+        parts.append(f"in {_tokens(tokens.get('input'))}")
+        parts.append(f"cache {_tokens(tokens.get('cache_read'))}")
+        parts.append(f"out {_tokens(tokens.get('output'))}")
+        parts.append(f"think {_tokens(tokens.get('reasoning'))}")
+    if model.get("output_rate") is not None:
+        parts.append(f"{model['output_rate']:.1f} out tok/s wall")
+    if model.get("cache_hit") is not None:
+        parts.append(f"{model['cache_hit']:.1f}% cache hit")
+    if model.get("turns") is not None:
+        turn = f"turn {model['turns']}"
+        if model.get("max_turns"):
+            turn += f"/{model['max_turns']}"
+        parts.append(turn)
+    return _wrap(" | ".join(parts), width)
+
+
+def _fit_sections(sections, height):
+    """Trim low-priority content so every section survives or drops whole."""
+    sections = [(name, list(lines)) for name, lines in sections]
+    total = sum(len(lines) for _, lines in sections)
+    while total > height:
+        changed = False
+        for index, (name, lines) in enumerate(sections):
+            if name == "activity" and len(lines) > 4:
+                kept = lines[:2] + lines[3:]
+                while len(kept) > 2 and not _starts_event(kept[2]):
+                    kept.pop(2)
+                total -= len(lines) - len(kept)
+                sections[index] = (name, kept)
+                changed = True
+                break
+        if changed:
+            continue
+        for index, (name, lines) in enumerate(sections):
+            if name == "story" and len(lines) > 4:
+                sections[index] = (name, lines[:2] + lines[3:])
+                total -= 1
+                changed = True
+                break
+        if changed:
+            continue
+        for index, (name, lines) in enumerate(sections):
+            if name == "model":
+                total -= len(lines)
+                sections.pop(index)
+                changed = True
+                break
+        if changed:
+            continue
+        for index, (name, lines) in enumerate(sections):
+            if name == "sources":
+                total -= len(lines)
+                sections.pop(index)
+                changed = True
+                break
+        if changed:
+            continue
+        break
+    return sections
+
+
+def _current_alerts(now):
+    """Return step alerts for the current issue, not earlier or preflight ones."""
+    issue = now.get("issue")
+    result = []
+    for alert in now.get("alerts") or []:
+        if not isinstance(alert, dict):
+            continue
+        evidence = alert.get("evidence") if isinstance(alert.get("evidence"), dict) else {}
+        alert_issue = evidence.get("issue")
+        if alert_issue == issue:
+            result.append(alert)
+        elif alert_issue is None and alert.get("phase") not in ("preflight",):
+            result.append(alert)
+    return result
+
+
+def _previous_session(view):
+    """Report whether the shown session belongs to an earlier issue."""
+    now = view.get("now") or {}
+    return bool(now.get("session_issue") and now.get("issue")
+                and now["session_issue"] != now["issue"])
+
+
+def _starts_event(text):
+    """Report whether an activity line starts a new event or turn."""
+    return bool(re.match(r"^\d{2}:\d{2}:\d{2}\s", text)
+                or text.startswith(("-- turn ", "(no ")))
+
+
+def _paint(text, section, color):
+    if not color or not text:
+        return text
+    code = ""
+    if section == "header":
+        code = BOLD
+        if "EXIT UNRECORDED" in text:
+            code = RED
+        elif "[live]" in text:
+            code = GREEN
+    elif "EXIT UNRECORDED" in text or "FAIL" in text or "  ! " in text:
+        code = RED
+    elif "skipped" in text or "warning" in text:
+        code = YELLOW
+    elif text.startswith(("ACTIVITY", "STORY", "MODEL", "NOW")):
+        code = BOLD
+    elif section == "activity" and text.startswith(("  <- ", "        ")):
+        code = DIM
+    elif section == "story" and text.startswith(("  selected", "  draft PR")):
+        code = CYAN
+    return f"{code}{text}{RESET}" if code else text
+
+
+def _clip(text, width):
+    text = str(text).replace("\t", "    ").rstrip()
+    if len(text) <= width:
+        return text
+    if width <= 1:
+        return text[:width]
+    return text[:width - 1] + "…"
+
+
+def _wrap(text, width):
+    text = " ".join(str(text or "").split())
+    if not text:
+        return [""]
+    return textwrap.wrap(text, width=max(8, width), break_long_words=True,
+                         break_on_hyphens=False, replace_whitespace=True) or [""]
+
+
+def _summary_lines(text, width, limit):
+    """Wrap text, then cap it and mark the omitted tail."""
+    lines = _wrap(text, width)
+    if len(lines) <= limit:
+        return lines
+    kept = lines[:limit]
+    kept[-1] = kept[-1][:max(1, max(8, width) - 1)] + "…"
+    return kept
+
+
+def _rule(width):
+    return "-" * width
+
+
+def _short(value, length):
+    text = str(value or "")
+    return text[:length] if text else "—"
+
+
+def _duration(seconds):
+    if seconds is None:
+        return "—"
+    value = max(0, int(float(seconds)))
+    hours, remainder = divmod(value, 3600)
+    minutes, seconds = divmod(remainder, 60)
+    if hours:
+        return f"{hours}h{minutes:02d}m"
+    if minutes:
+        return f"{minutes}m{seconds:02d}s"
+    return f"{seconds}s"
+
+
+def _tokens(value):
+    try:
+        number = int(value or 0)
+    except (TypeError, ValueError):
+        number = 0
+    if number >= 1_000_000:
+        return f"{number / 1_000_000:.2f}M"
+    if number >= 1_000:
+        return f"{number / 1_000:.1f}k"
+    return str(number)
+
+
+def _clock(milliseconds):
+    if milliseconds is None:
+        return "--:--:--"
+    try:
+        return time.strftime("%H:%M:%S", time.localtime(float(milliseconds) / 1000))
+    except (OSError, OverflowError, ValueError):
+        return "--:--:--"
+
+
+def _issue_label(value):
+    number = _issue_number(value)
+    return f"#{number}" if number is not None else (str(value or "—"))
+
+
+if __name__ == "__main__":
+    sys.exit(main())
