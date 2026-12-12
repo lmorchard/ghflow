@@ -2720,6 +2720,9 @@ def park_issue(issue_url, pr_url, kind, text_or_reason, notes_dir, cli_fn=run_cl
     """Park an issue with ghflow park, naming the PR only when one exists."""
     if kind == "time":
         next_step = "Resume with the local model after the time budget resets."
+    elif kind == "agent-error":
+        next_step = ("The next run retries this item. After two retries it parks for a person. "
+                     "If it fails again, fix the preparation or local model first. Do not use a cloud model.")
     else:
         next_step = ("Make sure that the issue is well-defined. If it is, retry with a different "
                      "local model or a person. If not, fix the preparation first. Do not use a cloud model.")
@@ -4080,7 +4083,7 @@ def run(args, raw_argv, exclude, parser):
                     return 1
                 pr_url = parked_pr_url(state, published_pr, cli_fn=run_cli,
                                        cwd=options.get("cwd"))
-                code = record_park(state["issue"], pr_url, resolution["cause"], kind="blocker")
+                code = record_park(state["issue"], pr_url, resolution["cause"], kind="agent-error")
                 if code != 0:
                     session_monitor.add("record_write", "issue", monitor_mod.STOP,
                                         monitor_mod.FAIL,
@@ -4136,7 +4139,7 @@ def run(args, raw_argv, exclude, parser):
                     return 1
                 pr_url = parked_pr_url(state, published_pr, cli_fn=run_cli,
                                        cwd=options.get("cwd"))
-                code = record_park(state["issue"], pr_url, cause)
+                code = record_park(state["issue"], pr_url, cause, kind="agent-error")
                 if code != 0:
                     session_monitor.add("record_write", "issue", monitor_mod.STOP,
                                         monitor_mod.FAIL,
@@ -4306,7 +4309,7 @@ def run(args, raw_argv, exclude, parser):
             run_stop_reason = run_stop_reason or "worker unreachable"
             break
         # The action parked the issue with a named cause.
-        code = record_park(state["issue"], action.pr_url, action.failure)
+        code = record_park(state["issue"], action.pr_url, action.failure, kind="agent-error")
         if code != 0:
             session_monitor.add("record_write", "issue", monitor_mod.STOP,
                                 monitor_mod.FAIL,

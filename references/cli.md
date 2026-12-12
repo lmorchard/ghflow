@@ -179,7 +179,8 @@ With `--summary`, it outputs a 1-3 line text summary that names each command, it
 
 `audit toil [--dir DIR] [--last N] [--min-strikes N] [--json]` scans runner session logs, normalizes variable arguments, and mines recurring tool operation sequences that repeat across distinct sessions (Three Strikes and You Automate). It outputs a Markdown or structured JSON report with strike counts, evidence session IDs, and repeated command sequences.
 
-`park ISSUE_URL --pr PR_URL --kind time|question|blocker --text FILE` confirms the write identity, replaces `triage:ready` with `triage:needs-attention`, posts the file as an issue comment under a "Parked" heading, adds a "## Parked" section to the PR description once, and reads each back. It leaves the PR draft state and the board unchanged, and writes nothing when the PR is not open.
+`park ISSUE_URL --pr PR_URL --kind time|question|blocker|agent-error --text FILE` confirms the write identity, posts the file as an issue comment under a "Parked" heading, adds a "## Parked" section to the PR description once, and reads each back. It leaves the PR draft state and the board unchanged, and writes nothing when the PR is not open.
+For `time`, `question`, and `blocker`, it replaces `triage:ready` with `triage:needs-attention`. For `agent-error`, it adds `triage:agent-error` and keeps `triage:ready`, so the next run retries the item; after two earlier agent-error comments it escalates to `triage:needs-attention` and removes `triage:ready`.
 
 ## Queue helpers
 

@@ -82,6 +82,7 @@ An issue parked without a stated reason is treated as unexplainable by the sweep
 
 An unattended delivery that cannot settle a question, that hits a blocker it cannot clear, or that is in progress when its time budget ends, replaces `triage:ready` with `triage:needs-attention`, posts the question, blocker, or remaining steps as a comment on the issue, and leaves its draft PR and the In progress board status in place. The label puts the issue in the same view as other issues that need the user. [sweep-needs-attention](../tasks/sweep-needs-attention.md) resolves a question or blocker. A park for time has nothing to resolve, and a resumed delivery with no open question replaces `triage:needs-attention` with `triage:ready` before it continues.
 This use of `triage:needs-attention` is distinct from `triage:parked`, which means the issue needs more discussion or consideration and has been set aside for the user's own periodic review.
+A session or infrastructure failure uses `triage:agent-error` instead. It keeps `triage:ready`, so the next run retries the item. After two earlier agent-error comments, the park writer adds `triage:needs-attention` and removes `triage:ready`, because the retry has not fixed it. Agent-error is not a human decision.
 
 The park comment names the next step. For a well-defined issue, suggest a retry with a different local model or a person. For a partial or missing preparation, suggest a preparation fix first. For a time park, resume with the local model. Do not suggest a cloud model.
 
