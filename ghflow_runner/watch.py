@@ -9,9 +9,11 @@ import argparse
 import json
 import re
 import shutil
+import statistics
 import sys
 import textwrap
 import time
+import urllib.request
 from datetime import datetime
 from pathlib import Path
 
@@ -76,6 +78,8 @@ def build_parser():
                         help="seconds between live refreshes (default 1)")
     parser.add_argument("--stale-after", type=float, default=300.0,
                         help="seconds without an event before a live STALE banner (default 300)")
+    parser.add_argument("--endpoint", metavar="URL",
+                        help="optional llama.cpp base URL; reads URL/metrics for generation and cache rates")
     parser.add_argument("--no-color", action="store_true",
                         help="do not use ANSI or curses color")
     return parser
@@ -87,7 +91,7 @@ def main(argv=None):
     if args.width < 0 or args.height < 0 or args.activity < 0 or args.story < 0:
         parser.error("--width, --height, --activity, and --story must be 0 or greater")
     if args.once or args.json:
-        view = build_view(args.out)
+        view = build_view(args.out, endpoint=args.endpoint)
         if args.json:
             sys.stdout.write(json.dumps(view, indent=2) + "\n")
         else:
@@ -104,7 +108,11 @@ def main(argv=None):
         parser.error("--interval must be greater than 0")
     if args.stale_after < 0:
         parser.error("--stale-after must be 0 or greater")
-    return live_main(args)
+
+    def build(out):
+        return build_view(out, endpoint=args.endpoint)
+
+    return live_main(args, build_fn=build)
 
 
 def live_main(args, build_fn=None, clock=time.monotonic):
@@ -280,7 +288,8 @@ def _init_colors(curses, enabled):
 
 
 def build_view(out, now=None, alive=pid_alive,
-               activity_limit=ACTIVITY_LIMIT, story_limit=STORY_LIMIT):
+               activity_limit=ACTIVITY_LIMIT, story_limit=STORY_LIMIT,
+               endpoint=None):
     """Build one run view from files, without writing or calling the network."""
     out = Path(out)
     now = float(time.time() if now is None else now)
@@ -385,6 +394,14 @@ def build_view(out, now=None, alive=pid_alive,
         # belongs in the report.
         if not heartbeat_error.endswith("does not exist"):
             view["errors"].append({"part": "heartbeat", "error": heartbeat_error})
+
+    if endpoint:
+        metrics, metrics_error = _fetch_metrics(endpoint)
+        if metrics is not None:
+            view["model"]["endpoint"] = metrics
+            view["sources"]["endpoint"] = {"url": endpoint, "age_s": 0.0}
+        else:
+            view["errors"].append({"part": "endpoint", "error": metrics_error})
 
     _finish_view(view, now)
     return view
@@ -531,6 +548,11 @@ def _apply_session(view, session, now):
         view["model"]["last_tokens"] = session["last_tokens"]
     view["model"]["output_rate"] = _output_rate(session.get("events") or [])
     view["model"]["cache_hit"] = _cache_hit(session.get("last_tokens"))
+    durations = session.get("durations_ms") or []
+    p50, p95 = _percentiles(durations)
+    if p50 is not None:
+        view["model"]["turn_latency"] = {
+            "p50_ms": p50, "p95_ms": p95, "samples": len(durations)}
 
     now_fields = view["now"]
     if session.get("session_id"):
@@ -872,6 +894,99 @@ def _cache_hit(tokens):
     return round(tokens.get("cache_read", 0) / denominator * 100, 1)
 
 
+def _percentiles(values):
+    """Return rounded p50 and p95 milliseconds, or (None, None)."""
+    values = sorted(int(value) for value in values if value is not None)
+    if not values:
+        return None, None
+    p50 = round(statistics.median(values))
+    p95 = values[min(len(values) - 1, round(0.95 * (len(values) - 1)))]
+    return p50, p95
+
+
+def _milliseconds(value):
+    seconds = float(value) / 1000
+    if seconds < 10:
+        return f"{seconds:.1f}s"
+    return _duration(seconds)
+
+
+LLAMACPP_METRICS = {
+    "llamacpp:prompt_tokens_total": "prompt_tokens_total",
+    "llamacpp:tokens_predicted_total": "predicted_tokens_total",
+    "llamacpp:prompt_seconds_total": "prompt_seconds_total",
+    "llamacpp:tokens_predicted_seconds_total": "predicted_seconds_total",
+    "llamacpp:kv_cache_usage_ratio": "kv_cache_usage_ratio",
+    "llamacpp:requests_processing": "requests_processing",
+    "llamacpp:requests_deferred": "requests_deferred",
+}
+
+
+def _parse_llamacpp_metrics(text):
+    """Read the llama.cpp Prometheus totals and derive rates, or None."""
+    totals = {}
+    for line in str(text or "").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split()
+        if len(parts) < 2:
+            continue
+        name = parts[0].split("{", 1)[0]
+        key = LLAMACPP_METRICS.get(name)
+        if not key:
+            continue
+        try:
+            totals[key] = float(parts[-1])
+        except ValueError:
+            continue
+    if not totals:
+        return None
+
+    def rate(tokens, seconds):
+        tokens = totals.get(tokens)
+        seconds = totals.get(seconds)
+        if tokens is None or not seconds:
+            return None
+        return round(tokens / seconds, 1)
+
+    kv = totals.get("kv_cache_usage_ratio")
+    if kv is not None and kv <= 1:
+        kv = round(kv * 100, 1)
+    requests = {}
+    for key in ("requests_processing", "requests_deferred"):
+        value = totals.get(key)
+        requests[key] = int(value) if value is not None else None
+    return {
+        "generation_tok_s": rate("predicted_tokens_total", "predicted_seconds_total"),
+        "prompt_tok_s": rate("prompt_tokens_total", "prompt_seconds_total"),
+        "kv_cache_percent": kv,
+        "requests_processing": requests["requests_processing"],
+        "requests_deferred": requests["requests_deferred"],
+        "predicted_tokens_total": int(totals.get("predicted_tokens_total") or 0),
+        "prompt_tokens_total": int(totals.get("prompt_tokens_total") or 0),
+    }
+
+
+def _metric_url(endpoint):
+    base = str(endpoint or "").rstrip("/")
+    return base if base.endswith("/metrics") else base + "/metrics"
+
+
+def _fetch_metrics(endpoint, timeout=1.0):
+    """Read one llama.cpp metrics sample; return (metrics, error)."""
+    url = _metric_url(endpoint)
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as response:
+            text = response.read(65536).decode("utf-8", errors="replace")
+    except (OSError, ValueError) as error:
+        return None, f"{url}: {error}"
+    metrics = _parse_llamacpp_metrics(text)
+    if metrics is None:
+        return None, f"{url}: no llama.cpp metrics found"
+    return metrics, None
+
+
 def _issue_number(value):
     match = ISSUE_NUMBER.search(str(value or ""))
     return int(match.group(1)) if match else None
@@ -945,7 +1060,7 @@ def _header_lines(view):
 
 def _source_line(view):
     parts = []
-    for key in ("latest", "run_log", "monitor", "session", "handoff", "heartbeat"):
+    for key in ("latest", "run_log", "monitor", "session", "handoff", "heartbeat", "endpoint"):
         source = (view.get("sources") or {}).get(key)
         if source is not None:
             name = "launch" if key == "latest" else key
@@ -1076,7 +1191,8 @@ def _story_lines(story, width, limit):
 def _model_lines(view, width):
     model = view.get("model") or {}
     tokens = model.get("tokens") or {}
-    if not tokens and model.get("context_tokens") is None:
+    endpoint = model.get("endpoint") or {}
+    if not tokens and model.get("context_tokens") is None and not endpoint:
         return []
     parts = []
     if model.get("context_tokens") is not None:
@@ -1090,6 +1206,17 @@ def _model_lines(view, width):
         parts.append(f"{model['output_rate']:.1f} out tok/s wall")
     if model.get("cache_hit") is not None:
         parts.append(f"{model['cache_hit']:.1f}% cache hit")
+    latency = model.get("turn_latency") or {}
+    if latency.get("p50_ms") is not None:
+        parts.append(f"p50 {_milliseconds(latency['p50_ms'])}")
+        if latency.get("p95_ms") is not None:
+            parts.append(f"p95 {_milliseconds(latency['p95_ms'])}")
+    if endpoint.get("generation_tok_s") is not None:
+        parts.append(f"gen {endpoint['generation_tok_s']:.1f} tok/s")
+    if endpoint.get("prompt_tok_s") is not None:
+        parts.append(f"prompt {endpoint['prompt_tok_s']:.1f} tok/s")
+    if endpoint.get("kv_cache_percent") is not None:
+        parts.append(f"kv {endpoint['kv_cache_percent']:.0f}%")
     if model.get("turns") is not None:
         turn = f"turn {model['turns']}"
         if model.get("max_turns"):
@@ -1124,7 +1251,7 @@ def _fit_sections(sections, height):
         if changed:
             continue
         for index, (name, lines) in enumerate(sections):
-            if name == "model":
+            if name == "sources":
                 total -= len(lines)
                 sections.pop(index)
                 changed = True
@@ -1132,7 +1259,7 @@ def _fit_sections(sections, height):
         if changed:
             continue
         for index, (name, lines) in enumerate(sections):
-            if name == "sources":
+            if name == "model":
                 total -= len(lines)
                 sections.pop(index)
                 changed = True
