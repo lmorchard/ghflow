@@ -3,7 +3,8 @@
 The run lifecycle lives in ``loop``; this module owns the flag surface and the
 validation that must fail before any state is touched.
 
-Dispatch rule: when the first argument is ``queue`` or ``next``, the queue
+Dispatch rule: when the first argument is ``watch``, the read-only view in
+``watch`` handles the invocation. When it is ``queue`` or ``next``, the queue
 command parser in ``queue_commands`` handles the invocation. Every other
 invocation uses the run-flag parser below. The run parser takes no
 positionals, so a run flag can never be mistaken for a command word.
@@ -18,6 +19,7 @@ from . import monitor as monitor_mod
 from . import narrative
 from . import queue_commands
 from . import session as runner_session
+from . import watch as watch_view
 from .loop import (DEFAULT_FLOOR_MINUTES, DEFAULT_LOCAL_STEP_IDLE_TIMEOUT, LOCAL_MODEL_PROVIDERS_ENV,
                    setting)
 from .providers import worker
@@ -134,6 +136,8 @@ def build_parser():
 def main(argv=None):
     """Parse argv, reject invalid combinations, and hand the run to the loop."""
     raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if raw_argv and raw_argv[0] == "watch":
+        return watch_view.main(raw_argv[1:])
     if raw_argv and raw_argv[0] in queue_commands.COMMANDS:
         return queue_commands.main(raw_argv)
     parser = build_parser()

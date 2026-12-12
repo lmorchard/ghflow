@@ -389,3 +389,221 @@ def session_debrief(dir_path: Optional[Path | str] = None) -> Tuple[Dict[str, An
         "tool_table": "\n".join(tool_lines),
         "tool_totals": dict(totals),
     }, 0
+
+
+def _event_ms(event):
+    """Return an event's millisecond timestamp, or None."""
+    value = event.get("timestamp")
+    if value is None:
+        part = event.get("part")
+        time_value = part.get("time") if isinstance(part, dict) else None
+        value = time_value.get("start") if isinstance(time_value, dict) else None
+    try:
+        return int(value) if value is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _token_int(value):
+    try:
+        return int(value or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def normalize_event_tokens(value):
+    """Return the five token counts from a step-finish token mapping."""
+    tokens = value if isinstance(value, dict) else {}
+    cache = tokens.get("cache") if isinstance(tokens.get("cache"), dict) else {}
+    return {
+        "input": _token_int(tokens.get("input")),
+        "cache_read": _token_int(tokens.get("cache_read", cache.get("read"))),
+        "cache_write": _token_int(tokens.get("cache_write", cache.get("write"))),
+        "output": _token_int(tokens.get("output")),
+        "reasoning": _token_int(tokens.get("reasoning")),
+    }
+
+
+ANSI_ESCAPE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+WORKTREE_CD = re.compile(r"^\s*cd\s+(?:\"[^\"]*\"|'[^']*'|\S+)\s*&&\s*")
+
+
+def _collapse(value):
+    return " ".join(str(value or "").split())
+
+
+def tool_summary(tool, value):
+    """Return a one-line, legible summary of a tool input mapping."""
+    data = value if isinstance(value, dict) else {}
+    if tool == "shell":
+        command = WORKTREE_CD.sub("", str(data.get("command") or ""))
+        return _collapse(command)[:240]
+    path = data.get("path") or data.get("filePath") or data.get("file_path") or ""
+    pattern = data.get("pattern") or data.get("query") or ""
+    if tool == "grep":
+        return _collapse(f"{pattern} in {path}" if path else pattern)[:240]
+    if pattern:
+        return _collapse(f"{pattern} in {path}" if path else pattern)[:240]
+    if path:
+        return _collapse(str(path))[:240]
+    if tool == "task":
+        return _collapse(data.get("description") or data.get("prompt") or "")[:240]
+    for key in ("command", "description", "url"):
+        if data.get(key):
+            return _collapse(data[key])[:240]
+    for item in data.values():
+        if isinstance(item, str) and item.strip():
+            return _collapse(item)[:240]
+    return ""
+
+
+def tool_result(state):
+    """Return the first non-empty output or error line, without control codes."""
+    state = state if isinstance(state, dict) else {}
+    value = state.get("error") or state.get("output")
+    if isinstance(value, (dict, list)):
+        try:
+            value = json.dumps(value, ensure_ascii=False)
+        except (TypeError, ValueError):
+            value = str(value)
+    text = ANSI_ESCAPE.sub("", str(value or ""))
+    stripped = text.strip()
+    if len(stripped) <= 4000 and stripped.startswith(("{", "[")):
+        try:
+            data = json.loads(stripped)
+        except (TypeError, ValueError):
+            data = None
+        if isinstance(data, dict):
+            parts = []
+            for key, item in list(data.items())[:5]:
+                if isinstance(item, (dict, list)):
+                    item = f"{len(item)} items"
+                parts.append(f"{key}={item}")
+            if parts:
+                return _collapse(", ".join(parts))[:200]
+        elif isinstance(data, list):
+            return f"[{len(data)} items]"
+    lines = [_collapse(line) for line in text[:4000].splitlines()]
+    lines = [line for line in lines if line]
+    if not lines:
+        return ""
+    return lines[0][:200]
+
+
+def parse_session_events(log_path):
+    """Parse one OpenCode JSON stream into an ordered, read-only activity list.
+
+    ``parse_session_log`` keeps telemetry totals and tool counts. This parser
+    keeps what a live view needs: every text part, each tool input and result,
+    timestamps, and step durations. Unknown events are ignored and an unreadable
+    final line does not fail the read.
+    """
+    path = Path(log_path)
+    result = {
+        "log_path": str(path),
+        "session_id": None,
+        "turns": 0,
+        "events": [],
+        "tokens": {"input": 0, "cache_read": 0, "cache_write": 0,
+                   "output": 0, "reasoning": 0},
+        "context_tokens": 0,
+        "last_turn": None,
+        "last_tokens": None,
+        "started_ms": None,
+        "last_event_ms": None,
+        "abort_reason": None,
+        "error": None,
+    }
+    if not path.is_file():
+        result["error"] = f"Log file not found: {path}"
+        return result
+
+    turn = 0
+    turn_start = {}
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as handle:
+            for line in handle:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    event = json.loads(line)
+                except (json.JSONDecodeError, TypeError, ValueError):
+                    continue
+                if not isinstance(event, dict):
+                    continue
+                at = _event_ms(event)
+                if at is not None:
+                    result["last_event_ms"] = at
+                    if result["started_ms"] is None:
+                        result["started_ms"] = at
+                part = event.get("part") or {}
+                if not isinstance(part, dict):
+                    part = {}
+                event_type = event.get("type")
+                part_type = part.get("type")
+                session_id = event.get("sessionID") or part.get("sessionID")
+                if session_id and not result["session_id"]:
+                    result["session_id"] = session_id
+
+                if event_type == "step_start" or part_type == "step-start":
+                    turn += 1
+                    turn_start[turn] = at
+                    result["events"].append({"kind": "step_start", "turn": turn, "at": at})
+                elif event_type == "text" or part_type == "text":
+                    text = str(part.get("text") or "").strip()
+                    if text:
+                        result["events"].append(
+                            {"kind": "text", "turn": turn, "at": at, "text": text})
+                elif event_type == "tool_use" or part_type == "tool":
+                    state = part.get("state") if isinstance(part.get("state"), dict) else {}
+                    tool = part.get("tool") or part.get("name") or "tool"
+                    result["events"].append({
+                        "kind": "tool",
+                        "turn": turn,
+                        "at": at,
+                        "tool": tool,
+                        "input": state.get("input") if isinstance(state.get("input"), dict) else {},
+                        "summary": tool_summary(tool, state.get("input")),
+                        "status": state.get("status"),
+                        "result": tool_result(state),
+                    })
+                elif event_type == "step_finish" or part_type == "step-finish":
+                    tokens = normalize_event_tokens(part.get("tokens"))
+                    for name in result["tokens"]:
+                        result["tokens"][name] += tokens[name]
+                    context = tokens["input"] + tokens["cache_read"] + tokens["cache_write"]
+                    result["context_tokens"] = context
+                    result["last_turn"] = turn
+                    result["last_tokens"] = tokens
+                    start = turn_start.get(turn)
+                    duration = (at - start) if at is not None and start is not None else None
+                    result["events"].append({
+                        "kind": "step_finish",
+                        "turn": turn,
+                        "at": at,
+                        "tokens": tokens,
+                        "context_tokens": context,
+                        "stop": part.get("stop") or part.get("reason"),
+                        "duration_ms": duration,
+                    })
+                elif event_type == "error":
+                    error = event.get("error") or part.get("error") or {}
+                    message = error.get("message") if isinstance(error, dict) else str(error or "")
+                    if message:
+                        result["events"].append(
+                            {"kind": "error", "turn": turn, "at": at, "message": str(message)})
+                elif event_type == "runner_abort":
+                    reason = event.get("reason") or part.get("reason") or ""
+                    result["abort_reason"] = str(reason)
+                    result["events"].append(
+                        {"kind": "abort", "turn": turn, "at": at, "message": str(reason)})
+                elif event_type == "runner_warning":
+                    reason = event.get("reason") or part.get("reason") or ""
+                    if reason:
+                        result["events"].append(
+                            {"kind": "warning", "turn": turn, "at": at, "message": str(reason)})
+    except OSError as error:
+        result["error"] = str(error)
+    result["turns"] = turn
+    return result
