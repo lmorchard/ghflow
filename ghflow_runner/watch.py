@@ -51,14 +51,6 @@ ICONS = {
     "ci": "\uf00c",
     "review": "\uf05a",
     "idle": "\uf017",
-    "ctx": "\uf0c9",
-    "in": "\uf063",
-    "cache": "\uf1c0",
-    "out": "\uf061",
-    "tok/s": "\uf0e7",
-    "cache_hit": "\uf080",
-    "p50": "\uf01750",
-    "p95": "\uf01795",
 }
 
 
@@ -1094,9 +1086,6 @@ def render_frame(view, width=DEFAULT_WIDTH, height=DEFAULT_HEIGHT, color=False,
     source_line = _source_line(view)
     if source_line and height >= 20:
         sections.append(("sources", [source_line]))
-    model_lines = _model_lines(view, width, icons=icons)
-    if model_lines and width >= 80:
-        sections.append(("model", [_rule(width), "MODEL"] + model_lines))
     now_lines = _now_lines(view, width, icons=icons)
     if now_lines:
         sections.append(("now", [_rule(width), "NOW"] + now_lines))
@@ -1105,6 +1094,9 @@ def render_frame(view, width=DEFAULT_WIDTH, height=DEFAULT_HEIGHT, color=False,
                                match=story_meta.get("match"))
     if story_lines:
         sections.append(("story", [_rule(width), _story_title(view)] + story_lines))
+    model_lines = _model_lines(view, width)
+    if model_lines and width >= 80:
+        sections.append(("model", [_rule(width), "MODEL"] + model_lines))
     activity_meta = view.get("activity_meta") or {}
     activity_lines = _activity_lines(view.get("activity") or [], width, activity,
                                      match=activity_meta.get("match"))
@@ -1325,7 +1317,7 @@ def _story_lines(story, width, limit, match=None):
     return lines or ["(no actions yet)"]
 
 
-def _model_lines(view, width, icons=False):
+def _model_lines(view, width):
     model = view.get("model") or {}
     tokens = model.get("tokens") or {}
     endpoint = model.get("endpoint") or {}
@@ -1333,22 +1325,20 @@ def _model_lines(view, width, icons=False):
         return []
     parts = []
     if model.get("context_tokens") is not None:
-        parts.append(f"{_icon('ctx', 'ctx', icons)} {_tokens(model['context_tokens'])}")
+        parts.append(f"ctx {_tokens(model['context_tokens'])}")
     if tokens:
-        parts.append(f"{_icon('in', 'in', icons)} {_tokens(tokens.get('input'))}")
-        parts.append(f"{_icon('cache', 'cache', icons)} {_tokens(tokens.get('cache_read'))}")
-        parts.append(f"{_icon('out', 'out', icons)} {_tokens(tokens.get('output'))}")
+        parts.append(f"in {_tokens(tokens.get('input'))}")
+        parts.append(f"cache {_tokens(tokens.get('cache_read'))}")
+        parts.append(f"out {_tokens(tokens.get('output'))}")
     if model.get("output_rate") is not None:
-        rate = f"{model['output_rate']:.1f}"
-        parts.append(f"{ICONS['tok/s']} {rate}" if icons else f"{rate} tok/s")
+        parts.append(f"{model['output_rate']:.1f} tok/s")
     if model.get("cache_hit") is not None:
-        hit = f"{model['cache_hit']:.1f}%"
-        parts.append(f"{_icon('cache_hit', 'cache', icons)} {hit}")
+        parts.append(f"cache {model['cache_hit']:.1f}%")
     latency = model.get("turn_latency") or {}
     if latency.get("p50_ms") is not None:
-        parts.append(f"{_icon('p50', 'p50', icons)} {_milliseconds(latency['p50_ms'])}")
+        parts.append(f"p50 {_milliseconds(latency['p50_ms'])}")
         if latency.get("p95_ms") is not None:
-            parts.append(f"{_icon('p95', 'p95', icons)} {_milliseconds(latency['p95_ms'])}")
+            parts.append(f"p95 {_milliseconds(latency['p95_ms'])}")
     if endpoint.get("generation_tok_s") is not None:
         parts.append(f"gen {endpoint['generation_tok_s']:.1f} tok/s")
     if endpoint.get("prompt_tok_s") is not None:
@@ -1359,7 +1349,7 @@ def _model_lines(view, width, icons=False):
         turn = f"{model['turns']}"
         if model.get("max_turns"):
             turn += f"/{model['max_turns']}"
-        parts.append(f"{_icon('turn', 'turn', icons)} {turn}")
+        parts.append(f"turn {turn}")
     return _pack_fields(parts, width)
 
 
@@ -1397,12 +1387,9 @@ def _fixed_layout(sections, height, width):
     sources_h = 1 if "sources" in names and height >= 24 else 0
     model_h = 0
     if "model" in names and width >= 80 and height >= 30:
-        if width >= 115:
-            model_h = 3
-        elif height >= 36:
-            model_h = 5 if width < 110 else 4
-        else:
-            model_h = 4
+        section = next(lines for name, lines in sections if name == "model")
+        cap = 4 if width >= 115 else 5
+        model_h = min(cap, max(3, len(section)))
     fixed = header_h + now_h + sources_h + model_h
     remaining = max(0, height - fixed)
     story_h = 0
@@ -1612,13 +1599,6 @@ def _model_segments(text):
             continue
         style = {"gen": "green", "prompt": "green", "kv": "cyan",
                  "p50": "yellow", "p95": "yellow"}.get(key)
-        if style is None:
-            if key == ICONS["cache_hit"]:
-                style = "cyan"
-            elif key in (ICONS["p50"], ICONS["p95"]):
-                style = "yellow"
-            elif key == ICONS["tok/s"]:
-                style = "green"
         segments.append((key, "dim"))
         segments.append((separator, None))
         segments.append((value, style))

@@ -217,13 +217,12 @@ class BuildViewTests(unittest.TestCase):
         self.assertEqual(watch._metric_url("http://127.0.0.1:1235/"),
                          "http://127.0.0.1:1235/metrics")
 
-    def test_icons_compact_labels(self):
+    def test_icons_compact_now_labels(self):
         out, _notes, now = _fixture(self.tmp)
         view = watch.build_view(out, now=now, alive=lambda pid: True)
-        model = watch._model_lines(view, 120, icons=True)
+        model = watch._model_lines(view, 120)
         self.assertEqual(len(model), 1)
-        self.assertIn(watch.ICONS["ctx"], model[0])
-        self.assertIn(watch.ICONS["turn"], model[0])
+        self.assertIn("ctx ", model[0])
         frame = watch.render_frame(view, 80, 24, color=False, icons=True)
         self.assertIn(watch.ICONS["step"], frame)
         self.assertIn(watch.ICONS["review"], frame)
@@ -231,7 +230,7 @@ class BuildViewTests(unittest.TestCase):
     def test_icons_off_keeps_text_labels(self):
         out, _notes, now = _fixture(self.tmp)
         view = watch.build_view(out, now=now, alive=lambda pid: True)
-        model = watch._model_lines(view, 120, icons=False)
+        model = watch._model_lines(view, 120)
         self.assertIn("ctx ", " ".join(model))
         frame = watch.render_frame(view, 80, 24, color=False, icons=False)
         self.assertIn("step ", frame)
@@ -320,6 +319,14 @@ class RenderTests(unittest.TestCase):
         return watch.render_frame(self.view, width, height, color=False,
                                   activity=14, story=10)
 
+    def test_model_section_has_no_blank_rows(self):
+        frame = watch.render_frame(self.view, 80, 40, color=False)
+        lines = frame.split("\n")
+        title = lines.index("MODEL")
+        end = next(index for index in range(title + 1, len(lines))
+                   if set(lines[index]) == {"-"})
+        self.assertTrue(all(line for line in lines[title + 1:end]))
+
     def test_fits_120_by_40(self):
         frame = self._frame(120, 40)
         lines = frame.split("\n")
@@ -330,17 +337,17 @@ class RenderTests(unittest.TestCase):
             self.assertIn(text, frame)
 
     def test_activity_and_story_use_proportional_heights(self):
-        wide = self._frame(120, 40).split("\n")
-        story = next(index for index, line in enumerate(wide) if line == "STORY")
-        activity = next(index for index, line in enumerate(wide) if line == "ACTIVITY")
-        self.assertEqual(activity - story, 10)
-        self.assertEqual(len(wide) - (activity - 1), 19)
+        def panels(frame):
+            lines = frame.split("\n")
+            story = next(index for index, line in enumerate(lines) if line == "STORY")
+            activity = next(index for index, line in enumerate(lines) if line == "ACTIVITY")
+            model = next((index for index, line in enumerate(lines) if line == "MODEL"),
+                         None)
+            next_rule = (model - 1) if model is not None else (activity - 1)
+            return next_rule - (story - 1), len(lines) - (activity - 1)
 
-        narrow = self._frame(80, 24).split("\n")
-        story = next(index for index, line in enumerate(narrow) if line == "STORY")
-        activity = next(index for index, line in enumerate(narrow) if line == "ACTIVITY")
-        self.assertEqual(activity - story, 6)
-        self.assertEqual(len(narrow) - (activity - 1), 11)
+        self.assertEqual(panels(self._frame(120, 40)), (10, 19))
+        self.assertEqual(panels(self._frame(80, 24)), (6, 11))
 
     def test_activity_fills_the_rest_of_the_frame(self):
         dense = dict(self.view)
@@ -385,13 +392,13 @@ class RenderTests(unittest.TestCase):
 
     def test_activity_is_the_last_section(self):
         frame = self._frame(120, 40)
-        model = frame.index("MODEL")
         now = frame.index("NOW")
         story = frame.index("STORY")
+        model = frame.index("MODEL")
         activity = frame.index("ACTIVITY")
-        self.assertLess(model, now)
         self.assertLess(now, story)
-        self.assertLess(story, activity)
+        self.assertLess(story, model)
+        self.assertLess(model, activity)
 
     def test_color_adds_ansi_without_changing_text(self):
         plain = self._frame(120, 40)
@@ -450,8 +457,9 @@ class CliTests(unittest.TestCase):
                                "--icons", "--no-color", "--width", "120",
                                "--height", "40"])
         self.assertEqual(code, 0)
-        self.assertIn(watch.ICONS["ctx"], output.getvalue())
+        self.assertIn(watch.ICONS["step"], output.getvalue())
         self.assertIn(watch.ICONS["review"], output.getvalue())
+        self.assertIn("ctx ", output.getvalue())
 
     def test_json_includes_filter_meta(self):
         output = io.StringIO()
