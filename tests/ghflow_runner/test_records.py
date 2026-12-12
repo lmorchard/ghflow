@@ -59,6 +59,102 @@ class RecordFormatTests(unittest.TestCase):
         self.assertIn("push rejected", partial)
 
 
+class FailureStateRuleTests(unittest.TestCase):
+    """The head + failing-check signature that makes two retries identical (#494)."""
+
+    pr = {"head": "abc123",
+          "checks": [{"name": "lint", "state": "failed"},
+                     {"name": "test", "state": "failed"},
+                     {"name": "docs", "state": "passed"},
+                     {"name": "nightly", "state": "pending"}]}
+
+    def test_failing_check_names_lists_only_non_pass_states(self):
+        pr = {"checks": [{"name": "lint", "state": "failed"},
+                         {"name": "cancel-me", "state": "canceled"},
+                         {"name": "mystery", "state": "unknown"},
+                         {"name": "never-ran", "state": "missing"},
+                         {"name": "docs", "state": "passed"},
+                         {"name": "skipped-check", "state": "skipped"},
+                         {"name": "nightly", "state": "pending"}]}
+        self.assertEqual(runner_records.failing_check_names(pr),
+                         ["cancel-me", "lint", "mystery", "never-ran"])
+        self.assertEqual(runner_records.failing_check_names(None), [])
+        self.assertEqual(runner_records.failing_check_names({"checks": None}), [])
+
+    def test_failure_token_names_head_and_failing_checks(self):
+        self.assertEqual(
+            runner_records.failure_token(self.pr),
+            "head abc123; failing checks lint, test")
+        self.assertIsNone(runner_records.failure_token({"checks": self.pr["checks"]}),
+                          "a head is required to retry against")
+        self.assertIsNone(runner_records.failure_token({"head": "abc123"}),
+                          "nothing failing means nothing to collapse")
+        passing = {"head": "abc123",
+                   "checks": [{"name": "lint", "state": "passed"}]}
+        self.assertIsNone(runner_records.failure_token(passing))
+
+    def test_identical_failure_count_reads_the_recorded_failure_state(self):
+        token = runner_records.failure_token(self.pr)
+        completion = runner_records.format_completion(
+            ISSUE, "address-pr-review", start=START_URL, repo="o/r",
+            pr={"url": "https://github.com/o/r/pull/9", "number": 9},
+            branch="issue-9-fix", base="main", initial_pr=self.pr,
+            initial_head="abc123", final_pr=self.pr, final_head="abc123",
+            attempts=[{"success": False, "reason": "boom"}],
+            publication="not applicable", failure_state=token)
+        other = runner_records.format_completion(
+            ISSUE, "address-pr-review", start=START_URL, repo="o/r",
+            initial_pr={"head": "def456"}, initial_head="def456",
+            attempts=[{"success": False, "reason": "boom"}],
+            publication="not applicable",
+            failure_state="head def456; failing checks lint")
+        start_only = runner_records.format_start(
+            ISSUE, "address-pr-review", repo="o/r", initial_pr=self.pr,
+            initial_head="abc123", failure_state=token)
+        records = runner_records.parse_records([
+            comment(START_URL, completion), comment(START_URL, other),
+            comment(START_URL, start_only)])
+        self.assertEqual(runner_records.identical_failure_count(records, token), 1,
+                         "only completions count; a start record is not an attempt")
+        self.assertEqual(runner_records.identical_failure_count(records, token + " x"), 0)
+
+    def test_identical_failure_count_resets_at_a_release_and_filters_steps(self):
+        token = runner_records.failure_token(self.pr)
+        completion = runner_records.format_completion(
+            ISSUE, "address-pr-review", repo="o/r", initial_pr=self.pr,
+            initial_head="abc123", attempts=[{"success": False, "reason": "boom"}],
+            publication="not applicable", failure_state=token)
+        review = runner_records.format_completion(
+            ISSUE, "review-changes", repo="o/r", initial_pr=self.pr,
+            initial_head="abc123", attempts=[{"success": False, "reason": "boom"}],
+            publication="not applicable", failure_state=token)
+        release = runner_records.format_release(
+            "address-pr-review", "person authorized a retry", "address-pr-review")
+        records = runner_records.parse_records([
+            comment(OUTCOME_URL, completion), comment(OUTCOME_URL, review),
+            comment(RELEASE_URL, release), comment(OUTCOME_URL, completion)])
+        self.assertEqual(runner_records.identical_failure_count(records, token), 1,
+                         "the release boundary resets the count and other steps "
+                         "do not name this failure")
+
+    def test_failure_state_field_round_trips_through_the_comment_body(self):
+        token = runner_records.failure_token(self.pr)
+        start = runner_records.format_start(
+            ISSUE, "address-pr-review", repo="o/r", initial_pr=self.pr,
+            initial_head="abc123", failure_state=token)
+        completion = runner_records.format_completion(
+            ISSUE, "address-pr-review", start=START_URL, repo="o/r",
+            initial_pr=self.pr, initial_head="abc123", failure_state=token)
+        records = runner_records.parse_records([
+            comment(START_URL, start), comment(OUTCOME_URL, completion)])
+        self.assertEqual(records[0]["fields"]["failure state"], token)
+        self.assertEqual(records[1]["fields"]["failure state"], token)
+        plain = runner_records.format_start(ISSUE, "implement-issue")
+        self.assertNotIn("Failure state", plain)
+        self.assertNotIn("failure state",
+                         runner_records.parse_records([comment(START_URL, plain)])[0]["fields"])
+
+
 class PostRequiredTests(unittest.TestCase):
     def test_success_returns_the_comment_identity(self):
         calls = []
@@ -305,6 +401,7 @@ class DurableActionRecordTests(unittest.TestCase):
                                                  "cache_write": 0, "output": 0,
                                                  "reasoning": 0},
             observe_issue=lambda ref: dict(self.state()),
+            ci_failure_evidence=lambda state: "",
             run_cli=lambda *a, **k: ({}, 0),
         )
         defaults.update(overrides)

@@ -19,6 +19,7 @@ response_string = transport.response_string
 response_integer = transport.response_integer
 run_gh = transport.run_gh
 run_gh_paginated = transport.run_gh_paginated
+run_gh_text = transport.run_gh_text
 identity_mismatch = transport.identity_mismatch
 
 
@@ -66,6 +67,83 @@ def summarize_ci(checks, required):
     if not checks:
         return "none"
     return "green"
+
+
+# A completed run whose conclusion is one of these has a failed-job log worth
+# reading. "queued"/"in_progress" runs have no failed jobs yet.
+FAILED_RUN_CONCLUSIONS = ("failure", "timed_out", "startup_failure")
+# States that count as "not a pass" for evidence purposes. "missing" is a
+# required check that never reported; it cannot have a run log, so it only
+# contributes its name.
+FAILING_EVIDENCE_STATES = ("failed", "canceled", "unknown")
+# Bound the evidence so a directive stays readable: the last N characters of
+# each failed run's log, and at most this many runs.
+LOG_RUN_LIMIT = 2
+LOG_EXCERPT_CHARS = 6000
+
+
+def ci_failure_evidence(repo, head, checks=None, gh=run_gh, gh_text=run_gh_text,
+                        max_runs=LOG_RUN_LIMIT, max_chars=LOG_EXCERPT_CHARS):
+    """Return best-effort CI failure evidence for a head, or "" when nothing fails.
+
+    The evidence names the failing checks and quotes the tail of the failed
+    runs' logs, so a retry directive carries the failure instead of making
+    the worker re-derive it. It is read-only: a run whose log cannot be read
+    is named in the text, and an unreadable read is an empty result, never
+    an exception. When ``checks`` is None the failing names are read from
+    the commit's check runs; when the caller already observed them, it
+    passes them and this function skips that read.
+    """
+    if not repo or not head:
+        return ""
+    failing = sorted({entry["name"] for entry in checks or []
+                      if isinstance(entry, dict) and entry.get("name")
+                      and entry.get("state") in FAILING_EVIDENCE_STATES})
+    if checks is None:
+        try:
+            data = gh(["api", f"repos/{repo}/commits/{head}/check-runs?per_page=100"])
+            items = data.get("check_runs") if isinstance(data, dict) else None
+        except (GhError, json.JSONDecodeError, TypeError, AttributeError):
+            items = None
+        for item in items or []:
+            if not isinstance(item, dict):
+                continue
+            name, state = check_state(item)
+            if name and state in FAILING_EVIDENCE_STATES:
+                failing.append(name)
+        failing = sorted(set(failing))
+    try:
+        listed = gh(["run", "list", "--repo", repo, "--commit", head,
+                     "--json", "databaseId,name,conclusion,url"])
+    except (GhError, json.JSONDecodeError, TypeError, AttributeError):
+        listed = None
+    failed_runs = [run for run in listed or []
+                   if isinstance(run, dict)
+                   and run.get("conclusion") in FAILED_RUN_CONCLUSIONS][:max_runs]
+    if not failing and not failed_runs:
+        return ""
+    parts = []
+    if failing:
+        parts.append("Failing checks: " + ", ".join(failing) + ".")
+    for run in failed_runs:
+        label = run.get("name") or run.get("databaseId") or "unknown"
+        header = f"Failed run {label}"
+        if run.get("url"):
+            header += f" ({run['url']})"
+        try:
+            log = gh_text(["run", "view", str(run.get("databaseId")),
+                           "--repo", repo, "--log-failed"])
+        except (GhError, OSError):
+            parts.append(header + ": log could not be read.")
+            continue
+        text = (log or "").strip()
+        if not text:
+            parts.append(header + ": log was empty.")
+            continue
+        if len(text) > max_chars:
+            text = "..." + text[-max_chars:]
+        parts.append(header + " log excerpt:\n" + text)
+    return "\n".join(parts)
 
 
 def same_reviewer(requested, author):

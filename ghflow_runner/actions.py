@@ -356,6 +356,7 @@ class RunnerDeps:
     published_pr_state: object
     session_token_totals: object
     observe_issue: object
+    ci_failure_evidence: object
     run_cli: object
 
 
@@ -521,6 +522,10 @@ def run_action(state, step, *, issue_ref, options, deps, monitor, notebook, owne
     initial_pr = state.get("pr") or {}
     initial_head = ((published or {}).get("head")
                     or initial_pr.get("head"))
+    # The failure state names the head + failing-check signature this action
+    # starts from, so a later selection can tell an identical retry from new
+    # work (#494). None when nothing is failing.
+    failure_state = runner_records.failure_token(initial_pr)
     start_url = None
     attempts = []
     publication_events = []
@@ -542,7 +547,7 @@ def run_action(state, step, *, issue_ref, options, deps, monitor, notebook, owne
             base=action_base, initial_pr=initial_pr, initial_head=initial_head,
             initial_evidence=runner_records.format_evidence(state, step),
             correction_count=repair_attempts if is_repair else None,
-            last_release=last_release)
+            last_release=last_release, failure_state=failure_state)
         start_url, error = runner_records.post_required(
             deps.run_cli, state.get("issue") or issue_ref, text,
             "action start checkpoint", cwd=options.get("cwd"))
@@ -570,7 +575,7 @@ def run_action(state, step, *, issue_ref, options, deps, monitor, notebook, owne
             initial_evidence=runner_records.format_evidence(state, step),
             final_evidence=runner_records.format_evidence(final_state or state, step),
             correction_count=repair_attempts if is_repair else None,
-            stop=stop, last_release=last_release)
+            stop=stop, last_release=last_release, failure_state=failure_state)
         if extra:
             text += "\n" + extra
         _url, error = runner_records.post_required(
@@ -693,6 +698,16 @@ def run_action(state, step, *, issue_ref, options, deps, monitor, notebook, owne
                 issue, pr_info.get("url"), branch,
                 base_branch=worktree_base or pr_info.get("base"),
             )
+        # Feed the retry the failing CI evidence instead of letting it
+        # re-derive the failure (#494). Local and remote directives both
+        # carry it through ``extra_text``.
+        evidence = deps.ci_failure_evidence(state)
+        if evidence:
+            directive = step_options.get("extra_text") or ""
+            note = ("CI failure evidence for the current head (fix these failures; "
+                    "do not re-derive them):\n" + evidence)
+            step_options["extra_text"] = (directive + "\n\n" + note
+                                          if directive else note)
     elif step == "repair-conflict":
         pr_info = state.get("pr") or {}
         pr_url = pr_info.get("url")

@@ -30,6 +30,10 @@ RECORD_HEADINGS = (START_HEADING, COMPLETED_HEADING, RELEASE_HEADING)
 
 PUBLISHING_STEPS = ("implement-issue", "repair-conflict", "address-pr-review")
 
+# A check whose completion is not a pass. "missing" is a required check that
+# never reported, which leaves CI failing in the same practical sense.
+FAILING_CHECK_STATES = ("failed", "canceled", "unknown", "missing")
+
 _FIELD_LINE = re.compile(r"^-\s+([A-Za-z][A-Za-z ]*):\s*(.*)$")
 
 
@@ -130,7 +134,8 @@ def format_delivery(repo=None, pr=None, branch=None, base=None, pr_unknown=False
 
 def format_start(issue, step, *, repo=None, pr=None, branch=None, base=None,
                  initial_pr=None, initial_head=None, correction_count=None,
-                 pr_unknown=False, initial_evidence=None, last_release=None):
+                 pr_unknown=False, initial_evidence=None, last_release=None,
+                 failure_state=None):
     """Build the visible start record written before action effects."""
     fields = {"Issue": issue, "Action": "started", "Step": f"`{step}`"}
     fields.update(format_delivery(repo=repo, pr=pr, branch=branch, base=base,
@@ -143,6 +148,8 @@ def format_start(issue, step, *, repo=None, pr=None, branch=None, base=None,
         fields["Correction count"] = str(correction_count)
     if last_release:
         fields["Last release"] = f"`{last_release}`"
+    if failure_state:
+        fields["Failure state"] = failure_state
     return f"{START_HEADING}\n\n{_field_block(fields)}\n"
 
 
@@ -151,7 +158,8 @@ def format_completion(issue, step, *, start=None, repo=None, pr=None, branch=Non
                       final_pr=None, final_head=None, attempts=None,
                       publication=None, correction_count=None, stop=None,
                       last_release=None, pr_unknown=False,
-                      initial_evidence=None, final_evidence=None):
+                      initial_evidence=None, final_evidence=None,
+                      failure_state=None):
     """Build the completion record, including a stop when one occurred."""
     fields = {"Issue": issue, "Action": "completed", "Step": f"`{step}`",
               "Start": f"`{start}`" if start else "unknown"}
@@ -172,6 +180,8 @@ def format_completion(issue, step, *, start=None, repo=None, pr=None, branch=Non
         fields["Correction count"] = str(correction_count)
     if last_release:
         fields["Last release"] = f"`{last_release}`"
+    if failure_state:
+        fields["Failure state"] = failure_state
     if stop:
         fields["Stop"] = stop.get("kind") or "attention"
         fields["Cause"] = stop.get("cause") or "unknown"
@@ -470,6 +480,53 @@ def repeated_action(records, step, head):
             return record
         return None
     return None
+
+
+def failing_check_names(pr):
+    """Return the sorted names of the PR's checks whose state is not a pass."""
+    pr = pr or {}
+    names = {entry["name"] for entry in pr.get("checks") or []
+             if isinstance(entry, dict) and entry.get("name")
+             and entry.get("state") in FAILING_CHECK_STATES}
+    return sorted(names)
+
+
+def failure_token(pr):
+    """Return the head + failing-check signature, or None when nothing is failing.
+
+    The token names the failure state a retry would face: the head it would
+    build on and the checks it would have to turn green. Two selections with
+    the same token are retries of the same failure, not new work.
+    """
+    pr = pr or {}
+    head = pr.get("head")
+    names = failing_check_names(pr)
+    if not head or not names:
+        return None
+    return f"head {head}; failing checks {', '.join(names)}"
+
+
+def identical_failure_count(records, token):
+    """Count completed address-pr-review records that ended in the same failure state.
+
+    Only completions count, and only after the latest release boundary: a
+    person's release resets the count, and a record from another step does
+    not name this failure.
+    """
+    if not token:
+        return 0
+    records = list(records or [])
+    boundary = release_index(records) + 1
+    count = 0
+    for record in records[boundary:]:
+        if record.get("kind") != "completed":
+            continue
+        fields = record.get("fields") or {}
+        if (fields.get("step") or "").strip("`") != "address-pr-review":
+            continue
+        if _normalized(fields.get("failure state")) == _normalized(token):
+            count += 1
+    return count
 
 
 def recover(records):

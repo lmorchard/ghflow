@@ -2641,6 +2641,110 @@ class OneActionDispatchTests(unittest.TestCase):
         self.assertIn("reselection would repeat the same action", parks[0])
         self.assertIn(("https://github.com/o/r/issues/2", "implement-issue"), steps)
 
+    def identical_failure_comments(self, count):
+        """Return fake issue comments: ``count`` completed retries of one failure."""
+        pr = {"url": "https://github.com/o/r/pull/11", "number": 11,
+              "head": "head11", "head_branch": "issue-11-fix", "base": "main",
+              "state": "OPEN", "is_draft": False, "mergeable": "MERGEABLE",
+              "checks": [{"name": "lint", "state": "failed"}]}
+        token = runner_records.failure_token(pr)
+        self.assertEqual(token, "head head11; failing checks lint")
+        stop = runner_records.stop_details(
+            "address-pr-review failed in 2 session(s)", limit="two failed worker sessions",
+            evidence="two failures", next_action="retry")
+        prior = runner_records.format_completion(
+            "https://github.com/o/r/issues/1", "address-pr-review",
+            repo="o/r", pr=pr, branch="issue-11-fix", base="main",
+            initial_pr=pr, initial_head="head11",
+            attempts=[{"success": False, "reason": "boom"}],
+            publication="not applicable", stop=stop, failure_state=token)
+        return [{"body": prior, "url": f"https://github.com/o/r/issues/1#comment-{i}",
+                 "author": {"login": "MokaGnome"}} for i in range(1, count + 1)]
+
+    def test_two_identical_ci_failures_park_instead_of_a_third_session(self):
+        comments = self.identical_failure_comments(2)
+        parks, posted = [], []
+
+        def cli(*args, cwd=None):
+            if args[:5] == ("exec", "--", "gh", "issue", "view"):
+                return {"comments": comments}, 0
+            if args[:2] == ("issue", "comment"):
+                posted.append(Path(args[args.index("--text") + 1]).read_text(encoding="utf-8"))
+            if args and args[0] == "park":
+                parks.append(Path(args[args.index("--text") + 1]).read_text(encoding="utf-8"))
+            return {}, 0
+
+        with patch("ghflow_runner.loop.ci_failure_evidence",
+                   return_value="Failing checks: lint. TypeError: boom"):
+            issue = self.issue(1, status="In review", pr=self.pr(11, ci="failing"))
+            issue["pr"]["checks"] = [{"name": "lint", "state": "failed"}]
+            ret, output, steps, merged, _ = self.run_main(
+                [self.snapshot([issue]), self.snapshot([])],
+                cli=cli)
+        self.assertEqual(ret, 0)
+        self.assertEqual(steps, [], "no third session may run for an identical failure")
+        self.assertEqual(merged, [])
+        self.assertTrue(parks, "the identical failure must park with evidence")
+        self.assertIn("failing checks lint", parks[0])
+        self.assertIn("TypeError: boom", parks[0],
+                      "the park names the CI evidence a person needs")
+        self.assertTrue(any("Failure state: head head11; failing checks lint" in body
+                            for body in posted),
+                        "the stop record carries the failure state")
+        self.assertTrue(any("Release required: yes" in body for body in posted),
+                        "the stop waits for a person's release")
+
+    def test_one_prior_identical_failure_still_dispatches(self):
+        comments = self.identical_failure_comments(1)
+        parks = []
+
+        def cli(*args, cwd=None):
+            if args[:5] == ("exec", "--", "gh", "issue", "view"):
+                return {"comments": comments}, 0
+            if args and args[0] == "park":
+                parks.append(args)
+            return {}, 0
+
+        with patch("ghflow_runner.loop.ci_failure_evidence",
+                   return_value="Failing checks: lint."):
+            issue = self.issue(1, status="In review", pr=self.pr(11, ci="failing"))
+            issue["pr"]["checks"] = [{"name": "lint", "state": "failed"}]
+            ret, output, steps, merged, _ = self.run_main(
+                [self.snapshot([issue]), self.snapshot([])],
+                cli=cli)
+        self.assertEqual(ret, 0)
+        self.assertEqual(steps, [("https://github.com/o/r/issues/1", "address-pr-review")],
+                         "the first retry keeps its session")
+        self.assertEqual(parks, [], "one prior attempt must not park")
+
+    def test_a_release_boundary_resets_the_identical_failure_count(self):
+        comments = self.identical_failure_comments(2)
+        release = runner_records.format_release(
+            "address-pr-review", "person authorized a retry", "address-pr-review")
+        comments = comments + [{"body": release,
+                                "url": "https://github.com/o/r/issues/1#comment-3",
+                                "author": {"login": "MokaGnome"}}]
+        parks = []
+
+        def cli(*args, cwd=None):
+            if args[:5] == ("exec", "--", "gh", "issue", "view"):
+                return {"comments": comments}, 0
+            if args and args[0] == "park":
+                parks.append(args)
+            return {}, 0
+
+        with patch("ghflow_runner.loop.ci_failure_evidence",
+                   return_value="Failing checks: lint."):
+            issue = self.issue(1, status="In review", pr=self.pr(11, ci="failing"))
+            issue["pr"]["checks"] = [{"name": "lint", "state": "failed"}]
+            ret, output, steps, merged, _ = self.run_main(
+                [self.snapshot([issue]), self.snapshot([])],
+                cli=cli)
+        self.assertEqual(ret, 0)
+        self.assertEqual(steps, [("https://github.com/o/r/issues/1", "address-pr-review")],
+                         "a person's release earns a fresh allowance")
+        self.assertEqual(parks, [])
+
     def capture_monitor(self, created):
         real_monitor = monitor.Monitor
 

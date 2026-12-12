@@ -67,6 +67,7 @@ class RunnerActionTests(unittest.TestCase):
                                                  "cache_write": 0, "output": 0,
                                                  "reasoning": 0},
             observe_issue=lambda ref: dict(self.state()),
+            ci_failure_evidence=lambda state: "",
             run_cli=lambda *a, **k: ({}, 0),
         )
         defaults.update(overrides)
@@ -140,6 +141,73 @@ class RunnerActionTests(unittest.TestCase):
         self.assertEqual(published["evidence"]["issue"], self.issue)
         self.assertEqual(published["evidence"]["step"], "implement-issue")
         self.assertEqual(published["evidence"]["head"], "new1")
+
+    def failing_review_state(self):
+        return self.state(
+            pr={"url": self.pr, "head": "abc1234", "is_draft": False,
+                "head_branch": "issue-1-fix", "base": "main",
+                "checks": [{"name": "lint", "state": "failed"}]},
+            ci="failing")
+
+    def test_address_pr_review_carries_ci_evidence_into_a_local_directive(self):
+        captured = []
+
+        def session(step, issue, notes, options, log_hook=None, cli_fn=None):
+            captured.append(dict(options))
+            return True, "ses_1"
+
+        deps = self.deps(
+            run_session=session,
+            ci_failure_evidence=lambda state: "Failing checks: lint.\nTypeError: boom")
+        with tempfile.TemporaryDirectory() as tmp:
+            mon = monitor.Monitor(Path(tmp), write=False)
+            result = self.run_step(deps, mon, step="address-pr-review",
+                                   state=self.failing_review_state())
+        self.assertEqual(result.outcome, "continue")
+        self.assertEqual(len(captured), 1)
+        extra = captured[0]["extra_text"]
+        self.assertIn("CI failure evidence", extra)
+        self.assertIn("Failing checks: lint.", extra)
+        self.assertIn("TypeError: boom", extra)
+
+    def test_address_pr_review_appends_evidence_to_the_remote_directive(self):
+        captured = []
+
+        def session(step, issue, notes, options, log_hook=None, cli_fn=None):
+            captured.append(dict(options))
+            return True, "ses_1"
+
+        deps = self.deps(
+            worker_owns_workspace=lambda options=None: True,
+            run_session=session,
+            ci_failure_evidence=lambda state: "Failing checks: lint.")
+        with tempfile.TemporaryDirectory() as tmp:
+            mon = monitor.Monitor(Path(tmp), write=False)
+            result = self.run_step(deps, mon, step="address-pr-review",
+                                   state=self.failing_review_state(),
+                                   published={"head": "abc1234"})
+        self.assertEqual(result.outcome, "continue")
+        self.assertEqual(len(captured), 1)
+        extra = captured[0]["extra_text"]
+        self.assertTrue(extra.startswith("remote address"),
+                        "the remote directive stays first")
+        self.assertIn("Failing checks: lint.", extra)
+
+    def test_address_pr_review_without_ci_evidence_adds_no_extra_text(self):
+        captured = []
+
+        def session(step, issue, notes, options, log_hook=None, cli_fn=None):
+            captured.append(dict(options))
+            return True, "ses_1"
+
+        deps = self.deps(run_session=session)  # default evidence is ""
+        with tempfile.TemporaryDirectory() as tmp:
+            mon = monitor.Monitor(Path(tmp), write=False)
+            result = self.run_step(deps, mon, step="address-pr-review",
+                                   state=self.failing_review_state())
+        self.assertEqual(result.outcome, "continue")
+        self.assertNotIn("extra_text", captured[0],
+                         "nothing failing means the directive is unchanged")
 
     def test_failed_attempt_publishes_before_the_retry(self):
         events, captured = [], []
