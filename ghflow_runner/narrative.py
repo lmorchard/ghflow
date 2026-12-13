@@ -300,7 +300,8 @@ class RunNotebook:
                  f"- Merge commit: `{merge_commit}`", ""]
         return self._post("\n".join(lines) + "\n")
 
-    def finish(self, delivered, park_failures, stop_reason=None, toil_report=None):
+    def finish(self, delivered, park_failures, stop_reason=None, toil_report=None,
+               no_action_reasons=None):
         lines = [f"## Run end {time.strftime('%H:%M')}", "",
                  f"- Delivered or reached an endpoint: {len(delivered or [])}"]
         for item in delivered or []:
@@ -311,6 +312,10 @@ class RunNotebook:
                 lines.append(f"  - {failure.get('issue')}: {failure.get('reason')}")
         if stop_reason:
             lines.append(f"- Stopped: {stop_reason}")
+        if no_action_reasons:
+            lines.append("- No executable action, by issue:")
+            for line in no_action_reasons:
+                lines.append(f"  - {line}")
         if toil_report:
             lines.extend(["", "## Operational Toil Audit", "", toil_report.strip()])
         return self._post("\n".join(lines) + "\n")

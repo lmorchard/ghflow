@@ -2895,6 +2895,69 @@ class OneActionDispatchTests(unittest.TestCase):
         self.assertIn("No executable action", output)
         self.assertIn("Stopped: scope exhausted", output)
 
+    def test_a_stale_review_pr_is_selected_for_review(self):
+        # #513: the branch was updated with the base after review, so the
+        # review no longer covers the head. The PR is ready and green: the
+        # missing step is a re-review, not a skip.
+        stale = self.pr(11, ci="green", verdict=None)
+        old = "b" * 40
+        stale["reviews"] = [{"author": "reviewer", "state": "COMMENTED",
+                             "commit": old, "covers_head": False,
+                             "submitted_at": "2026-12-12T00:00:00Z"}]
+        stale["review_summary"] = {"state": "stale", "changes_requested": []}
+        stale["review_verdicts"] = [{"head": old, "verdict": "clean",
+                                     "created_at": "2026-12-12T00:00:00Z"}]
+        ret, output, steps, merged, _ = self.run_main(
+            [self.snapshot([self.issue(1, labels=["merge:auto"], pr=stale)]),
+             self.snapshot([])])
+        self.assertEqual(ret, 0)
+        self.assertEqual([step for _, step in steps], ["review-changes"])
+        self.assertEqual([issue for issue, _ in steps],
+                         ["https://github.com/o/r/issues/1"])
+        self.assertEqual(merged, [], "a stale review is re-reviewed, not merged")
+
+    def test_no_action_names_each_skipped_issue_and_its_reason(self):
+        # #513: "none executable" is never opaque. Each issue the scheduler
+        # refused gets one named line, on the console and in the monitor.
+        waiting = self.snapshot([self.issue(1, status="In review",
+                                            pr=self.pr(11, ci="pending")),
+                                 self.issue(2, labels=["triage:needs-attention"])])
+        created = {}
+        with self.capture_monitor(created):
+            ret, output, steps, merged, _ = self.run_main([waiting])
+        self.assertEqual(ret, 0)
+        self.assertEqual(steps, [])
+        self.assertIn("No executable action for this complete observation.", output)
+        self.assertIn("no executable action: https://github.com/o/r/issues/1 "
+                      "wait-ci: CI is pending or unread; waiting is not executable", output)
+        self.assertIn("no executable action: https://github.com/o/r/issues/2: "
+                      "carries triage:needs-attention; a person must release it", output)
+        decisions = [check for check in created["monitor"].checks
+                     if check["name"] == "scheduler_decision"]
+        self.assertEqual(len(decisions), 2, "one monitor entry per skipped issue")
+        self.assertEqual({check["evidence"]["issue"] for check in decisions},
+                         {"https://github.com/o/r/issues/1",
+                          "https://github.com/o/r/issues/2"})
+
+    def test_run_summary_states_why_each_issue_had_no_action(self):
+        # #513: the closing run summary carries the per-issue no-action
+        # reasons, so a reader of the summary does not need the log.
+        waiting = self.snapshot([self.issue(1, status="In review",
+                                            pr=self.pr(11, ci="pending"))])
+        ret, output, steps, merged, _ = self.run_main([waiting])
+        self.assertEqual(ret, 0)
+        self.assertIn("## No-action reasons", output)
+        self.assertIn("- https://github.com/o/r/issues/1 wait-ci: "
+                      "CI is pending or unread; waiting is not executable", output)
+
+    def test_a_dispatching_run_adds_no_no_action_reasons(self):
+        # The summary section appears only when an observation truly had no
+        # executable action; a normal dispatch keeps the summary lean.
+        ret, output, steps, merged, _ = self.run_main(
+            [self.snapshot([self.issue(1)]), self.snapshot([])])
+        self.assertEqual([step for _, step in steps], ["implement-issue"])
+        self.assertNotIn("## No-action reasons", output)
+
     def test_wait_for_ready_picks_up_an_item_promoted_later(self):
         created = {}
         sleeps = []

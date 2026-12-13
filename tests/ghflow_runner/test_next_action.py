@@ -394,6 +394,39 @@ class MergeAdviceTests(unittest.TestCase):
         self.assertTrue(any("not green" in reason for reason in reasons(result)))
 
 
+class StaleReviewSelectionTests(unittest.TestCase):
+    """#513: a ready, green PR whose review no longer covers the head is
+    selected for review, never skipped for want of an executable action."""
+
+    def stale_pr(self, number=10):
+        old = "b" * 40
+        return make_pr(
+            number=number, head="a" * 40, ci="green",
+            reviews=[{"author": "reviewer", "state": "COMMENTED", "commit": old,
+                      "covers_head": False, "submitted_at": "2026-01-01T00:00:00Z"}],
+            review_summary={"state": "stale", "changes_requested": []},
+            review_verdicts=[{"verdict": "clean", "head": old, "body": ""}])
+
+    def test_ready_green_pr_with_stale_review_is_selected_for_review(self):
+        result = decide([make_issue(1, labels=["merge:auto"], pr=self.stale_pr())],
+                        auto_merge=True)
+        self.assertIsNotNone(result["chosen"],
+                             f"a stale review must select review-changes, refusals: {reasons(result)}")
+        self.assertEqual(result["chosen"]["step"], "review-changes")
+
+    def test_stale_review_is_not_a_merge_even_with_the_auto_label(self):
+        result = decide([make_issue(1, labels=["merge:auto"], pr=self.stale_pr())],
+                        auto_merge=True)
+        self.assertNotEqual((result["chosen"] or {}).get("step"), "merge")
+
+    def test_stale_review_with_pending_ci_still_waits_for_ci(self):
+        pr = self.stale_pr()
+        pr["ci"] = "pending"
+        result = decide([make_issue(1, pr=pr)])
+        self.assertIsNone(result["chosen"])
+        self.assertTrue(any("CI is pending" in reason for reason in reasons(result)))
+
+
 class PurityTests(unittest.TestCase):
     def test_decide_performs_no_io(self):
         snapshot = make_snapshot([make_issue(1, priority="P0")])
