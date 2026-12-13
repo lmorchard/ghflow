@@ -3430,9 +3430,27 @@ class RiskObserver:
         return record
 
 
+def refusal_reason_lines(refusals):
+    """Return one readable line per scheduler refusal, for logs and the summary.
+
+    Each line names the issue, the step the observation stopped at when it
+    has one, and the reason, so a run that ended with no executable action
+    can state why each issue had none instead of staying opaque (#513).
+    """
+    lines = []
+    for refusal in refusals or []:
+        if not isinstance(refusal, dict):
+            continue
+        step = f" {refusal['step']}" if refusal.get("step") else ""
+        ref = refusal.get("url") or f"{refusal.get('repo')}#{refusal.get('number')}"
+        lines.append(f"{ref}{step}: {refusal.get('reason')}")
+    return lines
+
+
 def format_run_summary(records, park_failures, notes_dir, start_time, cwd=None, facts_refresh=None,
                        session_monitor=None, model_note=None, remote_workspace=False,
-                       board_reconcile=None, stop_reason=None, queue_note=None):
+                       board_reconcile=None, stop_reason=None, queue_note=None,
+                       no_action_reasons=None):
     """Render the run's deliveries, parked items, worktree state, and token totals."""
     lines = ["", "## Run summary", ""]
     if model_note:
@@ -3441,6 +3459,10 @@ def format_run_summary(records, park_failures, notes_dir, start_time, cwd=None, 
         lines += [f"- Stopped: {stop_reason}.", ""]
     if queue_note:
         lines += [f"- {queue_note}", ""]
+    if no_action_reasons:
+        lines += ["", "## No-action reasons", ""]
+        lines += [f"- {line}" for line in no_action_reasons]
+        lines.append("")
     if session_monitor is not None:
         snapshot = session_monitor.snapshot()
         lines += ["## Monitor", "",
@@ -4225,6 +4247,9 @@ def run(args, raw_argv, exclude, parser):
     # them again while other authorized work continues.
     stopped_issues = set()
     run_stop_reason = None
+    # #513: the refusal reasons of the last complete observation, so the run
+    # summary can state why each issue had no executable action.
+    last_refusals = None
     # #500: out-of-repo board items are skipped at selection; this set makes
     # the skip notice and monitor entry appear once per item, not once per
     # observation.
@@ -4370,6 +4395,9 @@ def run(args, raw_argv, exclude, parser):
                 session_monitor.write(force=True)
                 run_stop_reason = run_stop_reason or "observation failed"
                 break
+        # #513: keep the last complete observation's refusals so the run
+        # summary can state why each issue had no executable action.
+        last_refusals = decision.get("refusals") or []
 
         # Selection is recorded once per boundary, and only for a complete
         # observation: a failed read must not publish a selection it could not
@@ -4396,6 +4424,21 @@ def run(args, raw_argv, exclude, parser):
                 context={"active_issue": chosen.get("url") if chosen else None,
                          "head": None})
         if chosen is None:
+            # #513: a complete observation with no action must name why each
+            # issue had none. Log every refusal once, per boundary; the last
+            # observation's refusals also reach the run summary.
+            refusals = decision.get("refusals") or []
+            if refusals:
+                for refusal in refusals:
+                    step = f" {refusal['step']}" if refusal.get("step") else ""
+                    ref = refusal.get("url") or f"{refusal.get('repo')}#{refusal.get('number')}"
+                    message = f"no executable action: {ref}{step}: {refusal.get('reason')}"
+                    print(f"[{time.strftime('%X')}] {message}", flush=True)
+                    session_monitor.add("scheduler_decision", "boundary", monitor_mod.INFO,
+                                        monitor_mod.SKIP, message,
+                                        {"issue": refusal.get("url"),
+                                         "step": refusal.get("step"),
+                                         "reason": refusal.get("reason")})
             if parents and parent_index + 1 < len(parents):
                 print(f"[{time.strftime('%X')}] Parent {parent_ref} has no executable action; "
                       "moving to the next parent.", flush=True)
@@ -4893,10 +4936,12 @@ def run(args, raw_argv, exclude, parser):
                              session_monitor=session_monitor, model_note=model_note,
                              remote_workspace=worker_owns_workspace(options),
                              board_reconcile=reconcile, stop_reason=run_stop_reason,
-                             queue_note=queue_note),
+                             queue_note=queue_note,
+                             no_action_reasons=refusal_reason_lines(last_refusals)),
           flush=True)
     notebook.finish(delivered, park_failures, stop_reason=run_stop_reason,
-                    toil_report=toil_report)
+                    toil_report=toil_report,
+                    no_action_reasons=refusal_reason_lines(last_refusals))
     # One summary row per selected issue, including the ones the run never
     # started.
     summary = build_summary_rows(delivery_records, owner, project, cli_fn=run_cli,
