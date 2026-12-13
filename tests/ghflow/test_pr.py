@@ -1713,6 +1713,58 @@ class PrReadyTests(unittest.TestCase):
         self.assertEqual(result["pr_state"]["ci"], "green")
         self.assertEqual([f["step"] for f in result["facts"]], ["checks", "description", "ready"])
 
+    def test_unlinked_issue_refuses_before_the_ready_write(self):
+        fake = FakePr(closing=())
+        result, status = ready(fake, body="new body\n", expect_head=HEAD,
+                               board=("o/r", 5, "o", 6, "In review"), tmp=self.tmp)
+        self.assertEqual(status, 3)
+        self.assertEqual(result["errors"][0]["part"], "linkage")
+        self.assertIn("issue #5", result["errors"][0]["error"])
+        self.assertEqual([w[:2] for w in fake.writes], [["pr", "edit"]],
+                         "the description may update, but the PR must stay a draft")
+        self.assertIn({"step": "linkage", "state": "refused"}, result["facts"])
+        self.assertTrue(fake.is_draft, "the PR stays a draft")
+        self.assertNotIn("action", result)
+        self.assertEqual(result["_board_calls"], [])
+
+    def test_an_already_ready_unlinked_pr_is_still_refused(self):
+        fake = FakePr(is_draft=False, closing=())
+        result, status = ready(fake, board=("o/r", 5, "o", 6, "In review"), tmp=self.tmp)
+        self.assertEqual(status, 3)
+        self.assertEqual(result["errors"][0]["part"], "linkage")
+        self.assertEqual(fake.writes, [])
+        self.assertFalse(fake.is_draft)
+
+    def test_a_different_linked_issue_still_refuses(self):
+        fake = FakePr(closing=(7,))
+        result, status = ready(fake, board=("o/r", 5, "o", 6, "In review"), tmp=self.tmp)
+        self.assertEqual(status, 3)
+        self.assertEqual(result["errors"][0]["part"], "linkage")
+        self.assertEqual(fake.writes, [])
+
+    def test_board_move_without_a_board_tuple_is_not_gated(self):
+        fake = FakePr(closing=())
+        result, status = ready(fake, body="new body\n", tmp=self.tmp)
+        self.assertEqual(status, 0, result)
+        self.assertEqual(result["action"], "ready")
+
+    def test_description_edit_that_adds_the_link_satisfies_the_gate(self):
+        fake = FakePr(closing=())
+        fake_write = fake.gh_text
+
+        def gh_text(args):
+            out = fake_write(args)
+            if args[:2] == ["pr", "edit"]:
+                fake.closing = (5,)
+            return out
+
+        fake.gh_text = gh_text
+        result, status = ready(fake, body="Closes #5\n",
+                               board=("o/r", 5, "o", 6, "In review"), tmp=self.tmp)
+        self.assertEqual(status, 0, result)
+        self.assertEqual(result["action"], "ready")
+        self.assertEqual(result["_board_calls"], [("o/r", 5, "o", 6, "In review")])
+
     def test_body_compared_without_trailing_newline_differences(self):
         fake = FakePr()
         fake_write = fake.gh_text
@@ -2366,7 +2418,8 @@ class FakePrCreateGitHub:
 class FakePr:
     """A PR with a body and draft flag; writes are recorded and read-backs see them."""
 
-    def __init__(self, is_draft=True, head=HEAD, state="OPEN", body="old body\n", fail=(), sticky=True, move_head_after=None):
+    def __init__(self, is_draft=True, head=HEAD, state="OPEN", body="old body\n", fail=(), sticky=True, move_head_after=None,
+                 closing=(5,)):
         self.is_draft = is_draft
         self.head = head
         self.state = state
@@ -2374,6 +2427,7 @@ class FakePr:
         self.fail = set(fail)
         self.sticky = sticky
         self.move_head_after = move_head_after
+        self.closing = closing
         self.writes = []
         self.reads = 0
 
@@ -2383,7 +2437,8 @@ class FakePr:
             if "view" in self.fail:
                 raise GhError("HTTP 502")
             return {"number": 7, "url": "https://github.com/o/r/pull/7", "state": self.state, "isDraft": self.is_draft,
-                    "headRefOid": self.head, "headRefName": "task", "baseRefName": "main", "body": self.body}
+                    "headRefOid": self.head, "headRefName": "task", "baseRefName": "main", "body": self.body,
+                    "closingIssuesReferences": [{"number": n} for n in self.closing]}
         raise AssertionError(f"Unexpected gh call: {args}")
 
     def gh_text(self, args):

@@ -209,6 +209,67 @@ class RunnerActionTests(unittest.TestCase):
         self.assertNotIn("extra_text", captured[0],
                          "nothing failing means the directive is unchanged")
 
+    def test_address_pr_review_ensures_a_worktree_when_none_exists(self):
+        probes, cli_calls, published, sessions = [], [], [], []
+
+        def fake_snapshot(issue_ref, options, cwd=None):
+            probes.append(1)
+            return {"path": None, "dirty": None} if len(probes) == 1 else {"path": "/tmp/wt", "dirty": 0}
+
+        def fake_run_cli(*args, cwd=None):
+            cli_calls.append(args)
+            return {}, 0
+
+        def fake_session(step, issue, notes, options, log_hook=None, cli_fn=None):
+            sessions.append(dict(options))
+            return True, "ses_1"
+
+        def fake_publish(*args, **kwargs):
+            published.append((args, kwargs))
+            return {"url": self.pr, "head": "pushed1"}
+
+        deps = self.deps(worktree_snapshot=fake_snapshot, run_cli=fake_run_cli,
+                         run_session=fake_session, publish_committed=fake_publish)
+        state = self.failing_review_state()
+        state["pr"]["head_branch"] = "pr-head"
+        with tempfile.TemporaryDirectory() as tmp:
+            mon = monitor.Monitor(Path(tmp), write=False)
+            result = self.run_step(deps, mon, step="address-pr-review", state=state)
+
+        ensure_calls = [c for c in cli_calls if c[:2] == ("worktree", "ensure")]
+        self.assertEqual(len(ensure_calls), 1, "an absent worktree must trigger `worktree ensure`")
+        ensure = ensure_calls[0]
+        self.assertEqual(ensure[2], self.issue)
+        self.assertEqual(ensure[ensure.index("--branch") + 1], "pr-head",
+                         "the worktree lands on the PR's own head branch")
+        self.assertEqual(ensure[ensure.index("--base") + 1], "main")
+        self.assertEqual(sessions[0].get("session_cwd"), "/tmp/wt",
+                         "the repair session starts in the ensured worktree")
+        self.assertEqual(len(published), 1)
+        worktree = published[0][0][2]
+        self.assertEqual(worktree["path"], "/tmp/wt",
+                         "publish gets a worktree instead of 'no worktree to publish'")
+        self.assertEqual(worktree["branch"], "pr-head")
+        self.assertEqual(result.outcome, "continue")
+
+    def test_address_pr_review_parks_with_a_named_cause_when_no_worktree_exists(self):
+        sessions = []
+
+        def fake_session(step, issue, notes, options, log_hook=None, cli_fn=None):
+            sessions.append(step)
+            return True, "ses_1"
+
+        deps = self.deps(worktree_snapshot=lambda *a, **k: {"path": None, "dirty": None},
+                         run_session=fake_session)
+        with tempfile.TemporaryDirectory() as tmp:
+            mon = monitor.Monitor(Path(tmp), write=False)
+            result = self.run_step(deps, mon, step="address-pr-review",
+                                   state=self.failing_review_state())
+
+        self.assertEqual(result.outcome, "park")
+        self.assertIn("no task worktree to repair", result.failure)
+        self.assertEqual(sessions, [], "a repair without a worktree parks before the session")
+
     def test_failed_attempt_publishes_before_the_retry(self):
         events, captured = [], []
         runs = [(False, "boom"), (False, "boom2")]
@@ -459,6 +520,33 @@ class RunnerActionTests(unittest.TestCase):
         self.assertTrue(result.observed)
         self.assertEqual(result.observation["pr"]["url"], self.pr)
         self.assertEqual(len(observed), 1)
+
+    def test_deterministic_submit_failure_names_the_cause(self):
+        deps = self.deps(execute_submit_pr=lambda *a, **k: (
+            False, {"errors": [{"part": "linkage",
+                                "error": "The PR does not close issue #5 in o/r; nothing was written."}]}))
+        with tempfile.TemporaryDirectory() as tmp:
+            mon = monitor.Monitor(Path(tmp), write=False)
+            result = self.run_step(
+                deps, mon, step="submit-pr",
+                state=self.state(pr={"url": self.pr, "head": "c1", "is_draft": True}))
+
+        self.assertEqual(result.outcome, "park")
+        self.assertIn("linkage", result.failure)
+        self.assertIn("does not close issue #5", result.failure)
+        self.assertNotIn("'errors'", result.failure,
+                         "the cause is named, not a raw dict repr")
+
+    def test_deterministic_submit_failure_without_errors_falls_back_to_the_raw_result(self):
+        deps = self.deps(execute_submit_pr=lambda *a, **k: (False, "ghflow pr ready exited 3"))
+        with tempfile.TemporaryDirectory() as tmp:
+            mon = monitor.Monitor(Path(tmp), write=False)
+            result = self.run_step(
+                deps, mon, step="submit-pr",
+                state=self.state(pr={"url": self.pr, "head": "c1", "is_draft": True}))
+
+        self.assertEqual(result.outcome, "park")
+        self.assertIn("ghflow pr ready exited 3", result.failure)
 
     def test_repair_correction_limit_parks_without_running_a_session(self):
         sessions = []
