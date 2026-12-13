@@ -1071,6 +1071,33 @@ def checkout_repo_mismatch(checkout_repo, target_refs):
     )
 
 
+def split_out_of_repo_items(issues, checkout_repo):
+    """Return ``(kept, skipped)`` issue records for one checkout repository.
+
+    A record is skipped when its repository differs from ``checkout_repo``;
+    the board can hold items from more than one repository, and only the
+    checkout's own items may reach a session (#500). The comparison is
+    case-insensitive, like ``checkout_repo_mismatch``. An empty
+    ``checkout_repo`` skips nothing: without a known checkout repository
+    there is nothing to compare against. Records without a readable
+    repository are kept, so this filter never drops an item it cannot place.
+    """
+    checkout_norm = str(checkout_repo or "").strip()
+    if not checkout_norm:
+        return list(issues or []), []
+    kept, skipped = [], []
+    for record in issues or []:
+        if isinstance(record, dict):
+            repo = record.get("repo") or repo_from_github_url(record.get("url") or record.get("issue"))
+        else:
+            repo = repo_from_github_url(record)
+        if repo and repo.lower() != checkout_norm.lower():
+            skipped.append(record)
+        else:
+            kept.append(record)
+    return kept, skipped
+
+
 def auto_merge_pr(pr_url, head, repo, owner=None, project=None, authorization=None,
                   cli_fn=run_cli, cwd=None):
     """Merge one merge:auto PR via ghflow pr merge-train --require-auto-label."""
@@ -4181,6 +4208,10 @@ def run(args, raw_argv, exclude, parser):
     # them again while other authorized work continues.
     stopped_issues = set()
     run_stop_reason = None
+    # #500: out-of-repo board items are skipped at selection; this set makes
+    # the skip notice and monitor entry appear once per item, not once per
+    # observation.
+    out_of_repo_announced = set()
     # #498: the last queue-scope board column counts, for the closing note;
     # and a flag that makes the observation after an idle-wait pickup fresh,
     # so a warm state cache cannot hide the promoted item.
@@ -4214,18 +4245,46 @@ def run(args, raw_argv, exclude, parser):
             parent_ref = None
             active_issue = None
 
+        def reject_out_of_repo(snapshot):
+            # #500: the board holds items from more than one repository. Only
+            # this checkout's own items may reach a session: drop the others
+            # at selection time, announce each skip once, and let the run
+            # continue with the remaining work.
+            kept, skipped = split_out_of_repo_items(snapshot.get("issues") or [],
+                                                     checkout_repo)
+            if not skipped:
+                return snapshot
+            snapshot["issues"] = kept
+            for record in skipped:
+                ref = issue_key(record) or "unknown item"
+                if ref in out_of_repo_announced:
+                    continue
+                out_of_repo_announced.add(ref)
+                repo = ((record.get("repo") if isinstance(record, dict) else None)
+                        or repo_from_github_url((record.get("url") or record.get("issue"))
+                                                if isinstance(record, dict) else record))
+                message = (f"skipped: out-of-repo item {ref}: item belongs to `{repo}`, "
+                           f"checkout is `{checkout_repo}`; not selected.")
+                print(f"[{time.strftime('%X')}] {message}", flush=True)
+                session_monitor.add("checkout_repo", "selection", monitor_mod.INFO,
+                                    monitor_mod.SKIP, message,
+                                    {"checkout_repo": checkout_repo,
+                                     "item_repo": repo, "issue": ref})
+            return snapshot
+
         def observe_scope(prefetch, use_cache=None):
             nonlocal fresh_observation
             if use_cache is None:
                 use_cache = not fresh_observation
             fresh_observation = False
-            return acquire_runner_snapshot(
+            snapshot = acquire_runner_snapshot(
                 kind=kind, owner=owner, project=project,
                 exclude=set(exclude) | stopped_issues,
                 require_labels=require_labels, exclude_labels=exclude_labels,
                 auto_merge=args.auto_merge, correction_limit=CORRECTION_LIMIT,
                 cwd=options.get("cwd"), prefetched=prefetch,
                 cache_path=args.state_cache if use_cache else None, **scope_args)
+            return reject_out_of_repo(snapshot)
 
         def note_scope(state):
             remember_scope(state.get("issues") or [])

@@ -2250,6 +2250,69 @@ class ParentSubIssueTests(unittest.TestCase):
         self.assertEqual(implement[0]["facts_path"], refresh["path"])
         self.assertIn("Project facts refreshed", out.getvalue())
 
+    def test_out_of_repo_board_item_is_skipped_while_in_repo_item_is_selected(self):
+        # #500: the board holds items from more than one repository. The
+        # out-of-repo item must never reach a session; the run continues with
+        # the checkout's own item and names the skip in the log and monitor.
+        facts = {"repository": {"remote": "lmorchard/ghflow", "default_branch": "main"}}
+        issue = {"issue": "https://github.com/lmorchard/ghflow/issues/488", "number": 488,
+                 "title": "Fix it", "labels": ["triage:ready"], "state": "OPEN", "pr": None}
+        captured = []
+
+        def fake_cli(*args, cwd=None):
+            if args and args[0] == "facts":
+                return facts, 0
+            return {}, 0
+
+        def fake_session(step, issue_url, notes_dir, options, cli_fn=None, log_hook=None, **kwargs):
+            captured.append((step, issue_url))
+            return True, "ses_1"
+
+        observed = {"count": 0}
+
+        def fake_observe(ref, **kwargs):
+            url = str(ref)
+            if "decafclaw" in url:
+                return {"issue": url, "number": 2271, "title": "Fix background",
+                        "labels": ["triage:ready"], "state": "OPEN", "pr": None}
+            observed["count"] += 1
+            return dict(issue) if observed["count"] == 1 else done_issue_state(issue)
+
+        board = {"in_flight": [], "parked": [], "selection": [
+            {"number": 2271, "url": "https://github.com/lmorchard/decafclaw/issues/2271",
+             "title": "Fix background"},
+            {"number": 488, "issue": issue["issue"]},
+        ]}
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch("ghflow_runner.loop.discover_project", return_value=("o", 12)), \
+             patch("ghflow_runner.loop.acquire_run_lock"), \
+             patch("ghflow_runner.loop.check_active_runs"), \
+             patch("ghflow_runner.loop.observe_board", return_value=board), \
+             patch("ghflow_runner.loop.observe_issue", side_effect=fake_observe), \
+             patch("ghflow_runner.loop.publish_committed", return_value=None), \
+             patch("ghflow_runner.loop.park_issue", return_value=({}, 0)), \
+             patch("ghflow_runner.session.run_session", side_effect=fake_session), \
+             patch("ghflow_runner.loop.run_cli", side_effect=fake_cli):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                ret = runner_cli.main(["--model", "lmstudio/test",
+                                       "--review-model", "lmstudio/review", "--once",
+                                       "--no-notebook", "--no-symbol-indexing",
+                                       "--notes-dir", tmp])
+            monitor = json.loads((Path(tmp) / "monitor.json").read_text(encoding="utf-8"))
+
+        self.assertEqual(ret, 0)
+        text = out.getvalue()
+        self.assertEqual(text.count("skipped: out-of-repo item"), 1)
+        self.assertIn("lmorchard/decafclaw", text)
+        self.assertIn("lmorchard/ghflow", text)
+        self.assertEqual(captured, [("implement-issue", issue["issue"])])
+        skips = [check for check in monitor["checks"] if check["name"] == "checkout_repo"]
+        self.assertEqual(len(skips), 1)
+        self.assertEqual(skips[0]["state"], "skip")
+        self.assertIn("lmorchard/decafclaw", skips[0]["message"])
+        self.assertIn("lmorchard/ghflow", skips[0]["message"])
+
     def test_main_continues_with_a_pending_facts_pr(self):
         facts = {"project_facts": {"origin": {"stale_sources": [{"path": "Makefile"}]}}}
         refresh = {"status": "pending", "reason": None, "stale_sources": ["Makefile"],
