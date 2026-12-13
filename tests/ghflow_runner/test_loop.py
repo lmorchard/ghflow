@@ -1036,6 +1036,60 @@ class ProgressRuleAndLoopTests(unittest.TestCase):
             self.assertIn("--status", ready_call)
             self.assertIn("In review", ready_call)
 
+    def test_execute_submit_pr_writes_the_closes_line_the_guard_demands(self):
+        # The deterministic submit composes the body itself; when that body
+        # has no closing reference, the runner appends ``Closes #N`` so the
+        # linkage guard it then faces has a link to confirm (#516).
+        with tempfile.TemporaryDirectory() as tmp:
+            notes_dir = Path(tmp)
+            cli_calls = []
+
+            def fake_cli(*args, **kwargs):
+                cli_calls.append(args)
+                if args[:2] == ("pr", "body"):
+                    Path(args[args.index("--out") + 1]).write_text("Full body", encoding="utf-8")
+                return {"url": "https://github.com/o/r/pull/42"}, 0
+
+            state = {
+                "issue": "https://github.com/o/r/issues/42",
+                "repo": "o/r",
+                "pr": {"url": "https://github.com/o/r/pull/42", "number": 42, "head": "head123"},
+            }
+            ok, out = runner_workspace.execute_submit_pr(state, "o", 12, notes_dir, {"cwd": "/repo"},
+                                                         cli_fn=fake_cli)
+            self.assertTrue(ok)
+            ready_call = next(c for c in cli_calls if c[:2] == ("pr", "ready"))
+            self.assertIn("--body-file", ready_call)
+            body_text = Path(ready_call[ready_call.index("--body-file") + 1]).read_text(encoding="utf-8")
+            self.assertTrue(body_text.startswith("Full body"))
+            self.assertTrue(body_text.rstrip().endswith("Closes #42"))
+
+    def test_execute_submit_pr_leaves_a_conflicting_closing_reference_alone(self):
+        # A generated body that already closes a different issue is not
+        # rewritten; the linkage guard refuses it instead (#516).
+        with tempfile.TemporaryDirectory() as tmp:
+            notes_dir = Path(tmp)
+            cli_calls = []
+
+            def fake_cli(*args, **kwargs):
+                cli_calls.append(args)
+                if args[:2] == ("pr", "body"):
+                    Path(args[args.index("--out") + 1]).write_text("Full body\n\nCloses #7\n", encoding="utf-8")
+                return {"url": "https://github.com/o/r/pull/42"}, 0
+
+            state = {
+                "issue": "https://github.com/o/r/issues/42",
+                "repo": "o/r",
+                "pr": {"url": "https://github.com/o/r/pull/42", "number": 42, "head": "head123"},
+            }
+            ok, out = runner_workspace.execute_submit_pr(state, "o", 12, notes_dir, {"cwd": "/repo"},
+                                                         cli_fn=fake_cli)
+            self.assertTrue(ok)
+            ready_call = next(c for c in cli_calls if c[:2] == ("pr", "ready"))
+            body_text = Path(ready_call[ready_call.index("--body-file") + 1]).read_text(encoding="utf-8")
+            self.assertEqual(body_text, "Full body\n\nCloses #7\n")
+            self.assertNotIn("Closes #42", body_text)
+
 
 class ParentSubIssueTests(unittest.TestCase):
     """Unit tests for parent issue burndown, sub-issue discovery, stacked PRs, and board visibility."""

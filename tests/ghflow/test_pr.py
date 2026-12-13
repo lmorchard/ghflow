@@ -33,7 +33,8 @@ from ghflow_core.merge import (merge_block_reason, merge_hold_reason, pr_merge, 
 from ghflow_core.observe import (ci_failure_evidence, parse_review_verdicts, pr_changed_files,
                                  pr_state, review_summary, verify_commit)
 from ghflow_core.park import park_delivery
-from ghflow_core.pr import _open_pr_guard, pr_body, pr_comment, pr_create, pr_ready, pr_review_post
+from ghflow_core.pr import (_open_pr_guard, closing_issue_numbers, ensure_closes_line, pr_body, pr_comment,
+                            pr_create, pr_ready, pr_review_post)
 from ghflow_core.review import review_inspect, review_verdict
 from ghflow_core.scheduling import triage
 from ghflow_core.scheduling.triage import (triage_bucket, triage_citations, triage_edit_edge, triage_list,
@@ -1765,6 +1766,28 @@ class PrReadyTests(unittest.TestCase):
         self.assertEqual(result["action"], "ready")
         self.assertEqual(result["_board_calls"], [("o/r", 5, "o", 6, "In review")])
 
+    def test_a_generated_body_that_declares_closes_confirms_the_link_when_github_lags(self):
+        # GitHub computes closingIssuesReferences after a body edit, so the
+        # read-back can lag or stay empty on a draft (#516). The body this
+        # call wrote declares the link, so the submit must succeed.
+        fake = FakePr(closing=())
+        result, status = ready(fake, body="Body text\n\nCloses #5\n",
+                               board=("o/r", 5, "o", 6, "In review"), tmp=self.tmp)
+        self.assertEqual(status, 0, result)
+        self.assertEqual(result["action"], "ready")
+        self.assertTrue(result["description_matches"])
+        self.assertEqual(result["_board_calls"], [("o/r", 5, "o", 6, "In review")])
+
+    def test_a_body_closing_a_different_issue_still_refuses(self):
+        fake = FakePr(closing=())
+        result, status = ready(fake, body="Body text\n\nCloses #7\n",
+                               board=("o/r", 5, "o", 6, "In review"), tmp=self.tmp)
+        self.assertEqual(status, 3)
+        self.assertEqual(result["errors"][0]["part"], "linkage")
+        self.assertIn("issue #5", result["errors"][0]["error"])
+        self.assertTrue(fake.is_draft, "the PR stays a draft")
+        self.assertEqual(result["_board_calls"], [])
+
     def test_body_compared_without_trailing_newline_differences(self):
         fake = FakePr()
         fake_write = fake.gh_text
@@ -2042,6 +2065,37 @@ class PrBodyTests(unittest.TestCase):
         text = (tmp / "body.md").read_text()
         self.assertIn("Part of a stack; closes #5 when `issue-100-base` lands.", text)
         self.assertNotIn("Closes #5", text)
+
+    def test_ensure_closes_line_appends_when_the_generated_body_has_no_closing_reference(self):
+        tmp = Path(tempfile.mkdtemp())
+        out = tmp / "body.md"
+        out.write_text("## Commits\n\n- `aaaaaaa` test: guard\n", encoding="utf-8")
+        self.assertTrue(ensure_closes_line(out, 5))
+        text = out.read_text(encoding="utf-8")
+        self.assertTrue(text.startswith("## Commits"))
+        self.assertTrue(text.rstrip().endswith("Closes #5"))
+        self.assertIn("test: guard\n\nCloses #5", text)
+
+    def test_ensure_closes_line_leaves_an_existing_closing_reference_alone(self):
+        tmp = Path(tempfile.mkdtemp())
+        out = tmp / "body.md"
+        out.write_text("Body text\n\nCloses #7\n", encoding="utf-8")
+        self.assertFalse(ensure_closes_line(out, 5))
+        self.assertEqual(out.read_text(encoding="utf-8"), "Body text\n\nCloses #7\n")
+
+    def test_ensure_closes_line_needs_an_issue_number(self):
+        tmp = Path(tempfile.mkdtemp())
+        out = tmp / "body.md"
+        out.write_text("Body text\n", encoding="utf-8")
+        self.assertFalse(ensure_closes_line(out, ""))
+        self.assertEqual(out.read_text(encoding="utf-8"), "Body text\n")
+
+    def test_closing_issue_numbers_reads_the_declared_reference(self):
+        self.assertEqual(closing_issue_numbers("Closes #512"), {"512"})
+        self.assertEqual(closing_issue_numbers("Fixes #5 and resolves #12."), {"5", "12"})
+        self.assertEqual(closing_issue_numbers("Part of a stack; closes #5 when main lands."), {"5"})
+        self.assertEqual(closing_issue_numbers("no reference here"), set())
+        self.assertEqual(closing_issue_numbers(None), set())
 
 
 class MergeTrainTests(unittest.TestCase):

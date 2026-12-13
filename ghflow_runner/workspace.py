@@ -15,6 +15,8 @@ import subprocess
 import time
 from pathlib import Path
 
+from ghflow_core.pr import ensure_closes_line
+
 
 SESSION_TRAILER_KEY = "Ghflow-Session"
 
@@ -406,6 +408,15 @@ def execute_submit_pr(state, owner, project, notes_dir, options, cli_fn=None):
             body_args += ["--decisions", notes["decisions"]]
         out, code = cli(*body_args, cwd=options.get("cwd"))
         if code == 0 and out_file.is_file():
+            # The generated body carries the closing line the linkage guard
+            # then demands (#516); a body that already declares a closing
+            # reference is left alone so a conflicting link still refuses.
+            try:
+                ensure_closes_line(out_file, issue_num)
+            except OSError:
+                # A body without the line meets the linkage guard, which
+                # refuses with its own named cause.
+                pass
             body_file = str(out_file)
 
     ready_args = ["pr", "ready", target_pr]
