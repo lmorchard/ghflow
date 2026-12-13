@@ -161,6 +161,12 @@ def pr_ready(repo, number, body_file=None, expect_head=None, board=None, gh=run_
         linked = (isinstance(closing_refs, list)
                   and any(isinstance(ref, dict) and str(ref.get("number")) == str(issue_number)
                           for ref in closing_refs))
+        if not linked and body_text is not None:
+            # GitHub computes ``closingIssuesReferences`` after a body edit, so
+            # the read-back can lag or stay empty on a draft. A body this call
+            # wrote that declares ``Closes #N`` for the issue confirms the link
+            # itself (#516). A body closing a different issue still refuses.
+            linked = str(issue_number) in closing_issue_numbers(body_text)
         if not linked:
             fact("linkage", "refused")
             return fail("linkage", (
@@ -268,6 +274,31 @@ REVIEW_STATES = {"approve": "APPROVED", "request-changes": "CHANGES_REQUESTED", 
 def normalized_body(text):
     """Normalize a GitHub body for comparison: line endings and trailing whitespace."""
     return (text or "").replace("\r\n", "\n").strip()
+
+
+CLOSING_ISSUE = re.compile(r"\b(?:close|closes|closed|fix|fixes|fixed|resolve|resolves|resolved)\s+#(\d+)\b",
+                           re.IGNORECASE)
+
+
+def closing_issue_numbers(text):
+    """Return the issue numbers a PR body declares with a closing keyword."""
+    return {match.group(1) for match in CLOSING_ISSUE.finditer(text or "")}
+
+
+def ensure_closes_line(out_file, issue_number):
+    """Append ``Closes #N`` to a generated PR body that declares no closing reference.
+
+    The deterministic submit composes the body itself, so a generated body
+    without any closing reference would meet the linkage guard with nothing to
+    confirm (#516). A body that already declares a closing reference is left
+    untouched, so a conflicting link still refuses instead of being rewritten.
+    """
+    path = Path(out_file)
+    text = path.read_text(encoding="utf-8")
+    if not issue_number or closing_issue_numbers(text):
+        return False
+    path.write_text(text.rstrip("\n") + f"\n\nCloses #{issue_number}\n", encoding="utf-8")
+    return True
 
 
 def _open_pr_guard(repo, number, fields, result, gh):
