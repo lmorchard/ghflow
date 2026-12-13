@@ -126,6 +126,24 @@ def retry_directive(extra_text, actions, step=None):
     return (extra_text or "") + "\n".join(lines)
 
 
+def publish_failure_directive(extra_text, reason, evidence=None):
+    """Append the retry directive for a publishing step that published nothing (#509).
+
+    A session that ends with no commits and an unchanged PR head is a publish
+    failure: the retry runs in a fresh session, so the directive must name the
+    failure and the failing check, and ask for an edit instead of a wait on
+    events. The 2026-12-12 repair session waited for a review event and exited
+    without commits, leaving the PR head and the issue where they were.
+    """
+    lines = ["", "",
+             f"The previous session ended without publishing a change: {reason}. "
+             "Do not wait for events, reviews, or checks to arrive; start by "
+             "making the first edit now."]
+    if evidence:
+        lines.append("Fix these failing checks:\n" + evidence)
+    return (extra_text or "") + "\n".join(lines)
+
+
 def remote_implement_directive(issue_url, branch, base_branch=None, stack_base=None):
     """Build the worker directive when the worker owns its own workspace.
 

@@ -1,5 +1,7 @@
 """Controller actions unit tests (split from test_run_queue.py)."""
 
+from ghflow_runner import prompts as runner_prompts
+
 from tests.ghflow_runner import support as _support
 from tests.ghflow_runner.support import *  # noqa: F401,F403
 
@@ -53,6 +55,7 @@ class RunnerActionTests(unittest.TestCase):
             session_reference=lambda *a, **k: "runner/session",
             recent_session_actions=lambda *a, **k: [],
             retry_directive=lambda text, actions, step=None: text,
+            publish_failure_directive=runner_prompts.publish_failure_directive,
             publish_committed=lambda *a, **k: None,
             remote_worker_publish=lambda *a, **k: None,
             remote_outcome_unknown=lambda step, branch: f"remote-outcome-unknown: {step} {branch}",
@@ -851,10 +854,11 @@ class PublishingStepHeadGuardTests(unittest.TestCase):
 
     def _run_local(self, head_after, published=None):
         state = self._state()
-        sessions, parks = [], []
+        sessions, parks, captured = [], [], []
 
         def fake_run_session(step, issue_url, notes_dir, options, cli_fn=None, log_hook=None, **kwargs):
             sessions.append(step)
+            captured.append(dict(options))
             return True, "ses_id"
 
         def fake_cli(*args, cwd=None):
@@ -869,6 +873,7 @@ class PublishingStepHeadGuardTests(unittest.TestCase):
              patch("ghflow_runner.loop.acquire_run_lock"), \
              patch("ghflow_runner.loop.check_active_runs"), \
              patch("ghflow_runner.loop.observe_issue", return_value=state), \
+             patch("ghflow_runner.loop.ci_failure_evidence", return_value=""), \
              patch("ghflow_runner.loop.scheduler.decide", new=decision_script("address-pr-review", "DONE")), \
              patch("ghflow_runner.session.run_session", side_effect=fake_run_session), \
              patch("ghflow_runner.loop.publish_committed", return_value=published), \
@@ -881,38 +886,225 @@ class PublishingStepHeadGuardTests(unittest.TestCase):
             texts = []
             for args in parks:
                 texts.append(Path(args[args.index("--text") + 1]).read_text(encoding="utf-8"))
-        return ret, sessions, texts
+        return ret, sessions, texts, captured
 
-    def test_local_publish_that_moves_nothing_parks_with_the_cause(self):
-        ret, sessions, texts = self._run_local("abc1234def5678")
+    def test_local_publish_that_moves_nothing_retries_once_then_parks(self):
+        ret, sessions, texts, captured = self._run_local("abc1234def5678")
         self.assertEqual(ret, 0)
-        self.assertEqual(sessions, ["address-pr-review"])
-        self.assertTrue(texts, "an unchanged PR head must park the issue")
+        # #509: a publishing step that ends with an unchanged PR head retries
+        # once in a fresh session; a retry that still publishes nothing parks.
+        self.assertEqual(sessions, ["address-pr-review", "address-pr-review"])
+        self.assertTrue(texts, "a retry that publishes nothing must park the issue")
         self.assertIn("address-pr-review produced no commit; PR head still abc1234", texts[0])
         self.assertNotIn("No progress made in session", texts[0])
+        self.assertIn("without publishing a change", captured[1]["extra_text"])
+        self.assertIn("start by making the first edit now", captured[1]["extra_text"])
 
-    def test_local_publish_failure_parks_with_the_publish_reason(self):
-        ret, sessions, texts = self._run_local(
+    def test_local_publish_failure_retries_once_then_parks_with_the_reason(self):
+        ret, sessions, texts, captured = self._run_local(
             "abc1234def5678", {"outcome": "failed", "reason": "push failed"})
         self.assertEqual(ret, 0)
-        self.assertEqual(sessions, ["address-pr-review"])
+        self.assertEqual(sessions, ["address-pr-review", "address-pr-review"])
         self.assertTrue(texts, "a failed publish must park the issue")
         self.assertIn("address-pr-review failed to publish (push failed); PR head still abc1234",
                       texts[0])
         self.assertNotIn("produced no commit", texts[0])
+        self.assertIn("push failed", captured[1]["extra_text"])
+        self.assertIn("start by making the first edit now", captured[1]["extra_text"])
 
     def test_local_noop_publish_keeps_the_no_commit_reason(self):
-        ret, sessions, texts = self._run_local("abc1234def5678", {"outcome": "nothing"})
+        ret, sessions, texts, captured = self._run_local("abc1234def5678", {"outcome": "nothing"})
         self.assertEqual(ret, 0)
-        self.assertEqual(sessions, ["address-pr-review"])
+        self.assertEqual(sessions, ["address-pr-review", "address-pr-review"])
         self.assertTrue(texts)
         self.assertIn("address-pr-review produced no commit; PR head still abc1234", texts[0])
 
     def test_local_publish_that_moves_the_head_continues(self):
-        ret, sessions, texts = self._run_local("newhead99")
+        ret, sessions, texts, captured = self._run_local("newhead99")
         self.assertEqual(ret, 0)
         self.assertEqual(sessions, ["address-pr-review"])
         self.assertFalse(texts, "a moved PR head must not park")
+
+    def test_local_publish_failure_retry_that_moves_the_head_continues(self):
+        # #509: the retry session commits and pushes; the moved head ends the
+        # action as a delivery, not a park.
+        state = self._state()
+        sessions, parks, publishes = [], [], []
+        published = [None, {"url": "https://github.com/o/r/pull/52", "number": 52,
+                            "head": "pushed99"}]
+
+        def fake_run_session(step, issue_url, notes_dir, options, cli_fn=None, log_hook=None, **kwargs):
+            sessions.append(step)
+            return True, "ses_id"
+
+        def fake_publish(*args, **kwargs):
+            publishes.append(args)
+            return published.pop(0)
+
+        def fake_cli(*args, cwd=None):
+            if args[:3] == ("exec", "--", "gh") and "pr" in args and "list" in args:
+                # The first attempt publishes nothing, so the head read must
+                # show the unchanged head; the retry's own publish report
+                # carries the moved head and is read directly.
+                return [{"url": "https://github.com/o/r/pull/52", "number": 52,
+                         "headRefOid": "abc1234def5678", "isDraft": False,
+                         "baseRefName": "main"}], 0
+            if args and args[0] == "park":
+                parks.append(args)
+            return {}, 0
+
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch("ghflow_runner.loop.acquire_run_lock"), \
+             patch("ghflow_runner.loop.check_active_runs"), \
+             patch("ghflow_runner.loop.observe_issue", return_value=state), \
+             patch("ghflow_runner.loop.ci_failure_evidence", return_value=""), \
+             patch("ghflow_runner.loop.scheduler.decide", new=decision_script("address-pr-review", "DONE")), \
+             patch("ghflow_runner.session.run_session", side_effect=fake_run_session), \
+             patch("ghflow_runner.loop.publish_committed", side_effect=fake_publish), \
+             patch("ghflow_runner.loop.run_cli", side_effect=fake_cli):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                ret = runner_cli.main(["--issue", state["issue"], "--owner", "o", "--project", "6",
+                                      "--model", "lmstudio/test", "--review-model", "lmstudio/review",
+                                      "--no-notebook", "--no-symbol-indexing", "--notes-dir", tmp])
+        self.assertEqual(ret, 0)
+        self.assertEqual(sessions, ["address-pr-review", "address-pr-review"])
+        self.assertEqual(len(publishes), 2)
+        self.assertFalse(parks, "a retry that moves the head must not park")
+        self.assertIn("retrying once in a fresh session", out.getvalue())
+
+    def test_local_no_worktree_publish_outcome_retries_with_an_edit_directive(self):
+        # #509: address-pr-review keeps worktree None, so publish_committed
+        # returns {"outcome": "failed", "reason": "no worktree to publish"}.
+        # That outcome is a publish failure: retry once with a directive that
+        # names the failure and the failing check, then park if nothing lands.
+        state = self._state()
+        sessions, parks, captured = [], [], []
+
+        def fake_run_session(step, issue_url, notes_dir, options, cli_fn=None, log_hook=None, **kwargs):
+            sessions.append(step)
+            captured.append(dict(options))
+            return True, "ses_id"
+
+        def fake_cli(*args, cwd=None):
+            if args[:3] == ("exec", "--", "gh") and "pr" in args and "list" in args:
+                return [{"url": "https://github.com/o/r/pull/52", "number": 52,
+                         "headRefOid": "abc1234def5678", "isDraft": False, "baseRefName": "main"}], 0
+            if args and args[0] == "park":
+                parks.append(args)
+            return {}, 0
+
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch("ghflow_runner.loop.acquire_run_lock"), \
+             patch("ghflow_runner.loop.check_active_runs"), \
+             patch("ghflow_runner.loop.observe_issue", return_value=state), \
+             patch("ghflow_runner.loop.ci_failure_evidence",
+                   return_value="Failing checks: lint.\nTypeError: boom"), \
+             patch("ghflow_runner.loop.scheduler.decide", new=decision_script("address-pr-review", "DONE")), \
+             patch("ghflow_runner.session.run_session", side_effect=fake_run_session), \
+             patch("ghflow_runner.loop.publish_committed",
+                   return_value={"outcome": "failed", "reason": "no worktree to publish"}), \
+             patch("ghflow_runner.loop.run_cli", side_effect=fake_cli):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                ret = runner_cli.main(["--issue", state["issue"], "--owner", "o", "--project", "6",
+                                      "--model", "lmstudio/test", "--review-model", "lmstudio/review",
+                                      "--no-notebook", "--no-symbol-indexing", "--notes-dir", tmp])
+            texts = [Path(args[args.index("--text") + 1]).read_text(encoding="utf-8")
+                     for args in parks]
+        self.assertEqual(ret, 0)
+        self.assertEqual(sessions, ["address-pr-review", "address-pr-review"])
+        self.assertTrue(texts)
+        self.assertIn("no worktree to publish", texts[0])
+        directive = captured[1].get("extra_text") or ""
+        self.assertIn("without publishing a change: address-pr-review failed to publish "
+                      "(no worktree to publish)", directive)
+        self.assertIn("Do not wait for events, reviews, or checks to arrive", directive)
+        self.assertIn("Fix these failing checks:\nFailing checks: lint.", directive)
+
+    def test_retryable_agent_error_park_resets_the_board_to_ready(self):
+        # #509: a retryable agent-error park means the next run retries this
+        # issue, so the board must go back to Ready. In progress -> Ready is
+        # a backward move, so the call carries --allow-backward.
+        state = self._state()
+        sessions, parks, board_calls = [], [], []
+
+        def fake_run_session(step, issue_url, notes_dir, options, cli_fn=None, log_hook=None, **kwargs):
+            sessions.append(step)
+            return True, "ses_id"
+
+        def fake_cli(*args, cwd=None):
+            if args[:3] == ("exec", "--", "gh") and "pr" in args and "list" in args:
+                return [{"url": "https://github.com/o/r/pull/52", "number": 52,
+                         "headRefOid": "abc1234def5678", "isDraft": False, "baseRefName": "main"}], 0
+            if args and args[0] == "park":
+                parks.append(args)
+                return {"retryable": True, "retry_count": 1, "escalated": False}, 0
+            if args[:2] == ("board", "set-status"):
+                board_calls.append(args)
+            return {}, 0
+
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch("ghflow_runner.loop.acquire_run_lock"), \
+             patch("ghflow_runner.loop.check_active_runs"), \
+             patch("ghflow_runner.loop.observe_issue", return_value=state), \
+             patch("ghflow_runner.loop.ci_failure_evidence", return_value=""), \
+             patch("ghflow_runner.loop.scheduler.decide", new=decision_script("address-pr-review", "DONE")), \
+             patch("ghflow_runner.session.run_session", side_effect=fake_run_session), \
+             patch("ghflow_runner.loop.publish_committed", return_value=None), \
+             patch("ghflow_runner.loop.run_cli", side_effect=fake_cli):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                ret = runner_cli.main(["--issue", state["issue"], "--owner", "o", "--project", "6",
+                                      "--model", "lmstudio/test", "--review-model", "lmstudio/review",
+                                      "--no-notebook", "--no-symbol-indexing", "--notes-dir", tmp])
+        self.assertEqual(ret, 0)
+        self.assertTrue(parks, "the issue must park")
+        self.assertEqual(len(board_calls), 1)
+        call = board_calls[0]
+        self.assertIn("Ready", call)
+        self.assertIn("--allow-backward", call)
+        self.assertEqual(call[call.index("--owner") + 1], "o")
+        self.assertEqual(call[call.index("--project") + 1], "6")
+        self.assertIn("Reset", out.getvalue())
+
+    def test_escalated_agent_error_park_leaves_the_board_unchanged(self):
+        # An escalated park waits for a person, so the board stays where it is.
+        state = self._state()
+        sessions, parks, board_calls = [], [], []
+
+        def fake_run_session(step, issue_url, notes_dir, options, cli_fn=None, log_hook=None, **kwargs):
+            sessions.append(step)
+            return True, "ses_id"
+
+        def fake_cli(*args, cwd=None):
+            if args[:3] == ("exec", "--", "gh") and "pr" in args and "list" in args:
+                return [{"url": "https://github.com/o/r/pull/52", "number": 52,
+                         "headRefOid": "abc1234def5678", "isDraft": False, "baseRefName": "main"}], 0
+            if args and args[0] == "park":
+                parks.append(args)
+                return {"retryable": False, "retry_count": 2, "escalated": True}, 0
+            if args[:2] == ("board", "set-status"):
+                board_calls.append(args)
+            return {}, 0
+
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch("ghflow_runner.loop.acquire_run_lock"), \
+             patch("ghflow_runner.loop.check_active_runs"), \
+             patch("ghflow_runner.loop.observe_issue", return_value=state), \
+             patch("ghflow_runner.loop.ci_failure_evidence", return_value=""), \
+             patch("ghflow_runner.loop.scheduler.decide", new=decision_script("address-pr-review", "DONE")), \
+             patch("ghflow_runner.session.run_session", side_effect=fake_run_session), \
+             patch("ghflow_runner.loop.publish_committed", return_value=None), \
+             patch("ghflow_runner.loop.run_cli", side_effect=fake_cli):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                ret = runner_cli.main(["--issue", state["issue"], "--owner", "o", "--project", "6",
+                                      "--model", "lmstudio/test", "--review-model", "lmstudio/review",
+                                      "--no-notebook", "--no-symbol-indexing", "--notes-dir", tmp])
+        self.assertEqual(ret, 0)
+        self.assertTrue(parks, "the issue must park")
+        self.assertEqual(board_calls, [], "an escalated park must not move the board")
 
     def test_pushed_failed_attempt_then_noop_retry_does_not_park(self):
         state = self._state()
@@ -958,7 +1150,7 @@ class PublishingStepHeadGuardTests(unittest.TestCase):
         self.assertFalse(texts, "a no-op retry after a pushing first attempt must not park")
         self.assertNotIn("produced no commit", out.getvalue())
 
-    def test_remote_publish_that_reports_the_same_head_parks_with_the_cause(self):
+    def test_remote_publish_that_reports_the_same_head_retries_then_parks(self):
         state = self._state("oldsha1")
         state["pr"]["mergeable"] = "CONFLICTING"
         sessions, parks = [], []
@@ -980,6 +1172,7 @@ class PublishingStepHeadGuardTests(unittest.TestCase):
              patch("ghflow_runner.loop.acquire_run_lock"), \
              patch("ghflow_runner.loop.check_active_runs"), \
              patch("ghflow_runner.loop.observe_issue", return_value=state), \
+             patch("ghflow_runner.loop.ci_failure_evidence", return_value=""), \
              patch("ghflow_runner.loop.scheduler.decide", new=decision_script(repeat_last="repair-conflict")), \
              patch("ghflow_runner.session.run_session", side_effect=fake_run_session), \
              patch("ghflow_runner.loop.set_board_status"), \
@@ -994,8 +1187,10 @@ class PublishingStepHeadGuardTests(unittest.TestCase):
             texts = [Path(args[args.index("--text") + 1]).read_text(encoding="utf-8")
                      for args in parks]
         self.assertEqual(ret, 0)
-        self.assertEqual(sessions, ["repair-conflict"])
-        self.assertTrue(texts, "a remote publish of the same head must park the issue")
+        # #509: a remote repair that publishes the same head retries once,
+        # then parks with the cause.
+        self.assertEqual(sessions, ["repair-conflict", "repair-conflict"])
+        self.assertTrue(texts, "a retry that publishes nothing must park the issue")
         self.assertIn("repair-conflict produced no commit; PR head still oldsha1", texts[0])
 
     def test_local_repair_ensures_the_pr_head_branch_and_does_not_park(self):
