@@ -50,6 +50,27 @@ from . import records as runner_records
 PUBLISHING_STEPS = ("implement-issue", "repair-conflict", "address-pr-review")
 
 
+def _named_submit_cause(info):
+    """Name the specific failure behind a failed deterministic submit.
+
+    ``execute_submit_pr`` returns the CLI result dict, whose ``errors`` list
+    carries each refusal's part and message. Interpolating the raw dict hides
+    the cause in a dict repr, so a refusal like ``linkage`` read as an opaque
+    failure (#499). Fall back to the raw value when no error list is present.
+    """
+    if isinstance(info, dict):
+        errors = info.get("errors")
+        if isinstance(errors, list):
+            named = []
+            for error in errors:
+                if isinstance(error, dict) and error.get("error"):
+                    part = error.get("part")
+                    named.append(f"{part}: {error['error']}" if part else str(error["error"]))
+            if named:
+                return "; ".join(named)
+    return str(info)
+
+
 # --- In-process operations transport ---------------------------------------
 #
 # Every controller call that used to spawn the operations CLI goes through
@@ -667,13 +688,14 @@ def run_action(state, step, *, issue_ref, options, deps, monitor, notebook, owne
                             "published": info if isinstance(info, dict) else None,
                             "worktree": deps.worktree_snapshot(issue, step_options,
                                                                cwd=options.get("cwd"))}
-        submission = ("submitted: PR `%s`" % (info.get("url") if isinstance(info, dict) else "unknown")
-                      if success else f"failed: {info}")
         if not success:
-            return finish_park(f"Deterministic PR submission failed: {info}",
+            cause = _named_submit_cause(info)
+            submission = f"failed: {cause}"
+            return finish_park(f"Deterministic PR submission failed: {cause}",
                                pr_url=(state.get("pr") or {}).get("url"),
                                limit="deterministic submission",
                                evidence=submission, publication=submission)
+        submission = "submitted: PR `%s`" % (info.get("url") if isinstance(info, dict) else "unknown")
         if (deadline_time - time.time()) / 60 < floor_minutes:
             pr_url = info.get("url") if isinstance(info, dict) else None
             pr_url = pr_url or (state.get("pr") or {}).get("url")
@@ -688,8 +710,6 @@ def run_action(state, step, *, issue_ref, options, deps, monitor, notebook, owne
 
     if step == "address-pr-review":
         existing = deps.worktree_snapshot(issue, step_options, cwd=options.get("cwd"))
-        if existing.get("path"):
-            step_options["session_cwd"] = existing["path"]
         if deps.worker_owns_workspace(step_options):
             pr_info = state.get("pr") or {}
             branch = (pr_info.get("head_branch")
@@ -699,6 +719,37 @@ def run_action(state, step, *, issue_ref, options, deps, monitor, notebook, owne
                 issue, pr_info.get("url"), branch,
                 base_branch=worktree_base or pr_info.get("base"),
             )
+        else:
+            pr_info = state.get("pr") or {}
+            expected_branch = (pr_info.get("head_branch")
+                               or deps.issue_branch_name(issue, state.get("title")))
+            base_name = worktree_base or pr_info.get("base") or "main"
+            if not existing.get("path"):
+                # A CI repair is often the first step of a run to touch this PR,
+                # and it arrives with no task worktree on disk. With none, the
+                # publish after the session has nothing to push and the repair
+                # parks (#499). Create the worktree on the PR's own head branch,
+                # mirroring repair-conflict: ``worktree ensure`` checks out an
+                # existing branch via the two-argument ``worktree add``, so this
+                # lands on the PR head, not a fresh branch off the base.
+                deps.run_cli("worktree", "ensure", issue,
+                             "--branch", expected_branch, "--base", base_name,
+                             cwd=options.get("cwd"))
+                existing = deps.worktree_snapshot(issue, step_options, cwd=options.get("cwd"))
+            path = existing.get("path")
+            if not path:
+                return finish_park("The PR under review has no task worktree to repair; "
+                                   "`worktree ensure` left no worktree on disk.",
+                                   pr_url=pr_info.get("url"))
+            branch = (deps.git_output(["rev-parse", "--abbrev-ref", "HEAD"], cwd=path)
+                      or expected_branch)
+            # Assign the worktree so ``publish_step_work`` can push the repair;
+            # left unset, publishing failed with "no worktree to publish" and
+            # the repair parked without trying (#499).
+            worktree = {"path": path, "branch": branch, "base": f"origin/{base_name}",
+                        "setup": {"generated": generated_paths}}
+            step_options["session_cwd"] = path
+            step_options["branch"] = branch
         # Feed the retry the failing CI evidence instead of letting it
         # re-derive the failure (#494). Local and remote directives both
         # carry it through ``extra_text``.
