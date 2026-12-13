@@ -510,6 +510,14 @@ def run_session(step, issue_url, notes_dir, options, cli_fn=None, log_hook=None,
     # spent reading after the last write no longer count as progress, so the
     # session stops at the threshold instead of ending in a read-only tail.
     enforce_tail_stall = bool(options.get("enforce_tail_stall"))
+    # A review session has no writes, so the write-free tail rule cannot apply
+    # (#512). It carries its own budget instead: turns since the last tool
+    # result that produced new information. A tool call that repeats the
+    # previous one brings nothing new and does not reset the count; the
+    # session stops at the threshold and fails the step.
+    enforce_review_budget = bool(options.get("enforce_review_budget"))
+    review_turn_budget = (options.get("review_turn_budget")
+                          or monitor_mod.REVIEW_TURN_BUDGET_TURNS)
     timeout_sec = options.get("session_timeout", DEFAULT_SESSION_TIMEOUT)
     step_idle_timeout = options.get("step_idle_timeout", DEFAULT_STEP_IDLE_TIMEOUT)
     start_ts = time.time()
@@ -538,7 +546,8 @@ def run_session(step, issue_url, notes_dir, options, cli_fn=None, log_hook=None,
     # Event-stream tallies for the session tail (#419). Dict so process_line
     # mutates it in place without another nonlocal binding.
     tail = {"mutating": 0, "non_mutating": 0, "last_mutation_turn": None,
-            "last_tool": None, "cap_hit": False}
+            "last_tool": None, "cap_hit": False,
+            "last_info_turn": None, "last_tool_key": None, "budget_hit": False}
     monitor_interval = options.get("monitor_interval", monitor_mod.DEFAULT_INTERVAL_SECONDS)
     last_sample = start_ts
 
@@ -596,6 +605,17 @@ def run_session(step, issue_url, notes_dir, options, cli_fn=None, log_hook=None,
                 abort_reason = (f"Session stopped: no-mutation tail ({since} non-mutating turns "
                                 f"since turn {tail['last_mutation_turn']}; "
                                 f"threshold {monitor_mod.TAIL_STALL_TURNS})")
+            elif (enforce_review_budget and not abort_reason
+                    and tail["last_info_turn"] is not None
+                    and step_num - tail["last_info_turn"] >= review_turn_budget):
+                # The review spent this many turns since its last new tool
+                # result: stop it and fail the step, so an over-budget review
+                # is not reported as reviewed (#512). The monitor records the
+                # budget hit from the closing observation.
+                since = step_num - tail["last_info_turn"]
+                tail["budget_hit"] = True
+                abort_reason = (f"Review exceeded its turn budget ({since} turns since its "
+                                f"last new tool result; threshold {review_turn_budget})")
         elif ev_type == "background_wait":
             background_jobs = [job for job in (event.get("jobs") or []) if isinstance(job, dict)]
             last_event_background_wait = True
@@ -605,6 +625,12 @@ def run_session(step, issue_url, notes_dir, options, cli_fn=None, log_hook=None,
             tool_name = part.get("name") or part.get("tool") or event.get("name") or "tool"
             tool_in = (part.get("state") or {}).get("input") or {}
             cmd_summary = tool_in.get("command") or tool_in.get("filePath") or tool_in.get("path") or ""
+            info_key = (tool_name, cmd_summary)
+            if info_key != tail["last_tool_key"]:
+                # A tool result that differs from the previous call can bring
+                # new information; a repeat of the same call cannot (#512).
+                tail["last_info_turn"] = step_num
+            tail["last_tool_key"] = info_key
             tail["last_tool"] = tool_name
             if tool_name in MUTATING_TOOLS:
                 tail["mutating"] += 1
@@ -783,7 +809,10 @@ def run_session(step, issue_url, notes_dir, options, cli_fn=None, log_hook=None,
             cap_hit=tail["cap_hit"],
             max_turns=max_turns,
             context_tokens=last_context_tokens,
-            tokens=session_tokens)
+            tokens=session_tokens,
+            last_info_turn=tail["last_info_turn"],
+            review_turn_budget=review_turn_budget if enforce_review_budget else None,
+            budget_hit=tail["budget_hit"])
         session_monitor.session_end(step, success, failure_reason or "", session_id,
                                     session_log, observation=observation)
         session_monitor.write(force=True)

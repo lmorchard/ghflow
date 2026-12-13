@@ -45,10 +45,21 @@ TOKEN_FIELDS = ("input", "cache_read", "cache_write", "output", "reasoning")
 # failure instead of a reported success.
 TAIL_STALL_TURNS = 20
 
+# A review session has no commits to write, so the write-free tail rule cannot
+# measure its progress (#512). A session that opts in with
+# ``enforce_review_budget`` carries its own budget: a tool call that repeats
+# the previous one brings no new information and does not reset the count.
+# The runner stops the session once it has spent this many turns since its
+# last new tool result, and records the check so the final summary names the
+# threshold. ``--review-turn-budget`` changes it per run.
+REVIEW_TURN_BUDGET_TURNS = 20
+
 
 def session_observation(step, issue, session, total_turns, mutating_calls,
                         non_mutating_calls, last_mutation_turn, last_tool,
-                        cap_hit, max_turns, context_tokens, tokens):
+                        cap_hit, max_turns, context_tokens, tokens,
+                        last_info_turn=None, review_turn_budget=None,
+                        budget_hit=False):
     """Build one session's tail record from the event-stream tallies."""
     total = int(total_turns or 0)
     mutating = int(mutating_calls or 0)
@@ -69,6 +80,10 @@ def session_observation(step, issue, session, total_turns, mutating_calls,
         "write_ratio": round(mutating / calls, 3) if calls else 0.0,
         "turns_since_last_mutation": turns_since,
         "last_mutation_turn": last_mutation_turn,
+        "turns_since_last_info": None if last_info_turn is None
+        else max(0, total - int(last_info_turn)),
+        "review_turn_budget": review_turn_budget,
+        "budget_hit": bool(budget_hit),
         "last_tool": last_tool or None,
         "cap_hit": bool(cap_hit),
         "max_turns": max_turns,
@@ -641,6 +656,25 @@ class Monitor:
             self.add("session_tail", "step", ALERT, PASS,
                      f"The {step} session tail is active: {since} turns since the last "
                      f"mutation (threshold {TAIL_STALL_TURNS}).", evidence)
+        budget = record.get("review_turn_budget")
+        if isinstance(budget, (int, float)) and budget > 0:
+            # #512: the review budget is logged in the final summary whether
+            # the session stayed inside it or was stopped by it.
+            since_info = record.get("turns_since_last_info")
+            hit = bool(record.get("budget_hit"))
+            budget_evidence = {"step": step, "issue": record.get("issue"),
+                               "session": session_id, "threshold": budget,
+                               "turns_since_last_info": since_info,
+                               "budget_hit": hit}
+            if hit:
+                self.add("review_turn_budget", "step", ALERT, FAIL,
+                         f"The {step} session exceeded its turn budget "
+                         f"({since_info} turns since its last new tool result; "
+                         f"threshold {budget}).", budget_evidence)
+            else:
+                self.add("review_turn_budget", "step", ALERT, PASS,
+                         f"The {step} session stayed within its turn budget "
+                         f"(threshold {budget}).", budget_evidence)
 
     # -- phases and issues ---------------------------------------------
 
