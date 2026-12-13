@@ -42,7 +42,8 @@ def pr_ready(repo, number, body_file=None, expect_head=None, board=None, gh=run_
 
     ``board`` is ``(issue_repo, issue_number, owner, project, status)`` or ``None``.
     Nothing is written when the PR is not open, when ``expect_head`` does not match the
-    current head, or when the write identity cannot be confirmed. Each write has its own
+    current head, when the write identity cannot be confirmed, or when ``board`` asks for
+    a board move but the PR does not close that issue. Each write has its own
     read-back; a failed or mismatched read-back stops the sequence before the next write.
     """
     result = {"repo": repo, "number": number, "facts": [], "errors": []}
@@ -54,7 +55,7 @@ def pr_ready(repo, number, body_file=None, expect_head=None, board=None, gh=run_
         result["errors"].append({"part": part, "error": str(error)})
         return result, status
 
-    fields = "number,url,state,isDraft,headRefOid,headRefName,baseRefName,body"
+    fields = "number,url,state,isDraft,headRefOid,headRefName,baseRefName,body,closingIssuesReferences"
 
     def read_pr():
         pr = gh(["pr", "view", str(number), "--repo", repo, "--json", fields])
@@ -146,6 +147,25 @@ def pr_ready(repo, number, body_file=None, expect_head=None, board=None, gh=run_
             result["after"] = {"state": after["state"], "is_draft": after["isDraft"], "head": after["headRefOid"]}
             return fail("head", f"The PR head moved from {head} to {after['headRefOid']} during the description update; "
                                 "the PR was not marked ready.", 2)
+
+    if board is not None:
+        # A submit must close its issue. Refuse before the ready write when the
+        # PR links no issue, so the runner names the cause instead of marking an
+        # unlinked PR ready (#499). Read the post-edit body so a ``Closes #N``
+        # line added in this call counts.
+        issue_repo, issue_number = board[0], board[1]
+        source = after if body_file is not None else pr
+        closing_refs = source.get("closingIssuesReferences") or []
+        if isinstance(closing_refs, dict):
+            closing_refs = closing_refs.get("nodes") or []
+        linked = (isinstance(closing_refs, list)
+                  and any(isinstance(ref, dict) and str(ref.get("number")) == str(issue_number)
+                          for ref in closing_refs))
+        if not linked:
+            fact("linkage", "refused")
+            return fail("linkage", (
+                f"The PR does not close issue #{issue_number} in {issue_repo}; nothing was written. "
+                "Add a `Closes #N` line for that issue to the PR body, then submit again."), 3)
 
     if pr["isDraft"]:
         write_failed = False
