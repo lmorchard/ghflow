@@ -389,6 +389,75 @@ class RunnerActionTests(unittest.TestCase):
         self.assertIs(captured.get("enforce_tail_stall"), False)
         self.assertNotIn("no-mutation tail", captured.get("extra_text") or "")
 
+    def test_review_options_carry_the_turn_budget_rule(self):
+        # #512: a review session has no commits to write, so it gets its own
+        # turn budget instead of the write-free tail rule. The directive names
+        # the rule, and the publishing steps keep the tail rule unchanged.
+        captured = {}
+
+        def session(step, issue, notes, options, log_hook=None, cli_fn=None):
+            captured.update(options)
+            return True, "ses_1"
+
+        deps = self.deps(run_session=session)
+        with tempfile.TemporaryDirectory() as tmp:
+            mon = monitor.Monitor(Path(tmp), write=False)
+            self.run_step(deps, mon, step="review-changes")
+
+        self.assertIs(captured.get("enforce_review_budget"), True)
+        self.assertIs(captured.get("enforce_tail_stall"), False)
+        self.assertEqual(captured.get("review_turn_budget"), 20)
+        self.assertIn("Turn budget", captured.get("extra_text") or "")
+
+        captured = {}
+        with tempfile.TemporaryDirectory() as tmp:
+            mon = monitor.Monitor(Path(tmp), write=False)
+            self.run_step(deps, mon,
+                          options=self.options(review_turn_budget=5),
+                          step="review-changes")
+
+        self.assertEqual(captured.get("review_turn_budget"), 5)
+        self.assertIn("Turn budget: the runner stops this review session after 5 turns",
+                      captured.get("extra_text") or "")
+
+    def test_publishing_steps_do_not_carry_the_review_budget_rule(self):
+        # The write-free tail rule stays the publishing steps' enforcement;
+        # the review budget never turns on for them (#512).
+        captured = {}
+
+        def session(step, issue, notes, options, log_hook=None, cli_fn=None):
+            captured.update(options)
+            return True, "ses_1"
+
+        deps = self.deps(run_session=session,
+                         publish_committed=lambda *a, **k: {"url": self.pr, "head": "new1"})
+        with tempfile.TemporaryDirectory() as tmp:
+            mon = monitor.Monitor(Path(tmp), write=False)
+            self.run_step(deps, mon)
+
+        self.assertIs(captured.get("enforce_review_budget"), False)
+        self.assertIs(captured.get("enforce_tail_stall"), True)
+
+    def test_over_budget_review_parks_as_a_failed_step(self):
+        # #512: an over-budget review ends as a failed step with a named
+        # cause, not success=True: two budget stops park with the cause named.
+        reason = ("Review exceeded its turn budget (23 turns since its last new "
+                  "tool result; threshold 20); session ses_budget")
+        runs = [(False, reason), (False, reason)]
+
+        def session(step, issue, notes, options, log_hook=None, cli_fn=None):
+            return runs.pop(0)
+
+        deps = self.deps(run_session=session,
+                         format_session_failure=run_queue.format_session_failure)
+        with tempfile.TemporaryDirectory() as tmp:
+            mon = monitor.Monitor(Path(tmp), write=False)
+            result = self.run_step(deps, mon, step="review-changes")
+
+        self.assertEqual(result.outcome, "park")
+        self.assertIn("review turn budget", result.failure or "")
+        self.assertEqual(len(runs), 0)
+
     def test_model_not_running_prepares_once_and_retries(self):
         runs = [(False, "model name=qwen/qwen3.5-35b-a3b is not running"), (True, "ses_1")]
         prepared = []

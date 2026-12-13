@@ -271,6 +271,48 @@ class SessionTailTests(unittest.TestCase):
         self.assertEqual(names["session_tail"]["state"], monitor.PASS)
         self.assertNotIn("session_tail_stall", {a["name"] for a in running.alerts()})
 
+    def test_review_budget_alert_names_the_threshold_when_hit(self):
+        # #512: a review stopped over its budget records a failed check that
+        # names the cause and the threshold in the final summary.
+        running = monitor.Monitor(".", write=False)
+        record = self.observation(step="review-changes", mutating_calls=0,
+                                  non_mutating_calls=23, last_mutation_turn=None,
+                                  total_turns=23, last_info_turn=3,
+                                  review_turn_budget=20, budget_hit=True)
+        running.session_end("review-changes", False, "budget", "ses_1", None,
+                            observation=record)
+        names = {entry["name"]: entry for entry in running.checks}
+        self.assertEqual(names["review_turn_budget"]["state"], monitor.FAIL)
+        evidence = names["review_turn_budget"]["evidence"]
+        self.assertEqual(evidence["threshold"], 20)
+        self.assertEqual(evidence["turns_since_last_info"], 20)
+        self.assertTrue(evidence["budget_hit"])
+        self.assertIn("turn budget", names["review_turn_budget"]["message"])
+        self.assertIn("review_turn_budget", {a["name"] for a in running.alerts()})
+
+    def test_review_budget_check_passes_within_budget(self):
+        running = monitor.Monitor(".", write=False)
+        record = self.observation(step="review-changes", mutating_calls=0,
+                                  non_mutating_calls=10, last_mutation_turn=None,
+                                  total_turns=10, last_info_turn=7,
+                                  review_turn_budget=20, budget_hit=False)
+        running.session_end("review-changes", True, "", "ses_1", None,
+                            observation=record)
+        names = {entry["name"]: entry for entry in running.checks}
+        self.assertEqual(names["review_turn_budget"]["state"], monitor.PASS)
+        self.assertIn("threshold 20", names["review_turn_budget"]["message"])
+        self.assertNotIn("review_turn_budget", {a["name"] for a in running.alerts()})
+
+    def test_review_budget_check_absent_without_a_budget(self):
+        # Sessions without a review budget (the publishing steps) keep their
+        # existing checks only.
+        running = monitor.Monitor(".", write=False)
+        record = self.observation()
+        running.session_end("implement-issue", True, "", "ses_1", None,
+                            observation=record)
+        names = {entry["name"]: entry for entry in running.checks}
+        self.assertNotIn("review_turn_budget", names)
+
     def test_snapshot_and_markdown_render_the_session_tail(self):
         with tempfile.TemporaryDirectory() as tmp:
             running = monitor.Monitor(tmp, write=True)

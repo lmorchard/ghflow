@@ -635,11 +635,98 @@ class ProgressRuleAndLoopTests(unittest.TestCase):
             self.assertEqual(info, "ses_tail")
             mock_proc.terminate.assert_not_called()
 
+    def test_review_turn_budget_stops_a_review_that_repeats_itself(self):
+        # #512: a review session has no writes, so the write-free tail rule
+        # cannot stop it. With enforce_review_budget, a tool call that repeats
+        # the previous one brings no new information; the session stops at the
+        # threshold and fails the step with a named cause.
+        mock_proc = MagicMock()
+        mock_proc.stdout = [
+            '{"type": "step_start", "sessionID": "ses_review"}\n',
+            '{"type": "tool", "part": {"type": "tool", "tool": "shell", "state": {"input": {"command": "git diff"}}}}\n',
+        ] + ['{"type": "step_start"}\n'] * 5
+        mock_proc.returncode = 0
+        with tempfile.TemporaryDirectory() as tmp:
+            notes_dir = Path(tmp)
+            running = monitor.Monitor(tmp, write=False)
+            options = {"skill_dir": str(notes_dir), "monitor": running,
+                       "enforce_review_budget": True, "review_turn_budget": 3}
+            with patch("subprocess.Popen", return_value=mock_proc), \
+                 patch("subprocess.run"):
+                ok, reason = run_session("review-changes", "https://github.com/o/r/issues/1",
+                                         notes_dir, options, cli_fn=lambda *a, **k: ({}, 0))
+            self.assertFalse(ok)
+            self.assertIn("turn budget", reason)
+            self.assertIn("threshold 3", reason)
+            mock_proc.terminate.assert_called()
+            record = running.snapshot()["sessions"][0]
+            self.assertTrue(record["budget_hit"])
+            self.assertEqual(record["review_turn_budget"], 3)
+            self.assertEqual(record["turns_since_last_info"], 3)
+            names = {entry["name"]: entry for entry in running.checks}
+            self.assertEqual(names["review_turn_budget"]["state"], monitor.FAIL)
+            self.assertEqual(names["review_turn_budget"]["evidence"]["threshold"], 3)
+            self.assertIn("review_turn_budget", {a["name"] for a in running.alerts()})
+
+    def test_review_turn_budget_counts_only_new_tool_results(self):
+        # Alternating two different reads keeps bringing new information, so a
+        # review within its budget is never stopped by the budget rule.
+        mock_proc = MagicMock()
+        lines = ['{"type": "step_start", "sessionID": "ses_review"}\n']
+        for _ in range(12):
+            lines.append('{"type": "tool", "part": {"type": "tool", "tool": "shell", '
+                         '"state": {"input": {"command": "git diff HEAD~1"}}}}\n')
+            lines.append('{"type": "tool", "part": {"type": "tool", "tool": "shell", '
+                         '"state": {"input": {"command": "git log --oneline"}}}}\n')
+            lines.append('{"type": "step_start"}\n')
+        mock_proc.stdout = lines
+        mock_proc.returncode = 0
+        with tempfile.TemporaryDirectory() as tmp:
+            notes_dir = Path(tmp)
+            running = monitor.Monitor(tmp, write=False)
+            options = {"skill_dir": str(notes_dir), "monitor": running,
+                       "enforce_review_budget": True, "review_turn_budget": 3}
+            with patch("subprocess.Popen", return_value=mock_proc), \
+                 patch("subprocess.run"):
+                ok, info = run_session("review-changes", "https://github.com/o/r/issues/1",
+                                       notes_dir, options, cli_fn=lambda *a, **k: ({}, 0))
+            self.assertTrue(ok)
+            self.assertEqual(info, "ses_review")
+            mock_proc.terminate.assert_not_called()
+            record = running.snapshot()["sessions"][0]
+            self.assertFalse(record["budget_hit"])
+
+    def test_review_turn_budget_does_not_touch_a_session_without_tools(self):
+        # A review session that never calls a tool has no tool results to
+        # budget; the turn cap still bounds it, not this rule.
+        mock_proc = MagicMock()
+        mock_proc.stdout = ['{"type": "step_start", "sessionID": "ses_review"}\n'] * 25
+        mock_proc.returncode = 0
+        with tempfile.TemporaryDirectory() as tmp:
+            notes_dir = Path(tmp)
+            running = monitor.Monitor(tmp, write=False)
+            options = {"skill_dir": str(notes_dir), "monitor": running,
+                       "enforce_review_budget": True, "review_turn_budget": 3}
+            with patch("subprocess.Popen", return_value=mock_proc), \
+                 patch("subprocess.run"):
+                ok, info = run_session("review-changes", "https://github.com/o/r/issues/1",
+                                       notes_dir, options, cli_fn=lambda *a, **k: ({}, 0))
+            self.assertTrue(ok)
+            self.assertEqual(info, "ses_review")
+            mock_proc.terminate.assert_not_called()
+
     def test_describe_session_failure_names_a_write_free_tail(self):
         cause, _detail = run_queue.describe_session_failure(
             "Session stopped: no-mutation tail (20 non-mutating turns since turn 1; "
             "threshold 20); session ses_tail")
         self.assertEqual(cause, "write-free tail")
+
+    def test_describe_session_failure_names_a_review_turn_budget(self):
+        # #512: the park record names the budget stop as its own cause.
+        cause, _detail = run_queue.describe_session_failure(
+            "Review exceeded its turn budget (23 turns since its last new tool "
+            "result; threshold 20); session ses_budget")
+        self.assertEqual(cause, "review turn budget")
 
     def test_run_session_aborts_on_stalled_reasoning_loop(self):
         mock_proc = MagicMock()
@@ -2971,6 +3058,17 @@ class OneActionDispatchTests(unittest.TestCase):
                                   "--review-model", "lmstudio/review",
                                   "--wait-for-ready"])
         self.assertTrue(args.wait_for_ready)
+
+    def test_review_turn_budget_flag_defaults_none_and_parses(self):
+        # #512: the review turn budget stays configurable per run.
+        parser = runner_cli.build_parser()
+        args = parser.parse_args(["--model", "lmstudio/test",
+                                  "--review-model", "lmstudio/review"])
+        self.assertIsNone(args.review_turn_budget)
+        args = parser.parse_args(["--model", "lmstudio/test",
+                                  "--review-model", "lmstudio/review",
+                                  "--review-turn-budget", "5"])
+        self.assertEqual(args.review_turn_budget, 5)
 
     def test_once_keeps_the_first_item_as_the_narrowed_scope(self):
         board = self.snapshot([self.issue(1, priority="P0")])

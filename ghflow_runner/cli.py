@@ -77,6 +77,8 @@ def build_parser():
                         help=f"maximum idle seconds without stream events before session abort (default {runner_session.DEFAULT_STEP_IDLE_TIMEOUT}); a local-model step uses the greater of this value and --local-step-idle-timeout")
     parser.add_argument("--local-step-idle-timeout", type=int, default=DEFAULT_LOCAL_STEP_IDLE_TIMEOUT,
                         help=f"minimum idle seconds for a local-model step; takes the greater of this and --step-idle-timeout (default {DEFAULT_LOCAL_STEP_IDLE_TIMEOUT})")
+    parser.add_argument("--review-turn-budget", type=int, default=None,
+                        help=f"turns a review-changes session may spend without a new tool result before the runner stops it (default {monitor_mod.REVIEW_TURN_BUDGET_TURNS}; a review session has no writes, so the write-free tail rule does not apply to it)")
     parser.add_argument("--context-warn-tokens", type=int, default=runner_session.DEFAULT_CONTEXT_WARN_TOKENS,
                         help=f"warn when a step reaches this input and cached-prompt token count (default {runner_session.DEFAULT_CONTEXT_WARN_TOKENS})")
     parser.add_argument("--max-context-tokens", type=int, default=runner_session.DEFAULT_MAX_CONTEXT_TOKENS,
@@ -156,6 +158,8 @@ def main(argv=None):
         parser.error("--authorization must not be empty")
     if args.context_warn_tokens < 0 or args.max_context_tokens < 0:
         parser.error("--context-warn-tokens and --max-context-tokens must be 0 or greater")
+    if args.review_turn_budget is not None and args.review_turn_budget < 1:
+        parser.error("--review-turn-budget must be 1 or greater")
     if args.monitor_interval < 0:
         parser.error("--monitor-interval must be 0 or greater")
     if args.merge_train and (not args.authorization or not args.authorization.strip()):

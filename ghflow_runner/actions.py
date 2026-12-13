@@ -449,6 +449,12 @@ def _run_level_options(step, options, max_turns, selected_models, local_provider
     # A publishing step's session must land commits: stop it at the tail-stall
     # threshold so a read-only tail ends as a step failure, not a success (#493).
     step_options["enforce_tail_stall"] = step in PUBLISHING_STEPS
+    # A review session has no commits to write, so it carries its own budget
+    # instead: turns since the last tool result that produced new information
+    # (#512). Over-budget reviews end as failed steps, not reported reviews.
+    step_options["enforce_review_budget"] = step == "review-changes"
+    step_options["review_turn_budget"] = (options.get("review_turn_budget")
+                                          or monitor_mod.REVIEW_TURN_BUDGET_TURNS)
     if selected_models:
         step_options["model"] = (selected_models["review"] if step == "review-changes"
                                  else selected_models["implementation"])
@@ -896,6 +902,13 @@ def run_action(state, step, *, issue_ref, options, deps, monitor, notebook, owne
         path_note = ("Write the verdict body to `$GHFLOW_SESSION_DIR/verdict.md` before you draft it, "
                      "and pass that path with `--body-file`. The tool refuses a body outside the "
                      "session notes tree, so do not draft in /tmp.")
+        # #512: name the review's own budget in the directive, as the
+        # implement-issue directive names the write-free tail rule (#493).
+        budget_note = (f" Turn budget: the runner stops this review session after "
+                       f"{step_options['review_turn_budget']} turns with no new tool result; "
+                       "repeating a command that returned nothing new does not extend it. "
+                       "Inspect the diff, run the gates once, and post your verdict before "
+                       "the budget runs out.")
         guard_note = ""
         guard_paths = deps.guard_touching_paths(state, step_options, cli_fn=deps.run_cli,
                                                 cwd=options.get("cwd"))
@@ -908,14 +921,14 @@ def run_action(state, step, *, issue_ref, options, deps, monitor, notebook, owne
         if earlier_blocking > 0:
             step_options["extra_text"] = (
                 f"{path_note} Scope: Re-review of correction on HEAD. Focus on the commit diff (`git diff HEAD~1..HEAD` or `git diff {base_ref}...HEAD`) "
-                f"and verifying that the earlier finding is resolved. Do not re-audit unchanged components or pre-load shared reference files.{verdict_note}{workspace_note}{model_note}{stacked_note}{verdict_rule}{background_note}{web_note}{gate_note}{guard_note} {gate_instruction}{verification_note}"
+                f"and verifying that the earlier finding is resolved. Do not re-audit unchanged components or pre-load shared reference files.{verdict_note}{workspace_note}{model_note}{stacked_note}{verdict_rule}{background_note}{web_note}{gate_note}{guard_note} {gate_instruction}{verification_note}{budget_note}"
             )
         else:
             step_options["extra_text"] = (
                 f"{path_note} Scope: Review committed changes on HEAD against the issue requirements (and any discussion comments on {issue}). "
                 f"Inspect the commit diff (`git diff {base_ref}...HEAD`). {gate_instruction} "
                 f"{verdict_note.strip()} "
-                f"Do not write new end-to-end integration test suites, browser harnesses, or query session databases.{workspace_note}{model_note}{stacked_note}{verdict_rule}{background_note}{web_note}{gate_note}{guard_note}{verification_note}"
+                f"Do not write new end-to-end integration test suites, browser harnesses, or query session databases.{workspace_note}{model_note}{stacked_note}{verdict_rule}{background_note}{web_note}{gate_note}{guard_note}{verification_note}{budget_note}"
             )
     elif step == "implement-issue" and deps.worker_owns_workspace(step_options):
         worktree = None
