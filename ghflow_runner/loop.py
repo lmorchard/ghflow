@@ -197,6 +197,7 @@ def action_deps():
         session_reference=runner_session.session_reference,
         recent_session_actions=recent_session_actions,
         retry_directive=runner_prompts.retry_directive,
+        publish_failure_directive=runner_prompts.publish_failure_directive,
         publish_committed=publish_committed,
         remote_worker_publish=remote_worker_publish,
         remote_outcome_unknown=remote_outcome_unknown,
@@ -1650,13 +1651,17 @@ def find_base_pr(child_ref, children, cli_fn=run_cli, cwd=None, child_state=None
     return None
 
 
-def set_board_status(issue_ref, status, owner=None, project=None, cli_fn=run_cli, cwd=None):
+def set_board_status(issue_ref, status, owner=None, project=None, cli_fn=run_cli, cwd=None,
+                     allow_backward=False):
     """Move an issue to a status on the project board, ignoring errors if unconfigured."""
     if not owner or not project:
         return
+    args = ["board", "set-status", str(issue_ref), "--owner", owner, "--project", str(project),
+            "--status", status]
+    if allow_backward:
+        args.append("--allow-backward")
     try:
-        cli_fn("board", "set-status", str(issue_ref), "--owner", owner, "--project", str(project),
-               "--status", status, cwd=cwd)
+        cli_fn(*args, cwd=cwd)
     except Exception:
         pass
 
@@ -4125,6 +4130,15 @@ def run(args, raw_argv, exclude, parser):
         out, code = park_issue(issue_url, pr_url, kind, text, notes_dir, cli_fn=run_cli)
         if code != 0:
             park_failures.append({"issue": issue_url, "reason": text, "output": out})
+        elif kind == "agent-error" and isinstance(out, dict) and out.get("retryable"):
+            # A retryable agent-error park means the next run retries this
+            # issue (#509). Move it back to Ready so the queue picks it up;
+            # the board order is Backlog, Ready, In progress, In review,
+            # Done, so In progress -> Ready needs --allow-backward.
+            set_board_status(issue_url, "Ready", owner, project,
+                             cli_fn=run_cli, cwd=options.get("cwd"), allow_backward=True)
+            print(f"[{time.strftime('%X')}] Reset {issue_url} to Ready on the board "
+                  f"after a retryable agent-error park", flush=True)
         return code
 
     def issue_key(record):

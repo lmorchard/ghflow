@@ -344,6 +344,7 @@ class RunnerDeps:
     session_reference: object
     recent_session_actions: object
     retry_directive: object
+    publish_failure_directive: object
     publish_committed: object
     remote_worker_publish: object
     remote_outcome_unknown: object
@@ -1078,42 +1079,52 @@ def run_action(state, step, *, issue_ref, options, deps, monitor, notebook, owne
                                   else "unchanged head"),
                            evidence=reason, release_required=True,
                            publication=f"unknown: {reason}")
+    publish_failure = None
     reason = left_head_reason(step, success, before_head, published_attempt)
     if reason:
-        print(f"[{time.strftime('%X')}] {reason}", flush=True)
-        return finish_park(reason,
-                           limit=("unknown remote publication" if "remote-outcome-unknown" in reason
-                                  else "unchanged head"),
-                           evidence=reason, release_required=True,
-                           publication=(f"failed: {reason}" if "failed to publish" in reason
-                                        else f"unchanged: {reason}"))
+        # A publishing step that ended with no commits and an unchanged PR
+        # head is a publish failure (#509): retry once in a fresh session
+        # with a directive that names the failing check and asks for an
+        # edit, not for waiting on events. A retry that still publishes
+        # nothing parks with this reason.
+        publish_failure = reason
+        print(f"[{time.strftime('%X')}] {reason}; retrying once in a fresh "
+              f"session with an edit directive", flush=True)
     reason = no_published_change(step, success, before_head, published_attempt)
     if reason:
         print(f"[{time.strftime('%X')}] {reason}", flush=True)
         return finish_park(reason, limit="no published change",
                            evidence=runner_records.describe_attempts(attempts),
                            publication=f"unchanged: {reason}")
-    if not success:
-        if deps.model_not_running(info):
-            # The router idle-unloaded the model or another model took its
-            # slot. Reload it once, then retry; a missing model does not mean
-            # the worker is gone (#467).
-            prepared = deps.prepare_session_model(step_model)
-            print(f"[{time.strftime('%X')}] Session model was not running; "
-                  f"prepared it before the retry: {prepared.get('reason')}", flush=True)
-            lost_worker = None
-        else:
-            lost_worker = deps.worker_unreachable_reason(info)
+    if publish_failure is not None or not success:
+        lost_worker = None
+        if not success:
+            if deps.model_not_running(info):
+                # The router idle-unloaded the model or another model took its
+                # slot. Reload it once, then retry; a missing model does not mean
+                # the worker is gone (#467).
+                prepared = deps.prepare_session_model(step_model)
+                print(f"[{time.strftime('%X')}] Session model was not running; "
+                      f"prepared it before the retry: {prepared.get('reason')}", flush=True)
+            else:
+                lost_worker = deps.worker_unreachable_reason(info)
         if lost_worker:
             # The worker itself is gone. Retrying a dead container wastes
             # the budget and would park an issue that was never worked, so
             # stop the run instead (#391).
             return finish_stop(lost_worker)
-        print(f"[{time.strftime('%X')}] Session failed, retrying once in fresh session...")
-        prior_actions = deps.recent_session_actions(captured.get("log"))
-        if prior_actions:
-            step_options["extra_text"] = deps.retry_directive(step_options.get("extra_text"),
-                                                             prior_actions, step=step)
+        if not success:
+            print(f"[{time.strftime('%X')}] Session failed, retrying once in fresh session...")
+            prior_actions = deps.recent_session_actions(captured.get("log"))
+            if prior_actions:
+                step_options["extra_text"] = deps.retry_directive(step_options.get("extra_text"),
+                                                                  prior_actions, step=step)
+        else:
+            # #509: the publish-failure retry directive names the failing
+            # check and asks for an edit, not for waiting on events.
+            step_options["extra_text"] = deps.publish_failure_directive(
+                step_options.get("extra_text"), publish_failure,
+                deps.ci_failure_evidence(state))
         captured = {}
         success, info = deps.run_session(step, state["issue"], notes_dir, step_options,
                                           log_hook=lambda path: captured.update(log=path))

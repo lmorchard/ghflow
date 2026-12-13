@@ -104,3 +104,29 @@ class ComposePromptTests(unittest.TestCase):
                 "## 4. Post the review verdict\nUse `review verdict`.\n", encoding="utf-8")
             check("remote_review", handoff="Handoff", step="review-changes", remote=True)
             check("remote_implement_compose", handoff="Handoff", step="implement-issue", remote=True)
+
+
+class PublishFailureDirectiveTests(unittest.TestCase):
+    """The retry directive for a publishing step that published nothing (#509)."""
+
+    def test_names_the_failure_and_asks_for_an_edit(self):
+        text = runner_prompts.publish_failure_directive(
+            None, "address-pr-review failed to publish (no worktree to publish); "
+                   "PR head still 83b4381")
+        self.assertIn("The previous session ended without publishing a change: "
+                      "address-pr-review failed to publish (no worktree to publish); "
+                      "PR head still 83b4381.", text)
+        self.assertIn("Do not wait for events, reviews, or checks to arrive; "
+                      "start by making the first edit now.", text)
+
+    def test_appends_the_failing_check_evidence(self):
+        text = runner_prompts.publish_failure_directive(
+            "", "repair-conflict produced no commit; PR head still abc1234",
+            evidence="Failing checks: lint.\nTypeError: boom")
+        self.assertIn("Fix these failing checks:\nFailing checks: lint.\nTypeError: boom", text)
+
+    def test_keeps_an_existing_extra_text(self):
+        text = runner_prompts.publish_failure_directive(
+            "Base directive.", "implement-issue produced no commit; PR head still abc1234")
+        self.assertTrue(text.startswith("Base directive."))
+        self.assertIn("without publishing a change", text)
