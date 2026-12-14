@@ -1,0 +1,28 @@
+#!/bin/sh
+# Refuse a direct commit on a protected branch. Work belongs on a branch with a
+# pull request, so review and CI see it before it lands on the shared branch.
+#
+# Install with `make hooks`. A deliberate one-off still works:
+#   ALLOW_MAIN_COMMIT=1 git commit ...
+#
+# Override the protected names with GHFLOW_PROTECTED_BRANCHES="main master".
+
+protected=${GHFLOW_PROTECTED_BRANCHES:-"main master"}
+branch=$(git symbolic-ref --quiet --short HEAD 2>/dev/null) || exit 0
+
+for name in $protected; do
+    [ "$branch" = "$name" ] || continue
+    if [ -n "${ALLOW_MAIN_COMMIT:-}" ]; then
+        echo "ghflow hook: allowing a commit on '$branch' (ALLOW_MAIN_COMMIT is set)" >&2
+        exit 0
+    fi
+    cat >&2 <<EOF
+ghflow hook: refusing to commit to '$branch' directly.
+  Put the change on a branch and open a pull request:
+    git switch -c <kind>/<slug>
+  To bypass on purpose, once:
+    ALLOW_MAIN_COMMIT=1 git commit ...
+EOF
+    exit 1
+done
+exit 0

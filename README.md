@@ -66,4 +66,5 @@ Review uses a separate pass with the same model in that session.
 
 Read [Project direction](docs/dev/direction.md) and [Agent instructions](AGENTS.md) before changing the project. The [development index](docs/dev/README.md) lists the other development documents.
 Use [Skill style](docs/dev/skill-style.md) for skills and [Writing rules](docs/writing.md) for documents.
-Run `make check` before you commit. [Repository maintenance](docs/dev/maintenance.md) explains checks and branch cleanup.
+Run `make hooks` once to refuse direct commits to `main`, and `make check` before you commit.
+[Repository maintenance](docs/dev/maintenance.md) explains the hook, the checks, and branch cleanup.
