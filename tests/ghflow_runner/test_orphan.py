@@ -1,6 +1,8 @@
 """Tests for the orphan session reaper (#528)."""
 
 import json
+import socket
+import subprocess
 import tempfile
 import time
 import unittest
@@ -207,3 +209,54 @@ class CancelTests(unittest.TestCase):
                                 run=lambda *a, **k: self.Result(code=1, out="HTTP 404"),
                                 print_fn=lambda line: None, running=lambda **k: True)
         self.assertEqual(summary["failed"], ["ses_one"])
+
+
+class HostScopeTests(unittest.TestCase):
+    def test_write_marker_records_the_host(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = orphan.write_marker(notes(root), "ses_one", runner_pid=1)
+            self.assertEqual(json.loads(path.read_text())["host"], socket.gethostname())
+
+    def test_a_marker_from_another_host_is_never_reaped(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = orphan.write_marker(notes(root), "ses_remote", runner_pid=999999)
+            payload = json.loads(path.read_text())
+            payload["host"] = "another-machine"
+            path.write_text(json.dumps(payload))
+            age(path, orphan.MIN_AGE_SECONDS + 10)
+            found = orphan.find_orphans(root, alive=lambda pid: False, host="this-machine")
+            self.assertEqual(found, [])
+
+    def test_a_marker_without_a_host_is_read_as_local(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = orphan.write_marker(notes(root), "ses_old", runner_pid=999999)
+            payload = json.loads(path.read_text())
+            del payload["host"]
+            path.write_text(json.dumps(payload))
+            age(path, orphan.MIN_AGE_SECONDS + 10)
+            found = orphan.find_orphans(root, alive=lambda pid: False, host="this-machine")
+            self.assertEqual([item["session"] for item in found], ["ses_old"])
+
+
+class InterruptSafetyTests(unittest.TestCase):
+    def test_an_id_that_is_not_plain_never_reaches_the_api(self):
+        calls = []
+        ok, detail = orphan.interrupt_session("../sessions", "opencode",
+                                              run=lambda *a, **k: calls.append(a))
+        self.assertFalse(ok)
+        self.assertIn("plain identifier", detail)
+        self.assertEqual(calls, [])
+
+    def test_the_api_call_does_not_inherit_stdin(self):
+        seen = {}
+
+        class Done:
+            returncode = 0
+            stdout = ""
+
+        def run(cmd, **kwargs):
+            seen.update(kwargs)
+            return Done()
+
+        orphan.api_call("opencode", "GET", "/api/session/active", run=run)
+        self.assertEqual(seen.get("stdin"), subprocess.DEVNULL)
