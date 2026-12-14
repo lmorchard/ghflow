@@ -225,7 +225,8 @@ def _project_number(value):
 
 
 def matches_scope(snapshot, *, kind, owner=None, project=None, issue=None, parents=(),
-                  exclude=(), require_labels=(), exclude_labels=(), auto_merge=False,
+                  exclude=(), stopped=(), require_labels=(), exclude_labels=(),
+                  auto_merge=False,
                   correction_limit=scheduler.CORRECTION_LIMIT):
     """Return whether a cached snapshot was acquired for exactly this scope."""
     if not isinstance(snapshot, dict):
@@ -237,6 +238,8 @@ def matches_scope(snapshot, *, kind, owner=None, project=None, issue=None, paren
     try:
         actual_exclude = sorted({int(value) for value in scope.get("exclude") or []})
         expected_exclude = sorted({int(value) for value in exclude})
+        actual_stopped = sorted({int(value) for value in scope.get("stopped") or []})
+        expected_stopped = sorted({int(value) for value in stopped})
         actual_limit = int(policy.get("correction_limit"))
     except (TypeError, ValueError):
         return False
@@ -247,6 +250,7 @@ def matches_scope(snapshot, *, kind, owner=None, project=None, issue=None, paren
         and scope.get("issue") == (str(issue) if issue is not None else None)
         and list(scope.get("parents") or []) == [str(parent) for parent in parents]
         and actual_exclude == expected_exclude
+        and actual_stopped == expected_stopped
         and list(scope.get("require_labels") or [])
         == [label for label in require_labels if label]
         and list(scope.get("exclude_labels") or [])

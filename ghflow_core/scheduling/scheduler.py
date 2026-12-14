@@ -352,6 +352,11 @@ RANK_LABELS = (
 
 def _oracle_state(issue):
     pr = issue["pr"]
+    if pr and str(pr.get("state") or "").upper() not in ("OPEN", "open"):
+        # #526: a CLOSED or MERGED PR is not a work target. The issue keeps its
+        # branch, but the oracle must see "no PR" so it returns implement-issue
+        # instead of reviewing a pull request that no longer exists as work.
+        pr = None
     return {
         "labels": issue["labels"],
         "pr": pr,
@@ -512,6 +517,9 @@ def decide(snapshot):
     scope = state["scope"]
     queue_scope = str(scope.get("kind") or "").lower() == "queue"
     excluded = {int(value) for value in scope.get("exclude") or []}
+    # #526: issues the run itself held after a park are a different thing from
+    # an operator's --exclude, and the refusal must say which one it was.
+    stopped_here = {int(value) for value in scope.get("stopped") or []}
     require_labels = [label for label in scope.get("require_labels") or [] if label]
     exclude_labels = [label for label in scope.get("exclude_labels") or [] if label]
     policy = state["policy"]
@@ -519,6 +527,11 @@ def decide(snapshot):
     refusals = []
 
     for issue in state["issues"]:
+        if issue["number"] in stopped_here:
+            refusals.append(_refusal(
+                issue, None,
+                "stopped earlier in this run and held until the next run; not excluded by the operator"))
+            continue
         if issue["number"] in excluded:
             refusals.append(_refusal(issue, None, "excluded by the operator"))
             continue

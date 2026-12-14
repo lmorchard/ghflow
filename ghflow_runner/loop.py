@@ -1477,7 +1477,7 @@ def scheduler_issue_record(state, board_fields=None, cli_fn=run_cli, cwd=None, b
 
 
 def acquire_runner_snapshot(*, kind, owner=None, project=None, issue=None, parents=(),
-                            exclude=(), require_labels=(), exclude_labels=(),
+                            exclude=(), stopped=(), require_labels=(), exclude_labels=(),
                             auto_merge=False, correction_limit=CORRECTION_LIMIT,
                             cwd=None, cli_fn=None, observe_issue_fn=None,
                             observe_board_fn=None, observe_parent_fn=None,
@@ -1502,7 +1502,8 @@ def acquire_runner_snapshot(*, kind, owner=None, project=None, issue=None, paren
         warm = state_cache.load(cache_path, now=now, max_age=cache_max_age)
         if warm is not None and state_cache.matches_scope(
                 warm, kind=kind, owner=owner, project=project, issue=issue,
-                parents=parents, exclude=exclude, require_labels=require_labels,
+                parents=parents, exclude=exclude, stopped=stopped,
+                require_labels=require_labels,
                 exclude_labels=exclude_labels, auto_merge=auto_merge,
                 correction_limit=correction_limit):
             return warm
@@ -1538,6 +1539,7 @@ def acquire_runner_snapshot(*, kind, owner=None, project=None, issue=None, paren
         "issue": str(issue) if issue is not None else None,
         "parents": [str(parent) for parent in parents],
         "exclude": sorted({int(value) for value in exclude}),
+        "stopped": sorted({int(value) for value in stopped}),
         "require_labels": [label for label in require_labels if label],
         "exclude_labels": [label for label in exclude_labels if label],
     }
@@ -2043,6 +2045,11 @@ def stale_facts_warning(facts):
 FACTS_REFRESH_BRANCH_PREFIX = "facts-refresh-"
 FACTS_REFRESH_TITLE = "chore(ghflow): refresh project facts"
 FACTS_REFRESH_COMMIT = "chore(ghflow): refresh project facts source hashes"
+# #525: GitHub updates a PR head asynchronously, so the read immediately after a
+# successful push can still report the old head. Bounded retries distinguish a
+# lagging read from a push that genuinely did not land.
+FACTS_READBACK_RETRIES = 3
+FACTS_READBACK_DELAY_SECONDS = 2
 # Only the required-PR / required-check refusal is a protected default branch.
 # A non-fast-forward rejection is a refresh race: fetch and retry. A bare GH013,
 # a network failure, or an auth failure is not repairable here (ghflow#362).
@@ -2160,6 +2167,24 @@ def read_refresh_pr(url, cwd, cli_fn=run_cli):
     if code != 0 or not isinstance(out, dict):
         return None
     return out
+
+
+def await_refresh_head(url, head, cwd, cli_fn=run_cli, retries=FACTS_READBACK_RETRIES,
+                       delay=FACTS_READBACK_DELAY_SECONDS, sleep=time.sleep):
+    """Read the refresh PR until its head matches the pushed head, or retries run out.
+
+    Returns ``(view, attempts)``. ``attempts`` above 1 means the read lagged the
+    push, which is normal and is logged by the caller rather than treated as a
+    failed push (#525).
+    """
+    view = None
+    for attempt in range(1, max(1, int(retries)) + 1):
+        view = read_refresh_pr(url, cwd, cli_fn=cli_fn)
+        if view is not None and view.get("headRefOid") == head:
+            return view, attempt
+        if attempt < retries:
+            sleep(delay)
+    return view, max(1, int(retries))
 
 
 def commit_facts_refresh(path, cli_fn=run_cli):
@@ -2280,16 +2305,17 @@ def update_refresh_pr(pr, default_branch, worktree, local, cli_fn=run_cli):
         return None, f"the updated refresh PR branch `{branch}` could not be pushed: {pushed}"
     if read_facts_at_ref("HEAD", str(update_path)) != local:
         return None, f"the updated refresh PR branch `{branch}` does not match the verified refresh copy"
-    view = read_refresh_pr(pr.get("url"), str(update_path), cli_fn=cli_fn)
+    view, attempts = await_refresh_head(pr.get("url"), head, str(update_path), cli_fn=cli_fn)
     if not view:
         return None, f"the updated refresh PR `{pr.get('url')}` could not be read back"
     if view.get("headRefOid") != head:
         return None, (f"the updated refresh PR head {str(view.get('headRefOid'))[:8]} does not "
-                      f"match the pushed head {head[:8]}")
+                      f"match the pushed head {head[:8]} after {attempts} read-back attempt(s)")
     if view.get("baseRefName") != default_branch:
         return None, f"the updated refresh PR base is not `{default_branch}`"
+    mode = "pr-updated" if attempts == 1 else f"pr-updated (read-back retried {attempts - 1})"
     return {"pr": pr.get("url"), "head": head, "branch": branch, "base": default_branch,
-            "mode": "pr-updated"}, None
+            "mode": mode}, None
 
 
 def publish_facts_refresh_pr(repo, default_branch, worktree, notes_dir, cli_fn=run_cli):
@@ -2989,6 +3015,28 @@ def release_required_stop(recovery):
         if ((record.get("fields", {}).get("release required") or "").lower() == "yes"):
             return record
     return None
+
+
+CLOSED_PR_PARK_ERRORS = ("the pr is closed", "the pr is merged")
+
+
+def park_failed_on_closed_pr(out):
+    """Return whether a park write refused only because its PR is CLOSED or MERGED.
+
+    Such a park is retryable by contract (#526): the issue has nothing writable
+    on the PR, but the run must skip it and keep going rather than HALT.
+    """
+    if not isinstance(out, dict):
+        return False
+    errors = out.get("errors")
+    if not isinstance(errors, list) or not errors:
+        return False
+    for error in errors:
+        body = error.get("error") if isinstance(error, dict) else error
+        text = str(body or "").lower()
+        if not any(marker in text for marker in CLOSED_PR_PARK_ERRORS):
+            return False
+    return True
 
 
 def park_issue(issue_url, pr_url, kind, text_or_reason, notes_dir, cli_fn=run_cli, cwd=None):
@@ -4158,9 +4206,12 @@ def run(args, raw_argv, exclude, parser):
     notebook.start(target=target, model=model,
                    hours=args.hours, notes_dir=notes_dir)
 
+    last_park = {"out": None}
+
     def record_park(issue_url, pr_url, text, kind="blocker"):
         """Park an issue and keep a failed park visible in the run result."""
         out, code = park_issue(issue_url, pr_url, kind, text, notes_dir, cli_fn=run_cli)
+        last_park["out"] = out
         if code != 0:
             park_failures.append({"issue": issue_url, "reason": text, "output": out})
         elif kind == "agent-error" and isinstance(out, dict) and out.get("retryable"):
@@ -4333,7 +4384,7 @@ def run(args, raw_argv, exclude, parser):
             fresh_observation = False
             snapshot = acquire_runner_snapshot(
                 kind=kind, owner=owner, project=project,
-                exclude=set(exclude) | stopped_issues,
+                exclude=exclude, stopped=stopped_issues,
                 require_labels=require_labels, exclude_labels=exclude_labels,
                 auto_merge=args.auto_merge, correction_limit=CORRECTION_LIMIT,
                 cwd=options.get("cwd"), prefetched=prefetch,
@@ -4570,6 +4621,16 @@ def run(args, raw_argv, exclude, parser):
                 pr_url = parked_pr_url(state, published_pr, cli_fn=run_cli,
                                        cwd=options.get("cwd"))
                 code = record_park(state["issue"], pr_url, resolution["cause"], kind="agent-error")
+                if code != 0 and park_failed_on_closed_pr(last_park["out"]):
+                    # #526: a park refused only because its PR is CLOSED or
+                    # MERGED is retryable, not a reason to stop the run.
+                    stopped_issues.add(chosen["number"])
+                    record_result(issue_ref, pr=pr_url, endpoint="skipped-closed-pr")
+                    print(f"[{time.strftime('%X')}] skipped {issue_ref}: the park write was "
+                          "refused because its PR is closed; nothing to write.", flush=True)
+                    if args.once or direct_issue:
+                        break
+                    continue
                 if code != 0:
                     session_monitor.add("record_write", "issue", monitor_mod.STOP,
                                         monitor_mod.FAIL,
@@ -4626,6 +4687,15 @@ def run(args, raw_argv, exclude, parser):
                 pr_url = parked_pr_url(state, published_pr, cli_fn=run_cli,
                                        cwd=options.get("cwd"))
                 code = record_park(state["issue"], pr_url, cause, kind="agent-error")
+                if code != 0 and park_failed_on_closed_pr(last_park["out"]):
+                    # #526: closed-PR park refusal is retryable; skip and keep going.
+                    stopped_issues.add(chosen["number"])
+                    record_result(issue_ref, pr=pr_url, endpoint="skipped-closed-pr")
+                    print(f"[{time.strftime('%X')}] skipped {issue_ref}: the park write was "
+                          "refused because its PR is closed; nothing to write.", flush=True)
+                    if args.once or direct_issue:
+                        break
+                    continue
                 if code != 0:
                     session_monitor.add("record_write", "issue", monitor_mod.STOP,
                                         monitor_mod.FAIL,
@@ -4670,6 +4740,15 @@ def run(args, raw_argv, exclude, parser):
                 code = record_park(state["issue"], pr_url,
                                    cause + " " + (evidence or "CI evidence unavailable"),
                                    kind="blocker")
+                if code != 0 and park_failed_on_closed_pr(last_park["out"]):
+                    # #526: closed-PR park refusal is retryable; skip and keep going.
+                    stopped_issues.add(chosen["number"])
+                    record_result(issue_ref, pr=pr_url, endpoint="skipped-closed-pr")
+                    print(f"[{time.strftime('%X')}] skipped {issue_ref}: the park write was "
+                          "refused because its PR is closed; nothing to write.", flush=True)
+                    if args.once or direct_issue:
+                        break
+                    continue
                 if code != 0:
                     session_monitor.add("record_write", "issue", monitor_mod.STOP,
                                         monitor_mod.FAIL,
