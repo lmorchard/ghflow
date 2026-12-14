@@ -71,6 +71,22 @@ class FindOrphanTests(unittest.TestCase):
 
 
 class ReapTests(unittest.TestCase):
+    def test_a_stopped_service_is_never_woken_to_reap(self):
+        with tempfile.TemporaryDirectory() as root:
+            directory = notes(root)
+            path = orphan.write_marker(directory, "ses_dead", runner_pid=999999)
+            age(path, orphan.MIN_AGE_SECONDS + 10)
+            calls = []
+            lines = []
+            summary = orphan.reap(root, alive=lambda pid: False, worker_cmd="opencode",
+                                  run=lambda *a, **k: calls.append(a),
+                                  print_fn=lines.append, running=lambda **k: False)
+            self.assertEqual(summary["skipped"], "worker-service-down")
+            self.assertEqual(summary["reaped"], [])
+            self.assertEqual(calls, [])
+            self.assertTrue(path.exists())
+            self.assertIn("not running", " ".join(lines))
+
     def test_dry_run_reports_without_deleting(self):
         with tempfile.TemporaryDirectory() as root:
             directory = notes(root)
@@ -80,7 +96,8 @@ class ReapTests(unittest.TestCase):
             lines = []
             summary = orphan.reap(root, alive=lambda pid: False, worker_cmd="opencode",
                                   run=lambda *a, **k: calls.append(a),
-                                  print_fn=lines.append, dry_run=True)
+                                  print_fn=lines.append, dry_run=True,
+                                  running=lambda **k: True)
             self.assertEqual(summary["reaped"], ["ses_dead"])
             self.assertEqual(calls, [])
             self.assertTrue(path.exists())
@@ -102,7 +119,8 @@ class ReapTests(unittest.TestCase):
                 return Done()
 
             summary = orphan.reap(root, alive=lambda pid: False, worker_cmd="opencode",
-                                  run=run, print_fn=lambda line: None)
+                                  run=run, print_fn=lambda line: None,
+                                  running=lambda **k: True)
             self.assertEqual(summary["reaped"], ["ses_dead"])
             self.assertEqual(calls, [["opencode", "session", "delete", "ses_dead"]])
             self.assertFalse(path.exists())
@@ -118,7 +136,8 @@ class ReapTests(unittest.TestCase):
                 stderr = "no server"
 
             summary = orphan.reap(root, alive=lambda pid: False, worker_cmd="opencode",
-                                  run=lambda *a, **k: Failed(), print_fn=lambda line: None)
+                                  run=lambda *a, **k: Failed(), print_fn=lambda line: None,
+                                  running=lambda **k: True)
             self.assertEqual(summary["failed"], ["ses_dead"])
             self.assertTrue(path.exists())
 

@@ -140,9 +140,28 @@ def _default_worker():
     return os.environ.get("GHFLOW_WORKER_CMD") or "opencode"
 
 
+def service_running(run=subprocess.run):
+    """Return whether the worker's background service is up.
+
+    Any `opencode` invocation starts that service when it is down, and a boot
+    resumes an interrupted turn. Reaping must never be the thing that wakes it,
+    so a stopped service means there is nothing to reap (no service, no session
+    spending tokens) and the check returns without touching it.
+    """
+    try:
+        result = run(["pgrep", "-f", "opencode serve"], capture_output=True, text=True)
+    except (OSError, ValueError):
+        return False
+    return getattr(result, "returncode", 1) == 0
+
+
 def reap(state_root, *, alive, worker_cmd, run=subprocess.run, now=None,
-         min_age=MIN_AGE_SECONDS, print_fn=print, dry_run=False):
+         min_age=MIN_AGE_SECONDS, print_fn=print, dry_run=False,
+         running=service_running):
     """Delete every orphaned session and its marker; return a summary."""
+    if not running(run=run):
+        print_fn("Worker service is not running; no session can be spending tokens.")
+        return {"orphans": [], "reaped": [], "failed": [], "skipped": "worker-service-down"}
     orphans = find_orphans(state_root, alive=alive, now=now, min_age=min_age)
     reaped, failed = [], []
     for payload in orphans:
@@ -165,4 +184,4 @@ def reap(state_root, *, alive, worker_cmd, run=subprocess.run, now=None,
             detail = (getattr(result, "stderr", "") or "").strip()
             print_fn(f"Warning: orphan session {session_id} could not be deleted"
                      + (f": {detail}" if detail else ""))
-    return {"orphans": orphans, "reaped": reaped, "failed": failed}
+    return {"orphans": orphans, "reaped": reaped, "failed": failed, "skipped": None}
