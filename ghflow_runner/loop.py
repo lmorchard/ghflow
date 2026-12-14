@@ -42,6 +42,7 @@ from .workspace import (
 )
 from ghflow_core import observe as observe_core
 from ghflow_core.facts import strip_jsonc
+from ghflow_core.park import AGENT_ERROR_LABEL
 from ghflow_core.scheduling import scheduler, state_cache
 from ghflow_core.scheduling.scheduler import auto_merge_eligible, is_verdict_blocking, next_step
 
@@ -3040,6 +3041,30 @@ def park_failed_on_closed_pr(out):
     return True
 
 
+def clear_agent_error(issue_url, labels, cli_fn=run_cli, cwd=None):
+    """Remove a retryable agent-error label once an action succeeds (#531).
+
+    A retryable park keeps ``triage:ready`` and adds ``triage:agent-error``, and
+    only the escalation path ever removed it. An issue that failed once and then
+    worked therefore kept a label that says it is still failing, which made an
+    audit of failures over-report and contradicted the issue's own records.
+
+    Best effort by design: the label is advisory to selection, so a failed write
+    is logged and never fails the completed action.
+    """
+    if AGENT_ERROR_LABEL not in (labels or []):
+        return False
+    out, code = cli_fn("exec", "--", "gh", "issue", "edit", str(issue_url),
+                       "--remove-label", AGENT_ERROR_LABEL, cwd=cwd)
+    if code != 0:
+        print(f"[{time.strftime('%X')}] Could not clear {AGENT_ERROR_LABEL} on {issue_url} "
+              f"(exit {code}): {out}", flush=True)
+        return False
+    print(f"[{time.strftime('%X')}] Cleared {AGENT_ERROR_LABEL} on {issue_url}: an action "
+          f"succeeded, so the retryable failure label no longer applies", flush=True)
+    return True
+
+
 def park_issue(issue_url, pr_url, kind, text_or_reason, notes_dir, cli_fn=run_cli, cwd=None):
     """Park an issue with ghflow park, naming the PR only when one exists."""
     if kind == "time":
@@ -4918,8 +4943,12 @@ def run(args, raw_argv, exclude, parser):
             if action.worker_ok:
                 unreachable_streak = 0
                 unreachable_issues = []
+                clear_agent_error(state["issue"], state.get("labels"), cli_fn=run_cli,
+                                  cwd=options.get("cwd"))
             continue
         if action.outcome == "ready":
+            clear_agent_error(state["issue"], state.get("labels"), cli_fn=run_cli,
+                              cwd=options.get("cwd"))
             record_result(issue_ref, pr=action.pr_url or (state.get("pr") or {}).get("url"),
                           endpoint="ready")
             delivered.append(issue_ref)
