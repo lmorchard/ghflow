@@ -27,6 +27,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from . import monitor as monitor_mod
+from . import orphan as orphan_mod
 from .providers import worker
 from .workspace import git_output, worker_owns_workspace
 
@@ -588,6 +589,14 @@ def run_session(step, issue_url, notes_dir, options, cli_fn=None, log_hook=None,
         if not session_id and event.get("sessionID"):
             session_id = event["sessionID"]
             print(f"[{time.strftime('%X')}] Session ID: {session_id}", flush=True)
+            # #528: a session outlives its runner when the runner is stopped
+            # hard. The marker lets the next run find and delete it.
+            try:
+                orphan_mod.write_marker(notes_dir, session_id, step=step, issue=issue_url,
+                                        runner_pid=os.getpid(), started=start_ts)
+            except OSError as error:
+                print(f"[{time.strftime('%X')}] Session marker write failed: {error}",
+                      flush=True)
         ev_type = event.get("type")
         part = event.get("part") or {}
         if ev_type == "step_start":
@@ -779,6 +788,7 @@ def run_session(step, issue_url, notes_dir, options, cli_fn=None, log_hook=None,
             worker_cmd = deps.resolve_worker_cmd(options)
             subprocess.run([worker_cmd, "session", "delete", session_id],
                            stdin=subprocess.DEVNULL, capture_output=True)
+        orphan_mod.clear_marker(notes_dir, session_id)
     if primary_before is not None:
         change = deps.primary_checkout_change(primary_before,
                                               git_output(["status", "--porcelain"], cwd=primary_cwd))

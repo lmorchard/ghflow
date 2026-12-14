@@ -16,6 +16,7 @@ from pathlib import Path
 
 from . import monitor as monitor_mod
 from . import narrative
+from . import orphan as orphan_mod
 from . import actions as runner_action
 from .actions import run_cli
 from . import prompts as runner_prompts
@@ -4104,6 +4105,25 @@ def run(args, raw_argv, exclude, parser):
         lock_info = read_run_lock_holder()
     if not args.no_symbol_indexing and not worker_owns_workspace(options):
         refresh_tags(options["cwd"])
+    # #528: a session outlives a runner that was stopped hard. Reap the ones
+    # whose runner is gone before starting work, so an abandoned run cannot
+    # keep spending tokens under the next one.
+    if not args.no_reap_orphans and descriptor is None:
+        try:
+            from .queue_commands import pid_alive as _pid_alive
+            reaped = orphan_mod.reap(
+                orphan_mod.root_for_notes(notes_dir), alive=_pid_alive,
+                worker_cmd=deps.resolve_worker_cmd(options),
+                print_fn=lambda line: print(f"[{time.strftime('%X')}] {line}", flush=True))
+            if reaped["reaped"] or reaped["failed"]:
+                session_monitor.add(
+                    "orphans", "preflight", monitor_mod.INFO,
+                    monitor_mod.FAIL if reaped["failed"] else monitor_mod.PASS,
+                    f"Reaped {len(reaped['reaped'])} orphaned session(s); "
+                    f"{len(reaped['failed'])} could not be deleted.",
+                    {"reaped": reaped["reaped"], "failed": reaped["failed"]})
+        except Exception as error:
+            print(f"[{time.strftime('%X')}] Orphan session reap skipped: {error}", flush=True)
     facts_out = {}
     try:
         facts_out, _ = run_cli("facts", cwd=options.get("cwd"))

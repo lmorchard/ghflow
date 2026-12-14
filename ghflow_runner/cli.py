@@ -19,6 +19,7 @@ from . import monitor as monitor_mod
 from . import narrative
 from . import queue_commands
 from . import session as runner_session
+from . import orphan as orphan_view
 from . import watch as watch_view
 from .loop import (DEFAULT_FLOOR_MINUTES, DEFAULT_LOCAL_STEP_IDLE_TIMEOUT, LOCAL_MODEL_PROVIDERS_ENV,
                    setting)
@@ -89,6 +90,8 @@ def build_parser():
                         help="stop before the first issue when a stale-facts refresh fails")
     parser.add_argument("--no-symbol-indexing", action="store_true",
                         help="do not index subsystem symbols before implement-issue")
+    parser.add_argument("--no-reap-orphans", action="store_true",
+                        help="do not delete sessions left running by a dead run at preflight")
     parser.add_argument("--narrative-category", default=narrative.DEFAULT_CATEGORY, help="discussion category slug for the run notebook (default lab-notebook)")
     parser.add_argument("--no-notebook", action="store_true", help="do not publish the run narrative to GitHub Discussions")
     parser.add_argument("--dry-run-scheduler", action="store_true",
@@ -145,6 +148,8 @@ def main(argv=None):
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     if raw_argv and raw_argv[0] == "watch":
         return watch_view.main(raw_argv[1:])
+    if raw_argv and raw_argv[0] == "reap":
+        return orphan_view.main(raw_argv[1:])
     if raw_argv and raw_argv[0] in queue_commands.COMMANDS:
         return queue_commands.main(raw_argv)
     parser = build_parser()

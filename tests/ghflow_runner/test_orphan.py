@@ -1,0 +1,127 @@
+"""Tests for the orphan session reaper (#528)."""
+
+import json
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+from ghflow_runner import orphan
+
+
+def notes(root, runner="runner-20260101-000000"):
+    path = Path(root) / "notes" / runner
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def age(path, seconds):
+    stamp = time.time() - seconds
+    import os
+    os.utime(path, (stamp, stamp))
+
+
+class MarkerTests(unittest.TestCase):
+    def test_write_then_clear_round_trips(self):
+        with tempfile.TemporaryDirectory() as root:
+            directory = notes(root)
+            path = orphan.write_marker(directory, "ses_abc-1", step="implement-issue",
+                                       issue="https://github.com/o/r/issues/1", runner_pid=123)
+            self.assertTrue(path.exists())
+            payload = json.loads(path.read_text())
+            self.assertEqual(payload["session"], "ses_abc-1")
+            self.assertEqual(payload["runner_pid"], 123)
+            orphan.clear_marker(directory, "ses_abc-1")
+            self.assertFalse(path.exists())
+
+    def test_session_id_is_made_path_safe(self):
+        path = orphan.marker_path("/tmp/notes", "../../etc/passwd")
+        self.assertNotIn("..", path.name)
+        self.assertNotIn("/", path.name)
+
+
+class FindOrphanTests(unittest.TestCase):
+    def test_a_dead_runner_is_an_orphan(self):
+        with tempfile.TemporaryDirectory() as root:
+            directory = notes(root)
+            path = orphan.write_marker(directory, "ses_dead", step="implement-issue",
+                                       runner_pid=999999)
+            age(path, orphan.MIN_AGE_SECONDS + 10)
+            found = orphan.find_orphans(root, alive=lambda pid: False)
+            self.assertEqual([item["session"] for item in found], ["ses_dead"])
+
+    def test_a_live_runner_is_left_alone(self):
+        with tempfile.TemporaryDirectory() as root:
+            directory = notes(root)
+            path = orphan.write_marker(directory, "ses_live", runner_pid=4242)
+            age(path, orphan.MIN_AGE_SECONDS + 10)
+            self.assertEqual(orphan.find_orphans(root, alive=lambda pid: pid == 4242), [])
+
+    def test_a_fresh_marker_is_never_reaped(self):
+        with tempfile.TemporaryDirectory() as root:
+            directory = notes(root)
+            orphan.write_marker(directory, "ses_fresh", runner_pid=999999)
+            self.assertEqual(orphan.find_orphans(root, alive=lambda pid: False), [])
+
+    def test_a_malformed_marker_is_skipped(self):
+        with tempfile.TemporaryDirectory() as root:
+            directory = notes(root)
+            (directory / "session-broken.live").write_text("{not json")
+            self.assertEqual(orphan.find_orphans(root, alive=lambda pid: False), [])
+
+
+class ReapTests(unittest.TestCase):
+    def test_dry_run_reports_without_deleting(self):
+        with tempfile.TemporaryDirectory() as root:
+            directory = notes(root)
+            path = orphan.write_marker(directory, "ses_dead", runner_pid=999999)
+            age(path, orphan.MIN_AGE_SECONDS + 10)
+            calls = []
+            lines = []
+            summary = orphan.reap(root, alive=lambda pid: False, worker_cmd="opencode",
+                                  run=lambda *a, **k: calls.append(a),
+                                  print_fn=lines.append, dry_run=True)
+            self.assertEqual(summary["reaped"], ["ses_dead"])
+            self.assertEqual(calls, [])
+            self.assertTrue(path.exists())
+            self.assertIn("would be deleted", " ".join(lines))
+
+    def test_apply_deletes_the_session_and_clears_the_marker(self):
+        with tempfile.TemporaryDirectory() as root:
+            directory = notes(root)
+            path = orphan.write_marker(directory, "ses_dead", runner_pid=999999)
+            age(path, orphan.MIN_AGE_SECONDS + 10)
+            calls = []
+
+            class Done:
+                returncode = 0
+                stderr = ""
+
+            def run(cmd, **kwargs):
+                calls.append(cmd)
+                return Done()
+
+            summary = orphan.reap(root, alive=lambda pid: False, worker_cmd="opencode",
+                                  run=run, print_fn=lambda line: None)
+            self.assertEqual(summary["reaped"], ["ses_dead"])
+            self.assertEqual(calls, [["opencode", "session", "delete", "ses_dead"]])
+            self.assertFalse(path.exists())
+
+    def test_a_failed_delete_keeps_the_marker(self):
+        with tempfile.TemporaryDirectory() as root:
+            directory = notes(root)
+            path = orphan.write_marker(directory, "ses_dead", runner_pid=999999)
+            age(path, orphan.MIN_AGE_SECONDS + 10)
+
+            class Failed:
+                returncode = 1
+                stderr = "no server"
+
+            summary = orphan.reap(root, alive=lambda pid: False, worker_cmd="opencode",
+                                  run=lambda *a, **k: Failed(), print_fn=lambda line: None)
+            self.assertEqual(summary["failed"], ["ses_dead"])
+            self.assertTrue(path.exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

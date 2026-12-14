@@ -1,0 +1,168 @@
+"""Reap sessions left running by a run whose controller is gone.
+
+`opencode run` talks to a background service, so a session outlives the process
+that started it. When a runner is stopped hard (SIGKILL, a closed terminal, an
+SSH drop) the runner's own cleanup never runs: the session keeps spending
+tokens, and the next person to use the machine sees unexplained model traffic
+(#528).
+
+Each session writes a durable marker beside its run's notes. The reaper looks
+for markers whose runner pid is dead, deletes those sessions the way a clean
+finish would, and removes the marker. It only removes data whose run is over.
+"""
+
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+MARKER_SUFFIX = ".live"
+
+
+def state_root():
+    """Return the controller's state root, which holds every run's notes."""
+    configured = os.environ.get("GHFLOW_STATE_ROOT")
+    if configured:
+        return Path(configured)
+    return Path.home() / ".local" / "state" / "ghflow"
+
+
+def root_for_notes(notes_dir):
+    """Return the state root that owns this run's notes directory.
+
+    A run's notes live at ``<state_root>/notes/runner-<stamp>``. Deriving the
+    root from the run's own path keeps a test run inside its temporary root
+    instead of scanning the operator's real state.
+    """
+    path = Path(notes_dir).resolve()
+    if path.parent.name == "notes":
+        return path.parent.parent
+    return state_root()
+
+
+# A marker younger than this belongs to a runner that may not have been seen
+# yet (a just-started run, a restarted pid). Never reap inside the window.
+MIN_AGE_SECONDS = 120
+
+
+def marker_path(notes_dir, session_id):
+    """Return the marker path for one session inside a run's notes directory."""
+    safe = "".join(char for char in str(session_id) if char.isalnum() or char in "-_")
+    return Path(notes_dir) / f"session-{safe}{MARKER_SUFFIX}"
+
+
+def write_marker(notes_dir, session_id, *, step=None, issue=None, runner_pid=None,
+                 started=None):
+    """Record that a runner owns this session, so an orphan can be found later."""
+    path = marker_path(notes_dir, session_id)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "session": str(session_id),
+        "runner_pid": int(runner_pid if runner_pid is not None else os.getpid()),
+        "step": step,
+        "issue": issue,
+        "started": float(started if started is not None else time.time()),
+    }
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(payload) + "\n", encoding="utf-8")
+    tmp.replace(path)
+    return path
+
+
+def clear_marker(notes_dir, session_id):
+    """Remove a session's marker after a clean finish."""
+    try:
+        marker_path(notes_dir, session_id).unlink()
+    except FileNotFoundError:
+        pass
+
+
+def markers(state_root):
+    """Yield every parsed session marker under the controller's notes root."""
+    root = Path(state_root) / "notes"
+    if not root.is_dir():
+        return
+    for path in sorted(root.glob(f"runner-*/session-*{MARKER_SUFFIX}")):
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(payload, dict) or not payload.get("session"):
+            continue
+        payload["marker"] = str(path)
+        payload["notes_dir"] = str(path.parent)
+        yield payload
+
+
+def find_orphans(state_root, *, alive, now=None, min_age=MIN_AGE_SECONDS, age_fn=os.path.getmtime):
+    """Return markers whose runner is dead and whose marker is old enough."""
+    clock = time.time() if now is None else now
+    found = []
+    for payload in markers(state_root):
+        try:
+            pid = int(payload.get("runner_pid") or 0)
+        except (TypeError, ValueError):
+            continue
+        if pid and alive(pid):
+            continue
+        if clock - age_fn(payload["marker"]) < min_age:
+            continue
+        found.append(payload)
+    return found
+
+
+def main(argv=None):
+    """Reap orphaned sessions from the command line; dry-run unless --apply."""
+    import argparse
+    from .queue_commands import pid_alive
+
+    parser = argparse.ArgumentParser(
+        prog="ghflow-runner reap",
+        description="Delete sessions left running by a run whose controller is gone.")
+    parser.add_argument("--apply", action="store_true",
+                        help="delete the orphaned sessions (default: report only)")
+    parser.add_argument("--min-age", type=int, default=MIN_AGE_SECONDS,
+                        help="ignore markers younger than this many seconds")
+    parser.add_argument("--worker", default=None,
+                        help="worker command used for `session delete` (default: opencode)")
+    args = parser.parse_args(list(sys.argv[1:] if argv is None else argv))
+    summary = reap(state_root(), alive=pid_alive,
+                   worker_cmd=args.worker or _default_worker(),
+                   min_age=args.min_age, dry_run=not args.apply)
+    if not summary["orphans"]:
+        print("No orphaned sessions.", flush=True)
+    return 1 if summary["failed"] else 0
+
+
+def _default_worker():
+    return os.environ.get("GHFLOW_WORKER_CMD") or "opencode"
+
+
+def reap(state_root, *, alive, worker_cmd, run=subprocess.run, now=None,
+         min_age=MIN_AGE_SECONDS, print_fn=print, dry_run=False):
+    """Delete every orphaned session and its marker; return a summary."""
+    orphans = find_orphans(state_root, alive=alive, now=now, min_age=min_age)
+    reaped, failed = [], []
+    for payload in orphans:
+        session_id = payload["session"]
+        if dry_run:
+            print_fn(f"orphan session {session_id} (runner pid {payload.get('runner_pid')}, "
+                     f"{payload.get('step') or 'unknown step'}): would be deleted")
+            reaped.append(session_id)
+            continue
+        result = run([worker_cmd, "session", "delete", str(session_id)],
+                     stdin=subprocess.DEVNULL, capture_output=True, text=True)
+        if getattr(result, "returncode", 1) == 0:
+            reaped.append(session_id)
+            clear_marker(payload["notes_dir"], session_id)
+            print_fn(f"Reaped orphan session {session_id} (runner pid "
+                     f"{payload.get('runner_pid')} is gone; step "
+                     f"{payload.get('step') or 'unknown'})")
+        else:
+            failed.append(session_id)
+            detail = (getattr(result, "stderr", "") or "").strip()
+            print_fn(f"Warning: orphan session {session_id} could not be deleted"
+                     + (f": {detail}" if detail else ""))
+    return {"orphans": orphans, "reaped": reaped, "failed": failed}
