@@ -4424,6 +4424,23 @@ def run(args, raw_argv, exclude, parser):
         chosen = decision.get("chosen")
         if chosen:
             merge_retries = 0
+        # #521: a merge refused only for mergeable UNKNOWN must not lose the
+        # selection race to fresh work. Defer whatever was chosen and
+        # re-observe, bounded by MERGE_RETRY_LIMIT, so the PR is merged now
+        # rather than stranded while the runner implements the next issue.
+        transient = [refusal for refusal in (decision.get("refusals") or [])
+                     if refusal.get("retryable")]
+        if transient and merge_retries < MERGE_RETRY_LIMIT:
+            merge_retries += 1
+            first = transient[0]
+            ref = first.get("url") or f"{first.get('repo')}#{first.get('number')}"
+            print(f"[{time.strftime('%X')}] Merge refused for {ref}: "
+                  f"{first.get('reason')}; re-observing in "
+                  f"{MERGE_RETRY_DELAY_SECONDS}s "
+                  f"({merge_retries}/{MERGE_RETRY_LIMIT}).", flush=True)
+            time.sleep(MERGE_RETRY_DELAY_SECONDS)
+            fresh_observation = True
+            continue
         if observer is not None:
             if chosen:
                 legacy = {"outcome": "selected", "issue": chosen.get("url"),
@@ -4442,22 +4459,6 @@ def run(args, raw_argv, exclude, parser):
             # issue had none. Log every refusal once, per boundary; the last
             # observation's refusals also reach the run summary.
             refusals = decision.get("refusals") or []
-            # #518: a merge refused only for mergeable UNKNOWN is transient.
-            # Re-observe a bounded number of times so the merge train can
-            # take the PR when mergeability resolves, instead of ending the
-            # run with the PR stranded in review.
-            transient = [refusal for refusal in refusals if refusal.get("retryable")]
-            if transient and merge_retries < MERGE_RETRY_LIMIT:
-                merge_retries += 1
-                first = transient[0]
-                ref = first.get("url") or f"{first.get('repo')}#{first.get('number')}"
-                print(f"[{time.strftime('%X')}] Merge refused for {ref}: "
-                      f"{first.get('reason')}; re-observing in "
-                      f"{MERGE_RETRY_DELAY_SECONDS}s "
-                      f"({merge_retries}/{MERGE_RETRY_LIMIT}).", flush=True)
-                time.sleep(MERGE_RETRY_DELAY_SECONDS)
-                fresh_observation = True
-                continue
             if refusals:
                 for refusal in refusals:
                     step = f" {refusal['step']}" if refusal.get("step") else ""

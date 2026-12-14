@@ -2834,6 +2834,30 @@ class OneActionDispatchTests(unittest.TestCase):
         self.assertIn("re-observing", output)
         sleep.assert_called_once_with(0)
 
+    def test_a_transient_merge_refusal_outranks_fresh_work(self):
+        # #521: a submission followed by a transient UNKNOWN merge must be
+        # merged before the runner starts another issue. Otherwise green
+        # merge:auto PRs accumulate while fresh work is dispatched.
+        unknown = self.issue(1, status="In review", labels=["merge:auto"],
+                             pr={**self.pr(11), "mergeable": "UNKNOWN"})
+        ready = self.issue(1, status="In review", labels=["merge:auto"],
+                           pr=self.pr(11))
+        with patch("ghflow_runner.loop.MERGE_RETRY_DELAY_SECONDS", 0), \
+             patch("ghflow_runner.loop.time.sleep"):
+            ret, output, steps, merged, calls = self.run_main(
+                [self.snapshot([unknown, self.issue(2)]),
+                 self.snapshot([ready, self.issue(2)]),
+                 self.snapshot([self.issue(2)]),
+                 self.snapshot([])])
+        self.assertEqual(ret, 0)
+        self.assertIn("re-observing", output)
+        self.assertEqual(merged, [("https://github.com/o/r/pull/11", "head11", "o/r")],
+                         "the transient merge must be retried before issue 2 runs")
+        self.assertEqual(
+            [step for step in steps if step[0].endswith("/issues/2")],
+            [("https://github.com/o/r/issues/2", "implement-issue")],
+            "issue 2 must be implemented only after the merge lands")
+
     def test_unknown_mergeability_retries_are_bounded(self):
         # The retry is bounded: when mergeability never resolves, the run
         # ends as before instead of waiting forever or merging blindly.
