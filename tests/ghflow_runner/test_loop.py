@@ -4430,5 +4430,38 @@ class ModelProbeFallbackTests(unittest.TestCase):
         self.assertIn("no base URL configured", invocations[-1])
 
 
+class ClearAgentErrorTests(unittest.TestCase):
+    """A completed action clears the retryable park label (#531)."""
+
+    URL = "https://github.com/o/r/issues/1"
+
+    def cli(self, code=0, out=""):
+        calls = []
+
+        def run_cli(*args, cwd=None):
+            calls.append(args)
+            return out, code
+        return run_cli, calls
+
+    def test_the_label_is_removed_after_a_successful_action(self):
+        run_cli, calls = self.cli()
+        self.assertTrue(run_queue.clear_agent_error(
+            self.URL, ["triage:ready", "triage:agent-error"], cli_fn=run_cli))
+        self.assertEqual(calls, [("exec", "--", "gh", "issue", "edit", self.URL,
+                                  "--remove-label", "triage:agent-error")])
+
+    def test_an_issue_without_the_label_is_never_written(self):
+        run_cli, calls = self.cli()
+        self.assertFalse(run_queue.clear_agent_error(self.URL, ["triage:ready"], cli_fn=run_cli))
+        self.assertFalse(run_queue.clear_agent_error(self.URL, None, cli_fn=run_cli))
+        self.assertEqual(calls, [])
+
+    def test_a_failed_write_is_reported_and_never_raises(self):
+        run_cli, calls = self.cli(code=1, out="HTTP 502")
+        self.assertFalse(run_queue.clear_agent_error(
+            self.URL, ["triage:agent-error"], cli_fn=run_cli))
+        self.assertEqual(len(calls), 1)
+
+
 if __name__ == "__main__":
     unittest.main()
