@@ -385,6 +385,31 @@ class MergeAdviceTests(unittest.TestCase):
         self.assertIsNone(result["chosen"])
         self.assertTrue(any("UNKNOWN" in reason for reason in reasons(result)))
 
+    def test_unknown_mergeability_refusal_is_marked_retryable(self):
+        # #518: GitHub computes mergeability asynchronously, so UNKNOWN is a
+        # transient state. The refusal must carry a retryable marker so the
+        # runner re-observes instead of stranding a merge:auto PR in review.
+        result = decide([self.done_issue(mergeable="UNKNOWN")], auto_merge=True)
+        self.assertIsNone(result["chosen"])
+        merge_refusals = [entry for entry in result["refusals"]
+                          if entry.get("step") == "merge"]
+        self.assertEqual(len(merge_refusals), 1)
+        self.assertIs(merge_refusals[0].get("retryable"), True)
+
+    def test_non_transient_merge_refusals_are_not_retryable(self):
+        # A hold veto and an UNKNOWN that is not the only merge block are not
+        # transient states to wait out.
+        held = decide([self.done_issue(labels=("merge:auto", "merge:hold"),
+                                       mergeable="UNKNOWN")], auto_merge=True)
+        self.assertTrue(any("merge:hold" in reason for reason in reasons(held)))
+        self.assertFalse(any(entry.get("retryable") for entry in held["refusals"]))
+        blocked = decide([self.done_issue(mergeable="UNKNOWN", base_behind_by=1)],
+                         auto_merge=True)
+        merge_refusals = [entry for entry in blocked["refusals"]
+                          if entry.get("step") == "merge"]
+        self.assertEqual(len(merge_refusals), 1)
+        self.assertFalse(merge_refusals[0].get("retryable"))
+
     def test_clean_verdict_without_checks_is_still_not_mergeable(self):
         pr = make_pr(ci="none", reviews=[],
                      review_summary={"state": "none"},
