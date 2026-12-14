@@ -352,10 +352,11 @@ RANK_LABELS = (
 
 def _oracle_state(issue):
     pr = issue["pr"]
-    if pr and str(pr.get("state") or "").upper() not in ("OPEN", "open"):
-        # #526: a CLOSED or MERGED PR is not a work target. The issue keeps its
-        # branch, but the oracle must see "no PR" so it returns implement-issue
-        # instead of reviewing a pull request that no longer exists as work.
+    if pr and str(pr.get("state") or "").upper() == "CLOSED":
+        # #526: a CLOSED PR is not a work target. The issue keeps its branch, but
+        # the oracle must see "no PR" so it returns implement-issue instead of
+        # reviewing a pull request that no longer exists as work. A MERGED PR is
+        # left alone: the merge transition owns that case.
         pr = None
     return {
         "labels": issue["labels"],
