@@ -255,6 +255,43 @@ class RunnerActionTests(unittest.TestCase):
         self.assertEqual(worktree["branch"], "pr-head")
         self.assertEqual(result.outcome, "continue")
 
+    def test_address_pr_review_uses_the_ensured_worktree_on_a_non_conventional_branch(self):
+        """A PR branch named outside ``issue-N-…`` must not park as "no worktree".
+
+        ``worktree_status`` finds a worktree by the runner's own branch
+        convention, so an existing PR branch such as ``feat/2490-…`` is
+        invisible to it. The repair then parked right after ``worktree ensure``
+        had created exactly that worktree (found 2026-12-14 on decafclaw#2516).
+        """
+        sessions, published = [], []
+        ensured_path = "/tmp/wt-feat-2490"
+
+        def fake_run_cli(*args, cwd=None):
+            if args[:2] == ("worktree", "ensure"):
+                return {"path": ensured_path, "ready": True, "action": "checked_out_remote"}, 0
+            return {}, 0
+
+        def fake_session(step, issue, notes, options, log_hook=None, cli_fn=None):
+            sessions.append(dict(options))
+            return True, "ses_1"
+
+        def fake_publish(*args, **kwargs):
+            published.append((args, kwargs))
+            return {"url": self.pr, "head": "pushed1"}
+
+        deps = self.deps(worktree_snapshot=lambda *a, **k: {"path": None, "dirty": None},
+                         run_cli=fake_run_cli, run_session=fake_session,
+                         publish_committed=fake_publish)
+        state = self.failing_review_state()
+        state["pr"]["head_branch"] = "feat/2490-source-ingest-profile"
+        with tempfile.TemporaryDirectory() as tmp:
+            mon = monitor.Monitor(Path(tmp), write=False)
+            result = self.run_step(deps, mon, step="address-pr-review", state=state)
+
+        self.assertEqual(result.outcome, "continue", getattr(result, "failure", None))
+        self.assertEqual(sessions[0].get("session_cwd"), ensured_path)
+        self.assertEqual(published[0][0][2]["path"], ensured_path)
+
     def test_address_pr_review_parks_with_a_named_cause_when_no_worktree_exists(self):
         sessions = []
 

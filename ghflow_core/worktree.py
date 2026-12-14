@@ -261,7 +261,14 @@ def worktree_prepare(issue_url, branch=None, cwd=None, path=None, copy=(), setup
     or after creating and preparing a fresh worktree. ``base`` starts a fresh worktree
     from a named branch instead of the default branch. Feeds the agent all needful details:
     path, branch, base, cd_command, gates, instructions, and target symbol locations.
+
+    ``shell`` defaults to a real subprocess runner, as in ``worktree_create``: the
+    runner's in-process adapter omits it, and the remote-branch path below runs the
+    declared setup commands through it. Left as ``None``, that path raised
+    ``TypeError: 'NoneType' object is not callable`` for any PR branch carrying a
+    project-facts ``worktree.setup`` declaration.
     """
+    shell = shell or (lambda command, where: subprocess.run(command, shell=True, cwd=where, capture_output=True, text=True))
     start = Path.cwd() if cwd is None else Path(cwd)
     try:
         root = primary_checkout(start, git)

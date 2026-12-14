@@ -738,10 +738,18 @@ def run_action(state, step, *, issue_ref, options, deps, monitor, notebook, owne
                 # mirroring repair-conflict: ``worktree ensure`` checks out an
                 # existing branch via the two-argument ``worktree add``, so this
                 # lands on the PR head, not a fresh branch off the base.
-                deps.run_cli("worktree", "ensure", issue,
-                             "--branch", expected_branch, "--base", base_name,
-                             cwd=options.get("cwd"))
-                existing = deps.worktree_snapshot(issue, step_options, cwd=options.get("cwd"))
+                ensured, ensure_code = deps.run_cli("worktree", "ensure", issue,
+                                                    "--branch", expected_branch, "--base", base_name,
+                                                    cwd=options.get("cwd"))
+                # The ensure result's path is authoritative: worktree_status
+                # only recognizes the runner's own ``issue-N-…`` branch names,
+                # so a PR branch such as ``feat/2490-…`` is invisible to it and
+                # this repair parked "no task worktree" immediately after one
+                # had been created.
+                if ensure_code == 0 and isinstance(ensured, dict) and ensured.get("path"):
+                    existing = {"path": ensured["path"], "dirty": 0}
+                else:
+                    existing = deps.worktree_snapshot(issue, step_options, cwd=options.get("cwd"))
             path = existing.get("path")
             if not path:
                 return finish_park("The PR under review has no task worktree to repair; "
@@ -789,10 +797,16 @@ def run_action(state, step, *, issue_ref, options, deps, monitor, notebook, owne
                 # branch off the base.
                 repair_branch = (pr_info.get("head_branch")
                                  or deps.issue_branch_name(issue, state.get("title")))
-                deps.run_cli("worktree", "ensure", issue,
-                             "--branch", repair_branch, "--base", base_name,
-                             cwd=options.get("cwd"))
-                existing = deps.worktree_snapshot(issue, step_options, cwd=options.get("cwd"))
+                ensured, ensure_code = deps.run_cli("worktree", "ensure", issue,
+                                                    "--branch", repair_branch, "--base", base_name,
+                                                    cwd=options.get("cwd"))
+                # Same as address-pr-review: a PR branch named outside the
+                # runner's ``issue-N-…`` convention is invisible to
+                # worktree_status, so trust the ensure result it just made.
+                if ensure_code == 0 and isinstance(ensured, dict) and ensured.get("path"):
+                    existing = {"path": ensured["path"], "dirty": 0}
+                else:
+                    existing = deps.worktree_snapshot(issue, step_options, cwd=options.get("cwd"))
                 path = existing.get("path")
             branch = deps.git_output(["rev-parse", "--abbrev-ref", "HEAD"], cwd=path) if path else None
             if not path or not branch:
