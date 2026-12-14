@@ -13,12 +13,19 @@ finish would, and removes the marker. It only removes data whose run is over.
 
 import json
 import os
+import re
+import socket
 import subprocess
 import sys
 import time
 from pathlib import Path
+from urllib.parse import quote
 
 MARKER_SUFFIX = ".live"
+
+# A session id arrives from the worker, from a marker file, or from the command
+# line. Only this shape may reach an API path.
+SESSION_ID = re.compile(r"^[A-Za-z0-9_-]+$")
 
 
 def state_root():
@@ -60,6 +67,9 @@ def write_marker(notes_dir, session_id, *, step=None, issue=None, runner_pid=Non
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = {
         "session": str(session_id),
+        # A pid only means something on the host that recorded it. Without this,
+        # a shared or synced state root makes a live run elsewhere look dead.
+        "host": socket.gethostname(),
         "runner_pid": int(runner_pid if runner_pid is not None else os.getpid()),
         "step": step,
         "issue": issue,
@@ -96,14 +106,20 @@ def markers(state_root):
         yield payload
 
 
-def find_orphans(state_root, *, alive, now=None, min_age=MIN_AGE_SECONDS, age_fn=os.path.getmtime):
+def find_orphans(state_root, *, alive, now=None, min_age=MIN_AGE_SECONDS, age_fn=os.path.getmtime,
+                 host=None):
     """Return markers whose runner is dead and whose marker is old enough."""
     clock = time.time() if now is None else now
+    here = socket.gethostname() if host is None else host
     found = []
     for payload in markers(state_root):
         try:
             pid = int(payload.get("runner_pid") or 0)
         except (TypeError, ValueError):
+            continue
+        # A pid is only comparable on the host that wrote it. A marker without
+        # a host predates the field and is read as local.
+        if (payload.get("host") or here) != here:
             continue
         if pid and alive(pid):
             continue
@@ -119,7 +135,8 @@ def api_call(worker_cmd, method, path, *, run=subprocess.run):
     Returns ``(ok, stdout)``. The CLI supplies the background service's address
     and credentials, so ghflow never has to know either.
     """
-    result = run([worker_cmd, "api", method, path], capture_output=True, text=True)
+    result = run([worker_cmd, "api", method, path], stdin=subprocess.DEVNULL,
+                 capture_output=True, text=True)
     ok = getattr(result, "returncode", 1) == 0
     return ok, (getattr(result, "stdout", "") or "")
 
@@ -139,7 +156,11 @@ def active_sessions(worker_cmd, *, run=subprocess.run):
 
 def interrupt_session(session_id, worker_cmd, *, run=subprocess.run):
     """Cancel a session's in-flight turn without deleting the session."""
-    ok, out = api_call(worker_cmd, "POST", f"/api/session/{session_id}/interrupt", run=run)
+    safe = str(session_id)
+    if not SESSION_ID.match(safe):
+        return False, f"refusing a session id that is not a plain identifier: {safe!r}"
+    ok, out = api_call(worker_cmd, "POST", f"/api/session/{quote(safe, safe='')}/interrupt",
+                       run=run)
     return ok, out
 
 
