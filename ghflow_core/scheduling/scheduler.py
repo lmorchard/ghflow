@@ -554,14 +554,23 @@ def decide(snapshot):
         if step == "DONE":
             reason = _merge_refusal(issue, policy)
             if reason:
-                refusal = _refusal(issue, "merge", f"DONE, but merge is refused: {reason}")
-                if _merge_refusal_is_transient(issue, policy):
-                    # #518: UNKNOWN is the only block, so the runner re-observes
-                    # a bounded number of times instead of stranding the PR.
-                    refusal["retryable"] = True
-                refusals.append(refusal)
-                continue
-            step = "merge"
+                pr = issue.get("pr") or {}
+                # #523: a head behind the base is not a human block. Sync the
+                # branch (repair-conflict merges the base into it) instead of
+                # refusing the merge and stranding a finished PR while the run
+                # starts new work.
+                if _merge.merge_sync_needed(pr, pr.get("head")):
+                    step = "repair-conflict"
+                else:
+                    refusal = _refusal(issue, "merge", f"DONE, but merge is refused: {reason}")
+                    if _merge_refusal_is_transient(issue, policy):
+                        # #518: UNKNOWN is the only block, so the runner re-observes
+                        # a bounded number of times instead of stranding the PR.
+                        refusal["retryable"] = True
+                    refusals.append(refusal)
+                    continue
+            else:
+                step = "merge"
         elif step in ("PARKED", "WAITING"):
             refusals.append(_refusal(issue, step, f"the oracle stops at {step}; waiting is not executable"))
             continue

@@ -375,10 +375,20 @@ class MergeAdviceTests(unittest.TestCase):
         result = decide([self.done_issue(is_draft=True)], auto_merge=True)
         self.assertNotEqual((result["chosen"] or {}).get("step"), "merge")
 
-    def test_base_behind_refuses_merge(self):
+    def test_base_behind_dispatches_a_sync_repair(self):
+        # #523: a finished PR whose branch predates the base tip is repairable.
+        # Refusing the merge and starting new work strands it; the runner must
+        # merge the base into the branch first.
         result = decide([self.done_issue(base_behind_by=1)], auto_merge=True)
-        self.assertIsNone(result["chosen"])
-        self.assertTrue(any("behind the base" in reason for reason in reasons(result)))
+        self.assertEqual(result["chosen"]["step"], "repair-conflict")
+
+    def test_base_behind_with_other_blocks_still_refuses_merge(self):
+        # Only a behind-base PR that is otherwise mergeable is repairable.
+        # A behind head that also lacks review evidence is not.
+        pr = make_pr(ci="green", base_behind_by=1,
+                     review_summary={"state": "stale"}, reviews=approved_review())
+        result = decide([make_issue(1, labels=["merge:auto"], pr=pr)], auto_merge=True)
+        self.assertNotEqual((result["chosen"] or {}).get("step"), "repair-conflict")
 
     def test_unknown_mergeability_refuses_merge(self):
         result = decide([self.done_issue(mergeable="UNKNOWN")], auto_merge=True)

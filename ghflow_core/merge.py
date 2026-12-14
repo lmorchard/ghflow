@@ -159,6 +159,23 @@ def merge_block_reason(observed, expected_head, review_head=None):
     return "No approved review or non-blocking ghflow verdict covers the current head."
 
 
+def merge_sync_needed(observed, expected_head):
+    """Return True when the only merge block is a head behind the base.
+
+    A clean, green, reviewed PR whose branch predates the base tip is not
+    mergeable by policy (``merge_block_reason`` requires ``base_behind_by == 0``),
+    but it is repairable: merging the base into the branch and re-running the
+    checks makes it current. Callers use this to dispatch ``repair-conflict``
+    instead of refusing the merge and stranding a finished PR (#523).
+    """
+    reason = merge_block_reason(observed, expected_head)
+    if not reason or "behind the base" not in reason:
+        return False
+    synced = dict(observed)
+    synced["base_behind_by"] = 0
+    return merge_block_reason(synced, expected_head) is None
+
+
 def merge_batch_board(repo, number, owner, project, *, parse_issue, board_write,
                       gh=run_gh):
     """Move the issues a merged PR closes to Done, reporting each board result."""
