@@ -113,6 +113,112 @@ def find_orphans(state_root, *, alive, now=None, min_age=MIN_AGE_SECONDS, age_fn
     return found
 
 
+def api_call(worker_cmd, method, path, *, run=subprocess.run):
+    """Call one worker HTTP API path through the worker's own CLI.
+
+    Returns ``(ok, stdout)``. The CLI supplies the background service's address
+    and credentials, so ghflow never has to know either.
+    """
+    result = run([worker_cmd, "api", method, path], capture_output=True, text=True)
+    ok = getattr(result, "returncode", 1) == 0
+    return ok, (getattr(result, "stdout", "") or "")
+
+
+def active_sessions(worker_cmd, *, run=subprocess.run):
+    """Return the session ids the worker currently reports as active."""
+    ok, out = api_call(worker_cmd, "GET", "/api/session/active", run=run)
+    if not ok:
+        return []
+    try:
+        payload = json.loads(out)
+    except ValueError:
+        return []
+    data = payload.get("data") if isinstance(payload, dict) else None
+    return sorted(data) if isinstance(data, dict) else []
+
+
+def interrupt_session(session_id, worker_cmd, *, run=subprocess.run):
+    """Cancel a session's in-flight turn without deleting the session."""
+    ok, out = api_call(worker_cmd, "POST", f"/api/session/{session_id}/interrupt", run=run)
+    return ok, out
+
+
+def service_running(run=subprocess.run):
+    """Return whether the worker's background service is up.
+
+    Any `opencode` invocation starts that service when it is down, and a boot
+    resumes an interrupted turn. Reaping must never be the thing that wakes it,
+    so a stopped service means there is nothing to reap (no service, no session
+    spending tokens) and the check returns without touching it.
+    """
+    try:
+        result = run(["pgrep", "-f", "opencode serve"], capture_output=True, text=True)
+    except (OSError, ValueError):
+        return False
+    return getattr(result, "returncode", 1) == 0
+
+
+def cancel(state_root, *, alive, worker_cmd, run=subprocess.run, sessions=(), all_active=False,
+           min_age=MIN_AGE_SECONDS, print_fn=print, dry_run=False,
+           running=service_running):
+    """Cancel in-flight turns: named sessions, every active one, or dead runs'.
+
+    With no arguments it cancels only sessions whose runner is dead, so a live
+    run's turn is never interrupted by accident.
+    """
+    if not running(run=run):
+        print_fn("Worker service is not running; no turn is in flight.")
+        return {"cancelled": [], "failed": [], "skipped": "worker-service-down"}
+    if sessions:
+        targets = list(sessions)
+    elif all_active:
+        targets = active_sessions(worker_cmd, run=run)
+    else:
+        targets = [item["session"] for item in
+                   find_orphans(state_root, alive=alive, min_age=min_age)]
+    cancelled, failed = [], []
+    for session_id in targets:
+        if dry_run:
+            print_fn(f"would cancel {session_id}")
+            cancelled.append(session_id)
+            continue
+        ok, detail = interrupt_session(session_id, worker_cmd, run=run)
+        if ok:
+            cancelled.append(session_id)
+            print_fn(f"Cancelled session {session_id}")
+        else:
+            failed.append(session_id)
+            print_fn(f"Warning: session {session_id} could not be cancelled: "
+                     f"{(detail or '').strip()[:200]}")
+    return {"cancelled": cancelled, "failed": failed, "skipped": None}
+
+
+def cancel_main(argv=None):
+    """Cancel in-flight turns from the command line."""
+    import argparse
+    from .queue_commands import pid_alive
+
+    parser = argparse.ArgumentParser(
+        prog="ghflow-runner cancel",
+        description="Cancel in-flight worker turns. With no arguments, only sessions "
+                    "whose runner is gone are cancelled.")
+    parser.add_argument("sessions", nargs="*", help="session id(s) to cancel")
+    parser.add_argument("--all", action="store_true", help="cancel every active session")
+    parser.add_argument("--dry-run", action="store_true", help="report targets only")
+    parser.add_argument("--min-age", type=int, default=MIN_AGE_SECONDS,
+                        help="ignore markers younger than this many seconds")
+    parser.add_argument("--worker", default=None,
+                        help="worker command (default: opencode)")
+    args = parser.parse_args(list(sys.argv[1:] if argv is None else argv))
+    summary = cancel(state_root(), alive=pid_alive,
+                     worker_cmd=args.worker or _default_worker(),
+                     sessions=args.sessions, all_active=args.all,
+                     min_age=args.min_age, dry_run=args.dry_run)
+    if not summary["cancelled"] and not summary["failed"] and summary["skipped"] is None:
+        print("Nothing was in flight.", flush=True)
+    return 1 if summary["failed"] else 0
+
+
 def main(argv=None):
     """Reap orphaned sessions from the command line; dry-run unless --apply."""
     import argparse
@@ -140,21 +246,6 @@ def _default_worker():
     return os.environ.get("GHFLOW_WORKER_CMD") or "opencode"
 
 
-def service_running(run=subprocess.run):
-    """Return whether the worker's background service is up.
-
-    Any `opencode` invocation starts that service when it is down, and a boot
-    resumes an interrupted turn. Reaping must never be the thing that wakes it,
-    so a stopped service means there is nothing to reap (no service, no session
-    spending tokens) and the check returns without touching it.
-    """
-    try:
-        result = run(["pgrep", "-f", "opencode serve"], capture_output=True, text=True)
-    except (OSError, ValueError):
-        return False
-    return getattr(result, "returncode", 1) == 0
-
-
 def reap(state_root, *, alive, worker_cmd, run=subprocess.run, now=None,
          min_age=MIN_AGE_SECONDS, print_fn=print, dry_run=False,
          running=service_running):
@@ -171,6 +262,9 @@ def reap(state_root, *, alive, worker_cmd, run=subprocess.run, now=None,
                      f"{payload.get('step') or 'unknown step'}): would be deleted")
             reaped.append(session_id)
             continue
+        # Stop the burn first: an interrupt ends the turn, and the delete then
+        # removes the session a clean finish would have removed.
+        interrupt_session(session_id, worker_cmd, run=run)
         result = run([worker_cmd, "session", "delete", str(session_id)],
                      stdin=subprocess.DEVNULL, capture_output=True, text=True)
         if getattr(result, "returncode", 1) == 0:

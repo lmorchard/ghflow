@@ -150,6 +150,8 @@ def main(argv=None):
         return watch_view.main(raw_argv[1:])
     if raw_argv and raw_argv[0] == "reap":
         return orphan_view.main(raw_argv[1:])
+    if raw_argv and raw_argv[0] == "cancel":
+        return orphan_view.cancel_main(raw_argv[1:])
     if raw_argv and raw_argv[0] in queue_commands.COMMANDS:
         return queue_commands.main(raw_argv)
     parser = build_parser()

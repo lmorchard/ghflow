@@ -122,7 +122,9 @@ class ReapTests(unittest.TestCase):
                                   run=run, print_fn=lambda line: None,
                                   running=lambda **k: True)
             self.assertEqual(summary["reaped"], ["ses_dead"])
-            self.assertEqual(calls, [["opencode", "session", "delete", "ses_dead"]])
+            self.assertEqual(calls, [
+                ["opencode", "api", "POST", "/api/session/ses_dead/interrupt"],
+                ["opencode", "session", "delete", "ses_dead"]])
             self.assertFalse(path.exists())
 
     def test_a_failed_delete_keeps_the_marker(self):
@@ -144,3 +146,64 @@ class ReapTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CancelTests(unittest.TestCase):
+    class Result:
+        def __init__(self, code=0, out="", err=""):
+            self.returncode = code
+            self.stdout = out
+            self.stderr = err
+
+    def test_active_sessions_reads_the_api_payload(self):
+        def run(cmd, **kwargs):
+            self.assertEqual(cmd, ["opencode", "api", "GET", "/api/session/active"])
+            return self.Result(out='{"data": {"ses_b": {}, "ses_a": {}}}')
+        self.assertEqual(orphan.active_sessions("opencode", run=run), ["ses_a", "ses_b"])
+
+    def test_active_sessions_tolerates_a_failed_read(self):
+        self.assertEqual(orphan.active_sessions("opencode",
+                                                run=lambda *a, **k: self.Result(code=1, out="")),
+                         [])
+
+    def test_named_sessions_are_interrupted(self):
+        calls = []
+
+        def run(cmd, **kwargs):
+            calls.append(cmd)
+            return self.Result()
+
+        summary = orphan.cancel("/tmp/none", alive=lambda pid: True, worker_cmd="opencode",
+                                sessions=["ses_one"], run=run, print_fn=lambda line: None,
+                                running=lambda **k: True)
+        self.assertEqual(summary["cancelled"], ["ses_one"])
+        self.assertEqual(calls, [["opencode", "api", "POST", "/api/session/ses_one/interrupt"]])
+
+    def test_default_targets_only_dead_runs(self):
+        with tempfile.TemporaryDirectory() as root:
+            directory = notes(root)
+            dead = orphan.write_marker(directory, "ses_dead", runner_pid=999999)
+            live = orphan.write_marker(directory, "ses_live", runner_pid=4242)
+            age(dead, orphan.MIN_AGE_SECONDS + 10)
+            age(live, orphan.MIN_AGE_SECONDS + 10)
+            calls = []
+            orphan.cancel(root, alive=lambda pid: pid == 4242, worker_cmd="opencode",
+                          run=lambda cmd, **k: (calls.append(cmd), self.Result())[1],
+                          print_fn=lambda line: None, running=lambda **k: True)
+            self.assertEqual(calls, [["opencode", "api", "POST",
+                                     "/api/session/ses_dead/interrupt"]])
+
+    def test_a_stopped_service_is_never_woken_to_cancel(self):
+        calls = []
+        summary = orphan.cancel("/tmp/none", alive=lambda pid: True, worker_cmd="opencode",
+                                sessions=["ses_one"], run=lambda *a, **k: calls.append(a),
+                                print_fn=lambda line: None, running=lambda **k: False)
+        self.assertEqual(summary["skipped"], "worker-service-down")
+        self.assertEqual(calls, [])
+
+    def test_a_failed_interrupt_still_reports(self):
+        summary = orphan.cancel("/tmp/none", alive=lambda pid: True, worker_cmd="opencode",
+                                sessions=["ses_one"],
+                                run=lambda *a, **k: self.Result(code=1, out="HTTP 404"),
+                                print_fn=lambda line: None, running=lambda **k: True)
+        self.assertEqual(summary["failed"], ["ses_one"])
