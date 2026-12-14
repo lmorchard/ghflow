@@ -15,6 +15,20 @@ Add or remove a row when you add or remove a tool.
 Do not add a generic script directory; put a new tool in the category directory that
 describes its role.
 
+## Direct commits to the shared branch
+
+Run `make hooks` once per clone.
+It points `core.hooksPath` at `.githooks/`, which refuses a commit, amend, revert, or
+merge commit made directly on `main` or `master`.
+Put the change on a branch and open a pull request so review and CI see it before it lands.
+The refusal names the two commands that fix it.
+A deliberate one-off still works: `ALLOW_MAIN_COMMIT=1 git commit ...`. <!-- allow-bare-git: the hook's own bypass, quoted for a person; no agent runs it -->
+Set `GHFLOW_PROTECTED_BRANCHES` to guard different branch names.
+
+The hook is local configuration, so a clone that never ran `make hooks` has no guard.
+`tests/test_githooks.py` runs real `git` against the scripts, so a change that breaks
+the refusal fails `make check`.
+
 ## Repository checks
 
 Run `make check` before you commit.

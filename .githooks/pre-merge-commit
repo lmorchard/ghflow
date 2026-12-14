@@ -1,0 +1,4 @@
+#!/bin/sh
+# A merge commit on a protected branch is a direct commit too: `git merge --no-ff`
+# and `git pull` with a merge never run the pre-commit hook.
+exec "$(dirname "$0")/pre-commit" "$@"
