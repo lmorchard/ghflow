@@ -2814,6 +2814,41 @@ class OneActionDispatchTests(unittest.TestCase):
         self.assertTrue(any("the base moved" in body for body in posted),
                         "the live refusal reason must be recorded")
 
+    def test_an_unknown_mergeability_is_retried_and_then_merged(self):
+        # #518: GitHub reports mergeable UNKNOWN while it computes
+        # mergeability. The run must not end as "scope exhausted" with a
+        # green, reviewed merge:auto PR still in review: it re-observes, and
+        # the first observation that reads MERGEABLE selects the merge.
+        unknown = self.issue(1, status="In review", labels=["merge:auto"],
+                             pr={**self.pr(11), "mergeable": "UNKNOWN"})
+        ready = self.issue(1, status="In review", labels=["merge:auto"],
+                           pr=self.pr(11))
+        with patch("ghflow_runner.loop.MERGE_RETRY_DELAY_SECONDS", 0), \
+             patch("ghflow_runner.loop.time.sleep") as sleep:
+            ret, output, steps, merged, calls = self.run_main(
+                [self.snapshot([unknown]), self.snapshot([ready]),
+                 self.snapshot([])])
+        self.assertEqual(ret, 0)
+        self.assertEqual(merged, [("https://github.com/o/r/pull/11", "head11", "o/r")],
+                         "the retry must merge once mergeability reads MERGEABLE")
+        self.assertIn("re-observing", output)
+        sleep.assert_called_once_with(0)
+
+    def test_unknown_mergeability_retries_are_bounded(self):
+        # The retry is bounded: when mergeability never resolves, the run
+        # ends as before instead of waiting forever or merging blindly.
+        unknown = self.issue(1, status="In review", labels=["merge:auto"],
+                             pr={**self.pr(11), "mergeable": "UNKNOWN"})
+        with patch("ghflow_runner.loop.MERGE_RETRY_LIMIT", 2), \
+             patch("ghflow_runner.loop.MERGE_RETRY_DELAY_SECONDS", 0), \
+             patch("ghflow_runner.loop.time.sleep") as sleep:
+            ret, output, steps, merged, calls = self.run_main(
+                [self.snapshot([unknown])] * 5)
+        self.assertEqual(ret, 0)
+        self.assertEqual(merged, [])
+        self.assertEqual(len(calls), 3, "the initial read plus two retries")
+        self.assertIn("scope exhausted", output)
+
     def test_an_unchanged_merge_action_stops_from_durable_records(self):
         done = self.issue(1, status="In review", labels=["merge:auto"], pr=self.pr(11))
         prior = runner_records.format_completion(

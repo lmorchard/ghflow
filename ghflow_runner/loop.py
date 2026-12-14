@@ -54,6 +54,14 @@ DEFAULT_MAX_TURNS = 150
 # module constants so tests can patch the count and a zero delay.
 OBSERVATION_RETRIES = 3
 OBSERVATION_RETRY_DELAY_SECONDS = 30
+# #518: GitHub computes mergeability asynchronously, so a merge can be
+# refused only because it reads mergeable UNKNOWN. The merge train waits
+# that state out once selected (#261); at the boundary the runner re-observes
+# a bounded number of times instead of ending as "scope exhausted" with a
+# green, reviewed merge:auto PR stranded in review. Module constants so
+# tests can patch the count and a zero delay.
+MERGE_RETRY_LIMIT = 3
+MERGE_RETRY_DELAY_SECONDS = 20
 # --wait-for-ready (#498): when the queue empties and budget remains, the
 # runner polls the board on this interval instead of exiting. The deadline and
 # a monitor stop bound the wait. A module constant so tests can patch it.
@@ -4259,6 +4267,10 @@ def run(args, raw_argv, exclude, parser):
     # so a warm state cache cannot hide the promoted item.
     last_queue_counts = None
     fresh_observation = False
+    # #518: consecutive boundaries whose only executable action is a merge
+    # refused for transient mergeable UNKNOWN. Bounded by MERGE_RETRY_LIMIT;
+    # a chosen action starts a new stall episode.
+    merge_retries = 0
     while True:
         if session_monitor.stopped:
             run_stop_reason = "monitor stop"
@@ -4410,6 +4422,8 @@ def run(args, raw_argv, exclude, parser):
             recorded_parents.add(parent_ref)
 
         chosen = decision.get("chosen")
+        if chosen:
+            merge_retries = 0
         if observer is not None:
             if chosen:
                 legacy = {"outcome": "selected", "issue": chosen.get("url"),
@@ -4428,6 +4442,22 @@ def run(args, raw_argv, exclude, parser):
             # issue had none. Log every refusal once, per boundary; the last
             # observation's refusals also reach the run summary.
             refusals = decision.get("refusals") or []
+            # #518: a merge refused only for mergeable UNKNOWN is transient.
+            # Re-observe a bounded number of times so the merge train can
+            # take the PR when mergeability resolves, instead of ending the
+            # run with the PR stranded in review.
+            transient = [refusal for refusal in refusals if refusal.get("retryable")]
+            if transient and merge_retries < MERGE_RETRY_LIMIT:
+                merge_retries += 1
+                first = transient[0]
+                ref = first.get("url") or f"{first.get('repo')}#{first.get('number')}"
+                print(f"[{time.strftime('%X')}] Merge refused for {ref}: "
+                      f"{first.get('reason')}; re-observing in "
+                      f"{MERGE_RETRY_DELAY_SECONDS}s "
+                      f"({merge_retries}/{MERGE_RETRY_LIMIT}).", flush=True)
+                time.sleep(MERGE_RETRY_DELAY_SECONDS)
+                fresh_observation = True
+                continue
             if refusals:
                 for refusal in refusals:
                     step = f" {refusal['step']}" if refusal.get("step") else ""

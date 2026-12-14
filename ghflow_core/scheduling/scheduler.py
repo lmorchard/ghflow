@@ -404,6 +404,30 @@ def _merge_refusal(issue, policy):
     return None
 
 
+def _merge_refusal_is_transient(issue, policy):
+    """True when the only merge block is a transient ``mergeable: UNKNOWN``.
+
+    GitHub computes mergeability asynchronously, so a PR can read UNKNOWN
+    for a while and still be mergeable. The merge train waits that state out
+    once selected (#261); this marker lets the runner wait at the boundary
+    too, instead of ending the run with the PR stranded in review (#518).
+    Only UNKNOWN-as-sole-block counts: the probe below forces MERGEABLE and
+    requires that no other merge rule still refuses.
+    """
+    if "merge:hold" in issue["labels"]:
+        return False
+    if not auto_merge_eligible(issue):
+        return False
+    if not policy["auto_merge"]:
+        return False
+    pr = issue["pr"]
+    if not pr or pr.get("mergeable") != "UNKNOWN":
+        return False
+    probe = dict(pr)
+    probe["mergeable"] = "MERGEABLE"
+    return _merge.merge_block_reason(probe, pr.get("head")) is None
+
+
 def _refusal(issue, step, reason):
     return {"repo": issue["repo"], "number": issue["number"], "url": issue["url"],
             "step": step, "reason": reason}
@@ -530,7 +554,12 @@ def decide(snapshot):
         if step == "DONE":
             reason = _merge_refusal(issue, policy)
             if reason:
-                refusals.append(_refusal(issue, "merge", f"DONE, but merge is refused: {reason}"))
+                refusal = _refusal(issue, "merge", f"DONE, but merge is refused: {reason}")
+                if _merge_refusal_is_transient(issue, policy):
+                    # #518: UNKNOWN is the only block, so the runner re-observes
+                    # a bounded number of times instead of stranding the PR.
+                    refusal["retryable"] = True
+                refusals.append(refusal)
                 continue
             step = "merge"
         elif step in ("PARKED", "WAITING"):
