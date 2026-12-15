@@ -59,3 +59,7 @@ When you hit this:
 4. **Separate the inferred part from the proven part** in your report. If tests cover a behavior you could not observe, say the tests encode an assumption.
 
 The failure mode this guards against is confident and quiet: the work looks finished, reviews cleanly, and is wrong. Report the gap instead.
+
+## When the issue is too large
+
+An implementation can discover that the plan does not fit the issue. That is a valid result. If the acceptance criteria span independent subsystems, or the attempt reaches its turn or context limit before one reviewable change lands, stop coding and write a decomposition proposal to `$GHFLOW_NOTES_DIR/replan.json` using [decompose-parent-issue](../../references/tasks/decompose-parent-issue.md). Name two or more children that can each be implemented and verified alone, map every parent requirement to a child or an explicit exclusion, and record the partial branch as seed material. Do not claim completion. The runner turns the parent into a tracker and files the children.

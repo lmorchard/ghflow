@@ -85,8 +85,12 @@ HANDOFF_SCOPE = {
     "prepare-project-facts": "Refresh `.ghflow/project.md` in its own worktree on a branch from origin's default branch, commit it, "
                              "and publish it as a ready PR for the user's review. It needs no agent review: do not publish a draft, "
                              "request a review, or wait for one. Do not merge. Return the refreshed file's worktree path.",
+    "decompose-issue": "Decide whether the issue is too large for one reviewable change. If it is, write one JSON "
+                       "decomposition proposal to `$GHFLOW_NOTES_DIR/replan.json` with two or more independently "
+                       "testable children, a coverage map, and reusable partial work. Do not edit code, commit, push, "
+                       "or open a pull request. If it is not too large, write nothing and name the next step.",
 }
-HANDOFF_WRITE_OPERATIONS = frozenset(HANDOFF_SCOPE) - {"review-changes"}
+HANDOFF_WRITE_OPERATIONS = frozenset(HANDOFF_SCOPE) - {"review-changes", "decompose-issue"}
 ISSUELESS_OPERATIONS = ("prepare-project-facts",)
 HANDOFF_DEFAULTS = "handoff-defaults.json"
 HANDOFF_RETURN = ("Return the PR URL, the published head, the check results with their commits, evidence limits, "

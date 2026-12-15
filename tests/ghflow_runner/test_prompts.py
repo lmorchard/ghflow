@@ -34,6 +34,19 @@ class ComposePromptTests(unittest.TestCase):
             self.assertIn("tags brief", prompt)
             self.assertIn("Follow the handoff.", prompt)
 
+    def test_decompose_issue_inlines_the_decompose_task(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            skill_dir = Path(tmp)
+            tasks_dir = skill_dir / "references" / "tasks"
+            tasks_dir.mkdir(parents=True)
+            (tasks_dir / "decompose-parent-issue.md").write_text(
+                "# Decompose\nWrite a coverage map.\n", encoding="utf-8")
+            prompt = runner_prompts.compose_prompt(skill_dir, "Follow the handoff.",
+                                              step="decompose-issue")
+            self.assertIn("# Decompose", prompt)
+            self.assertIn("Write a coverage map.", prompt)
+            self.assertIn("Follow the handoff.", prompt)
+
     def test_prepare_project_facts_inlines_its_task_procedure(self):
         with tempfile.TemporaryDirectory() as tmp:
             skill_dir = Path(tmp)

@@ -2,6 +2,8 @@
 
 Select the execution mode before applying role, dispatch, or handoff instructions. [Authorization](authorization.md) supplies permission and scope limits.
 
+A plan is a hypothesis. Implementation is the experiment that can confirm, refine, or invalidate it. An evidenced invalidation is a `replan`, not a worker failure: preserve the partial work, name the failed assumption and next plan, and hand the issue back to the planning skill that fits. Do not force a plan to completion to justify it. In delegated mode the coordinator handles the replan; in single-session mode the conversation-owning agent does.
+
 ## Execution mode
 
 Use **single-session mode** when the user identifies the active setup as local-model work or runtime evidence establishes it. The user can also explicitly select this mode for another setup. Do not infer local execution from a model name or agent application alone. Otherwise use the delegated roles below. Missing dispatch alone does not select single-session mode.
