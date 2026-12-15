@@ -25,6 +25,8 @@ ROLE_SKILLS = {
     # session does not have to read a reference file.
     "prepare-project-facts": ("ghflow:prepare-project-facts",
                               "references/tasks/prepare-project-facts.md"),
+    "decompose-issue": ("ghflow:decompose-parent-issue",
+                        "references/tasks/decompose-parent-issue.md"),
 }
 
 

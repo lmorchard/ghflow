@@ -4,6 +4,17 @@ Produce a concrete path from the current project to the parent issue's intended 
 
 Apply [Authorization](../shared/authorization.md) and [Evidence](../shared/evidence.md) throughout. Before changing GitHub records, apply [GitHub writes](../shared/github-writes.md).
 
+## Reached through implementation
+
+An implementation attempt may discover that the issue is too large after planning was accepted. That is a valid trigger for this task, not a failure. The attempt supplies the evidence a fresh decomposition would otherwise have to find: session notes, a partial diff, and the files already touched.
+
+When invoked from an implementation attempt:
+
+- Preserve the partial branch, commits, and draft PR as seed material. Do not discard them.
+- Write the proposal to `$GHFLOW_NOTES_DIR/replan.json`; the runner validates and applies it.
+- Keep the normal boundaries and evidence bar. The proposal needs two or more independently testable children, a coverage map, and a named next child.
+- If the issue is not actually too large, say so and name the next implementation step. Do not force a split.
+
 ## Establish what remains
 
 Read the parent issue and comments, existing children, related PRs, and project instructions. Inspect the current target revision.

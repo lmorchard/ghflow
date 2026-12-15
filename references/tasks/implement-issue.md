@@ -15,6 +15,8 @@ Inspect the relevant code and tests at the current revision, and determine wheth
 
 When a fact or choice is missing, apply [Decisions](../shared/decisions.md). Settle routine implementation choices from current evidence. Return decisions about the intended result instead of redefining the issue.
 
+When the issue is too large for one reviewable change, return a decomposition instead of a partial implementation. Use [decompose-parent-issue](decompose-parent-issue.md#reached-through-implementation), write the proposal to `$GHFLOW_NOTES_DIR/replan.json`, and stop. A turn or context limit is a stopped experiment, not a reason to claim completion; the runner treats an evidenced proposal as a negative result.
+
 ## Prepare an isolated workspace
 
 Apply [Workspace isolation](../shared/workspace.md) before your first read of the code you will change. Creating the worktree comes before surveying, not after.

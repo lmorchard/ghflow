@@ -3646,6 +3646,21 @@ def format_run_summary(records, park_failures, notes_dir, start_time, cwd=None, 
                          f"{endpoint} | {format_models(record.get('models'))} | {dirty} |")
     else:
         lines.append("No items reached an endpoint.")
+    replans = [record for record in records if record.get("replan")]
+    if replans:
+        lines += ["", "## Replans", "",
+                  "| Issue | Reason | Children | Seed |",
+                  "| --- | --- | --- | --- |"]
+        for record in replans:
+            replan = record.get("replan") or {}
+            children = ", ".join(child.get("url", "") for child in replan.get("children") or [])
+            seed = replan.get("seed") or {}
+            lines.append("| " + " | ".join([
+                str(record.get("issue") or ""),
+                str(replan.get("reason") or ""),
+                children or "none",
+                f"{seed.get('branch') or 'unknown'} @ {str(seed.get('head') or 'unknown')[:8]}",
+            ]) + " |")
     if board_reconcile and board_reconcile.get("skipped"):
         lines += ["", f"Board reconciliation skipped: {board_reconcile['skipped']}."]
     elif board_reconcile and board_reconcile.get("items"):
@@ -4277,9 +4292,9 @@ def run(args, raw_argv, exclude, parser):
                     if record.get("repo") and record.get("number") is not None else None))
 
     endpoint_rank = {"not-started": 0, "waiting": 1, "stopped": 2, "parked": 3,
-                     "DONE": 4, "merged": 5}
+                     "decomposed": 4, "DONE": 4, "merged": 5}
 
-    def record_result(issue, *, pr=None, endpoint=None, merge_commit=None):
+    def record_result(issue, *, pr=None, endpoint=None, merge_commit=None, replan=None):
         """Keep one truthful result per issue; revisit updates, never duplicates."""
         if not issue:
             return None
@@ -4295,6 +4310,8 @@ def run(args, raw_argv, exclude, parser):
                 record["endpoint"] = endpoint
         if merge_commit:
             record["merge_commit"] = merge_commit
+        if replan is not None:
+            record["replan"] = replan
         return record
 
     def remember_scope(records):
@@ -4956,6 +4973,16 @@ def run(args, raw_argv, exclude, parser):
             if args.once or direct_issue:
                 break
             continue
+        if action.outcome == "replan":
+            clear_agent_error(state["issue"], state.get("labels"), cli_fn=run_cli,
+                              cwd=options.get("cwd"))
+            record_result(issue_ref, pr=action.pr_url, endpoint="decomposed",
+                          replan=action.replan)
+            remember_state(state)
+            stopped_issues.add(chosen["number"])
+            if args.once or direct_issue:
+                break
+            continue
         if action.outcome == "stop":
             unreachable_streak += 1
             unreachable_issues.append(state["issue"])
@@ -4967,7 +4994,8 @@ def run(args, raw_argv, exclude, parser):
             run_stop_reason = run_stop_reason or "worker unreachable"
             break
         # The action parked the issue with a named cause.
-        code = record_park(state["issue"], action.pr_url, action.failure, kind="agent-error")
+        code = record_park(state["issue"], action.pr_url, action.failure,
+                           kind=action.park_kind or "agent-error")
         if code != 0:
             session_monitor.add("record_write", "issue", monitor_mod.STOP,
                                 monitor_mod.FAIL,
