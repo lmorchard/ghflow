@@ -3648,9 +3648,16 @@ def format_run_summary(records, park_failures, notes_dir, start_time, cwd=None, 
         lines.append("No items reached an endpoint.")
     replans = [record for record in records if record.get("replan")]
     if replans:
+        by_reason = {}
+        for record in replans:
+            reason = str((record.get("replan") or {}).get("reason") or "unknown")
+            by_reason[reason] = by_reason.get(reason, 0) + 1
+        failures = [record for record in records
+                    if record.get("endpoint") in ("parked", "stopped")
+                    and not record.get("replan")]
         lines += ["", "## Replans", "",
-                  "| Issue | Reason | Children | Seed |",
-                  "| --- | --- | --- | --- |"]
+                  "| Issue | Reason | Result | Next action | Children | Seed |",
+                  "| --- | --- | --- | --- | --- | --- |"]
         for record in replans:
             replan = record.get("replan") or {}
             children = ", ".join(child.get("url", "") for child in replan.get("children") or [])
@@ -3658,9 +3665,15 @@ def format_run_summary(records, park_failures, notes_dir, start_time, cwd=None, 
             lines.append("| " + " | ".join([
                 str(record.get("issue") or ""),
                 str(replan.get("reason") or ""),
+                str(replan.get("endpoint") or record.get("endpoint") or ""),
+                str(replan.get("next_action") or ""),
                 children or "none",
                 f"{seed.get('branch') or 'unknown'} @ {str(seed.get('head') or 'unknown')[:8]}",
             ]) + " |")
+        lines += ["", "Replan outcomes: " + ", ".join(
+            f"{reason} {count}" for reason, count in sorted(by_reason.items()))
+            + f". Evidenced negative results: {len(replans)}. "
+            f"Inconclusive failures: {len(failures)}."]
     if board_reconcile and board_reconcile.get("skipped"):
         lines += ["", f"Board reconciliation skipped: {board_reconcile['skipped']}."]
     elif board_reconcile and board_reconcile.get("items"):
@@ -4292,7 +4305,7 @@ def run(args, raw_argv, exclude, parser):
                     if record.get("repo") and record.get("number") is not None else None))
 
     endpoint_rank = {"not-started": 0, "waiting": 1, "stopped": 2, "parked": 3,
-                     "decomposed": 4, "DONE": 4, "merged": 5}
+                     "replanned": 4, "decomposed": 4, "DONE": 4, "merged": 5}
 
     def record_result(issue, *, pr=None, endpoint=None, merge_commit=None, replan=None):
         """Keep one truthful result per issue; revisit updates, never duplicates."""
@@ -4976,7 +4989,8 @@ def run(args, raw_argv, exclude, parser):
         if action.outcome == "replan":
             clear_agent_error(state["issue"], state.get("labels"), cli_fn=run_cli,
                               cwd=options.get("cwd"))
-            record_result(issue_ref, pr=action.pr_url, endpoint="decomposed",
+            endpoint = (action.replan or {}).get("endpoint") or "replanned"
+            record_result(issue_ref, pr=action.pr_url, endpoint=endpoint,
                           replan=action.replan)
             remember_state(state)
             stopped_issues.add(chosen["number"])

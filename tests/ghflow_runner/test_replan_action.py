@@ -21,6 +21,13 @@ def write_proposal(notes_dir, **overrides):
     data = {
         "reason": "too-large",
         "summary": "The issue spans two independent subsystems.",
+        "discovery": {
+            "assumption": "The change fits one subsystem.",
+            "observation": "The diff touches two independent packages.",
+            "why_plan_fails": "One reviewable change cannot cover both.",
+            "remaining_work": "Split the two packages.",
+            "partial_work": "No commit was made.",
+        },
         "children": [
             {"title": "First", "goal": "Land the host.", "scope": ["Host it."],
              "verification": ["make check"], "depends_on": [], "size": "L"},
@@ -131,7 +138,8 @@ class ReplanActionTests(unittest.TestCase):
         return runner_action.run_action(state, step, **fields)
 
     def applied(self):
-        return {"reason": "too-large",
+        return {"reason": "too-large", "endpoint": "decomposed",
+                "next_action": "Work the ready children.",
                 "children": [{"index": 0, "url": "https://github.com/o/r/issues/30",
                                "title": "First", "depends_on": [], "size": "L"},
                               {"index": 1, "url": "https://github.com/o/r/issues/31",
@@ -150,11 +158,44 @@ class ReplanActionTests(unittest.TestCase):
                 return True, "ses_1"
 
             deps = self.deps(run_session=session)
-            with patch.object(runner_action.replan_core, "apply_decomposition",
+            with patch.object(runner_action.replan_core, "apply_replan",
                               return_value=self.applied()):
                 result = self.run_step(deps, tmp)
+
         self.assertEqual(result.outcome, "replan")
         self.assertTrue((result.replan or {}).get("children"))
+        self.assertEqual(sessions, ["implement-issue"])
+
+    def test_decision_missing_proposal_is_a_replan_not_a_retry(self):
+        sessions = []
+        applied = {"reason": "decision-missing", "endpoint": "parked",
+                   "next_action": "Answer the question.", "errors": [],
+                   "comment": "https://github.com/o/r/issues/1#issuecomment-1"}
+        with tempfile.TemporaryDirectory() as tmp:
+            def session(step, issue, notes, options, log_hook=None, cli_fn=None):
+                sessions.append(step)
+                if step == "implement-issue":
+                    (Path(notes) / "replan.json").write_text(json.dumps({
+                        "reason": "decision-missing",
+                        "summary": "The tab choice was never settled.",
+                        "question": "Which tab wins on reload?",
+                        "discovery": {
+                            "assumption": "The sidebar owns the active tab.",
+                            "observation": "The component has no source of truth.",
+                            "why_plan_fails": "The plan needs a product choice.",
+                            "remaining_work": "Choose the winner and persist it.",
+                            "partial_work": "No commit was made.",
+                        },
+                    }), encoding="utf-8")
+                return True, "ses_1"
+
+            deps = self.deps(run_session=session)
+            with patch.object(runner_action.replan_core, "apply_replan",
+                              return_value=applied):
+                result = self.run_step(deps, tmp)
+
+        self.assertEqual(result.outcome, "replan")
+        self.assertEqual(result.replan["endpoint"], "parked")
         self.assertEqual(sessions, ["implement-issue"])
 
     def test_turn_limit_dispatches_decomposition_and_does_not_retry_implement(self):
@@ -170,12 +211,13 @@ class ReplanActionTests(unittest.TestCase):
                 return True, "ses_decompose"
 
             deps = self.deps(run_session=session)
-            with patch.object(runner_action.replan_core, "apply_decomposition",
+            with patch.object(runner_action.replan_core, "apply_replan",
                               return_value=self.applied()):
                 result = self.run_step(deps, tmp)
 
+
         self.assertEqual(result.outcome, "replan")
-        self.assertEqual(sessions, ["implement-issue", "decompose-issue"])
+        self.assertEqual(sessions, ["implement-issue", "replan-issue"])
         decompose_options = captured[1][1]
         self.assertEqual(decompose_options["model"], "lmstudio/review")
         self.assertLessEqual(decompose_options["max_turns"], 40)
@@ -199,7 +241,7 @@ class ReplanActionTests(unittest.TestCase):
         self.assertEqual(result.outcome, "park")
         self.assertEqual(result.park_kind, "question")
         self.assertIn("unusable", result.failure or "")
-        self.assertEqual(sessions, ["implement-issue", "decompose-issue"])
+        self.assertEqual(sessions, ["implement-issue", "replan-issue"])
 
     def test_review_turn_limit_does_not_trigger_decomposition(self):
         sessions = []
@@ -215,7 +257,7 @@ class ReplanActionTests(unittest.TestCase):
 
         self.assertEqual(result.outcome, "park")
         self.assertEqual(result.park_kind, "agent-error")
-        self.assertNotIn("decompose-issue", sessions)
+        self.assertNotIn("replan-issue", sessions)
 
 
 if __name__ == "__main__":

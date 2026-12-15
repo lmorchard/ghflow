@@ -156,6 +156,17 @@ class HandoffTests(unittest.TestCase):
         self.assertIn("Do not edit code", text)
         self.assertNotIn("Identity:", text)
 
+    def test_replan_issue_handoff_names_the_proposal_and_stays_read_only(self):
+        tmp = Path(tempfile.mkdtemp())
+        result, status = write_handoff("replan-issue", "https://github.com/o/r/issues/5",
+                                       tmp / "replan.md", facts_reader=self.facts)
+        self.assertEqual(status, 0)
+        text = (tmp / "replan.md").read_text()
+        self.assertIn("replan.json", text)
+        self.assertIn("discovery record", text)
+        self.assertIn("Do not edit code", text)
+        self.assertNotIn("Identity:", text)
+
     def test_write_handoff_review_changes_with_verdict(self):
         tmp = Path(tempfile.mkdtemp())
         result, status = write_handoff("review-changes", "https://github.com/o/r/issues/5",

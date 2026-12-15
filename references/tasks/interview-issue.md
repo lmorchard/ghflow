@@ -4,6 +4,10 @@ Help the user settle the decisions that block a useful issue draft. The intervie
 
 Apply [Authorization](../shared/authorization.md) throughout. Follow [Coordination](../shared/coordination.md#roles) for the parent and subagent roles. Before proposing an interview question, apply [Decisions](../shared/decisions.md).
 
+## Reached through implementation
+
+An implementation can discover that a required product or UX choice was never settled. That is a `decision-missing` replan, not a guess and not a code failure. The attempt supplies the failed assumption, the observation with evidence, and the partial work. Write the proposal to `$GHFLOW_NOTES_DIR/replan.json` with the common discovery record and one exact `question`. The runner parks the issue with that question; never auto-answer it.
+
 ## Establish the starting point
 
 Read the request or current draft and any review findings. Identify the intended result, confirmed decisions, unresolved choices, and evidence limits. The input can be a rough idea; if there is no draft, start with the problem and the desired result.

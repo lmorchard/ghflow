@@ -49,8 +49,8 @@ from . import records as runner_records
 
 
 PUBLISHING_STEPS = ("implement-issue", "repair-conflict", "address-pr-review")
-DECOMPOSE_STEP = "decompose-issue"
-DECOMPOSE_MAX_TURNS = 40
+REPLAN_STEP = "replan-issue"
+REPLAN_MAX_TURNS = 40
 REPLAN_FAILURE_MARKERS = ("turn limit", "context reached", "context limit")
 
 
@@ -471,13 +471,13 @@ def _run_level_options(step, options, max_turns, selected_models, local_provider
     # instead: turns since the last tool result that produced new information
     # (#512). Over-budget reviews end as failed steps, not reported reviews.
     step_options["enforce_review_budget"] = step == "review-changes"
-    if step == DECOMPOSE_STEP:
-        step_options["max_turns"] = min(step_options["max_turns"], DECOMPOSE_MAX_TURNS)
+    if step == REPLAN_STEP:
+        step_options["max_turns"] = min(step_options["max_turns"], REPLAN_MAX_TURNS)
     step_options["review_turn_budget"] = (options.get("review_turn_budget")
                                           or monitor_mod.REVIEW_TURN_BUDGET_TURNS)
     if selected_models:
         step_options["model"] = (
-            selected_models["review"] if step in ("review-changes", DECOMPOSE_STEP)
+            selected_models["review"] if step in ("review-changes", REPLAN_STEP)
             else selected_models["implementation"])
     step_options["step_idle_timeout"] = deps.resolve_step_idle_timeout(
         step_options.get("model"), options["step_idle_timeout"],
@@ -676,65 +676,65 @@ def run_action(state, step, *, issue_ref, options, deps, monitor, notebook, owne
         _flush_entry(monitor, pending.get("entry"), state)
         return result("park", failure=failure, pr_url=pr_url, park_kind=park_kind)
 
-    def run_decomposition_session(discovery):
-        """Ask a fresh session to turn the stopped attempt into a split."""
-        decompose_options = _run_level_options(
-            DECOMPOSE_STEP, options, DECOMPOSE_MAX_TURNS, selected_models,
+    def run_replan_session(discovery):
+        """Ask a fresh session to diagnose the stopped attempt and write a proposal."""
+        replan_options = _run_level_options(
+            REPLAN_STEP, options, REPLAN_MAX_TURNS, selected_models,
             local_providers, deps)
         if worktree and worktree.get("path"):
-            decompose_options["session_cwd"] = worktree["path"]
+            replan_options["session_cwd"] = worktree["path"]
         proposal_file = replan_core.proposal_path(notes_dir)
-        decompose_options["extra_text"] = (
-            f"The implementation stopped because {discovery}. Decide whether this issue "
-            "is genuinely too large for one reviewable change and, if it is, write a "
-            "decomposition proposal. Do not edit code, commit, push, or open a pull request. "
-            "Read the issue, the session notes, and the worktree diff. Write exactly one "
-            f"JSON object to {proposal_file} and then stop.\n\n"
-            "Schema:\n"
-            "{\n"
-            '  "reason": "too-large",\n'
-            '  "summary": "one sentence",\n'
-            '  "children": [\n'
-            '    {"title": "...", "goal": "...", "scope": ["..."], '
-            '"out_of_scope": ["..."], "verification": ["command or assertion"], '
-            '"depends_on": [], "size": "S|M|L"}\n'
-            "  ],\n"
-            '  "coverage": [\n'
-            '    {"requirement": "...", "disposition": "child", "child": 0},\n'
-            '    {"requirement": "...", "disposition": "done|excluded", "evidence": "..."}\n'
-            "  ],\n"
-            '  "seed": {"branch": "...", "head": "...", "note": "what partial work is reusable"}\n'
-            "}\n\n"
-            "Rules: at least two children that can each be implemented, tested, and reviewed "
-            "alone. Every child must appear in coverage. A child may depend only on an earlier "
-            "child index. Verification must name a command or an observable assertion, not a "
-            "file list. If the issue is not too large, write nothing and report the next step."
+        replan_options["extra_text"] = (
+            f"The implementation stopped because {discovery}. Diagnose why the plan did "
+            "not survive contact with the code and write exactly one replan proposal. Do not "
+            "edit code, commit, push, or open a pull request. Read the issue, the session "
+            f"notes, and the worktree diff. Write one JSON object to {proposal_file} and stop.\n\n"
+            "Common fields: reason (too-large, premise-wrong, decision-missing, "
+            "approach-invalid, or externally-blocked), summary, and discovery with "
+            "assumption, observation, why_plan_fails, remaining_work, and optional "
+            "partial_work. Use evidence from the diff, a command, or an API response; a "
+            "bare turn-limit number is not a discovery record.\n\n"
+            "Reason fields:\n"
+            '- too-large: children (at least two independently testable tasks), coverage, '
+            'and seed. Each child has title, goal, scope, out_of_scope, verification, '
+            'depends_on, and size.\n'
+            '- premise-wrong: correction {product_change: true|false, draft, question '
+            '(required for product changes), body/title (factual only)}.\n'
+            '- decision-missing: question (the exact product or UX choice). Never guess.\n'
+            '- approach-invalid: plan (the replacement approach) and optional verification.\n'
+            '- externally-blocked: blocked_by (issue URLs or owner/repo#number) and optional '
+            'question.\n\n'
+            "A decomposition needs at least two children that can each be implemented, "
+            "tested, and reviewed alone. Every child must appear in coverage. A child may "
+            "depend only on an earlier child index. Verification must name a command or an "
+            "observable assertion, not a file list. If the issue is not replannable, write "
+            "nothing and report the next step."
         )
-        print(f"[{time.strftime('%X')}] Dispatching decomposition for {issue_ref} "
+        print(f"[{time.strftime('%X')}] Dispatching replan for {issue_ref} "
               f"after {discovery}", flush=True)
-        captured_decompose = {}
+        captured_replan = {}
 
-        def decompose_log(path):
-            captured_decompose["log"] = path
+        def replan_log(path):
+            captured_replan["log"] = path
 
         success, info = deps.run_session(
-            DECOMPOSE_STEP, state["issue"], notes_dir, decompose_options,
-            log_hook=decompose_log)
-        attempts.append({"step": DECOMPOSE_STEP, "success": success, "reason": info})
-        print(f"[{time.strftime('%X')}] Decomposition session finished "
+            REPLAN_STEP, state["issue"], notes_dir, replan_options,
+            log_hook=replan_log)
+        attempts.append({"step": REPLAN_STEP, "success": success, "reason": info})
+        print(f"[{time.strftime('%X')}] Replan session finished "
               f"(success={success}, id={info})", flush=True)
-        note_session(notebook, DECOMPOSE_STEP, state["issue"], success, info,
-                     captured_decompose.get("log"), state, decompose_options, deps)
+        note_session(notebook, REPLAN_STEP, state["issue"], success, info,
+                     captured_replan.get("log"), state, replan_options, deps)
         return success, info
 
     def finish_replan(*, dispatch=False, discovery="the implementation stopped"):
-        """Apply a valid decomposition or park for a person."""
+        """Apply a valid replan proposal or park for a person."""
         if notes_dir is None:
             return finish_park(
                 "Replan could not run: the action has no notes directory.",
                 park_kind="question", limit="replan",
                 evidence="notes directory is absent",
-                next_action="Give the runner a notes directory, then decompose the issue.",
+                next_action="Give the runner a notes directory, then replan the issue.",
                 publication="not attempted: no notes directory")
         if dispatch:
             if deps.worker_owns_workspace(step_options):
@@ -743,18 +743,18 @@ def run_action(state, step, *, issue_ref, options, deps, monitor, notebook, owne
                     "workspace, so the proposal and diff are not readable here.",
                     park_kind="question", limit="replan",
                     evidence="worker-owned workspace",
-                    next_action="Run the decomposition on the controller, or split the issue by hand.",
+                    next_action="Run the replan on the controller, or revise the issue by hand.",
                     publication="not attempted: remote workspace")
-            run_decomposition_session(discovery)
+            run_replan_session(discovery)
         try:
             proposal = replan_core.load_proposal(notes_dir)
         except replan_core.ProposalError as error:
             return finish_park(
                 f"Replan proposal is unusable: {error}",
                 park_kind="question", limit="replan", evidence=str(error),
-                next_action=("Decide the split by hand, or re-run decomposition with a "
-                             "proposal that names two or more independently testable children."),
-                publication="not attempted: invalid decomposition proposal")
+                next_action=("Decide the next step by hand, or re-run the replan with a "
+                             "discovery record and a supported reason."),
+                publication="not attempted: invalid replan proposal")
         seed_info = dict(state.get("pr") or {})
         if published and published.get("url"):
             seed_info.update(published)
@@ -765,7 +765,7 @@ def run_action(state, step, *, issue_ref, options, deps, monitor, notebook, owne
             "head": seed_info.get("head") or initial_head,
             "note": discovery,
         }
-        applied = replan_core.apply_decomposition(
+        applied = replan_core.apply_replan(
             issue_ref, proposal, cli_fn=deps.run_cli, cwd=options.get("cwd"),
             owner=owner, project=project, seed=seed)
         if applied.get("errors"):
@@ -776,23 +776,31 @@ def run_action(state, step, *, issue_ref, options, deps, monitor, notebook, owne
                 f"Replan could not be applied: {details}",
                 pr_url=seed.get("pr"), park_kind="question", limit="replan",
                 evidence=details,
-                next_action="Fix the GitHub writes above, then finish the split by hand.",
+                next_action="Fix the GitHub writes above, then finish the replan by hand.",
                 publication="not attempted: replan write failed")
-        children = ", ".join(child["url"] for child in applied["children"])
+        endpoint = applied.get("endpoint") or "replanned"
+        reason = applied.get("reason") or proposal.get("reason")
         extra = (
-            "## Replan (decomposed)\n\n"
-            f"- Reason: `{applied.get('reason')}`\n"
-            f"- Children: {children}\n"
-            f"- Coverage rows: {len(applied.get('coverage') or [])}\n"
-            f"- Seed: branch `{seed.get('branch') or 'unknown'}` at "
-            f"`{str(seed.get('head') or 'unknown')[:8]}`"
-            + (f", PR `{seed.get('pr')}`" if seed.get("pr") else "")
-            + "\n- Parent: Backlog, `triage:parked`; `triage:ready` and `merge:auto` removed.\n"
+            f"## Replan (`{reason}`)\n\n"
+            f"- Endpoint: `{endpoint}`\n"
+            f"- Next action: {applied.get('next_action') or 'none recorded'}\n"
         )
+        if applied.get("children"):
+            children = ", ".join(child["url"] for child in applied["children"])
+            extra += (
+                f"- Children: {children}\n"
+                f"- Coverage rows: {len(applied.get('coverage') or [])}\n"
+                f"- Seed: branch `{seed.get('branch') or 'unknown'}` at "
+                f"`{str(seed.get('head') or 'unknown')[:8]}`"
+                + (f", PR `{seed.get('pr')}`" if seed.get("pr") else "")
+                + "\n- Parent: Backlog, `triage:parked`; `triage:ready` and `merge:auto` removed.\n"
+            )
+        if applied.get("comment"):
+            extra += f"- Record: {applied['comment']}\n"
         final_pr = {"url": seed["pr"], "head": seed.get("head")} if seed.get("pr") else {}
         record_error = record_outcome(
             "replan", final_pr=final_pr, final_head=seed.get("head"),
-            publication=f"decomposed: {children}", extra=extra)
+            publication=f"{endpoint}: {reason}", extra=extra)
         if record_error:
             return halt(record_error)
         _flush_entry(monitor, pending.get("entry"), state)
@@ -1305,7 +1313,7 @@ def run_action(state, step, *, issue_ref, options, deps, monitor, notebook, owne
         has_proposal = (notes_dir is not None
                         and replan_core.proposal_path(notes_dir).is_file())
         if has_proposal:
-            return finish_replan(discovery="the implementation wrote a decomposition proposal")
+            return finish_replan(discovery="the implementation wrote a replan proposal")
         if not success and is_replan_candidate(info):
             return finish_replan(dispatch=True, discovery=str(info))
     publish_failure = None

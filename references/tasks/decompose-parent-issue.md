@@ -12,6 +12,7 @@ When invoked from an implementation attempt:
 
 - Preserve the partial branch, commits, and draft PR as seed material. Do not discard them.
 - Write the proposal to `$GHFLOW_NOTES_DIR/replan.json`; the runner validates and applies it.
+- Include the common discovery record: the assumption that failed, the observation with evidence, why the plan cannot meet the success conditions, what remains, and what partial work is preserved.
 - Keep the normal boundaries and evidence bar. The proposal needs two or more independently testable children, a coverage map, and a named next child.
 - If the issue is not actually too large, say so and name the next implementation step. Do not force a split.
 

@@ -27,6 +27,8 @@ ROLE_SKILLS = {
                               "references/tasks/prepare-project-facts.md"),
     "decompose-issue": ("ghflow:decompose-parent-issue",
                         "references/tasks/decompose-parent-issue.md"),
+    "replan-issue": ("ghflow:replan-issue",
+                     "references/tasks/replan-issue.md"),
 }
 
 

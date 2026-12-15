@@ -10,12 +10,20 @@ from ghflow_core import replan
 
 ISSUE = "https://github.com/o/r/issues/10"
 PR = "https://github.com/o/r/pull/20"
+DISCOVERY = {
+    "assumption": "The change fits one subsystem.",
+    "observation": "The diff touches two independent packages.",
+    "why_plan_fails": "One reviewable change cannot cover both.",
+    "remaining_work": "Split the two packages.",
+    "partial_work": "No commit was made.",
+}
 
 
 def proposal(**overrides):
     data = {
         "reason": "too-large",
         "summary": "The issue spans a host, a rail, and saved state.",
+        "discovery": DISCOVERY,
         "children": [
             {"title": "Host the tabs", "goal": "Move Vault/File views into the column.",
              "scope": ["Add the tab host."], "out_of_scope": ["Rail."],
@@ -35,23 +43,26 @@ def proposal(**overrides):
 
 
 class FakeCli:
-    def __init__(self, parent_body="", parent_labels=None, draft=True):
+    def __init__(self, parent_body="", parent_labels=None, draft=True, issue_number=10):
         self.parent_body = parent_body
         self.parent_labels = parent_labels or [{"name": "triage:ready"}]
         self.draft = draft
+        self.issue_number = issue_number
         self.calls = []
         self.created = []
         self.child_bodies = {}
+        self.comments = []
+        self.bodies = []
 
     def __call__(self, *args, cwd=None):
         self.calls.append(args)
         if args[:3] == ("exec", "--", "gh"):
             words = list(args[3:])
-            if words[:2] == ["issue", "view"] and words[2] == "10":
+            if words[:2] == ["issue", "view"] and words[2] == str(self.issue_number):
                 if "--json" in words and words[words.index("--json") + 1] == "body,labels,url":
                     return {"body": self.parent_body, "labels": self.parent_labels,
                             "url": ISSUE}, 0
-                return {"labels": [{"name": "triage:parked"}]}, 0
+                return {"labels": self.parent_labels}, 0
             if words[:2] == ["issue", "create"]:
                 index = len(self.created)
                 path = Path(words[words.index("--body-file") + 1])
@@ -59,7 +70,22 @@ class FakeCli:
                 url = f"https://github.com/o/r/issues/{30 + index}"
                 self.created.append(url)
                 return {"raw": url}, 0
+            if words[:2] == ["issue", "comment"]:
+                path = Path(words[words.index("--body-file") + 1])
+                self.comments.append(path.read_text(encoding="utf-8"))
+                return {"raw": f"https://github.com/o/r/issues/{self.issue_number}#issuecomment-1"}, 0
             if words[:2] == ["issue", "edit"]:
+                if "--body-file" in words:
+                    path = Path(words[words.index("--body-file") + 1])
+                    self.bodies.append(path.read_text(encoding="utf-8"))
+                for index, word in enumerate(words):
+                    if word == "--add-label":
+                        name = words[index + 1]
+                        if name not in [label.get("name") for label in self.parent_labels]:
+                            self.parent_labels.append({"name": name})
+                    elif word == "--remove-label":
+                        self.parent_labels = [label for label in self.parent_labels
+                                              if label.get("name") != words[index + 1]]
                 return {}, 0
             if words[:2] == ["project", "item-add"]:
                 return {"id": "ITEM"}, 0
@@ -67,6 +93,13 @@ class FakeCli:
                 return {"isDraft": self.draft, "state": "OPEN"}, 0
             if words[:2] == ["pr", "close"]:
                 return {}, 0
+            if words[:2] == ["api", "graphql"]:
+                if any(str(part).startswith("query=query") for part in words):
+                    number = next((int(str(part).split("=", 1)[1]) for part in words
+                                   if str(part).startswith("number=")), self.issue_number)
+                    return {"data": {"repository": {"issue": {"id": f"ID{number}",
+                                                              "number": number}}}}, 0
+                return {"data": {"addBlockedBy": {"issue": {"number": 1}}}}, 0
         if args[:2] == ("board", "set-status"):
             return {"after": args[args.index("--status") + 1]}, 0
         raise AssertionError(f"unexpected command: {args}")
@@ -105,6 +138,14 @@ class ProposalValidationTests(unittest.TestCase):
         with self.assertRaisesRegex(replan.ProposalError, "verification"):
             replan.parse_proposal(data)
 
+    def test_product_change_cannot_edit_the_body(self):
+        data = {"reason": "premise-wrong", "summary": "Product change.",
+                "discovery": DISCOVERY,
+                "correction": {"product_change": True, "draft": "draft",
+                               "question": "Which behavior?", "body": "new body"}}
+        with self.assertRaisesRegex(replan.ProposalError, "cannot edit"):
+            replan.parse_proposal(data)
+
     def test_depth_marker_is_read(self):
         self.assertEqual(replan.replan_depth("body <!-- ghflow:replan-depth=2 -->"), 2)
         self.assertEqual(replan.replan_depth(""), 0)
@@ -130,7 +171,7 @@ class ApplyDecompositionTests(unittest.TestCase):
         self.assertTrue(any(call[3:6] == ("issue", "edit", "10") for call in cli.calls))
         self.assertIn("ghflow:replan-depth=1", cli.child_bodies[0])
         self.assertIn("Blocked by child 1", cli.child_bodies[1])
-        self.assertTrue(any(call[3:6] == ("issue", "edit", "31")
+        self.assertTrue(any(call[0] == "exec" and call[3:5] == ("api", "graphql")
                             for call in cli.calls))
         self.assertTrue(any(call[0] == "exec" and call[3:5] == ("pr", "close")
                             for call in cli.calls))
@@ -159,6 +200,91 @@ class ApplyDecompositionTests(unittest.TestCase):
             path.write_text(json.dumps(proposal()), encoding="utf-8")
             parsed = replan.load_proposal(tmp)
         self.assertEqual(len(parsed["children"]), 2)
+
+
+class OtherReplanTests(unittest.TestCase):
+    def apply(self, data, labels=None, body="original"):
+        cli = FakeCli(parent_body=body, parent_labels=labels or [{"name": "triage:ready"}])
+        result = replan.apply_replan(
+            ISSUE, replan.parse_proposal(data), cli_fn=cli, owner="o", project=6)
+        return cli, result
+
+    def common(self, **overrides):
+        data = {"summary": "The plan was invalidated.", "discovery": DISCOVERY}
+        data.update(overrides)
+        return data
+
+    def test_factual_premise_correction_edits_and_returns_ready(self):
+        data = self.common(reason="premise-wrong",
+                           correction={"product_change": False, "draft": "The path moved.",
+                                       "body": "Corrected body.", "title": "Corrected title"})
+        cli, result = self.apply(data)
+        self.assertEqual(result["endpoint"], "replanned")
+        self.assertEqual(result["errors"], [])
+        self.assertEqual(result["labels"], ["triage:ready"])
+        self.assertEqual(result["status"], "Ready")
+        self.assertEqual(cli.bodies, ["Corrected body."])
+        self.assertNotIn("triage:agent-error",
+                         [label["name"] for label in cli.parent_labels])
+
+    def test_product_premise_parks_without_editing(self):
+        data = self.common(reason="premise-wrong",
+                           correction={"product_change": True, "draft": "A product change.",
+                                       "question": "Should the sidebar keep state?"})
+        cli, result = self.apply(data)
+        self.assertEqual(result["endpoint"], "parked")
+        self.assertEqual(result["errors"], [])
+        self.assertIn("triage:needs-attention", result["labels"])
+        self.assertEqual(cli.bodies, [])
+        self.assertIn("Should the sidebar keep state?", cli.comments[0])
+
+    def test_decision_missing_parks_with_the_exact_question(self):
+        data = self.common(reason="decision-missing", question="Which tab wins on reload?")
+        cli, result = self.apply(data)
+        self.assertEqual(result["endpoint"], "parked")
+        self.assertIn("triage:needs-attention", result["labels"])
+        self.assertIn("Which tab wins on reload?", cli.comments[0])
+        self.assertNotIn("triage:agent-error", result["labels"])
+
+    def test_approach_invalid_returns_ready_with_the_plan(self):
+        data = self.common(reason="approach-invalid", plan="Move the host first.",
+                           verification=["make check-js"])
+        cli, result = self.apply(data)
+        self.assertEqual(result["endpoint"], "replanned")
+        self.assertEqual(result["labels"], ["triage:ready"])
+        self.assertEqual(result["status"], "Ready")
+        self.assertIn("Move the host first.", cli.comments[0])
+
+    def test_externally_blocked_adds_the_edge_and_parks(self):
+        data = self.common(reason="externally-blocked",
+                           blocked_by=["https://github.com/o/r/issues/12"])
+        cli, result = self.apply(data)
+        self.assertEqual(result["endpoint"], "parked")
+        self.assertIn("triage:parked", result["labels"])
+        self.assertTrue(any(call[0] == "exec" and call[3:5] == ("api", "graphql")
+                            for call in cli.calls))
+
+    def test_missing_discovery_is_not_a_replan(self):
+        data = {"reason": "approach-invalid", "summary": "No evidence.",
+                "plan": "Try again."}
+        with self.assertRaisesRegex(replan.ProposalError, "discovery"):
+            replan.parse_proposal(data)
+
+    def test_every_reason_rejects_agent_error(self):
+        for reason in replan.REASONS:
+            data = self.common(reason=reason, children=proposal()["children"],
+                               coverage=proposal()["coverage"])
+            if reason == "premise-wrong":
+                data["correction"] = {"product_change": True, "draft": "draft",
+                                      "question": "question"}
+            elif reason == "decision-missing":
+                data["question"] = "question"
+            elif reason == "approach-invalid":
+                data["plan"] = "plan"
+            elif reason == "externally-blocked":
+                data["blocked_by"] = ["https://github.com/o/r/issues/12"]
+            cli, result = self.apply(data)
+            self.assertNotIn("triage:agent-error", result.get("labels", []), reason)
 
 
 if __name__ == "__main__":

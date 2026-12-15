@@ -1,11 +1,16 @@
-"""Replan outcome: validate an implementation's decomposition and file it.
+"""Replan outcome: validate an implementation's negative result and apply it.
 
-An implementation session can discover that an issue is larger than its plan.
-That is a negative result, not a worker failure (#541). The build session, or a
-decomposition session the runner dispatches after a turn or context limit,
-writes ``replan.json`` under the session notes. This module validates that
-proposal and applies it to GitHub: child issues, native sub-issue links,
-blocked-by edges, parent tracker labels and status, and the seed branch.
+An implementation session can discover that the plan does not fit the issue.
+That is a negative result, not a worker failure (#541, #542). The build session,
+or a replan session the runner dispatches after a turn or context limit, writes
+``replan.json`` under the session notes. This module validates the discovery
+record and routes it:
+
+- ``too-large``/``decomposed``: file children and turn the parent into a tracker.
+- ``premise-wrong``: apply a factual correction, or park for a product decision.
+- ``decision-missing``: park with the exact question.
+- ``approach-invalid``: record the replacement plan and return the issue to Ready.
+- ``externally-blocked``: add native blocked-by edges and park.
 """
 
 import json
@@ -17,9 +22,26 @@ from pathlib import Path
 PROPOSAL_NAME = "replan.json"
 MAX_REPLAN_DEPTH = 2
 DEPTH_MARKER = re.compile(r"<!--\s*ghflow:replan-depth=(\d+)\s*-->")
-REASONS = ("too-large", "decomposed")
+REASONS = ("too-large", "decomposed", "premise-wrong", "decision-missing",
+           "approach-invalid", "externally-blocked")
+DECOMPOSITION_REASONS = ("too-large", "decomposed")
 SIZES = ("XS", "S", "M", "L", "XL")
 DISPOSITIONS = ("child", "done", "excluded")
+ATTENTION_LABEL = "triage:needs-attention"
+PARKED_LABEL = "triage:parked"
+READY_LABEL = "triage:ready"
+AGENT_ERROR_LABEL = "triage:agent-error"
+
+EDGE_QUERY = """query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    issue(number: $number) { id number }
+  }
+}"""
+ADD_BLOCKED_BY = """mutation($issueId: ID!, $blockingIssueId: ID!) {
+  addBlockedBy(input: {issueId: $issueId, blockingIssueId: $blockingIssueId}) {
+    issue { number }
+  }
+}"""
 
 
 class ProposalError(ValueError):
@@ -59,13 +81,27 @@ def _strings(value, field, allow_empty=False):
     return [_text(item, f"{field} item") for item in value]
 
 
-def parse_proposal(data):
-    """Validate and normalize a decomposition proposal.
+def _discovery(value):
+    if not isinstance(value, dict):
+        raise ProposalError("discovery must be an object with the evidence for the replan")
+    parsed = {}
+    for field in ("assumption", "observation", "why_plan_fails", "remaining_work"):
+        parsed[field] = _text(value.get(field), f"discovery.{field}")
+    partial = value.get("partial_work")
+    if partial is not None and not isinstance(partial, str):
+        raise ProposalError("discovery.partial_work must be a string when present")
+    parsed["partial_work"] = (partial or "").strip()
+    return parsed
 
-    The contract is deliberately strict: two or more children, a coverage row
-    for every child, and dependencies that point only to earlier children. The
-    ordering rule lets the applier create children once and name their blockers
-    by issue number without a second body rewrite.
+
+def parse_proposal(data):
+    """Validate and normalize a replan proposal.
+
+    Every reason carries a discovery record: the assumption that failed, the
+    observation with its evidence, why the plan cannot meet the success
+    conditions, and what remains. Decompositions additionally carry children
+    and a coverage map; the ordering rule lets the applier create children once
+    and name their blockers by issue number without a body rewrite.
     """
     if not isinstance(data, dict):
         raise ProposalError("the proposal must be a JSON object")
@@ -73,6 +109,51 @@ def parse_proposal(data):
     if reason not in REASONS:
         raise ProposalError(f"reason must be one of {REASONS}, got {reason!r}")
     summary = _text(data.get("summary"), "summary")
+    discovery = _discovery(data.get("discovery"))
+    if reason in DECOMPOSITION_REASONS:
+        return _parse_decomposition(data, reason, summary, discovery)
+    if reason == "premise-wrong":
+        correction = data.get("correction")
+        if not isinstance(correction, dict):
+            raise ProposalError("correction must be an object for premise-wrong")
+        product_change = correction.get("product_change")
+        if not isinstance(product_change, bool):
+            raise ProposalError("correction.product_change must be true or false")
+        parsed = {"product_change": product_change,
+                  "draft": _text(correction.get("draft"), "correction.draft")}
+        if product_change:
+            parsed["question"] = _text(correction.get("question"),
+                                       "correction.question")
+            if correction.get("body") or correction.get("title"):
+                raise ProposalError(
+                    "a product change cannot edit the issue body; park it for confirmation")
+        else:
+            body = correction.get("body")
+            title = correction.get("title")
+            if body is not None:
+                parsed["body"] = _text(body, "correction.body")
+            if title is not None:
+                parsed["title"] = _text(title, "correction.title")
+        return {"reason": reason, "summary": summary, "discovery": discovery,
+                "correction": parsed}
+    if reason == "decision-missing":
+        return {"reason": reason, "summary": summary, "discovery": discovery,
+                "question": _text(data.get("question"), "question")}
+    if reason == "approach-invalid":
+        return {"reason": reason, "summary": summary, "discovery": discovery,
+                "plan": _text(data.get("plan"), "plan"),
+                "verification": _strings(data.get("verification") or [],
+                                         "verification", allow_empty=True)}
+    blocked_by = data.get("blocked_by")
+    if not isinstance(blocked_by, list) or not blocked_by:
+        raise ProposalError("blocked_by must name at least one blocking issue")
+    return {"reason": reason, "summary": summary, "discovery": discovery,
+            "blocked_by": _strings(blocked_by, "blocked_by"),
+            "question": (data.get("question") or "").strip() if isinstance(
+                data.get("question"), str) else ""}
+
+
+def _parse_decomposition(data, reason, summary, discovery):
     children_in = data.get("children")
     if not isinstance(children_in, list) or len(children_in) < 2:
         raise ProposalError("children must contain at least two independent tasks")
@@ -138,8 +219,8 @@ def parse_proposal(data):
     seed = data.get("seed") or {}
     if not isinstance(seed, dict):
         raise ProposalError("seed must be an object when present")
-    return {"reason": reason, "summary": summary, "children": children,
-            "coverage": coverage, "seed": seed}
+    return {"reason": reason, "summary": summary, "discovery": discovery,
+            "children": children, "coverage": coverage, "seed": seed}
 
 
 def _gh(cli_fn, *args, cwd=None):
@@ -177,6 +258,270 @@ def _repo_number(issue_url):
         raise ProposalError(f"cannot parse issue or pull URL: {issue_url}")
     index = indexes[0]
     return "/".join(parts[index - 2:index]), int(parts[index + 1])
+
+
+def _blocked_ref(value, default_repo):
+    text = str(value).strip()
+    if text.startswith("http://") or text.startswith("https://"):
+        return _repo_number(text)
+    if "#" in text:
+        repo, number = text.rsplit("#", 1)
+        repo = repo.strip() or default_repo
+        try:
+            return repo, int(number)
+        except ValueError:
+            raise ProposalError(f"cannot parse blocked_by reference: {value!r}") from None
+    try:
+        return default_repo, int(text)
+    except ValueError:
+        raise ProposalError(
+            f"blocked_by must be an issue URL, owner/repo#number, or a number: {value!r}") from None
+
+
+def _issue_node(cli_fn, repo, number, cwd=None):
+    owner, name = repo.split("/", 1)
+    data = _json(_gh(cli_fn, "api", "graphql", "-f", f"query={EDGE_QUERY}",
+                     "-f", f"owner={owner}", "-f", f"name={name}",
+                     "-F", f"number={number}", cwd=cwd))
+    if data.get("errors"):
+        raise ProposalError(f"the issue lookup has GraphQL errors: {data['errors']}")
+    repository = (data.get("data") or {}).get("repository") if isinstance(data.get("data"), dict) else {}
+    issue = (repository or {}).get("issue") if isinstance(repository, dict) else None
+    if not isinstance(issue, dict) or not issue.get("id"):
+        raise ProposalError(f"cannot find issue {repo}#{number} for the blocked-by edge")
+    return issue["id"]
+
+
+def _add_blocked_by(cli_fn, issue_url, blocker_url, cwd=None):
+    repo, number = _repo_number(issue_url)
+    blocker_repo, blocker_number = _repo_number(blocker_url)
+    issue_id = _issue_node(cli_fn, repo, number, cwd)
+    blocker_id = _issue_node(cli_fn, blocker_repo, blocker_number, cwd)
+    if issue_id == blocker_id:
+        raise ProposalError("an issue cannot block itself")
+    data = _json(_gh(cli_fn, "api", "graphql", "-f", f"query={ADD_BLOCKED_BY}",
+                     "-f", f"issueId={issue_id}", "-f", f"blockingIssueId={blocker_id}",
+                     cwd=cwd))
+    if data.get("errors"):
+        raise ProposalError(f"the blocked-by mutation has GraphQL errors: {data['errors']}")
+    return f"{blocker_repo}#{blocker_number}"
+
+
+def _comment(cli_fn, repo, number, text, cwd=None):
+    tmp = Path(tempfile.mkdtemp(prefix="ghflow-replan-comment-"))
+    try:
+        path = tmp / "comment.md"
+        path.write_text(text, encoding="utf-8")
+        out = _gh(cli_fn, "issue", "comment", str(number), "--repo", repo,
+                  "--body-file", str(path), cwd=cwd)
+        return _created_url(out)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _labels(cli_fn, repo, number, cwd=None):
+    data = _json(_gh(cli_fn, "issue", "view", str(number), "--repo", repo,
+                     "--json", "labels", cwd=cwd))
+    return [label.get("name") for label in data.get("labels") or [] if isinstance(label, dict)]
+
+
+def _mutate_labels(cli_fn, repo, number, remove, add, cwd=None):
+    args = ["issue", "edit", str(number), "--repo", repo]
+    for name in remove:
+        args += ["--remove-label", name]
+    for name in add:
+        args += ["--add-label", name]
+    if len(args) > 4:
+        _gh(cli_fn, *args, cwd=cwd)
+    names = _labels(cli_fn, repo, number, cwd)
+    return names
+
+
+def _edit_body(cli_fn, repo, number, body, title=None, cwd=None):
+    tmp = Path(tempfile.mkdtemp(prefix="ghflow-replan-body-"))
+    try:
+        path = tmp / "body.md"
+        path.write_text(body, encoding="utf-8")
+        args = ["issue", "edit", str(number), "--repo", repo, "--body-file", str(path)]
+        if title:
+            args += ["--title", title]
+        _gh(cli_fn, *args, cwd=cwd)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _set_status(cli_fn, issue_url, repo, owner, project, status, cwd=None):
+    if owner is None or project is None:
+        return None
+    out = _cli(cli_fn, "board", "set-status", issue_url, "--repo", repo,
+               "--owner", owner, "--project", str(project), "--status", status,
+               "--allow-backward", cwd=cwd)
+    return out.get("after") if isinstance(out, dict) else None
+
+
+def _discovery_lines(discovery):
+    lines = ["### Discovery record", "",
+             f"- Assumption: {discovery['assumption']}",
+             f"- Observation: {discovery['observation']}",
+             f"- Why the plan cannot satisfy the success conditions: {discovery['why_plan_fails']}",
+             f"- Remaining work: {discovery['remaining_work']}"]
+    if discovery.get("partial_work"):
+        lines.append(f"- Partial work preserved: {discovery['partial_work']}")
+    return lines
+
+
+def _comment_text(proposal):
+    lines = [f"## Replan: `{proposal['reason']}`", "", proposal["summary"], "",
+             *_discovery_lines(proposal["discovery"])]
+    reason = proposal["reason"]
+    if reason == "premise-wrong":
+        correction = proposal["correction"]
+        lines += ["", "### Correction draft", "", correction["draft"]]
+        if correction["product_change"]:
+            lines += ["", f"Question for a person: {correction['question']}"]
+    elif reason == "decision-missing":
+        lines += ["", "### Question", "", proposal["question"]]
+    elif reason == "approach-invalid":
+        lines += ["", "### Replacement plan", "", proposal["plan"]]
+        if proposal["verification"]:
+            lines += ["", "Verification:", *[f"- {item}" for item in proposal["verification"]]]
+    elif reason == "externally-blocked":
+        lines += ["", "### Blocked by", "",
+                  *[f"- {item}" for item in proposal["blocked_by"]]]
+        if proposal.get("question"):
+            lines += ["", f"Question for a person: {proposal['question']}"]
+    return "\n".join(lines) + "\n"
+
+
+def apply_replan(issue_url, proposal, *, cli_fn, cwd=None, owner=None, project=None,
+                 seed=None):
+    """Apply a normalized replan proposal by reason."""
+    if proposal["reason"] in DECOMPOSITION_REASONS:
+        return apply_decomposition(issue_url, proposal, cli_fn=cli_fn, cwd=cwd,
+                                   owner=owner, project=project, seed=seed)
+    return apply_other_replan(issue_url, proposal, cli_fn=cli_fn, cwd=cwd,
+                              owner=owner, project=project, seed=seed)
+
+
+def apply_other_replan(issue_url, proposal, *, cli_fn, cwd=None, owner=None, project=None,
+                       seed=None):
+    """Record a non-decomposition replan and route it to Ready or a park.
+
+    Every write is followed by a label readback. A board status is read back
+    when a board is configured. The result names the endpoint and the next
+    action so the run summary can distinguish a replan from a failure.
+    """
+    repo, number = _repo_number(issue_url)
+    result = {"issue": issue_url, "reason": proposal["reason"],
+              "summary": proposal["summary"], "discovery": proposal["discovery"],
+              "writes": [], "errors": [], "seed": seed or {}, "endpoint": "replanned",
+              "next_action": ""}
+    try:
+        parent = _json(_gh(cli_fn, "issue", "view", str(number), "--repo", repo,
+                           "--json", "body,labels,url", cwd=cwd))
+    except ProposalError as error:
+        result["errors"].append({"part": "parent", "error": str(error)})
+        return result
+    current = [label.get("name") for label in parent.get("labels") or []
+               if isinstance(label, dict)]
+    reason = proposal["reason"]
+    remove = [AGENT_ERROR_LABEL]
+    add = []
+    target_status = "Backlog"
+    if reason == "premise-wrong":
+        correction = proposal["correction"]
+        if correction["product_change"] or not correction.get("body"):
+            result["endpoint"] = "parked"
+            result["next_action"] = ("Answer the correction question, then release the issue."
+                                     if correction["product_change"]
+                                     else "Review the factual correction draft, then release the issue.")
+            remove += [READY_LABEL, PARKED_LABEL]
+            add = [ATTENTION_LABEL]
+        else:
+            result["next_action"] = "Retry implementation with the corrected issue body."
+            remove += [ATTENTION_LABEL, PARKED_LABEL]
+            add = [READY_LABEL]
+            target_status = "Ready"
+    elif reason == "decision-missing":
+        result["endpoint"] = "parked"
+        result["next_action"] = "Answer the question in the comment, then release the issue."
+        remove += [READY_LABEL, PARKED_LABEL]
+        add = [ATTENTION_LABEL]
+    elif reason == "approach-invalid":
+        result["next_action"] = "Retry implementation with the replacement plan."
+        remove += [ATTENTION_LABEL, PARKED_LABEL]
+        add = [READY_LABEL]
+        target_status = "Ready"
+    elif reason == "externally-blocked":
+        result["endpoint"] = "parked"
+        result["next_action"] = "Wait for the native blocked-by edge to clear; the blocker prevents selection."
+        remove += [READY_LABEL]
+        add = [PARKED_LABEL]
+    else:
+        result["errors"].append({"part": "reason", "error": f"unsupported reason {reason!r}"})
+        return result
+    try:
+        comment_url = _comment(cli_fn, repo, number, _comment_text(proposal), cwd)
+        result["writes"].append(f"comment: {comment_url}")
+        result["comment"] = comment_url
+    except ProposalError as error:
+        result["errors"].append({"part": "comment", "error": str(error)})
+    if reason == "premise-wrong" and not proposal["correction"]["product_change"] \
+            and proposal["correction"].get("body"):
+        try:
+            _edit_body(cli_fn, repo, number, proposal["correction"]["body"],
+                       proposal["correction"].get("title"), cwd)
+            result["writes"].append("issue body: factual correction")
+        except ProposalError as error:
+            result["errors"].append({"part": "issue body", "error": str(error)})
+    if reason == "externally-blocked":
+        for reference in proposal["blocked_by"]:
+            try:
+                blocker_repo, blocker_number = _blocked_ref(reference, repo)
+                blocker_url = f"https://github.com/{blocker_repo}/issues/{blocker_number}"
+                edge = _add_blocked_by(cli_fn, issue_url, blocker_url, cwd)
+                result["writes"].append(f"blocked-by: {edge}")
+            except ProposalError as error:
+                result["errors"].append({"part": f"blocked-by {reference}", "error": str(error)})
+    try:
+        names = _mutate_labels(cli_fn, repo, number,
+                               [name for name in remove if name in current], add, cwd)
+        result["labels"] = names
+        expected = add[0] if add else None
+        if expected and expected not in names:
+            result["errors"].append({
+                "part": "labels",
+                "error": f"readback did not show {expected}: {names}",
+            })
+        elif expected == READY_LABEL and (ATTENTION_LABEL in names or PARKED_LABEL in names):
+            result["errors"].append({
+                "part": "labels",
+                "error": f"readback still shows a park label: {names}",
+            })
+        elif expected in (ATTENTION_LABEL, PARKED_LABEL) and READY_LABEL in names:
+            result["errors"].append({
+                "part": "labels",
+                "error": f"readback still shows {READY_LABEL}: {names}",
+            })
+        elif not result["errors"]:
+            result["writes"].append(f"labels: {expected}")
+    except ProposalError as error:
+        result["errors"].append({"part": "labels", "error": str(error)})
+    if not result["errors"]:
+        try:
+            after = _set_status(cli_fn, issue_url, repo, owner, project,
+                                target_status, cwd)
+            result["status"] = after
+            if after not in (None, target_status):
+                result["errors"].append({
+                    "part": "status",
+                    "error": f"readback showed {after}, not {target_status}",
+                })
+            elif after == target_status:
+                result["writes"].append(f"status: {target_status}")
+        except ProposalError as error:
+            result["errors"].append({"part": "status", "error": str(error)})
+    return result
 
 
 def child_body(parent_url, index, child, parent_depth):
@@ -227,7 +572,9 @@ def apply_decomposition(issue_url, proposal, *, cli_fn, cwd=None, owner=None, pr
     """
     repo, parent_number = _repo_number(issue_url)
     result = {"issue": issue_url, "reason": proposal["reason"], "children": [],
-              "coverage": proposal["coverage"], "writes": [], "errors": [],
+              "coverage": proposal["coverage"], "discovery": proposal["discovery"],
+              "writes": [], "errors": [], "endpoint": "decomposed",
+              "next_action": "Work the ready children; the parent waits on its tracker.",
               "seed": seed or proposal.get("seed") or {}}
     try:
         parent = _json(_gh(cli_fn, "issue", "view", str(parent_number), "--repo", repo,
@@ -285,27 +632,22 @@ def apply_decomposition(issue_url, proposal, *, cli_fn, cwd=None, owner=None, pr
                     "--add-sub-issue", str(_repo_number(child_url)[1]), cwd=cwd)
                 result["writes"].append(f"sub-issue: {child_url}")
                 for dependency in child["depends_on"]:
-                    _gh(cli_fn, "issue", "edit", str(_repo_number(child_url)[1]), "--repo", repo,
-                        "--add-blocked-by", str(_repo_number(created[dependency])[1]), cwd=cwd)
-                    result["writes"].append(
-                        f"blocked-by: {child_url} <- {created[dependency]}")
+                    edge = _add_blocked_by(cli_fn, child_url, created[dependency], cwd)
+                    result["writes"].append(f"blocked-by: {child_url} <- {edge}")
             except ProposalError as error:
                 result["errors"].append({"part": f"link child {index}", "error": str(error)})
         try:
             current = [label.get("name") for label in parent.get("labels") or []
                        if isinstance(label, dict)]
             label_args = ["issue", "edit", str(parent_number), "--repo", repo]
-            for name in ("triage:ready", "merge:auto", "triage:agent-error"):
+            for name in (READY_LABEL, "merge:auto", AGENT_ERROR_LABEL):
                 if name in current:
                     label_args += ["--remove-label", name]
-            label_args += ["--add-label", "triage:parked"]
+            label_args += ["--add-label", PARKED_LABEL]
             _gh(cli_fn, *label_args, cwd=cwd)
-            labels = _json(_gh(cli_fn, "issue", "view", str(parent_number), "--repo", repo,
-                               "--json", "labels", cwd=cwd))
-            names = [label.get("name") for label in labels.get("labels") or []
-                     if isinstance(label, dict)]
+            names = _labels(cli_fn, repo, parent_number, cwd)
             result["parent_labels"] = names
-            if "triage:parked" not in names or "triage:ready" in names:
+            if PARKED_LABEL not in names or READY_LABEL in names:
                 result["errors"].append({
                     "part": "parent labels",
                     "error": f"readback did not show triage:parked without triage:ready: {names}",
@@ -316,14 +658,12 @@ def apply_decomposition(issue_url, proposal, *, cli_fn, cwd=None, owner=None, pr
             result["errors"].append({"part": "parent labels", "error": str(error)})
         if owner is not None and project is not None:
             try:
-                status = _cli(cli_fn, "board", "set-status", issue_url, "--repo", repo,
-                              "--owner", owner, "--project", str(project), "--status", "Backlog",
-                              "--allow-backward", cwd=cwd)
-                result["parent_status"] = (status or {}).get("after") if isinstance(status, dict) else None
-                if result["parent_status"] not in (None, "Backlog"):
+                status = _set_status(cli_fn, issue_url, repo, owner, project, "Backlog", cwd)
+                result["parent_status"] = status
+                if status not in (None, "Backlog"):
                     result["errors"].append({
                         "part": "parent status",
-                        "error": f"readback showed {result['parent_status']}, not Backlog",
+                        "error": f"readback showed {status}, not Backlog",
                     })
                 else:
                     result["writes"].append("parent status: Backlog")

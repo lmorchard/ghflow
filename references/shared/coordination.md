@@ -2,7 +2,7 @@
 
 Select the execution mode before applying role, dispatch, or handoff instructions. [Authorization](authorization.md) supplies permission and scope limits.
 
-A plan is a hypothesis. Implementation is the experiment that can confirm, refine, or invalidate it. An evidenced invalidation is a `replan`, not a worker failure: preserve the partial work, name the failed assumption and next plan, and hand the issue back to the planning skill that fits. Do not force a plan to completion to justify it. In delegated mode the coordinator handles the replan; in single-session mode the conversation-owning agent does.
+A plan is a hypothesis. Implementation is the experiment that can confirm, refine, or invalidate it. An evidenced invalidation is a `replan`, not a worker failure: preserve the partial work, name the failed assumption and next plan, and hand the issue back to the planning skill that fits. Name one primary reason: `too-large`, `premise-wrong`, `decision-missing`, `approach-invalid`, or `externally-blocked`. A reason that needs a product decision parks with the exact question; a technical invalidation can route automatically. Do not force a plan to completion to justify it. In delegated mode the coordinator handles the replan; in single-session mode the conversation-owning agent does.
 
 ## Execution mode
 
