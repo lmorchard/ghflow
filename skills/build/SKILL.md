@@ -60,6 +60,14 @@ When you hit this:
 
 The failure mode this guards against is confident and quiet: the work looks finished, reviews cleanly, and is wrong. Report the gap instead.
 
-## When the issue is too large
+## When the plan does not survive contact
 
-An implementation can discover that the plan does not fit the issue. That is a valid result. If the acceptance criteria span independent subsystems, or the attempt reaches its turn or context limit before one reviewable change lands, stop coding and write a decomposition proposal to `$GHFLOW_NOTES_DIR/replan.json` using [decompose-parent-issue](../../references/tasks/decompose-parent-issue.md). Name two or more children that can each be implemented and verified alone, map every parent requirement to a child or an explicit exclusion, and record the partial branch as seed material. Do not claim completion. The runner turns the parent into a tracker and files the children.
+An implementation can discover that the plan does not fit the issue. That is a valid negative result, not a failure. Stop coding and write a replan proposal to `$GHFLOW_NOTES_DIR/replan.json` with [replan-issue](../../references/tasks/replan-issue.md). Name the failed assumption and its evidence, then choose one primary reason:
+
+- `too-large`: decompose into two or more independently testable children and keep the partial branch as seed material.
+- `premise-wrong`: draft a factual correction; a product change parks for a person.
+- `decision-missing`: park with the exact product or UX question; never guess.
+- `approach-invalid`: record the replacement plan and return the issue to Ready.
+- `externally-blocked`: add the real blocked-by relation and park.
+
+Do not claim completion or force the original plan through. The runner applies the proposal and continues the queue.

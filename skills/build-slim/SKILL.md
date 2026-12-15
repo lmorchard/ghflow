@@ -56,23 +56,13 @@ Follow project test-first conventions:
 7. **Cannot-verify rule**: If the issue needs a measurement this environment cannot take (a container engine, an OS, a host-level tool, a network endpoint, hardware), do not infer a fix and present it as verified. Park and name the missing capability: "cannot verify: `podman` is not installed here." If the issue asks you to check a behavior and it already works, change nothing and say so — "verified, no change needed" is a correct outcome. A patch that removes working code is worse than no patch, and it still passes CI and review.
 8. **UI changes**: If the diff changes templates, components, styles, or other rendered views, capture static before and after viewport screenshots when a browser or CDP endpoint and a preview are reachable, then attach them with `"$GHFLOW_CLI" exec -- gh pr comment PR_URL --body-file BODY.md --attach before.png --attach after.png`. Otherwise post "Screenshot verification unavailable: <reason>" and continue. Never block or delay the PR, and do not install a browser or paste image bytes.
 
-9. **Too large is a result, not a failure**: If the issue spans independent subsystems, or the attempt reaches its turn or context limit before landing one reviewable change, stop coding. Do not commit a fake finish. Write `$GHFLOW_NOTES_DIR/replan.json` with this shape and stop:
-   ```json
-   {
-     "reason": "too-large",
-     "summary": "one sentence",
-     "children": [
-       {"title": "...", "goal": "...", "scope": ["..."], "out_of_scope": ["..."],
-        "verification": ["command or observable assertion"], "depends_on": [], "size": "M"}
-     ],
-     "coverage": [
-       {"requirement": "...", "disposition": "child", "child": 0},
-       {"requirement": "...", "disposition": "done|excluded", "evidence": "..."}
-     ],
-     "seed": {"branch": "...", "head": "...", "note": "what partial work is reusable"}
-   }
-   ```
-   Use at least two children that can each be implemented, tested, and reviewed alone. Every child must appear in `coverage`. A child may depend only on an earlier child index. Name a command or observable assertion in `verification`; a file list is not a decomposition. The runner files the children, makes the parent a tracker, and keeps your branch as a seed. If the issue is not too large, write nothing and continue.
+9. **A plan is a hypothesis; implementation is the experiment**: If the plan does not survive contact with the code, stop coding. Do not commit a fake finish. Write `$GHFLOW_NOTES_DIR/replan.json` with the discovery record and one reason, then stop. The common record is `{"reason": "...", "summary": "...", "discovery": {"assumption": "...", "observation": "...", "why_plan_fails": "...", "remaining_work": "...", "partial_work": "..."}}`.
+   - `too-large`: add `children`, `coverage`, and `seed`. Use at least two children that can each be implemented, tested, and reviewed alone. Every child must appear in `coverage`. A child may depend only on an earlier child index. Name a command or observable assertion in `verification`; a file list is not a decomposition. The runner files the children, makes the parent a tracker, and keeps your branch as a seed.
+   - `premise-wrong`: add `correction` with `product_change` (true or false), `draft`, and `question` for a product change; a factual correction may add `body` and `title`.
+   - `decision-missing`: add the exact `question`. Never guess a product or UX choice.
+   - `approach-invalid`: add `plan` and optional `verification`; the runner records it and returns the issue to Ready.
+   - `externally-blocked`: add `blocked_by` as issue URLs or `owner/repo#number`; the runner adds the native edge and parks.
+   If the issue is not replannable, write nothing and continue.
 
 ## 4. Addressing review feedback
 

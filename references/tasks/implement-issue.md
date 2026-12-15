@@ -15,7 +15,11 @@ Inspect the relevant code and tests at the current revision, and determine wheth
 
 When a fact or choice is missing, apply [Decisions](../shared/decisions.md). Settle routine implementation choices from current evidence. Return decisions about the intended result instead of redefining the issue.
 
-When the issue is too large for one reviewable change, return a decomposition instead of a partial implementation. Use [decompose-parent-issue](decompose-parent-issue.md#reached-through-implementation), write the proposal to `$GHFLOW_NOTES_DIR/replan.json`, and stop. A turn or context limit is a stopped experiment, not a reason to claim completion; the runner treats an evidenced proposal as a negative result.
+When the plan does not survive contact with the code, return a replan instead of a partial implementation. A plan is a hypothesis; implementation is the experiment.
+
+Name the failed assumption and the evidence, then choose one primary reason: `too-large`, `premise-wrong`, `decision-missing`, `approach-invalid`, or `externally-blocked`. Write the proposal to `$GHFLOW_NOTES_DIR/replan.json` with [replan-issue](replan-issue.md) and stop.
+
+Use [decompose-parent-issue](decompose-parent-issue.md#reached-through-implementation) for a too-large split, [reconsider-issue](reconsider-issue.md) for a premise correction, and [interview-issue](interview-issue.md) when a product decision is missing. A turn or context limit is a stopped experiment, not a reason to claim completion; the runner treats an evidenced proposal as a negative result. Do not force the original plan to completion to justify it.
 
 ## Prepare an isolated workspace
 

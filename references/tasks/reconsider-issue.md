@@ -4,6 +4,10 @@ Determine what remains valid about an issue and what work remains. Keep its inte
 
 Apply [Authorization](../shared/authorization.md) and [Evidence](../shared/evidence.md) throughout. Before changing GitHub records, apply [GitHub writes](../shared/github-writes.md).
 
+## Reached through implementation
+
+An implementation can discover that an issue premise is contradicted by the current code or runtime. That is a `premise-wrong` replan, not a code failure. The attempt supplies the failed assumption, the observation with evidence, and the partial work. Write the proposal to `$GHFLOW_NOTES_DIR/replan.json` with the common discovery record and a `correction` object. A purely factual correction may include the full revised body and is applied automatically. A product change sets `product_change` to true, includes the exact question, and parks for a person. Do not edit the body for a product change.
+
 ## Gather the evidence
 
 Read the project instructions, the issue body and comments, and relevant linked issues and PRs. Include child issues and their actual results. Use supplied board information without expanding the task into a board audit.

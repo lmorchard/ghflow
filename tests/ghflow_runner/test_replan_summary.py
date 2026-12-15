@@ -28,6 +28,19 @@ class ReplanSummaryTests(unittest.TestCase):
         self.assertIn("issue-1-big @ abcdef12", summary)
         self.assertIn("decomposed", summary)
 
+    def test_replan_metrics_separate_failures_from_negative_results(self):
+        records = [
+            {"issue": "https://github.com/o/r/issues/1", "endpoint": "parked",
+             "replan": {"reason": "decision-missing", "endpoint": "parked",
+                        "next_action": "Answer the question."}},
+            {"issue": "https://github.com/o/r/issues/2", "endpoint": "parked"},
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            summary = run_queue.format_run_summary(records, [], Path(tmp), time.time())
+        self.assertIn("decision-missing", summary)
+        self.assertIn("Evidenced negative results: 1", summary)
+        self.assertIn("Inconclusive failures: 1", summary)
+
 
 if __name__ == "__main__":
     unittest.main()

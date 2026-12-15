@@ -89,8 +89,13 @@ HANDOFF_SCOPE = {
                        "decomposition proposal to `$GHFLOW_NOTES_DIR/replan.json` with two or more independently "
                        "testable children, a coverage map, and reusable partial work. Do not edit code, commit, push, "
                        "or open a pull request. If it is not too large, write nothing and name the next step.",
+    "replan-issue": "Diagnose why the implementation plan did not survive contact with the code. Write one JSON "
+                    "replan proposal to `$GHFLOW_NOTES_DIR/replan.json` with a discovery record and one reason: "
+                    "too-large, premise-wrong, decision-missing, approach-invalid, or externally-blocked. Do not edit "
+                    "code, commit, push, or open a pull request. If the issue is not replannable, write nothing and "
+                    "name the next step.",
 }
-HANDOFF_WRITE_OPERATIONS = frozenset(HANDOFF_SCOPE) - {"review-changes", "decompose-issue"}
+HANDOFF_WRITE_OPERATIONS = frozenset(HANDOFF_SCOPE) - {"review-changes", "decompose-issue", "replan-issue"}
 ISSUELESS_OPERATIONS = ("prepare-project-facts",)
 HANDOFF_DEFAULTS = "handoff-defaults.json"
 HANDOFF_RETURN = ("Return the PR URL, the published head, the check results with their commits, evidence limits, "
