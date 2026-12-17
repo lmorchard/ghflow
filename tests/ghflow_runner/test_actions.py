@@ -1119,6 +1119,107 @@ class PublishingStepHeadGuardTests(unittest.TestCase):
                 texts.append(Path(args[args.index("--text") + 1]).read_text(encoding="utf-8"))
         return ret, sessions, texts, captured
 
+    def _run_inherited_publication(self, publish_result):
+        """Run the loop with a stale inherited publication (#534).
+
+        The prior completion record supplies the sticky ``published`` value the
+        runner carries across actions: its ``Final head`` names a head an
+        earlier action pushed, not the PR's live head ``live5678``.
+        """
+        live, stale = "live5678", "stale999"
+        state = self._state(live)
+        sessions, parks, comments, publishes = [], [], [], []
+        probes = []
+        prior = {
+            "url": "https://github.com/o/r/issues/102#issuecomment-1",
+            "body": ("## Action completed\n\n"
+                     "- Issue: https://github.com/o/r/issues/102\n"
+                     "- Action: completed\n"
+                     "- Step: `address-pr-review`\n"
+                     "- PR: `https://github.com/o/r/pull/52`\n"
+                     "- Repository: `o/r`\n"
+                     "- Head branch: `issue-102-feat`\n"
+                     "- Base: `main`\n"
+                     f"- Initial head: `{stale}`\n"
+                     f"- Final head: `{stale}`\n"),
+        }
+
+        def fake_snapshot(issue_ref, options, cwd=None):
+            probes.append(1)
+            return {"path": None, "dirty": None} if len(probes) == 1 else {"path": "/tmp/wt", "dirty": 0}
+
+        def fake_run_session(step, issue_url, notes_dir, options, cli_fn=None, log_hook=None, **kwargs):
+            sessions.append(step)
+            return True, "ses_id"
+
+        def fake_publish(*args, **kwargs):
+            publishes.append(args)
+            return publish_result
+
+        def fake_cli(*args, cwd=None):
+            if args[:3] == ("exec", "--", "gh") and "issue" in args and "view" in args:
+                return {"comments": [prior]}, 0
+            if args[:3] == ("exec", "--", "gh") and "pr" in args and "list" in args:
+                return [{"url": "https://github.com/o/r/pull/52", "number": 52,
+                         "headRefOid": live, "isDraft": False, "baseRefName": "main"}], 0
+            if args[:2] == ("issue", "comment"):
+                comments.append(Path(args[args.index("--text") + 1]).read_text(encoding="utf-8"))
+                return {}, 0
+            if args and args[0] == "park":
+                parks.append(args)
+            return {}, 0
+
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch("ghflow_runner.loop.acquire_run_lock"), \
+             patch("ghflow_runner.loop.check_active_runs"), \
+             patch("ghflow_runner.loop.observe_issue", return_value=state), \
+             patch("ghflow_runner.loop.ci_failure_evidence", return_value=""), \
+             patch("ghflow_runner.loop.worktree_snapshot", side_effect=fake_snapshot), \
+             patch("ghflow_runner.loop.scheduler.decide", new=decision_script("address-pr-review", "DONE")), \
+             patch("ghflow_runner.session.run_session", side_effect=fake_run_session), \
+             patch("ghflow_runner.loop.publish_committed", side_effect=fake_publish), \
+             patch("ghflow_runner.loop.run_cli", side_effect=fake_cli):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                ret = runner_cli.main(["--issue", state["issue"], "--owner", "o", "--project", "6",
+                                      "--model", "lmstudio/test", "--review-model", "lmstudio/review",
+                                      "--no-notebook", "--no-symbol-indexing", "--notes-dir", tmp])
+            texts = []
+            for args in parks:
+                texts.append(Path(args[args.index("--text") + 1]).read_text(encoding="utf-8"))
+        return ret, sessions, texts, comments, publishes, out.getvalue()
+
+    def test_inherited_published_head_does_not_mask_an_unchanged_live_head(self):
+        # #534: the inherited publication names an earlier action's head. It
+        # must not stand in for the live PR head, or the unchanged-head guard
+        # reads movement that never happened and the step is reselected.
+        ret, sessions, texts, comments, publishes, out = self._run_inherited_publication(
+            {"outcome": "nothing"})
+        self.assertEqual(ret, 0)
+        self.assertEqual(len(publishes), 2, "each session publishes once")
+        self.assertEqual(sessions, ["address-pr-review", "address-pr-review"],
+                         "an unchanged live head retries once, then parks")
+        self.assertTrue(texts, "a retry that publishes nothing must park the issue")
+        self.assertIn("address-pr-review produced no commit; PR head still live567", texts[0])
+        completion = [text for text in comments if "- Final head:" in text]
+        self.assertTrue(completion, "the action posts its completion record")
+        self.assertIn("- Final head: `live5678`", completion[-1])
+        self.assertIn("- Release required: yes", completion[-1])
+        self.assertIn("retrying once in a fresh session", out)
+
+    def test_inherited_published_head_does_not_hide_a_pushed_head(self):
+        # #534: the same inherited publication is irrelevant once this action
+        # publishes its own head; the action continues instead of parking.
+        ret, sessions, texts, comments, publishes, _out = self._run_inherited_publication(
+            {"url": "https://github.com/o/r/pull/52", "number": 52, "head": "pushed99"})
+        self.assertEqual(ret, 0)
+        self.assertEqual(len(publishes), 1)
+        self.assertEqual(sessions, ["address-pr-review"])
+        self.assertFalse(texts, "a pushed head must not park")
+        completion = [text for text in comments if "- Final head:" in text]
+        self.assertTrue(completion)
+        self.assertIn("- Final head: `pushed99`", completion[-1])
+
     def test_local_publish_that_moves_nothing_retries_once_then_parks(self):
         ret, sessions, texts, captured = self._run_local("abc1234def5678")
         self.assertEqual(ret, 0)
