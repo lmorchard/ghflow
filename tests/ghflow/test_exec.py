@@ -73,10 +73,77 @@ class PrimaryCheckoutGuardTests(unittest.TestCase):
 
         return fake
 
+    def _cwd_aware_git(self, calls):
+        def fake(args, cwd=None):
+            calls.append((list(args), str(cwd)))
+            if args[:2] == ["rev-parse", "--show-toplevel"]:
+                return f"{cwd}\n"
+            if args[:3] == ["rev-parse", "--abbrev-ref", "HEAD"]:
+                return ("main\n" if str(cwd) == "/tmp/repo" else "feature\n")
+            if args[:2] == ["worktree", "list"]:
+                return "worktree /tmp/repo\nHEAD aaa\nbranch refs/heads/main\n\n"
+            if args[:2] == ["symbolic-ref", "--short"]:
+                return "origin/main\n"
+            return ""
+
+        return fake
+
     def test_refuses_primary_default_branch(self):
         message = guard_primary_checkout(["git", "commit"], cwd="/tmp/repo", git=self._fake_git())
         self.assertIn("primary checkout", message)
         self.assertIn("worktree ensure", message)
+
+    def test_allows_worktree_target_through_dash_c(self):
+        calls = []
+        fake = self._cwd_aware_git(calls)
+        command = ["git", "-C", "/tmp/wt", "restore", "--source=HEAD", "--staged", "--worktree", "--",
+                   "openapi.json"]
+        self.assertIsNone(guard_primary_checkout(command, cwd="/tmp/repo", git=fake))
+        self.assertEqual(calls[0], (["rev-parse", "--show-toplevel"], "/tmp/wt"))
+        self.assertTrue(
+            all(directory == "/tmp/wt" for args, directory in calls if args[:2] != ["symbolic-ref", "--short"]),
+            calls,
+        )
+
+    def test_resolves_relative_dash_c(self):
+        calls = []
+        fake = self._cwd_aware_git(calls)
+        command = ["git", "-C", "wt", "restore", "--", "openapi.json"]
+        self.assertIsNone(guard_primary_checkout(command, cwd="/tmp/repo", git=fake))
+        self.assertEqual(calls[0], (["rev-parse", "--show-toplevel"], "/tmp/repo/wt"))
+
+    def test_chains_relative_dash_c(self):
+        calls = []
+        fake = self._cwd_aware_git(calls)
+        command = ["git", "-C", "wt", "-C", "nested", "add", "-A"]
+        self.assertIsNone(guard_primary_checkout(command, cwd="/tmp/repo", git=fake))
+        self.assertEqual(calls[0], (["rev-parse", "--show-toplevel"], "/tmp/repo/wt/nested"))
+
+    def test_refuses_primary_target_through_dash_c(self):
+        calls = []
+        fake = self._cwd_aware_git(calls)
+        message = guard_primary_checkout(["git", "-C", "/tmp/repo", "commit", "-m", "x"],
+                                         cwd="/tmp/repo", git=fake)
+        self.assertIn("primary checkout", message)
+
+    def test_allows_work_tree_option_target(self):
+        calls = []
+        fake = self._cwd_aware_git(calls)
+        self.assertIsNone(guard_primary_checkout(["git", "--work-tree=/tmp/wt", "add", "-A"],
+                                                cwd="/tmp/repo", git=fake))
+        self.assertEqual(calls[0], (["rev-parse", "--show-toplevel"], "/tmp/wt"))
+        self.assertTrue(
+            all(directory == "/tmp/wt" for args, directory in calls if args[:2] != ["symbolic-ref", "--short"]),
+            calls,
+        )
+
+    def test_git_dir_option_does_not_move_the_target(self):
+        calls = []
+        fake = self._cwd_aware_git(calls)
+        message = guard_primary_checkout(["git", "--git-dir=/tmp/elsewhere/.git", "commit", "-m", "x"],
+                                         cwd="/tmp/repo", git=fake)
+        self.assertIn("primary checkout", message)
+        self.assertEqual(calls[0], (["rev-parse", "--show-toplevel"], "/tmp/repo"))
 
     def test_allows_linked_worktree(self):
         fake = self._fake_git(top="/tmp/wt", primary="/tmp/repo", branch="feature")

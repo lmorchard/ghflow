@@ -363,29 +363,72 @@ GIT_WRITE_SUBCOMMANDS = frozenset(
 )
 
 
-def git_subcommand(command):
-    """Return the Git subcommand of a direct invocation, or None.
+def _git_invocation(command):
+    """Return (subcommand, changes, work_tree) for a direct Git invocation.
 
-    Skips Git's global options and their values (``-C path``, ``-c key=value``,
-    ``--git-dir``, …) so ``git -C work commit`` is recognized as ``commit``.
+    ``changes`` is the ordered list of ``-C`` values, ``work_tree`` the last
+    ``--work-tree`` value. Returns (None, None, None) when the command does
+    not invoke Git directly.
     """
     if not command or os.path.basename(command[0]) not in {"git", "git.exe"}:
-        return None
+        return None, None, None
     index = 1
     takes_value = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env"}
+    changes = []
+    work_tree = None
     while index < len(command):
         token = command[index]
         if token == "--":
             index += 1
             break
         if token in takes_value:
+            value = command[index + 1] if index + 1 < len(command) else None
+            if token == "-C" and value is not None:
+                changes.append(value)
+            elif token == "--work-tree":
+                work_tree = value
             index += 2
+            continue
+        option, separator, value = token.partition("=")
+        if separator and option == "--work-tree":
+            work_tree = value
+            index += 1
+            continue
+        if separator and option == "--git-dir":
+            index += 1
             continue
         if token.startswith("-"):
             index += 1
             continue
-        return token
-    return command[index] if index < len(command) else None
+        return token, changes, work_tree
+    return (command[index] if index < len(command) else None), changes, work_tree
+
+
+def git_subcommand(command):
+    """Return the Git subcommand of a direct invocation, or None.
+
+    Skips Git's global options and their values (``-C path``, ``-c key=value``,
+    ``--git-dir``, …) so ``git -C work commit`` is recognized as ``commit``.
+    """
+    return _git_invocation(command)[0]
+
+
+def git_start_directory(command, cwd=None):
+    """Return the directory a direct Git invocation acts in.
+
+    ``-C`` chains from the process directory, as Git does. ``--work-tree``
+    stands in for it when no ``-C`` is given. ``--git-dir`` names the
+    repository, not the working tree, so it does not move the target.
+    """
+    start = Path.cwd() if cwd is None else Path(cwd)
+    _, changes, work_tree = _git_invocation(command)
+    for value in changes or ():
+        candidate = Path(value)
+        start = candidate if candidate.is_absolute() else start / candidate
+    if not changes and work_tree:
+        candidate = Path(work_tree)
+        start = candidate if candidate.is_absolute() else start / candidate
+    return start
 
 
 def is_git_commit_command(command):
@@ -410,7 +453,7 @@ def guard_primary_checkout(command, *, allow_primary=False, cwd=None, git=None):
     if allow_primary or not is_git_write_command(command):
         return None
     git = git or facts.run_git
-    start = Path.cwd() if cwd is None else Path(cwd)
+    start = git_start_directory(command, cwd)
     try:
         top = Path(git(["rev-parse", "--show-toplevel"], start).strip()).resolve()
         primary = worktree.primary_checkout(start, git).resolve()
