@@ -211,6 +211,39 @@ class RealStreamReaderTests(unittest.TestCase):
             self.assertIn("reasoning=32000", log_text)
 
 
+class TailBudgetTests(unittest.TestCase):
+    """The no-mutation tail ignores turns spent waiting on a background job."""
+
+    def test_background_shell_job_does_not_charge_the_tail_budget(self):
+        # #547: a session that committed, started `make check` in the
+        # background, and then polls it must not be stopped by the tail rule.
+        mock_proc = MagicMock()
+        mock_proc.stdout = [
+            '{"type": "step_start", "sessionID": "ses_bg"}\n',
+            '{"type": "tool", "part": {"type": "tool", "tool": "edit", '
+            '"state": {"input": {"path": "a"}}}}\n',
+            '{"type": "tool", "part": {"type": "tool", "tool": "shell", '
+            '"state": {"input": {"command": "make check", "background": true}, '
+            '"output": "Command moved to the background (shell ID: sh_test)."}}}\n',
+        ] + ['{"type": "step_start"}\n'] * 20
+        mock_proc.returncode = 0
+        with tempfile.TemporaryDirectory() as tmp:
+            notes_dir = Path(tmp)
+            running = monitor.Monitor(tmp, write=False)
+            options = {"skill_dir": str(notes_dir), "monitor": running,
+                       "enforce_tail_stall": True}
+            with patch("subprocess.Popen", return_value=mock_proc), \
+                 patch("subprocess.run"):
+                ok, reason = run_session(
+                    "implement-issue", "https://github.com/o/r/issues/1",
+                    notes_dir, options, cli_fn=lambda *a, **k: ({}, 0))
+            self.assertTrue(ok, reason)
+            mock_proc.terminate.assert_not_called()
+            record = running.snapshot()["sessions"][0]
+            self.assertEqual(record["waiting_turns"], 20)
+            self.assertEqual(record["turns_since_last_mutation"], 0)
+
+
 class WorkerReapingTests(unittest.TestCase):
     """A stopped runner must not orphan the worker it started.
 

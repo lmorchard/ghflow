@@ -16,6 +16,7 @@ signal handlers; the CLI entrypoint calls ``install_termination_handlers``.
 import json
 import os
 import queue
+import re
 import shlex
 import shutil
 import signal
@@ -49,6 +50,12 @@ MAX_DEGENERATE_REASONING = 10000
 # and a session that opts in with ``enforce_tail_stall`` is stopped when the
 # tail reaches the threshold (#493).
 MUTATING_TOOLS = ("edit", "write")
+
+# A shell tool that leaves a job running (``background: true``) reports the job
+# id in its result. Turns spent waiting on that job must not charge the
+# no-mutation tail (#547).
+BACKGROUND_JOB_PATTERN = re.compile(
+    r"Command moved to the background \(shell ID: ([^)\s]+)\)")
 
 SESSION_HOOK = "prepare-commit-msg"
 SESSION_HOOK_SCRIPT = """#!/bin/sh
@@ -548,7 +555,8 @@ def run_session(step, issue_url, notes_dir, options, cli_fn=None, log_hook=None,
     # mutates it in place without another nonlocal binding.
     tail = {"mutating": 0, "non_mutating": 0, "last_mutation_turn": None,
             "last_tool": None, "cap_hit": False,
-            "last_info_turn": None, "last_tool_key": None, "budget_hit": False}
+            "last_info_turn": None, "last_tool_key": None, "budget_hit": False,
+            "background": set(), "waiting_turns": 0}
     monitor_interval = options.get("monitor_interval", monitor_mod.DEFAULT_INTERVAL_SECONDS)
     last_sample = start_ts
 
@@ -604,35 +612,57 @@ def run_session(step, issue_url, notes_dir, options, cli_fn=None, log_hook=None,
             if step_num > max_turns:
                 abort_reason = f"Session exceeded turn limit ({max_turns})"
                 tail["cap_hit"] = True
-            elif (enforce_tail_stall and not abort_reason
-                    and tail["last_mutation_turn"] is not None
-                    and step_num - tail["last_mutation_turn"] >= monitor_mod.TAIL_STALL_TURNS):
-                # The tail reached the threshold: stop the session here so a
-                # read-only run cannot end as a delivery (#493). The monitor
-                # records the stall from the closing observation.
-                since = step_num - tail["last_mutation_turn"]
-                abort_reason = (f"Session stopped: no-mutation tail ({since} non-mutating turns "
-                                f"since turn {tail['last_mutation_turn']}; "
-                                f"threshold {monitor_mod.TAIL_STALL_TURNS})")
-            elif (enforce_review_budget and not abort_reason
-                    and tail["last_info_turn"] is not None
-                    and step_num - tail["last_info_turn"] >= review_turn_budget):
-                # The review spent this many turns since its last new tool
-                # result: stop it and fail the step, so an over-budget review
-                # is not reported as reviewed (#512). The monitor records the
-                # budget hit from the closing observation.
-                since = step_num - tail["last_info_turn"]
-                tail["budget_hit"] = True
-                abort_reason = (f"Review exceeded its turn budget ({since} turns since its "
-                                f"last new tool result; threshold {review_turn_budget})")
+            else:
+                if tail["background"]:
+                    # A turn spent waiting on a background job does not charge
+                    # the no-mutation tail (#547). The worker stream has no
+                    # per-job exit event, so the set clears at the next mutation
+                    # or the session end.
+                    tail["waiting_turns"] += 1
+                if (enforce_tail_stall and not abort_reason
+                        and not tail["background"]
+                        and tail["last_mutation_turn"] is not None
+                        and step_num - tail["last_mutation_turn"] - tail["waiting_turns"]
+                        >= monitor_mod.TAIL_STALL_TURNS):
+                    # The tail reached the threshold: stop the session here so a
+                    # read-only run cannot end as a delivery (#493). The monitor
+                    # records the stall from the closing observation.
+                    since = (step_num - tail["last_mutation_turn"]
+                             - tail["waiting_turns"])
+                    abort_reason = (f"Session stopped: no-mutation tail ({since} non-mutating turns "
+                                    f"since turn {tail['last_mutation_turn']}; "
+                                    f"threshold {monitor_mod.TAIL_STALL_TURNS})")
+                elif (enforce_review_budget and not abort_reason
+                        and tail["last_info_turn"] is not None
+                        and step_num - tail["last_info_turn"] >= review_turn_budget):
+                    # The review spent this many turns since its last new tool
+                    # result: stop it and fail the step, so an over-budget review
+                    # is not reported as reviewed (#512). The monitor records the
+                    # budget hit from the closing observation.
+                    since = step_num - tail["last_info_turn"]
+                    tail["budget_hit"] = True
+                    abort_reason = (f"Review exceeded its turn budget ({since} turns since its "
+                                    f"last new tool result; threshold {review_turn_budget})")
         elif ev_type == "background_wait":
             background_jobs = [job for job in (event.get("jobs") or []) if isinstance(job, dict)]
+            tail["background"] = {str(job["id"]) for job in background_jobs if job.get("id")}
             last_event_background_wait = True
             print(f"[{time.strftime('%X')}] Waiting on background job(s): "
                   f"{format_background_jobs(background_jobs)}", flush=True)
         elif ev_type == "tool" or part.get("type") == "tool":
             tool_name = part.get("name") or part.get("tool") or event.get("name") or "tool"
-            tool_in = (part.get("state") or {}).get("input") or {}
+            tool_state = part.get("state") or {}
+            tool_in = tool_state.get("input") or {}
+            tool_out = tool_state.get("output") or ""
+            job_match = BACKGROUND_JOB_PATTERN.search(
+                tool_out if isinstance(tool_out, str) else str(tool_out))
+            if job_match:
+                tail["background"].add(job_match.group(1))
+            elif tool_in.get("background"):
+                # The call starts a job before its result names the id. A
+                # placeholder keeps the set non-empty until the result or a
+                # background_wait report replaces it.
+                tail["background"].add(str(tool_in.get("id") or f"started-{step_num}"))
             cmd_summary = tool_in.get("command") or tool_in.get("filePath") or tool_in.get("path") or ""
             info_key = (tool_name, cmd_summary)
             if info_key != tail["last_tool_key"]:
@@ -644,6 +674,8 @@ def run_session(step, issue_url, notes_dir, options, cli_fn=None, log_hook=None,
             if tool_name in MUTATING_TOOLS:
                 tail["mutating"] += 1
                 tail["last_mutation_turn"] = step_num
+                tail["waiting_turns"] = 0
+                tail["background"].clear()
             else:
                 tail["non_mutating"] += 1
             if cmd_summary:
@@ -822,7 +854,8 @@ def run_session(step, issue_url, notes_dir, options, cli_fn=None, log_hook=None,
             tokens=session_tokens,
             last_info_turn=tail["last_info_turn"],
             review_turn_budget=review_turn_budget if enforce_review_budget else None,
-            budget_hit=tail["budget_hit"])
+            budget_hit=tail["budget_hit"],
+            waiting_turns=tail["waiting_turns"])
         session_monitor.session_end(step, success, failure_reason or "", session_id,
                                     session_log, observation=observation)
         session_monitor.write(force=True)

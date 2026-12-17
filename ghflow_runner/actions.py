@@ -504,7 +504,7 @@ def _flush_entry(monitor, entry, state):
         monitor.write(force=True)
 
 
-def no_published_change(step, success, before_head, published_attempt):
+def no_published_change(step, success, before_head, published_attempt, published=None):
     """Return the no-change record when a publishing step published nothing.
 
     ``Session finished (success=True)`` must imply a published change or an
@@ -514,8 +514,12 @@ def no_published_change(step, success, before_head, published_attempt):
     record that names the no-change instead. Only a known no-op
     (``outcome == "nothing"``) triggers the record, so an unknown or failed
     publication keeps its own path, and a PR head that existed before the
-    action is left to the unchanged-head guard.
+    action is left to the unchanged-head guard. An action that published a PR
+    in any attempt never parks as no-change (#547): the retry's ``pr create``
+    can report only that the open PR already exists.
     """
+    if isinstance(published, dict) and (published.get("url") or published.get("head")):
+        return None
     if not (success and step in PUBLISHING_STEPS and not before_head):
         return None
     if not (isinstance(published_attempt, dict)
@@ -569,8 +573,10 @@ def run_action(state, step, *, issue_ref, options, deps, monitor, notebook, owne
                          if step in runner_records.PUBLISHING_STEPS else None))
     action_base = worktree_base or (state.get("pr") or {}).get("base")
     initial_pr = state.get("pr") or {}
-    initial_head = ((published or {}).get("head")
-                    or initial_pr.get("head"))
+    # The inherited publication names the head an earlier action pushed; it
+    # must not shadow the live PR head this action starts from (#534).
+    initial_head = (initial_pr.get("head")
+                    or (published or {}).get("head"))
     # The failure state names the head + failing-check signature this action
     # starts from, so a later selection can tell an identical retry from new
     # work (#494). None when nothing is failing.
@@ -578,6 +584,10 @@ def run_action(state, step, *, issue_ref, options, deps, monitor, notebook, owne
     start_url = None
     attempts = []
     publication_events = []
+    # What this action itself published, separate from the inherited
+    # publication. The guards and the completion record read this so a stale
+    # head from an earlier action never stands in for the live one (#534).
+    action_publication = None
     is_repair = step == "repair-conflict"
     if is_repair:
         repair_attempts += 1
@@ -610,8 +620,9 @@ def run_action(state, step, *, issue_ref, options, deps, monitor, notebook, owne
         if final_pr is None:
             final_pr = state.get("pr") or {}
         if final_head is None:
-            final_head = ((published or {}).get("head")
-                          or final_pr.get("head"))
+            final_head = ((action_publication or {}).get("head")
+                          or (final_pr or {}).get("head")
+                          or (published or {}).get("head"))
         delivery_pr = final_pr if (final_pr or {}).get("url") else published
         if not (delivery_pr or {}).get("url"):
             delivery_pr = initial_pr
@@ -1177,6 +1188,7 @@ def run_action(state, step, *, issue_ref, options, deps, monitor, notebook, owne
         directive += (
             f" Write-free tail rule: the runner stops this step's session "
             f"{monitor_mod.TAIL_STALL_TURNS} turns after its last write (a no-mutation tail). "
+            "Turns spent waiting on a backgrounded command do not count. "
             "When your last write is done, finish the coherent change and commit it, or park "
             "with your blocker; a session that ends in a read-only tail fails the step."
         )
@@ -1289,15 +1301,18 @@ def run_action(state, step, *, issue_ref, options, deps, monitor, notebook, owne
     print(f"[{time.strftime('%X')}] Session finished (success={success}, id={info})")
     note_session(notebook, step, state["issue"], success, info, captured.get("log"), state,
                  step_options, deps)
-    # Read the head once for the whole action. A failed first attempt can
+    # Read the live head once for the whole action. A failed first attempt can
     # push, so re-reading before the retry would compare a no-op retry
-    # against its own push and park with a false "no commit" reason.
-    before_head = ((published or {}).get("head")
-                   or (state.get("pr") or {}).get("head"))
+    # against its own push and park with a false "no commit" reason. The
+    # inherited publication belongs to an earlier action, so it must not
+    # shadow the live state head (#534).
+    before_head = ((state.get("pr") or {}).get("head")
+                   or (published or {}).get("head"))
     published_attempt = publish_step_work()
     publication_events.append(published_attempt)
     if isinstance(published_attempt, dict) and published_attempt.get("url"):
         published = published_attempt
+        action_publication = published_attempt
     pending["entry"] = {"step": step, "success": success, "info": info,
                         "published": published,
                         "worktree": deps.worktree_snapshot(issue, step_options,
@@ -1327,7 +1342,8 @@ def run_action(state, step, *, issue_ref, options, deps, monitor, notebook, owne
         publish_failure = reason
         print(f"[{time.strftime('%X')}] {reason}; retrying once in a fresh "
               f"session with an edit directive", flush=True)
-    reason = no_published_change(step, success, before_head, published_attempt)
+    reason = no_published_change(step, success, before_head, published_attempt,
+                                 published=action_publication)
     if reason:
         print(f"[{time.strftime('%X')}] {reason}", flush=True)
         return finish_park(reason, limit="no published change",
@@ -1372,6 +1388,7 @@ def run_action(state, step, *, issue_ref, options, deps, monitor, notebook, owne
         publication_events.append(published_attempt)
         if isinstance(published_attempt, dict) and published_attempt.get("url"):
             published = published_attempt
+            action_publication = published_attempt
         pending["entry"] = {"step": step, "success": success, "info": info,
                             "published": published,
                             "worktree": deps.worktree_snapshot(issue, step_options,
@@ -1392,7 +1409,8 @@ def run_action(state, step, *, issue_ref, options, deps, monitor, notebook, owne
                                evidence=reason, release_required=True,
                                publication=(f"failed: {reason}" if "failed to publish" in reason
                                             else f"unchanged: {reason}"))
-        reason = no_published_change(step, success, before_head, published_attempt)
+        reason = no_published_change(step, success, before_head, published_attempt,
+                                     published=action_publication)
         if reason:
             print(f"[{time.strftime('%X')}] {reason}", flush=True)
             return finish_park(reason, limit="no published change",

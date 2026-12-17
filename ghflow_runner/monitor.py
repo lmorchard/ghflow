@@ -59,16 +59,17 @@ def session_observation(step, issue, session, total_turns, mutating_calls,
                         non_mutating_calls, last_mutation_turn, last_tool,
                         cap_hit, max_turns, context_tokens, tokens,
                         last_info_turn=None, review_turn_budget=None,
-                        budget_hit=False):
+                        budget_hit=False, waiting_turns=0):
     """Build one session's tail record from the event-stream tallies."""
     total = int(total_turns or 0)
     mutating = int(mutating_calls or 0)
     non_mutating = int(non_mutating_calls or 0)
     calls = mutating + non_mutating
+    waiting = int(waiting_turns or 0)
     if last_mutation_turn is None:
-        turns_since = total
+        turns_since = max(0, total - waiting)
     else:
-        turns_since = max(0, total - int(last_mutation_turn))
+        turns_since = max(0, total - int(last_mutation_turn) - waiting)
     return {
         "step": step,
         "issue": issue,
@@ -79,6 +80,7 @@ def session_observation(step, issue, session, total_turns, mutating_calls,
         "tool_calls": calls,
         "write_ratio": round(mutating / calls, 3) if calls else 0.0,
         "turns_since_last_mutation": turns_since,
+        "waiting_turns": waiting,
         "last_mutation_turn": last_mutation_turn,
         "turns_since_last_info": None if last_info_turn is None
         else max(0, total - int(last_info_turn)),
