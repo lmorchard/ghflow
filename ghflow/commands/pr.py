@@ -108,6 +108,9 @@ def add_pr_write_arguments(pr_commands):
                               help="record a conflicting PR in conflicts and merge the remaining independent PRs")
     pr_train_cmd.add_argument("--require-auto-label", action="store_true",
                               help="require a linked closing issue labeled merge:auto before merging")
+    pr_train_cmd.add_argument("--inline-progress", action="store_true",
+                              help="write per-item progress to stdout with the JSON document "
+                                   "instead of to stderr (default: stderr)")
 
 def add_all_arguments(commands):
     """Register the whole ``pr`` group in the order it is listed in ``--help``."""
@@ -174,12 +177,17 @@ def run(args, parser):
             items = merge_train.parse_train_items(args.item)
         except ValueError:
             parser.error("--item takes PR=HEAD.")
+        progress = None
+        if getattr(args, "inline_progress", False):
+            progress = lambda text: print(text, flush=True)
+        extra = {} if progress is None else {"progress": progress}
         result, status = merge_train.run_train(
             args.repo, items, args.method, args.authorization,
             owner=args.owner, project=args.project,
             timeout=args.timeout, poll_interval=args.poll_interval,
             continue_on_conflict=args.continue_on_conflict,
-            require_auto_label=args.require_auto_label)
+            require_auto_label=args.require_auto_label,
+            **extra)
     else:
         repo, number = parse_pr(args.pr, args.repo)
         board = None
