@@ -371,6 +371,33 @@ class RunnerActionTests(unittest.TestCase):
         self.assertEqual(result.outcome, "park")
         self.assertIn("published no change", result.failure)
 
+    def test_a_published_tail_stop_is_not_recorded_as_no_change(self):
+        # #547: the first session was stopped on the no-mutation tail after it
+        # committed, and its publish opened the draft PR. The retry then finds
+        # that same PR; the action must not park "published no change" over a
+        # real publication.
+        runs = [(False, "Session stopped: no-mutation tail (20 non-mutating turns)"),
+                (True, "ses_ok")]
+        publications = [
+            {"url": self.pr, "number": 9, "head": "pushed1", "head_branch": "issue-1-fix"},
+            {"outcome": "exists", "url": self.pr, "number": 9, "head": "pushed1",
+             "head_branch": "issue-1-fix"},
+        ]
+
+        def session(step, issue, notes, options, log_hook=None, cli_fn=None):
+            return runs.pop(0)
+
+        deps = self.deps(run_session=session,
+                         publish_committed=lambda *a, **k: publications.pop(0))
+        with tempfile.TemporaryDirectory() as tmp:
+            mon = monitor.Monitor(Path(tmp), write=False)
+            result = self.run_step(deps, mon)
+
+        self.assertEqual(result.outcome, "continue", result.failure)
+        self.assertNotIn("published no change", result.failure or "")
+        self.assertNotIn("published no change", result.observation_error or "")
+        self.assertEqual(result.published["url"], self.pr)
+
     def test_no_change_guard_is_limited_to_publishing_steps(self):
         # A non-publishing step (review-changes) that published nothing is not
         # parked by the guard: it has no commits to publish by design.

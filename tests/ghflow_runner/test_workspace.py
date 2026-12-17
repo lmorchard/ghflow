@@ -558,9 +558,29 @@ class PublishCommittedTests(unittest.TestCase):
             self.assertEqual(
                 runner_workspace.publish_committed("https://github.com/o/r/issues/9", "Fix it", self.worktree(),
                                             "o/r", Path(tmp), {}, base_branch="issue-8", cli_fn=fake_cli),
-                {"outcome": "nothing"})
+                {"outcome": "exists", "url": "https://github.com/o/r/pull/8",
+                 "number": None, "head": self.HEAD, "head_branch": "issue-9-fix"})
         counted.assert_called_once_with("/repo/.claude/worktrees/issue-9-fix", "issue-8")
         self.assertEqual(calls[-1][calls[-1].index("--base") + 1], "issue-8")
+
+    def test_an_existing_pr_is_reported_as_exists(self):
+        # #547: exit 3 means "an open PR already exists", not "nothing to
+        # publish". The action guard must see the PR so a retry cannot record a
+        # real publication as a no-change.
+        def fake_cli(*args, cwd=None):
+            return ({"pr": {"url": "https://github.com/o/r/pull/8", "number": 8}}, 3) \
+                if args[0] == "pr" else ({}, 0)
+
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch("ghflow_runner.workspace.committed_count", return_value=1), \
+             patch("ghflow_runner.workspace.git_output", return_value=self.HEAD):
+            result = runner_workspace.publish_committed(
+                "https://github.com/o/r/issues/9", "Fix it", self.worktree(),
+                "o/r", Path(tmp), {}, cli_fn=fake_cli)
+
+        self.assertEqual(result, {"outcome": "exists", "url": "https://github.com/o/r/pull/8",
+                                  "number": 8, "head": self.HEAD,
+                                  "head_branch": "issue-9-fix"})
 
     def test_stacked_pr_body_names_the_base_pr(self):
         calls = []
