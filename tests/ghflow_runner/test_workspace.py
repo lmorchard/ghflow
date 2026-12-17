@@ -526,7 +526,7 @@ class PublishCommittedTests(unittest.TestCase):
             runner_workspace.publish_committed("https://github.com/o/r/issues/9", "Fix it", self.worktree(),
                                                "o/r", Path(tmp), {}, base_branch="issue-8-parent",
                                                stack={"pr": 8}, cli_fn=fake_cli)
-            create = calls[1]
+            create = next(call for call in calls if call[:2] == ("pr", "create"))
             body = Path(create[create.index("--body-file") + 1]).read_text()
         self.assertEqual(create[create.index("--base") + 1], "issue-8-parent")
         self.assertIn("Part of #9", body)
