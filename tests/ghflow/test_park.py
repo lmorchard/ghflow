@@ -128,6 +128,18 @@ class ParkTests(unittest.TestCase):
         self.assertTrue(result["escalated"])
         self.assertEqual(result["retry_count"], 2)
 
+    def test_interrupted_park_keeps_ready_even_after_agent_error_retries(self):
+        fake = FakeParkGitHub(
+            comments=["**Parked (agent error)**\n\nfirst",
+                      "**Parked (agent error)**\n\nsecond"])
+        result, status = self.park(fake, kind="interrupted")
+        self.assertEqual(status, 0, result["errors"])
+        self.assertIn("triage:ready", fake.labels)
+        self.assertNotIn("triage:needs-attention", fake.labels)
+        self.assertIn("**Parked (interrupted)**", fake.comments[-1])
+        self.assertTrue(result["retryable"])
+        self.assertFalse(result["escalated"])
+
     def test_park_without_a_pr_labels_and_comments_the_issue(self):
         fake = FakeParkGitHub()
         result, status = park_delivery("o/r", 5, None, None, "blocker", self.text,

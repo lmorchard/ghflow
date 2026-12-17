@@ -33,6 +33,9 @@ from ghflow_core.queue import queue_select, queue_summary
 from ghflow_core.scheduling import next_action, scheduler, state_cache
 from ghflow_core.transport import GhError, identity_env, parse_issue, resolve_identity
 
+from . import records as runner_records
+from .actions import run_cli
+
 COMMANDS = ("queue", "next")
 
 # The operations CLI resolved its skill checkout as the directory above its
@@ -412,6 +415,86 @@ def queue_status(out, tail=50, owner=None, project=None, select_fn=None,
     return result, (2 if result["errors"] else 0)
 
 
+def release_interrupted(issue_ref, cli_fn=None, cwd=None):
+    """Clear the comments that block reselection after an interrupted run.
+
+    Returns ``(result, status)``. ``result["cleared"]`` lists the deleted
+    comment URLs. Status is 0 when the issue has no interrupted record or every
+    blocking comment was deleted, and 1 when a read or delete failed. The
+    deletion is the same manual recovery a person did by hand (#573), done
+    through the existing comment listing path.
+    """
+    cli_fn = cli_fn or run_cli
+    records, error = runner_records.read_records(cli_fn, issue_ref, cwd=cwd)
+    if error:
+        return {"issue": str(issue_ref), "cleared": [],
+                "errors": [{"part": "read", "error": error}]}, 1
+    targets = runner_records.interrupted_release_targets(records)
+    if not targets:
+        return {"issue": str(issue_ref), "cleared": [],
+                "reason": "no interrupted action record was found"}, 0
+    owner, repo = runner_records.issue_repo(issue_ref)
+    if not owner or not repo:
+        return {"issue": str(issue_ref), "cleared": [],
+                "errors": [{"part": "repo",
+                            "error": "cannot resolve the issue's repository"}]}, 1
+    cleared, errors = [], []
+    for record in targets:
+        url = record.get("url")
+        cid = runner_records.comment_id(record)
+        if not cid:
+            errors.append({"part": "comment",
+                           "error": f"no comment id in `{url or 'unknown'}`"})
+            continue
+        out, code = cli_fn("exec", "--", "gh", "api", "-X", "DELETE",
+                           f"repos/{owner}/{repo}/issues/comments/{cid}", cwd=cwd)
+        if code != 0:
+            errors.append({"part": "delete",
+                           "error": f"delete of `{url}` failed (exit {code}): {out}"})
+            continue
+        cleared.append(url)
+    result = {"issue": str(issue_ref), "cleared": cleared}
+    if errors:
+        result["errors"] = errors
+        return result, 1
+    return result, 0
+
+
+def queue_release(interrupted, issue, owner, project, cli_fn=None, cwd=None):
+    """Clear interrupted action records for one issue or the board's In progress column.
+
+    Returns ``(result, status)``. Status is 2 when the scope is missing or the
+    board read fails, 1 when a release fails, and 0 otherwise.
+    """
+    cli_fn = cli_fn or run_cli
+    if not interrupted:
+        return {"errors": [{"part": "scope", "error": "queue release needs --interrupted"}]}, 2
+    refs = []
+    if issue:
+        refs = [issue]
+    elif owner and project is not None:
+        selection, code = cli_fn("queue", "select", "--owner", owner,
+                                 "--project", str(project), "--status", "In progress", cwd=cwd)
+        if code != 0 or not isinstance(selection, dict):
+            return {"errors": [{"part": "board",
+                                "error": f"queue select failed (exit {code})"}]}, 2
+        refs = [item.get("url") for item in selection.get("selection") or []
+                if item.get("url")]
+    else:
+        return {"errors": [{"part": "scope",
+                            "error": ("queue release needs --issue, or --owner and "
+                                      "--project to scan In progress")}]}, 2
+    released, failed = [], False
+    for ref in refs:
+        result, code = release_interrupted(ref, cli_fn=cli_fn, cwd=cwd)
+        released.append(result)
+        if code != 0:
+            failed = True
+    result = {"released": released,
+              "cleared": sum(len(entry.get("cleared") or []) for entry in released)}
+    return result, (1 if failed else 0)
+
+
 def add_arguments(commands):
     queue_group = commands.add_parser("queue", help="Ready-queue reads for a burndown.")
     queue_commands = queue_group.add_subparsers(dest="queue_command", required=True)
@@ -439,6 +522,12 @@ def add_arguments(commands):
     q_summary.add_argument("--repo", help="OWNER/NAME when giving issue numbers")
     q_summary.add_argument("--owner", required=True, help="project owner login")
     q_summary.add_argument("--project", required=True, type=int, help="project number")
+    q_release = queue_commands.add_parser("release", help="Clear the action record a killed run left, so the issue is selected again.")
+    q_release.add_argument("--interrupted", action="store_true",
+                           help="clear the interrupted action record instead of leaving a person to delete comments")
+    q_release.add_argument("--issue", help="issue URL or number to release")
+    q_release.add_argument("--owner", help="project board owner to scan for interrupted issues")
+    q_release.add_argument("--project", type=int, help="project board number to scan for interrupted issues")
 
     next_cmd = commands.add_parser(
         "next", help="Recommend one permitted (issue, step) from live project state or a saved snapshot; reads only.")
@@ -489,6 +578,8 @@ def run_queue(args, parser):
         result, status = queue_status(args.out, tail=args.tail, owner=args.owner, project=args.project)
     elif args.queue_command == "select":
         result, status = queue_select(args.owner, args.project, args.status)
+    elif args.queue_command == "release":
+        result, status = queue_release(args.interrupted, args.issue, args.owner, args.project)
     else:
         result, status = queue_summary([parse_issue(ref, args.repo) for ref in args.issues],
                                        args.owner, args.project)

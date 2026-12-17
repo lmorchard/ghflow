@@ -27,6 +27,10 @@ ATTENTION_LABEL = "triage:needs-attention"
 AGENT_ERROR_LABEL = "triage:agent-error"
 AGENT_ERROR_RETRY_LIMIT = 2
 
+# A killed run is not evidence that the issue is unready (#573). An
+# interruption park never escalates and never strips an authorization label.
+INTERRUPTED_KIND = "interrupted"
+
 
 def park_delivery(issue_repo, issue_number, pr_repo, pr_number, kind, text_file, gh=run_gh, gh_text=run_gh_text,
                   confirm=confirm_write_identity):
@@ -34,18 +38,21 @@ def park_delivery(issue_repo, issue_number, pr_repo, pr_number, kind, text_file,
     question or remaining steps on the issue, and, when the delivery has a PR, add a Parked
     section to it. Each write is read back.
 
-    ``kind`` is "time", "question", "blocker", or "agent-error". A PR stays a draft and the
-    board unchanged. A delivery with no PR, such as an implementation that published nothing,
+    ``kind`` is "time", "question", "blocker", "agent-error", or "interrupted". A PR stays a
+    draft and the board unchanged. A delivery with no PR, such as an implementation that published nothing,
     still parks: the label and the comment record why. ``agent-error`` marks infrastructure or
     session failure: it keeps triage:ready so the next run retries, until the retry limit is
-    reached. Other kinds apply triage:needs-attention and wait for a person.
+    reached. ``interrupted`` marks a run killed mid-action (#573): it is always retryable, so
+    it keeps triage:ready and never escalates. Other kinds apply triage:needs-attention and
+    wait for a person.
     """
     result = {"issue": f"{issue_repo}#{issue_number}",
               "pr": f"{pr_repo}#{pr_number}" if pr_number is not None else None,
               "kind": kind, "writes": [], "errors": [], "retryable": False}
     read_errors = (GhError, OSError, json.JSONDecodeError, TypeError, KeyError, ValueError, UnicodeDecodeError, InputPathError)
     titles = {"time": "Parked (time budget)", "question": "Parked (open question)",
-              "blocker": "Parked (blocker)", "agent-error": "Parked (agent error)"}
+              "blocker": "Parked (blocker)", "agent-error": "Parked (agent error)",
+              "interrupted": "Parked (interrupted)"}
     if kind not in titles:
         result["errors"].append({"part": "kind", "error": f"Unknown kind {kind!r}."})
         return result, 1
@@ -67,6 +74,10 @@ def park_delivery(issue_repo, issue_number, pr_repo, pr_number, kind, text_file,
     retryable = kind == "agent-error" and prior_agent_errors < AGENT_ERROR_RETRY_LIMIT
     if ATTENTION_LABEL in labels:
         retryable = False
+    if kind == INTERRUPTED_KIND:
+        # A kill says nothing about the issue's readiness, so an interruption
+        # park always keeps triage:ready and never becomes an attention park.
+        retryable = True
     expected_label = AGENT_ERROR_LABEL if retryable else ATTENTION_LABEL
     result["before"] = {"labels": labels}
     result["retryable"] = retryable

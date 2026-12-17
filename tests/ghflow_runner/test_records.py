@@ -3,6 +3,7 @@
 import unittest
 
 from ghflow_runner import records as runner_records
+from ghflow_runner import queue_commands as runner_queue
 from tests.ghflow_runner import support as _support
 from tests.ghflow_runner.support import *  # noqa: F401,F403
 from tests.ghflow_runner.support import _StopAtValidation
@@ -337,6 +338,94 @@ class RecoveryTests(unittest.TestCase):
                           "an ordinary failure stop keeps its retry behavior")
 
 
+class InterruptedReleaseTests(unittest.TestCase):
+    """A killed run's record is cleared without hand-deleting comments (#573)."""
+
+    issue = "https://github.com/o/r/issues/1"
+    start_url = "https://github.com/o/r/issues/1#issuecomment-11"
+    stop_url = "https://github.com/o/r/issues/1#issuecomment-12"
+
+    def start(self, step="implement-issue"):
+        return comment(self.start_url, runner_records.format_start(
+            self.issue, step, repo="o/r", branch="issue-1-fix", base="main",
+            initial_pr={}, initial_head="before1"))
+
+    def interrupted_stop(self):
+        stop = runner_records.stop_details(
+            "Interrupted action outcome unknown", limit=runner_records.INTERRUPTED_LIMIT,
+            evidence="start `%s`; live head `unknown`" % self.start_url,
+            next_action="inspect", release_required=True)
+        return comment(self.stop_url, runner_records.format_completion(
+            self.issue, "implement-issue", start=self.start_url, repo="o/r",
+            branch="issue-1-fix", base="main", initial_pr={}, initial_head="before1",
+            final_pr={}, final_head="unknown",
+            attempts=[{"success": False, "reason": "unknown"}],
+            publication="unknown", stop=stop))
+
+    def test_an_unmatched_start_is_the_release_target(self):
+        records = runner_records.parse_records([self.start()])
+        targets = runner_records.interrupted_release_targets(records)
+        self.assertEqual([record["url"] for record in targets], [self.start_url])
+
+    def test_a_recorded_interrupted_stop_clears_its_completion_and_start(self):
+        records = runner_records.parse_records([self.start(), self.interrupted_stop()])
+        targets = runner_records.interrupted_release_targets(records)
+        self.assertEqual({record["url"] for record in targets},
+                         {self.start_url, self.stop_url})
+
+    def test_another_release_required_stop_is_not_an_interruption_target(self):
+        stop = runner_records.stop_details(
+            "Conflict repair did not settle", limit="correction limit 2",
+            evidence="count 3", next_action="release", release_required=True)
+        records = runner_records.parse_records([
+            self.start(step="repair-conflict"),
+            comment(self.stop_url, runner_records.format_completion(
+                self.issue, "repair-conflict", start=self.start_url, repo="o/r",
+                branch="issue-1-fix", base="main", initial_pr={}, initial_head="before1",
+                final_pr={}, final_head="before1",
+                attempts=[{"success": True, "reason": "ses"}],
+                publication="unchanged", stop=stop))])
+        self.assertEqual(runner_records.interrupted_release_targets(records), [])
+
+    def test_release_deletes_the_blocking_comments(self):
+        calls = []
+
+        def cli(*args, cwd=None):
+            if args[:5] == ("exec", "--", "gh", "issue", "view"):
+                return {"comments": [self.start(), self.interrupted_stop()]}, 0
+            if args[:5] == ("exec", "--", "gh", "api", "-X"):
+                calls.append(args)
+                return {}, 0
+            return {}, 0
+
+        result, status = runner_queue.release_interrupted(self.issue, cli_fn=cli, cwd="/repo")
+        self.assertEqual(status, 0, result.get("errors"))
+        self.assertEqual(sorted(result["cleared"]),
+                         [self.start_url, self.stop_url])
+        deletes = [call for call in calls]
+        self.assertEqual(len(deletes), 2)
+        self.assertIn("repos/o/r/issues/comments/11", deletes[0])
+        self.assertIn("repos/o/r/issues/comments/12", deletes[1])
+
+    def test_release_reports_a_delete_failure(self):
+        def cli(*args, cwd=None):
+            if args[:5] == ("exec", "--", "gh", "issue", "view"):
+                return {"comments": [self.start()]}, 0
+            if args[:5] == ("exec", "--", "gh", "api", "-X"):
+                return {"errors": [{"part": "api", "error": "boom"}]}, 1
+            return {}, 0
+
+        result, status = runner_queue.release_interrupted(self.issue, cli_fn=cli, cwd="/repo")
+        self.assertEqual(status, 1)
+        self.assertIn("boom", result["errors"][0]["error"])
+
+    def test_queue_release_needs_a_scope(self):
+        result, status = runner_queue.queue_release(True, None, None, None,
+                                                    cli_fn=lambda *a, **k: ({}, 0))
+        self.assertEqual(status, 2)
+        self.assertIn("--issue", result["errors"][0]["error"])
+
+
 if __name__ == "__main__":
     unittest.main()
 
@@ -616,11 +705,57 @@ class DurableActionRecordTests(unittest.TestCase):
             unchanged_state = self.state(pr={"url": self.pr, "head": "before1",
                                              "head_branch": "issue-1-fix",
                                              "state": "OPEN"})
-            unresolved = run_queue.resolve_interrupted_action(
+            unchanged = run_queue.resolve_interrupted_action(
                 self.issue, start, unchanged_state,
                 cli_fn=lambda *a, **k: ({}, 0), cwd=tmp)
-            self.assertEqual(unresolved["status"], "unknown")
-            self.assertIn("cannot be established", unresolved["cause"])
+            self.assertEqual(unchanged["status"], "unchanged",
+                             "a PR still at the recorded head proves no new commit")
+            self.assertIn("unchanged", unchanged["cause"])
+
+    def test_interrupted_probe_publishes_on_a_pushed_remote_branch(self):
+        start = runner_records.parse_records([{
+            "url": "https://x/1",
+            "body": runner_records.format_start(
+                self.issue, "implement-issue", repo="o/r", branch="issue-1-fix",
+                base="main", initial_pr={}, initial_head="before1")}])[0]
+        state = self.state(pr=None)
+
+        def git(args, cwd=None):
+            self.assertEqual(args[:3], ["ls-remote", "--heads", "origin"])
+            return "after2\trefs/heads/issue-1-fix"
+
+        resolution = run_queue.resolve_interrupted_action(
+            self.issue, start, state,
+            cli_fn=lambda *a, **k: ([], 0), cwd="/repo", git_fn=git)
+        self.assertEqual(resolution["status"], "published")
+        self.assertEqual(resolution["remote_head"], "after2")
+
+    def test_interrupted_probe_is_unchanged_when_the_branch_is_missing(self):
+        start = runner_records.parse_records([{
+            "url": "https://x/1",
+            "body": runner_records.format_start(
+                self.issue, "implement-issue", repo="o/r", branch="issue-1-fix",
+                base="main", initial_pr={}, initial_head="before1")}])[0]
+        state = self.state(pr=None)
+        resolution = run_queue.resolve_interrupted_action(
+            self.issue, start, state,
+            cli_fn=lambda *a, **k: ([], 0), cwd="/repo",
+            git_fn=lambda args, cwd=None: "")
+        self.assertEqual(resolution["status"], "unchanged")
+
+    def test_interrupted_probe_is_unknown_when_the_remote_read_fails(self):
+        start = runner_records.parse_records([{
+            "url": "https://x/1",
+            "body": runner_records.format_start(
+                self.issue, "implement-issue", repo="o/r", branch="issue-1-fix",
+                base="main", initial_pr={}, initial_head="before1")}])[0]
+        state = self.state(pr=None)
+        resolution = run_queue.resolve_interrupted_action(
+            self.issue, start, state,
+            cli_fn=lambda *a, **k: ([], 0), cwd="/repo",
+            git_fn=lambda args, cwd=None: None)
+        self.assertEqual(resolution["status"], "unknown")
+        self.assertIn("probe failed", resolution["cause"])
 
     def test_restart_reuses_the_recorded_draft_pr_for_review(self):
         recovery = runner_records.recover(runner_records.parse_records([{
@@ -725,6 +860,7 @@ class DurableActionRecordTests(unittest.TestCase):
              patch("ghflow_runner.loop.observe_issue", return_value=dict(state)), \
              patch("ghflow_runner.session.run_session",
                    side_effect=lambda *a, **k: sessions.append(a) or (True, "s")), \
+             patch("ghflow_runner.loop.git_output", return_value=None), \
              patch("ghflow_runner.loop.run_cli", side_effect=cli):
             out = io.StringIO()
             with contextlib.redirect_stdout(out):
