@@ -415,9 +415,24 @@ class Monitor:
             self.add("checkout", "preflight", ALERT, UNKNOWN,
                      "The primary checkout state is unknown.")
         elif dirty:
-            self.add("checkout", "preflight", STOP, FAIL,
-                     "The primary checkout has uncommitted changes.",
-                     {"dirty": dirty, "branch": checkout.get("branch")})
+            paths = [str(path) for path in (checkout.get("dirty_paths") or [])]
+            count = checkout.get("dirty_count")
+            if count is None:
+                count = len(paths) if paths else (dirty if isinstance(dirty, int) else None)
+            root = checkout.get("root")
+            cmd = f"git -C {root} stash push --include-untracked" if root else "git stash push --include-untracked"
+            shown = ", ".join(paths[:5])
+            if shown and count and count > len(paths[:5]):
+                shown += f", and {count - len(paths[:5])} more"
+            if shown:
+                message = (f"The primary checkout has {count} uncommitted path(s): {shown}. "
+                           f"Clear it with `{cmd}`, or move these paths aside.")
+            else:
+                message = (f"The primary checkout has {count or 'uncommitted'} uncommitted path(s). "
+                           f"Clear it with `{cmd}`, or commit or move the paths aside.")
+            self.add("checkout", "preflight", STOP, FAIL, message,
+                     {"dirty": dirty, "dirty_count": count,
+                      "dirty_paths": paths[:5], "branch": checkout.get("branch")})
         else:
             self.add("checkout", "preflight", ALERT, PASS,
                      "The primary checkout is clean.",
@@ -430,9 +445,25 @@ class Monitor:
             self.add("checkout_current", "preflight", ALERT, UNKNOWN,
                      "The local and origin default heads were not both read.")
         elif local != remote:
+            default = repository.get("default_branch")
+            ahead = repository.get("local_default_ahead")
+            behind = repository.get("local_default_behind")
+            position = []
+            if behind is not None:
+                position.append(f"{behind} behind")
+            if ahead is not None:
+                position.append(f"{ahead} ahead")
+            position_text = f" ({', '.join(position)})" if position else ""
+            label = f"branch {default}" if default else "branch"
+            root = checkout.get("root")
+            target = default or "HEAD"
+            fetch = f"git -C {root} fetch origin" if root else "git fetch origin"
+            advance = f"git -C {root} merge --ff-only origin/{target}" if root else f"git merge --ff-only origin/{target}"
             self.add("checkout_current", "preflight", STOP, FAIL,
-                     "The local default branch is not at origin.",
-                     {"local": local, "origin": remote})
+                     f"The local default {label} is not at origin{position_text}. "
+                     f"Run `{fetch}` then `{advance}`.",
+                     {"local": local, "origin": remote, "branch": default,
+                      "ahead": ahead, "behind": behind})
         else:
             self.add("checkout_current", "preflight", ALERT, PASS,
                      "The local default branch is at origin.",
@@ -448,9 +479,17 @@ class Monitor:
                      "The skill source is current.",
                      {"head": source.get("head")})
         else:
+            branch = source.get("branch")
+            upstream = source.get("upstream")
+            path = source.get("path")
+            label = f"branch {branch}" if branch else "branch"
+            where = f" at {path}" if path else ""
+            command = f"git -C {path} pull --ff-only" if path else "git pull --ff-only"
             self.add("skill_source", "preflight", STOP, FAIL,
-                     "The skill source is behind its remote.",
-                     {"head": source.get("head"), "remote": source.get("remote_head")})
+                     f"The skill source {label}{where} is behind {upstream or 'its remote'}. "
+                     f"Run `{command}` to bring it up to date.",
+                     {"head": source.get("head"), "remote": source.get("remote_head"),
+                      "branch": branch, "upstream": upstream})
 
         base = facts.get("base_ci") or {}
         summary = str(base.get("summary") or "").lower()
