@@ -23,7 +23,7 @@ def add_arguments(commands):
     handoff_cmd.add_argument("--facts-path", metavar="PATH", help="project facts path to name, such as a refreshed copy")
     handoff_cmd.add_argument("--extra", metavar="FILE", help="Markdown appended before the return requirements")
     handoff_cmd.add_argument("--deadline", help="time budget deadline; implementation and correction handoffs tell the worker to stop and publish at it")
-    handoff_cmd.add_argument("--verdict", action="store_true", help="for review-changes, instruct the reviewer to post its verdict as a PR comment with a head-SHA marker")
+    handoff_cmd.add_argument("--verdict", action="store_true", help="for review-changes, name $GHFLOW_SESSION_DIR/verdict.md as the one body path and instruct the reviewer to post it as a native PR review")
 
     handoff_cmd.add_argument("--runner", action="store_true",
                             help="tailor handoff for unattended runner worker sessions (deterministic PR management)")

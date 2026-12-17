@@ -335,13 +335,15 @@ def write_handoff(operation, issue_url, out, decisions=None, review_plan=None, l
     else:
         lines.append(f"This handoff: {HANDOFF_SCOPE[operation]}")
     if operation == "review-changes" and verdict:
+        # One verdict path, named once (#549). Naming an alternative made the
+        # worker guess, and a guess cost turns on an empty read and a rewrite.
+        verdict_path = "$GHFLOW_SESSION_DIR/verdict.md"
         lines.append(
-            "Verdict: Write the body to \"$GHFLOW_NOTES_DIR/verdict.md\", or to "
-            "\"$GHFLOW_SESSION_DIR/verdict.md\" when the runner sets a per-session directory, "
-            "before you draft it; both live under the notes tree the command accepts. "
+            f"Verdict: Write the body to \"{verdict_path}\" before you draft it; "
+            "it is inside the notes tree the command accepts. "
             "Then publish it as a native PR review with `"
             f"{skill_dir / 'bin' / 'ghflow'} review verdict PR_URL --verdict clean|findings|blocked "
-            "--body-file \"$GHFLOW_NOTES_DIR/verdict.md\" --model MODEL_ID`. "
+            f"--body-file \"{verdict_path}\" --model MODEL_ID`. "
             "The command refuses any body file outside the notes tree, so do not draft in /tmp or at a fixed path. "
             "The tool writes a visible `## Verdict: ...` heading and records the reviewed head. "
             "Name only this PR in the body. "

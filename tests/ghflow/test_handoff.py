@@ -4,6 +4,7 @@ import contextlib
 import io
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -177,19 +178,35 @@ class HandoffTests(unittest.TestCase):
         # resurrect the hidden marker it replaced.
         self.assertIn("review verdict PR_URL --verdict", content)
         self.assertNotIn("ghflow-review head=SHA", content)
-        # It must steer the body to the notes tree the guard accepts while
-        # keeping the per-session subdirectory available to the runner (#320, #436).
-        self.assertIn("$GHFLOW_NOTES_DIR/verdict.md", content)
-        self.assertIn("$GHFLOW_SESSION_DIR/verdict.md", content)
+        # One verdict path, named once (#549): a second alternative made the
+        # worker guess, and the guess cost turns on an empty read and a rewrite.
+        self.assertEqual(set(re.findall(r"\$GHFLOW_[A-Z_]+/verdict\.md", content)),
+                         {"$GHFLOW_SESSION_DIR/verdict.md"})
+        self.assertNotIn("$GHFLOW_NOTES_DIR/verdict.md", content)
         self.assertIn("notes tree the command accepts", content)
         # The exact target path is the first thing the verdict instruction says,
         # so the drafting prior is overridden before the model writes (#327).
         verdict_line = next(line for line in content.splitlines() if line.startswith("Verdict:"))
         self.assertTrue(
-            verdict_line.startswith('Verdict: Write the body to "$GHFLOW_NOTES_DIR/verdict.md"'),
+            verdict_line.startswith('Verdict: Write the body to "$GHFLOW_SESSION_DIR/verdict.md"'),
             verdict_line,
         )
 
+    def test_write_handoff_review_changes_with_runner_names_one_verdict_path(self):
+        tmp = Path(tempfile.mkdtemp())
+        result, status = write_handoff("review-changes", "https://github.com/o/r/issues/5",
+                                       tmp / "review_verdict_runner.md", facts_reader=self.facts,
+                                       verdict=True, runner=True)
+        self.assertEqual(status, 0, result.get("errors"))
+        content = (tmp / "review_verdict_runner.md").read_text()
+        self.assertEqual(set(re.findall(r"\$GHFLOW_[A-Z_]+/verdict\.md", content)),
+                         {"$GHFLOW_SESSION_DIR/verdict.md"})
+        self.assertNotIn("$GHFLOW_NOTES_DIR/verdict.md", content)
+        verdict_line = next(line for line in content.splitlines() if line.startswith("Verdict:"))
+        self.assertTrue(
+            verdict_line.startswith('Verdict: Write the body to "$GHFLOW_SESSION_DIR/verdict.md"'),
+            verdict_line,
+        )
 
     def test_write_handoff_with_runner_tailors_scope_and_return(self):
         tmp = Path(tempfile.mkdtemp())
