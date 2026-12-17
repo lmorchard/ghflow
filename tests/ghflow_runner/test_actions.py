@@ -9,6 +9,46 @@ setUpModule = _support.setUpModule
 tearDownModule = _support.tearDownModule
 
 
+class PrListTransportTests(unittest.TestCase):
+    """`pr list` must exist in the transport the publication guard calls (#535).
+
+    The guard's earlier tests faked the CLI call, so a transport that never
+    implemented `list` looked healthy while every publish failed before
+    `pr create` and no PR could be opened at all.
+    """
+
+    rows = [{"number": 9, "url": "https://github.com/o/r/pull/9", "headRefName": "issue-8-parent"}]
+
+    def test_pr_list_reaches_github_and_returns_the_rows(self):
+        with patch.object(runner_action, "run_gh", return_value=self.rows) as gh:
+            result, code = runner_action.run_cli(
+                "pr", "list", "--repo", "o/r", "--state", "open", "--limit", "100",
+                "--json", "number,url,headRefName")
+        self.assertEqual(code, 0)
+        self.assertEqual(result, self.rows)
+        self.assertEqual(gh.call_args[0][0], ["pr", "list", "--repo", "o/r", "--state", "open",
+                                             "--limit", "100", "--json", "number,url,headRefName"])
+
+    def test_pr_list_without_repo_is_an_error(self):
+        result, code = runner_action.run_cli("pr", "list", "--state", "open")
+        self.assertEqual(code, 1)
+        self.assertIn("--repo is required", json.dumps(result))
+
+    def test_a_failed_scan_is_reported_not_treated_as_no_pr(self):
+        with patch.object(runner_action, "run_gh", side_effect=runner_action.GhError("boom")):
+            result, code = runner_action.run_cli("pr", "list", "--repo", "o/r", "--state", "open")
+        self.assertEqual(code, 1)
+        self.assertIn("boom", json.dumps(result))
+
+    def test_the_publication_scan_finds_a_branch_only_link_through_the_real_dispatcher(self):
+        with patch.object(runner_action, "run_gh", return_value=self.rows):
+            found = runner_workspace.find_issue_open_pr(
+                "o/r", "https://github.com/o/r/issues/8", "issue-8-child", None,
+                cli_fn=runner_action.run_cli)
+        self.assertEqual(found, {"number": 9, "url": "https://github.com/o/r/pull/9",
+                                 "head_branch": "issue-8-parent"})
+
+
 class RunnerActionTests(unittest.TestCase):
     """The action executor owns one complete step and returns before the next."""
 

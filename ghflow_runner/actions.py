@@ -41,7 +41,7 @@ from ghflow_core.board import board_set_status_guarded
 from ghflow_core.pr import parse_pr, pr_body, pr_create, pr_ready
 from ghflow_core.transport import (GhError, bare_gh_login, checkout_repo, guard_primary_checkout,
                                    identity_env, is_git_commit_command, parse_issue, resolve_identity,
-                                   resolve_identity_or_none)
+                                   resolve_identity_or_none, run_gh)
 
 from . import monitor as monitor_mod
 from . import narrative
@@ -241,6 +241,22 @@ def _pr(words, cwd):
     if sub == "files":
         repo, number = parse_pr(positionals[0], flags.get("repo"))
         return observe_core.pr_changed_files(repo, number)
+    if sub == "list":
+        # The runner's publication guard scans a repository's open PRs before
+        # creating another one (#535), and it reaches GitHub through this
+        # transport. Without this branch the scan failed every publish with
+        # "Unknown pr subcommand 'list'" and no PR could be created at all.
+        if not flags.get("repo"):
+            return _cli_error("--repo is required for pr list.")
+        args = ["pr", "list", "--repo", flags["repo"]]
+        for name in ("state", "limit", "search", "head", "base", "json"):
+            value = flags.get(name)
+            if value is not None and value is not True:
+                args += [f"--{name}", str(value)]
+        try:
+            return run_gh(args), 0
+        except GhError as error:
+            return _cli_error(str(error))
     return _cli_error(f"Unknown pr subcommand {sub!r}.")
 
 
