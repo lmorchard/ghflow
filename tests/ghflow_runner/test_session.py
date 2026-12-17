@@ -1,5 +1,7 @@
 """Controller session unit tests (split from test_run_queue.py)."""
 
+import shutil
+
 from tests.ghflow_runner import support as _support
 from tests.ghflow_runner.support import *  # noqa: F401,F403
 
@@ -565,6 +567,129 @@ class SessionHookInstallTests(_NoGitConfigEnvMixin, unittest.TestCase):
             self.assertTrue(env.get("GHFLOW_SESSION"))
             configured = run("config", "--local", "--get", "core.hooksPath").stdout.strip()
             self.assertEqual(Path(configured).resolve(), (notes / "hooks").resolve())
+
+
+class PrimaryGitGuardTests(unittest.TestCase):
+    """The session-scoped `git` shim refuses a write against the primary checkout (#548)."""
+
+    def make_repo(self, tmp, name="primary"):
+        repo = Path(tmp) / name
+        repo.mkdir()
+        run = lambda *args: subprocess.run(["git", *args], cwd=repo, check=True,
+                                           capture_output=True, text=True)
+        run("init", "-q", "-b", "main")
+        run("config", "user.email", "t@example.com")
+        run("config", "user.name", "Test")
+        (repo / "file.txt").write_text("one\n", encoding="utf-8")
+        run("add", "file.txt")
+        run("commit", "-q", "-m", "one")
+        first = run("rev-parse", "HEAD").stdout.strip()
+        (repo / "file.txt").write_text("two\n", encoding="utf-8")
+        run("commit", "-q", "-am", "two")
+        return repo, run, first
+
+    def install(self, tmp, primary):
+        session_dir = Path(tmp) / "session"
+        session_dir.mkdir()
+        guard, log = runner_session.write_primary_git_guard(
+            session_dir, primary, shutil.which("git"))
+        return guard, log
+
+    def run_shim(self, guard, primary, argv):
+        env = dict(os.environ)
+        env["PATH"] = f"{guard.parent}{os.pathsep}{env.get('PATH', '')}"
+        return subprocess.run([str(guard), *argv], cwd=primary, capture_output=True,
+                              text=True, env=env)
+
+    def test_shim_refuses_checkout_in_primary_and_logs_it(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            primary, run, first = self.make_repo(tmp)
+            before = run("status", "--porcelain").stdout
+            guard, log = self.install(tmp, primary)
+            proc = self.run_shim(guard, primary, ["checkout", first, "--", "file.txt"])
+            self.assertEqual(proc.returncode, 1)
+            self.assertIn("primary checkout", proc.stderr)
+            self.assertEqual(run("status", "--porcelain").stdout, before)
+            self.assertEqual((primary / "file.txt").read_text(encoding="utf-8"), "two\n")
+            lines = [line for line in log.read_text(encoding="utf-8").splitlines() if line.strip()]
+            self.assertEqual(len(lines), 1)
+            self.assertIn("checkout", lines[0])
+
+    def test_shim_allows_a_read_in_the_primary(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            primary, run, first = self.make_repo(tmp)
+            guard, _ = self.install(tmp, primary)
+            proc = self.run_shim(guard, primary, ["show", f"{first}:file.txt"])
+            self.assertEqual(proc.returncode, 0)
+            self.assertEqual(proc.stdout, "one\n")
+
+    def test_shim_allows_a_write_in_a_linked_worktree(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            primary, run, first = self.make_repo(tmp)
+            worktree = Path(tmp) / "linked"
+            run("worktree", "add", "-q", str(worktree), "HEAD")
+            (worktree / "file.txt").write_text("worktree change\n", encoding="utf-8")
+            guard, log = self.install(tmp, primary)
+            env = dict(os.environ)
+            env["PATH"] = f"{guard.parent}{os.pathsep}{env.get('PATH', '')}"
+            proc = subprocess.run([str(guard), "checkout", "--", "file.txt"],
+                                  cwd=worktree, capture_output=True, text=True, env=env)
+            self.assertEqual(proc.returncode, 0)
+            self.assertEqual((worktree / "file.txt").read_text(encoding="utf-8"), "two\n")
+            self.assertFalse(log.exists())
+
+    def test_session_env_prepends_the_guard_bin(self):
+        """run_session puts session_dir/bin first on PATH and exports the primary."""
+        captured = {}
+
+        class FakeStdout:
+            def fileno(self):
+                return 0
+
+            def __iter__(self):
+                return iter(())
+
+            def readline(self):
+                return ""
+
+            def close(self):
+                pass
+
+        real_popen = subprocess.Popen
+        real_git = shutil.which("git")
+
+        def fake_popen(cmd, **kwargs):
+            if cmd and cmd[0] in ("git", real_git):
+                return real_popen(cmd, **kwargs)
+            captured["env"] = kwargs.get("env")
+            return SimpleNamespace(stdout=FakeStdout(), poll=MagicMock(return_value=0),
+                                   wait=MagicMock(return_value=0), returncode=0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            primary, run, first = self.make_repo(tmp)
+            notes = Path(tmp) / "notes"
+            notes.mkdir()
+            skill = notes / "skill"
+            skill.mkdir()
+            (skill / "SKILL.md").write_text("# skill\n", encoding="utf-8")
+            worktree = Path(tmp) / "linked"
+            run("worktree", "add", "-q", str(worktree), "HEAD")
+            options = {"cwd": str(primary), "session_cwd": str(worktree),
+                       "skill_dir": str(skill), "model": None,
+                       "refuse_primary_writes": True}
+
+            def fake_cli(*args, cwd=None):
+                return {"dispatch_prompt": "do it"}, 0
+
+            with patch("ghflow_runner.loop.worker_major", return_value=1), \
+                 patch("ghflow_runner.session.subprocess.Popen", side_effect=fake_popen), \
+                 contextlib.redirect_stdout(io.StringIO()):
+                run_session("review-changes", "https://github.com/o/r/issues/1",
+                            notes, options, cli_fn=fake_cli)
+            env = captured.get("env") or {}
+            self.assertTrue(env.get("PATH", "").startswith(str(notes)))
+            self.assertIn(f"{os.sep}bin{os.pathsep}", env["PATH"])
+            self.assertEqual(env.get("GHFLOW_PRIMARY_CHECKOUT"), str(primary.resolve()))
 
 
 class LocalModelTests(unittest.TestCase):

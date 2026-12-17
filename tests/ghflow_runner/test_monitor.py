@@ -325,6 +325,35 @@ class SessionTailTests(unittest.TestCase):
         names = {entry["name"]: entry for entry in running.checks}
         self.assertNotIn("review_turn_budget", names)
 
+    def test_verdict_tail_check_fails_after_the_threshold(self):
+        # #538: a review stopped on its post-verdict tail records a failed
+        # check naming the turns and the shared threshold.
+        running = monitor.Monitor(".", write=False)
+        record = self.observation(step="review-changes", mutating_calls=0,
+                                  non_mutating_calls=21, last_mutation_turn=None,
+                                  total_turns=21, last_info_turn=20,
+                                  review_turn_budget=20, budget_hit=False,
+                                  last_verdict_turn=1, verdict_tail_hit=True)
+        running.session_end("review-changes", False, "verdict tail", "ses_1", None,
+                            observation=record)
+        names = {entry["name"]: entry for entry in running.checks}
+        self.assertEqual(names["review_verdict_tail"]["state"], monitor.FAIL)
+        evidence = names["review_verdict_tail"]["evidence"]
+        self.assertEqual(evidence["threshold"], monitor.TAIL_STALL_TURNS)
+        self.assertEqual(evidence["turns_since_last_verdict"], 20)
+        self.assertTrue(evidence["verdict_tail_hit"])
+        self.assertIn("past its verdict", names["review_verdict_tail"]["message"])
+        self.assertIn("review_verdict_tail", {a["name"] for a in running.alerts()})
+
+    def test_verdict_tail_check_absent_without_a_verdict(self):
+        # A review that never posted a verdict has no anchor: no check.
+        running = monitor.Monitor(".", write=False)
+        record = self.observation(step="review-changes", review_turn_budget=20)
+        running.session_end("review-changes", True, "", "ses_1", None,
+                            observation=record)
+        names = {entry["name"]: entry for entry in running.checks}
+        self.assertNotIn("review_verdict_tail", names)
+
     def test_snapshot_and_markdown_render_the_session_tail(self):
         with tempfile.TemporaryDirectory() as tmp:
             running = monitor.Monitor(tmp, write=True)

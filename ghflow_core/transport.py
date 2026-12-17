@@ -404,6 +404,32 @@ def _git_invocation(command):
     return (command[index] if index < len(command) else None), changes, work_tree
 
 
+def git_global_prefix(command):
+    """Return the Git global option tokens before the subcommand.
+
+    These are the tokens a caller must keep when it re-runs the same
+    invocation with a different subcommand: ``-C path``, ``-c key=value``,
+    ``--work-tree=path``, and every other option, in order. Returns an empty
+    list when the command does not invoke Git directly.
+    """
+    if not command or os.path.basename(command[0]) not in {"git", "git.exe"}:
+        return []
+    index = 1
+    while index < len(command):
+        token = command[index]
+        if token == "--":
+            return list(command[1:index])
+        if token in {"-C", "-c", "--git-dir", "--work-tree", "--namespace",
+                     "--super-prefix", "--config-env"}:
+            index += 2
+            continue
+        if token.startswith("-"):
+            index += 1
+            continue
+        return list(command[1:index])
+    return list(command[1:])
+
+
 def git_subcommand(command):
     """Return the Git subcommand of a direct invocation, or None.
 
@@ -468,6 +494,34 @@ def guard_primary_checkout(command, *, allow_primary=False, cwd=None, git=None):
             "or pass --allow-primary for a deliberate primary-checkout change."
         )
     return None
+
+
+def guard_readonly_checkout(command, *, primary, cwd=None, git=None):
+    """Refuse a Git write against the primary checkout, regardless of branch.
+
+    A review session must not change the user's checkout at all, so this guard
+    is stricter than ``guard_primary_checkout``: it does not inspect the
+    branch. Returns an error message naming the supported read, or None when
+    the command may run. ``primary`` is the primary checkout path to protect.
+    """
+    from ghflow_core import facts
+
+    if not is_git_write_command(command):
+        return None
+    git = git or facts.run_git
+    start = git_start_directory(command, cwd)
+    try:
+        top = Path(git(["rev-parse", "--show-toplevel"], start).strip()).resolve()
+    except (GhError, OSError, ValueError):
+        return None
+    if top != Path(primary).resolve():
+        return None
+    return (
+        f"Refusing `git {git_subcommand(command)}` in the primary checkout "
+        f"'{Path(primary).resolve()}': this session is read-only there. "
+        "Read an older revision with `git show <sha>:<path>`, or work in the "
+        "detached review worktree from `review prepare`."
+    )
 
 
 PR_URL_PATTERN = r"https://github\.com/([^/]+/[^/]+)/pull/(\d+)"

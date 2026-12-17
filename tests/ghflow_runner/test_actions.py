@@ -1408,9 +1408,9 @@ class PublishingStepHeadGuardTests(unittest.TestCase):
         self.assertIn("Fix these failing checks:\nFailing checks: lint.", directive)
 
     def test_retryable_agent_error_park_resets_the_board_to_ready(self):
-        # #509: a retryable agent-error park means the next run retries this
-        # issue, so the board must go back to Ready. In progress -> Ready is
-        # a backward move, so the call carries --allow-backward.
+        # #509/#575: a retryable agent-error park means the next run retries
+        # this issue, so the board must go back to Ready. In progress -> Ready
+        # is a backward move, so the call carries --allow-backward.
         state = self._state()
         sessions, parks, board_calls = [], [], []
         probes = []
@@ -1457,10 +1457,11 @@ class PublishingStepHeadGuardTests(unittest.TestCase):
         self.assertIn("--allow-backward", call)
         self.assertEqual(call[call.index("--owner") + 1], "o")
         self.assertEqual(call[call.index("--project") + 1], "6")
-        self.assertIn("Reset", out.getvalue())
+        self.assertIn("Moved", out.getvalue())
 
-    def test_escalated_agent_error_park_leaves_the_board_unchanged(self):
-        # An escalated park waits for a person, so the board stays where it is.
+    def test_escalated_agent_error_park_moves_the_board_to_backlog(self):
+        # #575: an escalated park waits for a person, so the card leaves In
+        # progress for Backlog instead of staying where the run left it.
         state = self._state()
         sessions, parks, board_calls = [], [], []
         probes = []
@@ -1501,7 +1502,11 @@ class PublishingStepHeadGuardTests(unittest.TestCase):
                                       "--no-notebook", "--no-symbol-indexing", "--notes-dir", tmp])
         self.assertEqual(ret, 0)
         self.assertTrue(parks, "the issue must park")
-        self.assertEqual(board_calls, [], "an escalated park must not move the board")
+        self.assertEqual(len(board_calls), 1)
+        call = board_calls[0]
+        self.assertEqual(call[call.index("--status") + 1], "Backlog")
+        self.assertIn("--allow-backward", call)
+        self.assertIn("to Backlog", out.getvalue())
 
     def test_pushed_failed_attempt_then_noop_retry_does_not_park(self):
         state = self._state()

@@ -38,7 +38,8 @@ from ghflow_core.scheduling import triage
 from ghflow_core.scheduling.triage import (triage_bucket, triage_citations, triage_edit_edge, triage_list,
                                            triage_open_children, triage_status, triage_verify_citations)
 from ghflow_core.pr import parse_pr
-from ghflow_core.transport import (GhError, IdentityError, git_subcommand, guard_primary_checkout, identity_env,
+from ghflow_core.transport import (GhError, IdentityError, git_global_prefix, git_subcommand,
+                                   guard_primary_checkout, guard_readonly_checkout, identity_env,
                                    is_git_commit_command, is_git_write_command, parse_issue,
                                    resolve_identity, run_gh)
 from ghflow_core.worktree import (review_cleanup, review_prepare, worktree_create, worktree_prepare,
@@ -158,6 +159,37 @@ class PrimaryCheckoutGuardTests(unittest.TestCase):
                 ["git", "commit"], allow_primary=True, cwd="/tmp/repo", git=self._fake_git()
             )
         )
+
+    def test_git_global_prefix_extracts_tokens_before_subcommand(self):
+        self.assertEqual(git_global_prefix(["git", "-C", "/x", "commit", "-m", "y"]),
+                         ["-C", "/x"])
+        self.assertEqual(git_global_prefix(["git", "--work-tree=/x", "show", "HEAD"]),
+                         ["--work-tree=/x"])
+        self.assertEqual(git_global_prefix(["git", "status"]), [])
+        self.assertEqual(git_global_prefix(["echo", "git"]), [])
+
+    def test_readonly_guard_refuses_a_feature_branch_in_primary(self):
+        """A write in the primary is refused even on a non-default branch."""
+        message = guard_readonly_checkout(["git", "checkout", "abc", "--", "f.py"],
+                                          primary="/tmp/repo", cwd="/tmp/repo",
+                                          git=self._cwd_aware_git([]))
+        self.assertIn("primary checkout", message)
+        self.assertIn("git show <sha>:<path>", message)
+
+    def test_readonly_guard_allows_a_linked_worktree(self):
+        self.assertIsNone(
+            guard_readonly_checkout(["git", "checkout", "--", "f.py"],
+                                    primary="/tmp/repo", cwd="/tmp/wt",
+                                    git=self._cwd_aware_git([]))
+        )
+
+    def test_readonly_guard_allows_a_read_command(self):
+        git = self._cwd_aware_git([])
+        for sub in ("show", "diff", "status"):
+            self.assertIsNone(
+                guard_readonly_checkout(["git", sub], primary="/tmp/repo", cwd="/tmp/repo", git=git),
+                sub,
+            )
 
     def test_cli_refuses_before_child(self):
         ident = {"login": "Bot", "name": "Bot", "email": "b@example.com", "token_file": None,

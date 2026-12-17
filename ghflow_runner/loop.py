@@ -45,6 +45,7 @@ from ghflow_core.facts import strip_jsonc
 from ghflow_core.park import AGENT_ERROR_LABEL
 from ghflow_core.scheduling import scheduler, state_cache
 from ghflow_core.scheduling.scheduler import auto_merge_eligible, is_verdict_blocking, next_step
+from ghflow_core.transport import checkout_repo as resolve_checkout_repo
 
 DEFAULT_FLOOR_MINUTES = 30
 CORRECTION_LIMIT = 2
@@ -1700,17 +1701,65 @@ def find_base_pr(child_ref, children, cli_fn=run_cli, cwd=None, child_state=None
 
 def set_board_status(issue_ref, status, owner=None, project=None, cli_fn=run_cli, cwd=None,
                      allow_backward=False):
-    """Move an issue to a status on the project board, ignoring errors if unconfigured."""
+    """Move an issue to a status on the project board.
+
+    Returns True when the write ran, and False when the board is unconfigured
+    or the write failed. It never raises, so a caller can record the failure
+    without failing the surrounding action.
+    """
     if not owner or not project:
-        return
+        return False
     args = ["board", "set-status", str(issue_ref), "--owner", owner, "--project", str(project),
             "--status", status]
     if allow_backward:
         args.append("--allow-backward")
     try:
-        cli_fn(*args, cwd=cwd)
+        result = cli_fn(*args, cwd=cwd)
     except Exception:
-        pass
+        return False
+    if isinstance(result, tuple) and len(result) == 2:
+        return result[1] == 0
+    return True
+
+
+def park_board_target(kind, out):
+    """Return the board Status a park leaves an issue in (#575).
+
+    Every park takes the card out of ``In progress``, so the board tells the
+    truth and a repaired label returns the issue to selection. A park that
+    keeps the issue selectable goes back to ``Ready``: a time park resumes
+    after the budget resets, and a retryable agent-error park retries on the
+    next run. A park that waits for a person goes to ``Backlog``: an open
+    question, a blocker, or an agent error that escalated past its retry
+    limit.
+    """
+    if kind == "time":
+        return "Ready"
+    if kind == "agent-error" and isinstance(out, dict) and out.get("retryable"):
+        return "Ready"
+    return "Backlog"
+
+
+def move_parked_issue(issue_url, kind, out, owner=None, project=None, cli_fn=run_cli, cwd=None):
+    """Move a just-parked issue out of the In progress column (#575).
+
+    The move is best effort: a failed write warns and never fails the park.
+    Returns the target status and whether the write ran.
+    """
+    if not owner or not project:
+        return None, False
+    target = park_board_target(kind, out)
+    # The board order is Backlog, Ready, In progress, In review, Done, so
+    # In progress -> Ready needs --allow-backward.
+    moved = set_board_status(issue_url, target, owner, project, cli_fn=cli_fn, cwd=cwd,
+                             allow_backward=True)
+    if moved:
+        print(f"[{time.strftime('%X')}] Moved {issue_url} to {target} on the board "
+              f"after a {kind} park", flush=True)
+    else:
+        print(f"[{time.strftime('%X')}] Could not move {issue_url} to {target} on the board "
+              f"after a {kind} park; the park itself stands.", flush=True)
+    return target, moved
 
 
 def reconcile_selected_prs(records, states=None, owner=None, project=None, cli_fn=run_cli, cwd=None):
@@ -1906,6 +1955,9 @@ FAILURE_CAUSES = (
      "the step reached its context limit"),
     ("turn limit", "turn limit",
      "the step reached its turn limit"),
+    ("after its verdict", "verdict tail",
+     "the review session was stopped after too many turns without a new tool "
+     "result following its verdict"),
     ("no-mutation tail", "write-free tail",
      "the session was stopped after too many turns without a write"),
     ("turn budget", "review turn budget",
@@ -3877,6 +3929,8 @@ def launch_detached(argv, out, log_path=None, *, model, review_model, hours, flo
         "allow_remote_models": bool(allow_remote_models),
         "auto_merge": bool(auto_merge),
         "controller_checkout": str(controller_checkout),
+        "checkout_path": str(Path(controller_checkout).resolve()),
+        "checkout_repo": resolve_checkout_repo(controller_checkout),
         "checkout_head": head.strip() if isinstance(head, str) else None,
         "ready_depth_at_launch": ready_depth_at_launch,
     }
@@ -4322,15 +4376,14 @@ def run(args, raw_argv, exclude, parser):
         last_park["out"] = out
         if code != 0:
             park_failures.append({"issue": issue_url, "reason": text, "output": out})
-        elif kind == "agent-error" and isinstance(out, dict) and out.get("retryable"):
-            # A retryable agent-error park means the next run retries this
-            # issue (#509). Move it back to Ready so the queue picks it up;
-            # the board order is Backlog, Ready, In progress, In review,
-            # Done, so In progress -> Ready needs --allow-backward.
-            set_board_status(issue_url, "Ready", owner, project,
-                             cli_fn=run_cli, cwd=options.get("cwd"), allow_backward=True)
-            print(f"[{time.strftime('%X')}] Reset {issue_url} to Ready on the board "
-                  f"after a retryable agent-error park", flush=True)
+        else:
+            # #575: take the card out of In progress on every park. A parked
+            # issue that keeps a selectable label (a time park or a retryable
+            # agent-error) returns to Ready so the next run selects it; an
+            # issue that waits for a person goes to Backlog. A failed move
+            # warns and never fails the park.
+            move_parked_issue(issue_url, kind, out, owner, project,
+                              cli_fn=run_cli, cwd=options.get("cwd"))
         return code
 
     def issue_key(record):

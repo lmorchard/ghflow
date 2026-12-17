@@ -57,6 +57,26 @@ MUTATING_TOOLS = ("edit", "write")
 BACKGROUND_JOB_PATTERN = re.compile(
     r"Command moved to the background \(shell ID: ([^)\s]+)\)")
 
+# The one shell call that closes a review is ``review verdict`` with its
+# required ``--verdict`` flag. That post anchors the review's post-verdict
+# tail (#538). The command token matters: the directive text also names the
+# command, so a bare phrase match would anchor on a grep of that text.
+REVIEW_VERDICT_POST_PATTERN = re.compile(r"(?:^|\s)review\s+verdict(?:\s|$)")
+
+
+def is_review_verdict_post(tool_name, command):
+    """Return whether a tool call published a review verdict (#538).
+
+    Only a ``shell`` call to ``review verdict`` carrying ``--verdict`` counts:
+    that is the command the handoff tells the review to publish. A read that
+    merely quotes the phrase does not carry the flag and does not anchor.
+    """
+    if tool_name != "shell" or not isinstance(command, str):
+        return False
+    if "--verdict" not in command:
+        return False
+    return REVIEW_VERDICT_POST_PATTERN.search(command) is not None
+
 SESSION_HOOK = "prepare-commit-msg"
 SESSION_HOOK_SCRIPT = """#!/bin/sh
 # Add the ghflow session trailer and keep the repository's own hooks.
@@ -295,6 +315,64 @@ def session_git_environment(notes_dir, session_log, session_cwd):
     return env
 
 
+PRIMARY_WRITE_REFUSAL_LOG = "primary-write-refusals.log"
+
+# A session-scoped `git` shim for read-only review sessions (#548). Git has no
+# hook for a path checkout, reset, or branch switch, so the write must be
+# intercepted before `git` runs. The shim scopes by repository: it refuses a
+# write only when the effective toplevel is the primary checkout, so writes
+# inside temporary fixture repositories still work.
+PRIMARY_GIT_GUARD_SCRIPT = '''#!{python}
+"""Refuse a Git write against the primary checkout in a read-only session."""
+import os
+import sys
+import time
+
+sys.path.insert(0, {source_root!r})
+from ghflow_core.transport import git_global_prefix, guard_readonly_checkout
+
+_real_git = {real_git!r}
+_primary = {primary!r}
+_log = {log!r}
+
+argv = sys.argv[1:]
+message = guard_readonly_checkout(["git", *argv], primary=_primary, cwd=os.getcwd())
+if message:
+    with open(_log, "a", encoding="utf-8") as handle:
+        handle.write(f"{{int(time.time())}}\\tgit {{' '.join(argv)}}\\n")
+    sys.stderr.write(message + "\\n")
+    sys.exit(1)
+os.execv(_real_git, [_real_git, *argv])
+'''
+
+
+def write_primary_git_guard(session_dir, primary, real_git, source_root=None, python=None):
+    """Write the executable ``git`` shim that refuses a primary-checkout write.
+
+    Returns the shim path and the refusal-log path. The caller prepends the
+    shim's directory to the session ``PATH`` so the worker's shell resolves
+    ``git`` to it. ``source_root`` is the directory that holds the
+    ``ghflow_core`` package the shim imports.
+    """
+    bin_dir = Path(session_dir) / "bin"
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    guard = bin_dir / "git"
+    log = Path(session_dir) / PRIMARY_WRITE_REFUSAL_LOG
+    root = Path(source_root) if source_root else Path(__file__).resolve().parent.parent
+    guard.write_text(
+        PRIMARY_GIT_GUARD_SCRIPT.format(
+            python=python or sys.executable,
+            source_root=str(root),
+            real_git=str(real_git),
+            primary=str(Path(primary).resolve()),
+            log=str(log),
+        ),
+        encoding="utf-8",
+    )
+    guard.chmod(0o755)
+    return guard, log
+
+
 def terminate_worker_tree(proc, grace_seconds=10):
     """Terminate a worker and every process it spawned.
 
@@ -489,6 +567,22 @@ def run_session(step, issue_url, notes_dir, options, cli_fn=None, log_hook=None,
     session_log = notes_dir / f"session-{step}-{stamp}.log"
     if not remote_worker:
         env.update(session_git_environment(notes_dir, session_log, session_cwd))
+    # A read-only review session gets a session-scoped `git` shim that refuses
+    # a write against the primary checkout (#548). The worker's shell resolves
+    # `git` to the shim because its directory is first on PATH. A remote
+    # worker's filesystem is not the controller's, so the shim cannot reach it
+    # and the guard is installed only for a local session.
+    primary_write_log = None
+    if options.get("refuse_primary_writes") and not remote_worker and primary_cwd:
+        real_git = shutil.which("git")
+        if real_git:
+            guard, refusal_log = write_primary_git_guard(session_dir, primary_cwd, real_git)
+            env["PATH"] = f"{guard.parent}{os.pathsep}{env.get('PATH', '')}"
+            env["GHFLOW_PRIMARY_CHECKOUT"] = str(Path(primary_cwd).resolve())
+            primary_write_log = refusal_log
+        else:
+            print(f"[{time.strftime('%X')}] Could not find a real `git` to guard the "
+                  f"primary checkout; the review is unguarded", flush=True)
     print(f"[{time.strftime('%X')}] Logging session output to {session_log}")
     if options.get("session_cwd") and not remote_worker:
         print(f"[{time.strftime('%X')}] Session cwd: {options['session_cwd']}", flush=True)
@@ -556,7 +650,8 @@ def run_session(step, issue_url, notes_dir, options, cli_fn=None, log_hook=None,
     tail = {"mutating": 0, "non_mutating": 0, "last_mutation_turn": None,
             "last_tool": None, "cap_hit": False,
             "last_info_turn": None, "last_tool_key": None, "budget_hit": False,
-            "background": set(), "waiting_turns": 0}
+            "background": set(), "waiting_turns": 0,
+            "last_verdict_turn": None, "verdict_tail_hit": False}
     monitor_interval = options.get("monitor_interval", monitor_mod.DEFAULT_INTERVAL_SECONDS)
     last_sample = start_ts
 
@@ -633,6 +728,21 @@ def run_session(step, issue_url, notes_dir, options, cli_fn=None, log_hook=None,
                                     f"since turn {tail['last_mutation_turn']}; "
                                     f"threshold {monitor_mod.TAIL_STALL_TURNS})")
                 elif (enforce_review_budget and not abort_reason
+                        and tail["last_verdict_turn"] is not None
+                        and step_num - tail["last_verdict_turn"] >= monitor_mod.TAIL_STALL_TURNS):
+                    # After a review posts its verdict, the same no-mutation
+                    # tail the publishing steps use applies (#538): a different
+                    # command each turn resets the novelty budget, so without
+                    # this anchor a re-reading tail runs unbounded. Stop the
+                    # session and fail the step, so an over-budget review is not
+                    # reported as reviewed.
+                    since = step_num - tail["last_verdict_turn"]
+                    tail["verdict_tail_hit"] = True
+                    abort_reason = (f"Review stopped: no-mutation tail after its verdict "
+                                    f"({since} turns since the verdict at turn "
+                                    f"{tail['last_verdict_turn']}; "
+                                    f"threshold {monitor_mod.TAIL_STALL_TURNS})")
+                elif (enforce_review_budget and not abort_reason
                         and tail["last_info_turn"] is not None
                         and step_num - tail["last_info_turn"] >= review_turn_budget):
                     # The review spent this many turns since its last new tool
@@ -671,6 +781,11 @@ def run_session(step, issue_url, notes_dir, options, cli_fn=None, log_hook=None,
                 tail["last_info_turn"] = step_num
             tail["last_tool_key"] = info_key
             tail["last_tool"] = tool_name
+            if is_review_verdict_post(tool_name, tool_in.get("command")):
+                # The verdict post anchors the review's post-verdict tail
+                # (#538): the session stops once that tail reaches the
+                # threshold.
+                tail["last_verdict_turn"] = step_num
             if tool_name in MUTATING_TOOLS:
                 tail["mutating"] += 1
                 tail["last_mutation_turn"] = step_num
@@ -827,6 +942,12 @@ def run_session(step, issue_url, notes_dir, options, cli_fn=None, log_hook=None,
         if change:
             print(f"[{time.strftime('%X')}] Warning: the primary checkout changed during the session. "
                   f"Work only in the task worktree.", flush=True)
+    if primary_write_log is not None and primary_write_log.exists():
+        refusals = [line for line in primary_write_log.read_text(encoding="utf-8").splitlines()
+                    if line.strip()]
+        if refusals:
+            print(f"[{time.strftime('%X')}] Refused primary-checkout Git write(s): "
+                  + "; ".join(refusals), flush=True)
     success = proc.returncode == 0 and not abort_reason and not last_error
     failure_reason = abort_reason
     if not success and not failure_reason:
@@ -855,7 +976,9 @@ def run_session(step, issue_url, notes_dir, options, cli_fn=None, log_hook=None,
             last_info_turn=tail["last_info_turn"],
             review_turn_budget=review_turn_budget if enforce_review_budget else None,
             budget_hit=tail["budget_hit"],
-            waiting_turns=tail["waiting_turns"])
+            waiting_turns=tail["waiting_turns"],
+            last_verdict_turn=tail["last_verdict_turn"],
+            verdict_tail_hit=tail["verdict_tail_hit"])
         session_monitor.session_end(step, success, failure_reason or "", session_id,
                                     session_log, observation=observation)
         session_monitor.write(force=True)
