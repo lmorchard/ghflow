@@ -246,6 +246,18 @@ class SessionTailTests(unittest.TestCase):
         self.assertEqual(record["turns_since_last_mutation"], 12)
         self.assertEqual(record["write_ratio"], 0.0)
 
+    def test_waiting_turns_are_subtracted_from_the_tail(self):
+        # #547: turns spent waiting on a background gate do not charge the
+        # tail, so the monitor must agree with the runner's stop rule.
+        record = self.observation(waiting_turns=20)
+        self.assertEqual(record["waiting_turns"], 20)
+        self.assertEqual(record["turns_since_last_mutation"], 0)
+        running = monitor.Monitor(".", write=False)
+        running.session_end("implement-issue", True, "", "ses_1", None,
+                            observation=record)
+        names = {entry["name"]: entry for entry in running.checks}
+        self.assertNotIn("session_tail_stall", names)
+
     def test_stall_alert_fires_at_the_named_threshold(self):
         running = monitor.Monitor(".", write=False)
         record = self.observation(total_turns=50, last_mutation_turn=30)  # exactly 20

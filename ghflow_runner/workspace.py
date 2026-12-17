@@ -213,9 +213,10 @@ def publish_committed(issue_url, title, worktree, repo, notes_dir, options, base
     function makes carries the session trailer when ``session_ref`` is given.
 
     Return the opened PR dict on success, or an outcome dict so a caller can
-    tell a genuine no-op (``{"outcome": "nothing"}``) from a publish failure
+    tell a genuine no-op (``{"outcome": "nothing"}``) from an open PR that
+    already exists (``{"outcome": "exists", ...}``) or a publish failure
     (``{"outcome": "failed", "reason": ...}``) instead of guessing from ``None``
-    (#383).
+    (#383, #547).
     """
     if not worktree or not worktree.get("path"):
         return {"outcome": "failed", "reason": "no worktree to publish"}
@@ -305,7 +306,10 @@ def publish_committed(issue_url, title, worktree, repo, notes_dir, options, base
         return out
     if code == 3:
         print(f"[{time.strftime('%X')}] An open PR already exists for {branch}; no duplicate created", flush=True)
-        return {"outcome": "nothing"}
+        pr = (out or {}).get("pr") if isinstance(out, dict) else None
+        pr = pr if isinstance(pr, dict) else {}
+        return {"outcome": "exists", "url": pr.get("url"), "number": pr.get("number"),
+                "head": head, "head_branch": branch}
     print(f"[{time.strftime('%X')}] Draft PR creation failed (exit {code}): {out}", flush=True)
     return {"outcome": "failed", "reason": f"draft PR creation failed (exit {code})"}
 

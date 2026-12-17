@@ -504,7 +504,7 @@ def _flush_entry(monitor, entry, state):
         monitor.write(force=True)
 
 
-def no_published_change(step, success, before_head, published_attempt):
+def no_published_change(step, success, before_head, published_attempt, published=None):
     """Return the no-change record when a publishing step published nothing.
 
     ``Session finished (success=True)`` must imply a published change or an
@@ -514,8 +514,12 @@ def no_published_change(step, success, before_head, published_attempt):
     record that names the no-change instead. Only a known no-op
     (``outcome == "nothing"``) triggers the record, so an unknown or failed
     publication keeps its own path, and a PR head that existed before the
-    action is left to the unchanged-head guard.
+    action is left to the unchanged-head guard. An action that published a PR
+    in any attempt never parks as no-change (#547): the retry's ``pr create``
+    can report only that the open PR already exists.
     """
+    if isinstance(published, dict) and (published.get("url") or published.get("head")):
+        return None
     if not (success and step in PUBLISHING_STEPS and not before_head):
         return None
     if not (isinstance(published_attempt, dict)
@@ -1177,6 +1181,7 @@ def run_action(state, step, *, issue_ref, options, deps, monitor, notebook, owne
         directive += (
             f" Write-free tail rule: the runner stops this step's session "
             f"{monitor_mod.TAIL_STALL_TURNS} turns after its last write (a no-mutation tail). "
+            "Turns spent waiting on a backgrounded command do not count. "
             "When your last write is done, finish the coherent change and commit it, or park "
             "with your blocker; a session that ends in a read-only tail fails the step."
         )
@@ -1327,7 +1332,8 @@ def run_action(state, step, *, issue_ref, options, deps, monitor, notebook, owne
         publish_failure = reason
         print(f"[{time.strftime('%X')}] {reason}; retrying once in a fresh "
               f"session with an edit directive", flush=True)
-    reason = no_published_change(step, success, before_head, published_attempt)
+    reason = no_published_change(step, success, before_head, published_attempt,
+                                 published=published)
     if reason:
         print(f"[{time.strftime('%X')}] {reason}", flush=True)
         return finish_park(reason, limit="no published change",
@@ -1392,7 +1398,8 @@ def run_action(state, step, *, issue_ref, options, deps, monitor, notebook, owne
                                evidence=reason, release_required=True,
                                publication=(f"failed: {reason}" if "failed to publish" in reason
                                             else f"unchanged: {reason}"))
-        reason = no_published_change(step, success, before_head, published_attempt)
+        reason = no_published_change(step, success, before_head, published_attempt,
+                                     published=published)
         if reason:
             print(f"[{time.strftime('%X')}] {reason}", flush=True)
             return finish_park(reason, limit="no published change",
