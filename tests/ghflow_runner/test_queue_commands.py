@@ -262,6 +262,8 @@ class QueuePreflightTests(unittest.TestCase):
             subprocess.run(["git", "-C", str(root), *args], check=True,
                            capture_output=True, text=True)
 
+        git("config", "user.email", "t@example.com")
+        git("config", "user.name", "Test")
         git("remote", "add", "origin", origin)
         (root / "file.txt").write_text("content\n", encoding="utf-8")
         git("add", "-A")
