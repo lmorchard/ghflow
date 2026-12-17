@@ -2109,6 +2109,41 @@ class ParentSubIssueTests(unittest.TestCase):
         self.assertTrue(parks, cli_calls)
         self.assertIn("https://github.com/o/r/pull/52", parks[0])
 
+    def test_park_board_target_keeps_selectable_parks_ready(self):
+        self.assertEqual(run_queue.park_board_target("time", {"retryable": False}), "Ready")
+        self.assertEqual(run_queue.park_board_target("agent-error", {"retryable": True}), "Ready")
+        self.assertEqual(run_queue.park_board_target("agent-error", {}), "Backlog")
+        self.assertEqual(run_queue.park_board_target("blocker", {}), "Backlog")
+        self.assertEqual(run_queue.park_board_target("question", {}), "Backlog")
+
+    def test_move_parked_issue_sends_a_question_park_to_backlog(self):
+        calls = []
+
+        def fake_cli(*args, cwd=None):
+            calls.append(args)
+            return {}, 0
+
+        target, moved = run_queue.move_parked_issue(
+            "https://github.com/o/r/issues/1", "question", {}, owner="o", project=12,
+            cli_fn=fake_cli)
+        self.assertEqual(target, "Backlog")
+        self.assertTrue(moved)
+        self.assertEqual(calls[0][calls[0].index("--status") + 1], "Backlog")
+        self.assertIn("--allow-backward", calls[0])
+
+    def test_move_parked_issue_skips_without_a_board(self):
+        calls = []
+
+        def fake_cli(*args, cwd=None):
+            calls.append(args)
+            return {}, 0
+
+        target, moved = run_queue.move_parked_issue(
+            "https://github.com/o/r/issues/1", "time", {}, cli_fn=fake_cli)
+        self.assertIsNone(target)
+        self.assertFalse(moved)
+        self.assertEqual(calls, [])
+
     def test_primary_checkout_warning_in_run_session(self):
         class FakeStdout:
             def __init__(self, lines):
@@ -2717,6 +2752,15 @@ class OneActionDispatchTests(unittest.TestCase):
                          ["https://github.com/o/r/issues/1",
                           "https://github.com/o/r/issues/2"])
         self.assertGreaterEqual(len(calls), 3, "each boundary acquires fresh state")
+
+    def test_an_in_progress_issue_that_a_person_marks_ready_is_selected(self):
+        # #575: a person can restore triage:ready on a card that still sits in
+        # In progress. Selection must admit it instead of waiting for a board
+        # move that the person may never make.
+        first = self.snapshot([self.issue(1, status="In progress", labels=["triage:ready"])])
+        ret, output, steps, _, _ = self.run_main([first, self.snapshot([])])
+        self.assertEqual(ret, 0)
+        self.assertEqual(steps, [("https://github.com/o/r/issues/1", "implement-issue")])
 
     def test_a_late_merge_auto_label_is_a_candidate_without_registration(self):
         done = self.issue(1, status="In review", pr=self.pr(11))
