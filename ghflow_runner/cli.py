@@ -60,6 +60,10 @@ def build_parser():
                              "every 60 seconds for promoted Ready work instead of exiting "
                              "scope-exhausted; one log line per poll, and the deadline "
                              "bounds the wait")
+    parser.add_argument("--reconsider-held", action="store_true", dest="reconsider_held",
+                        help="reconsider each issue this run held, once, when an operator "
+                             "clears the cause mid-run; the run logs that an operator asked, "
+                             "and an unchanged hold still prevents a loop")
     parser.add_argument("--conflict-repair", action="store_true", dest="conflict_repair",
                         help="this run is a merge-train conflict repair: waive the "
                              "triage:needs-attention veto, since that label was applied by the "
