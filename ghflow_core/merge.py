@@ -465,19 +465,34 @@ def merge_auto_reason(repo, number, gh=run_gh):
 
 
 def wait_for_train_checks(repo, number, *, state=observe.pr_state, gh=run_gh, gh_paginated=run_gh_paginated,
-                          identity=None, timeout=1800, poll_interval=15, sleep=time.sleep, now=time.time):
-    """Poll an updated PR until its required checks are green or the deadline passes."""
+                          identity=None, timeout=1800, poll_interval=15, sleep=time.sleep, now=time.time,
+                          progress=None, progress_line=None):
+    """Poll an updated PR until its required checks are green or the deadline passes.
+
+    ``progress`` is the train's progress writer and ``progress_line`` names the
+    current item, so this reports the wait starting and its outcome. Both
+    default to None for a caller that wants no progress.
+    """
+    if progress is not None:
+        progress(f"{progress_line() if progress_line else ''}waiting for checks (timeout {timeout}s).")
     deadline = now() + timeout
     observed = {}
     while True:
         observed, _status = state(repo, number, gh=gh, gh_paginated=gh_paginated, identity=identity)
         if isinstance(observed, dict):
             if observed.get("ci") == "failed":
-                return False, "The required checks failed after the branch update.", observed
+                reason = "The required checks failed after the branch update."
+                if progress is not None:
+                    progress(f"{progress_line() if progress_line else ''}checks failed.")
+                return False, reason, observed
             if (observed.get("ci") == "green" and observed.get("base_behind_by") == 0
                     and observed.get("mergeable") == "MERGEABLE"):
+                if progress is not None:
+                    progress(f"{progress_line() if progress_line else ''}checks green.")
                 return True, "", observed
         if now() >= deadline:
+            if progress is not None:
+                progress(f"{progress_line() if progress_line else ''}checks timed out.")
             return False, f"Timed out after {timeout}s waiting for checks on the updated head.", observed
         sleep(poll_interval)
 
@@ -489,7 +504,7 @@ def pr_merge_train(repo, items, method, authorization, owner=None, project=None,
                    gh_paginated=run_gh_paginated, identity=None,
                    timeout=1800, poll_interval=15, mergeability_timeout=120,
                    sleep=time.sleep, now=time.time, continue_on_conflict=False,
-                   require_auto_label=False, cwd=None, git_run=None):
+                   require_auto_label=False, cwd=None, git_run=None, progress=None):
     """Merge green, self-reviewed PRs in order, updating each onto the new base first.
 
     Each item is checked at its reviewed head, including the ``merge:hold``
@@ -503,6 +518,9 @@ def pr_merge_train(repo, items, method, authorization, owner=None, project=None,
     satisfied: the train records ``already-merged`` and continues (#497).
     With ``continue_on_conflict``, a conflicting PR is recorded in ``conflicts``
     and skipped so independent PRs later in the train still merge.
+    ``progress`` is an optional callable that receives one already-formatted
+    line per item lifecycle event (start, update, wait, outcome) so a working
+    train is distinguishable from a hung one; it defaults to None.
     """
     git_run = git_run or subprocess.run
     if not cwd:
@@ -544,9 +562,19 @@ def pr_merge_train(repo, items, method, authorization, owner=None, project=None,
         result["stopped_at"] = record["pr"]
         return result, status
 
+    def line(text):
+        """Prefix one progress line with the train tag."""
+        return f"[merge-train] {text}"
+
+    def report(text):
+        if progress is not None:
+            progress(line(text))
+
     for index, item in enumerate(parsed):
         record = {"pr": f"{item['repo']}#{item['number']}", "expected_head": item["head"]}
         result["remaining"] = [f"{entry['repo']}#{entry['number']}" for entry in parsed[index + 1:]]
+        item_label = f"item {index + 1}/{len(parsed)} {record['pr']}"
+        report(f"{item_label}: start head {item['head']}.")
 
         observed, read_status = state(item["repo"], item["number"], gh=gh,
                                       gh_paginated=gh_paginated, identity=identity)
@@ -558,6 +586,7 @@ def pr_merge_train(repo, items, method, authorization, owner=None, project=None,
                            "head": observed.get("head"),
                            "reason": (f"The PR was already merged at head {observed.get('head')}; "
                                       "the train counts it as satisfied and moves on.")})
+            report(f"{item_label}: already-merged at {observed.get('head')}.")
             result["items"].append(record)
             continue
         # GitHub recomputes mergeability asynchronously after a base merge; the
@@ -573,20 +602,25 @@ def pr_merge_train(repo, items, method, authorization, owner=None, project=None,
                        "ci": (observed or {}).get("ci") if isinstance(observed, dict) else None,
                        "base_behind_by": (observed or {}).get("base_behind_by") if isinstance(observed, dict) else None,
                        "review": (observed or {}).get("review_summary") if isinstance(observed, dict) else None})
+        report(f"{item_label}: read state head {record['head']} "
+               f"base_behind_by={record['base_behind_by']} ci={record['ci']}.")
 
         hold = merge_hold_reason(item["repo"], item["number"], gh=gh)
         if hold:
             record.update(result="refused", reason=hold)
+            report(f"{item_label}: refused {hold}")
             return stop(record, 3)
         if require_auto_label:
             auto_reason = merge_auto_reason(item["repo"], item["number"], gh=gh)
             if auto_reason:
                 record.update(result="refused", reason=auto_reason)
+                report(f"{item_label}: refused {auto_reason}")
                 return stop(record, 3)
 
         if isinstance(observed, dict) and observed.get("mergeable") == "CONFLICTING":
             record.update(result="conflict", reason="The PR conflicts with its base.")
             result["conflicts"].append(record)
+            report(f"{item_label}: refused {record['reason']}")
             if continue_on_conflict:
                 result["items"].append(record)
                 continue
@@ -609,9 +643,12 @@ def pr_merge_train(repo, items, method, authorization, owner=None, project=None,
                 reason = carry_reason
         if reason:
             record.update(result="refused", reason=reason)
+            report(f"{item_label}: refused {reason}")
             return stop(record, 1 if read_status == 1 else 3)
 
         if (observed or {}).get("base_behind_by"):
+            report(f"{item_label}: update-branch onto the new base at "
+                   f"{observed.get('head')} (behind by {observed.get('base_behind_by')}).")
             try:
                 gh(["api", "-X", "PUT", f"repos/{item['repo']}/pulls/{item['number']}/update-branch",
                     "-f", f"expected_head_sha={observed.get('head')}"])
@@ -621,35 +658,43 @@ def pr_merge_train(repo, items, method, authorization, owner=None, project=None,
                 if isinstance(retried, dict) and retried.get("mergeable") == "CONFLICTING":
                     record.update(result="conflict", reason="The PR conflicts with its base.")
                     result["conflicts"].append(record)
+                    report(f"{item_label}: refused {record['reason']}")
                     if continue_on_conflict:
                         result["items"].append(record)
                         continue
                     return stop(record, 3)
                 record.update(result="update-failed", reason=str(error))
+                report(f"{item_label}: update-branch failed {error}")
                 return stop(record, 1)
             ok, wait_reason, observed = wait_for_train_checks(
                 item["repo"], item["number"], state=state, gh=gh, gh_paginated=gh_paginated,
-                identity=identity, timeout=timeout, poll_interval=poll_interval, sleep=sleep, now=now)
+                identity=identity, timeout=timeout, poll_interval=poll_interval, sleep=sleep, now=now,
+                progress=progress, progress_line=lambda: f"{item_label}: ")
             if not ok:
                 record.update(result="checks-failed", reason=wait_reason)
+                report(f"{item_label}: stopped {wait_reason}")
                 return stop(record, 3)
             if not review_covers_head(observed, item["head"]):
                 record.update(result="refused",
                               reason="No clean review covers the reviewed head after the branch update.")
+                report(f"{item_label}: refused {record['reason']}")
                 return stop(record, 3)
             record.update({"head": observed.get("head"), "ci": observed.get("ci"),
                            "base_behind_by": observed.get("base_behind_by"), "updated": True})
 
         head = (observed or {}).get("head")
+        report(f"{item_label}: merging head {head}.")
         merge_result, merge_status = merge_fn(item["repo"], item["number"], method, head,
                                               gh=gh, gh_text=gh_text, confirm=confirm,
                                               open_pr_guard=open_pr_guard)
         record["merge"] = merge_result
         if merge_status != 0:
             record.update(result="merge-failed", reason=(merge_result or {}).get("errors"))
+            report(f"{item_label}: merge failed {record['reason']}")
             return stop(record, merge_status)
         record.update(result="merged", merge_commit=(merge_result or {}).get("merge_commit"),
                       merged_at=(merge_result or {}).get("merged_at"))
+        report(f"{item_label}: merged {record['merge_commit']}.")
         result["merged"].append({"pr": record["pr"], "merge_commit": record["merge_commit"]})
         if owner and project:
             record["board"] = merge_batch_board(item["repo"], item["number"], owner, project,

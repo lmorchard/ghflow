@@ -498,6 +498,138 @@ class SharedImplementationTests(unittest.TestCase):
         self.assertEqual(plan, ["10=h10"])
 
 
+class ProgressReportingTests(unittest.TestCase):
+    """Per-item progress goes to stderr by default and leaves stdout clean."""
+
+    def _deps(self):
+        def merge_fn(repo, number, method, head, **kwargs):
+            return {"merge_commit": "cafe", "merged_at": "now"}, 0
+
+        heads = {"10": "aaaaaaa", "11": "bbbbbbb"}
+
+        def fake_state(repo, number, **kwargs):
+            return ({"state": "OPEN", "head": heads[str(number)], "is_draft": False,
+                     "mergeable": "MERGEABLE", "ci": "green", "base_behind_by": 0,
+                     "review_summary": {"state": "approved"}, "review_verdicts": []}, 0)
+
+        return dict(
+            open_pr_guard=lambda *args, **kwargs: None,
+            parse_pr_fn=lambda ref, repo: (repo, int(str(ref).split("#")[-1])),
+            parse_issue_fn=lambda ref, repo: (repo, 1),
+            board_write=lambda *args, **kwargs: {},
+            gh=lambda argv: {"closingIssuesReferences": []},
+            gh_text=lambda argv: "",
+            confirm=lambda *args, **kwargs: None,
+            state=fake_state,
+            merge_fn=merge_fn, identity="MokaGnome")
+
+    def test_run_train_defaults_progress_to_stderr_and_keeps_stdout_clean(self):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            result, status = merge_train.run_train(
+                "o/r", [{"pr": "10", "head": "aaaaaaa"}], "squash", "User authorized",
+                **self._deps())
+        self.assertEqual(status, 0)
+        self.assertEqual(out.getvalue(), "")
+        self.assertIn("[merge-train] item 1/1 o/r#10: start", err.getvalue())
+        self.assertIn(": merged cafe.", err.getvalue())
+
+    def test_run_train_accepts_a_custom_progress_writer(self):
+        lines = []
+        result, status = merge_train.run_train(
+            "o/r", [{"pr": "10", "head": "aaaaaaa"}, {"pr": "11", "head": "bbbbbbb"}],
+            "squash", "User authorized", progress=lines.append, **self._deps())
+        self.assertEqual(status, 0)
+        starts = [line for line in lines if ": start" in line]
+        outcomes = [line for line in lines if ": merged " in line]
+        self.assertEqual(len(starts), 2)
+        self.assertEqual(len(outcomes), 2)
+        self.assertLess(lines.index(starts[0]), lines.index(outcomes[0]))
+        self.assertLess(lines.index(starts[1]), lines.index(outcomes[1]))
+
+    def test_run_train_progress_can_be_silenced(self):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            result, status = merge_train.run_train(
+                "o/r", [{"pr": "10", "head": "aaaaaaa"}], "squash", "User authorized",
+                progress=None, **self._deps())
+        self.assertEqual(status, 0)
+        self.assertEqual(err.getvalue(), "")
+
+    def test_cli_merge_train_leaves_progress_to_the_core_default(self):
+        from ghflow.commands import pr as pr_commands
+
+        args = argparse.Namespace(
+            pr_command="merge-train", repo="o/r", method="squash",
+            authorization="User authorized", owner="o", project=6,
+            item=["10=aaaaaaa"], timeout=1800, poll_interval=15.0,
+            continue_on_conflict=False, require_auto_label=False,
+            inline_progress=False)
+
+        seen = {}
+
+        def fake_run_train(*t_args, **kwargs):
+            seen.update(kwargs)
+            return {"merged": [{"pr": "o/r#10", "merge_commit": "m10"}]}, 0
+
+        out, err = io.StringIO(), io.StringIO()
+        with patch.object(merge_train, "run_train", side_effect=fake_run_train), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            status = pr_commands.run(args, argparse.ArgumentParser())
+
+        self.assertEqual(status, 0)
+        # The default leaves progress to run_train's stderr default; the CLI
+        # must not override it with None.
+        self.assertNotIn("progress", seen)
+        # stdout is exactly one JSON document with no progress lines.
+        document = json.loads(out.getvalue())
+        self.assertEqual(document, {"merged": [{"pr": "o/r#10", "merge_commit": "m10"}]})
+        self.assertEqual(err.getvalue(), "")
+
+    def test_cli_inline_progress_writes_lines_to_stdout_when_requested(self):
+        from ghflow.commands import pr as pr_commands
+
+        args = argparse.Namespace(
+            pr_command="merge-train", repo="o/r", method="squash",
+            authorization="User authorized", owner="o", project=6,
+            item=["10=aaaaaaa"], timeout=1800, poll_interval=15.0,
+            continue_on_conflict=False, require_auto_label=False,
+            inline_progress=True)
+
+        def fake_run_train(*t_args, **kwargs):
+            kwargs["progress"]("[merge-train] item 1/1 o/r#10: start head aaaaaaa.")
+            return {"merged": [{"pr": "o/r#10", "merge_commit": "m10"}]}, 0
+
+        out, err = io.StringIO(), io.StringIO()
+        with patch.object(merge_train, "run_train", side_effect=fake_run_train), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            status = pr_commands.run(args, argparse.ArgumentParser())
+
+        self.assertEqual(status, 0)
+        self.assertIn("[merge-train] item 1/1", out.getvalue())
+        self.assertEqual(err.getvalue(), "")
+
+    def test_runner_merge_train_passes_lines_to_its_log_stream(self):
+        """The runner's detached log captures stdout+stderr; progress must land there."""
+        from ghflow_runner import actions as runner_actions
+
+        def fake_train(repo, items, method, authorization, **kwargs):
+            kwargs["progress"]("[merge-train] item 1/1 o/r#10: start head aaaaaaa.")
+            return {"merged": [{"pr": "o/r#10", "merge_commit": "m10"}]}, 0
+
+        err = io.StringIO()
+        with patch.object(merge_core, "pr_merge_train", side_effect=fake_train), \
+                contextlib.redirect_stderr(err):
+            result, status = runner_actions._pr([
+                "merge-train", "--repo", "o/r", "--method", "squash",
+                "--authorization", "User authorized", "--owner", "o", "--project", "6",
+                "--item", "10=aaaaaaa",
+            ], None)
+        self.assertEqual(status, 0)
+        # No explicit writer: the runner relies on run_train's stderr default.
+        self.assertIn("[merge-train] item 1/1 o/r#10: start", err.getvalue())
+
+
 class CarryForwardTests(unittest.TestCase):
     """Prove the train-only carry-forward against a real temporary Git repository."""
 
@@ -713,7 +845,7 @@ class SingleFlightLockTests(unittest.TestCase):
                 {"state": "OPEN", "head": "aaaaaaa", "is_draft": False,
                  "mergeable": "MERGEABLE", "ci": "green", "base_behind_by": 0,
                  "review_summary": {"state": "approved"}, "review_verdicts": []}, 0),
-            merge_fn=merge_fn, identity="MokaGnome")
+            merge_fn=merge_fn, identity="MokaGnome", progress=None)
 
     def test_run_train_refuses_when_another_authority_holds_the_lock(self):
         import fcntl
