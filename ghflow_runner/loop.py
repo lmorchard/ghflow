@@ -45,6 +45,7 @@ from ghflow_core.facts import strip_jsonc
 from ghflow_core.park import AGENT_ERROR_LABEL
 from ghflow_core.scheduling import scheduler, state_cache
 from ghflow_core.scheduling.scheduler import auto_merge_eligible, is_verdict_blocking, next_step
+from ghflow_core.transport import checkout_repo as resolve_checkout_repo
 
 DEFAULT_FLOOR_MINUTES = 30
 CORRECTION_LIMIT = 2
@@ -3877,6 +3878,8 @@ def launch_detached(argv, out, log_path=None, *, model, review_model, hours, flo
         "allow_remote_models": bool(allow_remote_models),
         "auto_merge": bool(auto_merge),
         "controller_checkout": str(controller_checkout),
+        "checkout_path": str(Path(controller_checkout).resolve()),
+        "checkout_repo": resolve_checkout_repo(controller_checkout),
         "checkout_head": head.strip() if isinstance(head, str) else None,
         "ready_depth_at_launch": ready_depth_at_launch,
     }

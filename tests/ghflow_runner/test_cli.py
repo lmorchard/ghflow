@@ -318,6 +318,14 @@ class DetachLaunchTests(unittest.TestCase):
         self.assertNotIn("--out", self.command)
         self.assertIn("--project", self.command)
 
+    def test_records_the_controller_repository_in_latest(self):
+        with patch("ghflow_runner.loop.resolve_checkout_repo", return_value="lmorchard/decafclaw"):
+            result, status = self.launch()
+        self.assertEqual(status, 0)
+        latest = json.loads((self.out / "latest.json").read_text(encoding="utf-8"))
+        self.assertEqual(latest["checkout_repo"], "lmorchard/decafclaw")
+        self.assertEqual(latest["checkout_path"], str(Path(self.tmpdir.name).resolve()))
+
     def test_archives_an_abnormal_record_before_relaunch(self):
         self.out.mkdir(parents=True)
         (self.out / "latest.json").write_text(json.dumps({
