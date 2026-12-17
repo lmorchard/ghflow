@@ -24,6 +24,8 @@ Treat the implementation report as claims, not as your conclusion. Examine tests
 
 Keep the implementation checkout unchanged. For a published PR, run `"$GHFLOW_CLI" review prepare PR_URL`: it fetches the base and head, creates a detached worktree at the PR's current head, and lists the changed files with the merge base and the diff command. Review and run checks there, and remove it with `review cleanup PR_URL` when you finish. If tests generate files or modify data, use an isolated temporary copy. Do not change expected results to make the reviewed code pass.
 
+Keep the primary checkout unchanged. Read an older revision with `git show <sha>:<path>` in the review worktree, or check out the detached worktree that `review prepare` creates. A Git write in the primary checkout — `git checkout`, `git switch`, `git reset`, or any other write — is refused, and the run summary records the refusal. Do not switch the primary checkout's branch: other processes read that branch, and the change corrupts their gate results.
+
 For a published PR, read its current head, reviews, and top-level comments with `pr-state`, described in [CLI results](../cli.md#reading-pr-state). Read the comment and review bodies. A `null` part is unread, not empty; read it again or report incomplete retrieval. Do not report that a PR has no comments or reviews unless a read returned an empty list.
 
 ## Review a correction

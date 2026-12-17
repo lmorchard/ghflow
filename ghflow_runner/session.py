@@ -295,6 +295,64 @@ def session_git_environment(notes_dir, session_log, session_cwd):
     return env
 
 
+PRIMARY_WRITE_REFUSAL_LOG = "primary-write-refusals.log"
+
+# A session-scoped `git` shim for read-only review sessions (#548). Git has no
+# hook for a path checkout, reset, or branch switch, so the write must be
+# intercepted before `git` runs. The shim scopes by repository: it refuses a
+# write only when the effective toplevel is the primary checkout, so writes
+# inside temporary fixture repositories still work.
+PRIMARY_GIT_GUARD_SCRIPT = '''#!{python}
+"""Refuse a Git write against the primary checkout in a read-only session."""
+import os
+import sys
+import time
+
+sys.path.insert(0, {source_root!r})
+from ghflow_core.transport import git_global_prefix, guard_readonly_checkout
+
+_real_git = {real_git!r}
+_primary = {primary!r}
+_log = {log!r}
+
+argv = sys.argv[1:]
+message = guard_readonly_checkout(["git", *argv], primary=_primary, cwd=os.getcwd())
+if message:
+    with open(_log, "a", encoding="utf-8") as handle:
+        handle.write(f"{{int(time.time())}}\\tgit {{' '.join(argv)}}\\n")
+    sys.stderr.write(message + "\\n")
+    sys.exit(1)
+os.execv(_real_git, [_real_git, *argv])
+'''
+
+
+def write_primary_git_guard(session_dir, primary, real_git, source_root=None, python=None):
+    """Write the executable ``git`` shim that refuses a primary-checkout write.
+
+    Returns the shim path and the refusal-log path. The caller prepends the
+    shim's directory to the session ``PATH`` so the worker's shell resolves
+    ``git`` to it. ``source_root`` is the directory that holds the
+    ``ghflow_core`` package the shim imports.
+    """
+    bin_dir = Path(session_dir) / "bin"
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    guard = bin_dir / "git"
+    log = Path(session_dir) / PRIMARY_WRITE_REFUSAL_LOG
+    root = Path(source_root) if source_root else Path(__file__).resolve().parent.parent
+    guard.write_text(
+        PRIMARY_GIT_GUARD_SCRIPT.format(
+            python=python or sys.executable,
+            source_root=str(root),
+            real_git=str(real_git),
+            primary=str(Path(primary).resolve()),
+            log=str(log),
+        ),
+        encoding="utf-8",
+    )
+    guard.chmod(0o755)
+    return guard, log
+
+
 def terminate_worker_tree(proc, grace_seconds=10):
     """Terminate a worker and every process it spawned.
 
@@ -489,6 +547,22 @@ def run_session(step, issue_url, notes_dir, options, cli_fn=None, log_hook=None,
     session_log = notes_dir / f"session-{step}-{stamp}.log"
     if not remote_worker:
         env.update(session_git_environment(notes_dir, session_log, session_cwd))
+    # A read-only review session gets a session-scoped `git` shim that refuses
+    # a write against the primary checkout (#548). The worker's shell resolves
+    # `git` to the shim because its directory is first on PATH. A remote
+    # worker's filesystem is not the controller's, so the shim cannot reach it
+    # and the guard is installed only for a local session.
+    primary_write_log = None
+    if options.get("refuse_primary_writes") and not remote_worker and primary_cwd:
+        real_git = shutil.which("git")
+        if real_git:
+            guard, refusal_log = write_primary_git_guard(session_dir, primary_cwd, real_git)
+            env["PATH"] = f"{guard.parent}{os.pathsep}{env.get('PATH', '')}"
+            env["GHFLOW_PRIMARY_CHECKOUT"] = str(Path(primary_cwd).resolve())
+            primary_write_log = refusal_log
+        else:
+            print(f"[{time.strftime('%X')}] Could not find a real `git` to guard the "
+                  f"primary checkout; the review is unguarded", flush=True)
     print(f"[{time.strftime('%X')}] Logging session output to {session_log}")
     if options.get("session_cwd") and not remote_worker:
         print(f"[{time.strftime('%X')}] Session cwd: {options['session_cwd']}", flush=True)
@@ -827,6 +901,12 @@ def run_session(step, issue_url, notes_dir, options, cli_fn=None, log_hook=None,
         if change:
             print(f"[{time.strftime('%X')}] Warning: the primary checkout changed during the session. "
                   f"Work only in the task worktree.", flush=True)
+    if primary_write_log is not None and primary_write_log.exists():
+        refusals = [line for line in primary_write_log.read_text(encoding="utf-8").splitlines()
+                    if line.strip()]
+        if refusals:
+            print(f"[{time.strftime('%X')}] Refused primary-checkout Git write(s): "
+                  + "; ".join(refusals), flush=True)
     success = proc.returncode == 0 and not abort_reason and not last_error
     failure_reason = abort_reason
     if not success and not failure_reason:
