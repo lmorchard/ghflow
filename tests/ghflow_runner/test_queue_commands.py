@@ -47,6 +47,23 @@ class QueuePreflightTests(unittest.TestCase):
         return lambda owner, project: ({"status_counts": {"Ready": ready},
                                         "selection": selection, "parked": [{}] * parked}, 0)
 
+    def repo_run(self, checkout_repo="lmorchard/decafclaw", working_repo="lmorchard/ghflow"):
+        """Answer ``git remote get-url origin`` for the checkout and the working directory."""
+        base = self.fake_run()
+        checkout = str(self.checkout)
+
+        def run(args, **kwargs):
+            if (len(args) >= 5 and args[0] == "git" and args[1] == "-C" and args[2] == checkout
+                    and args[3:5] == ["remote", "get-url"]):
+                return subprocess.CompletedProcess(
+                    args, 0, f"git@github.com:{checkout_repo}.git\n", "")
+            if (len(args) >= 5 and args[0] == "git" and args[3:5] == ["remote", "get-url"]
+                    and args[2] == str(Path.cwd())):
+                return subprocess.CompletedProcess(
+                    args, 0, f"git@github.com:{working_repo}.git\n", "")
+            return base(args, **kwargs)
+        return run
+
     def test_detects_a_live_pid_from_proc_and_stops(self):
         self.out.mkdir()
         (self.out / "run.pid").write_text("4242\n", encoding="utf-8")
@@ -204,8 +221,35 @@ class QueuePreflightTests(unittest.TestCase):
         self.assertTrue(result["ok"])
         self.assertEqual([check["name"] for check in result["checks"]],
                          ["active_pid", "identity", "identity_account", "worker_cmd", "checkout",
-                          "queue_select"])
+                          "checkout_repo", "queue_select"])
         self.assertEqual(result["checks"][-1]["detail"]["ready"], 1)
+
+    def test_rejects_a_working_directory_in_another_repository(self):
+        result, status = queue_preflight("o", 6, self.checkout, self.out,
+                                         identity_fn=lambda: self.identity,
+                                         select_fn=self.select(),
+                                         run=self.repo_run(checkout_repo="lmorchard/decafclaw",
+                                                           working_repo="lmorchard/ghflow"))
+        self.assertEqual(status, 3)
+        self.assertEqual(result["failed"], "checkout_repo")
+        self.assertEqual(result["checkout_repo"], "lmorchard/decafclaw")
+        self.assertEqual(result["checkout_path"], str(self.checkout.resolve()))
+        error = result["checks"][-1]["detail"]["error"]
+        self.assertIn("lmorchard/decafclaw", error)
+        self.assertIn("lmorchard/ghflow", error)
+
+    def test_accepts_a_matching_working_directory_and_checkout(self):
+        result, status = queue_preflight("o", 6, self.checkout, self.out,
+                                         identity_fn=lambda: self.identity,
+                                         select_fn=self.select(),
+                                         run=self.repo_run(checkout_repo="Lmorchard/DecafClaw",
+                                                           working_repo="lmorchard/decafclaw"))
+        self.assertEqual(status, 0)
+        self.assertTrue(result["ok"])
+        check = next(check for check in result["checks"] if check["name"] == "checkout_repo")
+        self.assertTrue(check["ok"])
+        self.assertEqual(result["checkout_repo"], "Lmorchard/DecafClaw")
+        self.assertEqual(result["checkout_path"], str(self.checkout.resolve()))
 
 
 class QueueStatusTests(unittest.TestCase):
@@ -242,6 +286,15 @@ class QueueStatusTests(unittest.TestCase):
         self.assertTrue(result["running"])
         self.assertEqual(result["state"], "running")
         self.assertEqual(result["tail"], ["three", "four"])
+
+    def test_reports_the_checkout_repository_from_latest(self):
+        self.write_latest(checkout_repo="lmorchard/decafclaw", checkout_path="/work/decafclaw")
+        empty = self.out / "emptyproc"
+        empty.mkdir()
+        result, status = queue_status(self.out, tail=0, run=self.fake_run(), proc_root=empty)
+        self.assertEqual(status, 0)
+        self.assertEqual(result["checkout_repo"], "lmorchard/decafclaw")
+        self.assertEqual(result["checkout_path"], "/work/decafclaw")
 
     def test_reports_an_exited_process_outcome(self):
         self.write_latest(stop_time="2026-12-08T12:00:00+0000", exit_code=0)
