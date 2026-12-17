@@ -108,6 +108,19 @@ class TransportSurfaceTests(unittest.TestCase):
                     f"implement it; implemented: {sorted(implemented)}")
 
 
+    def test_every_transport_subcommand_is_in_the_cli_parser(self):
+        """The transport's surface is a subset of the parser: no hidden extras."""
+        for group in sorted(TRANSPORT_HANDLERS):
+            available = parser_subcommands(group)
+            implemented = transport_subcommands(group)
+            for sub in sorted(implemented):
+                nearest = difflib.get_close_matches(sub, available, n=1)
+                self.assertIn(
+                    sub, available,
+                    f"the transport implements `{group} {sub}` but the CLI parser for "
+                    f"`{group}` has no `{sub}` subcommand; nearest: {nearest or 'none'}")
+
+
 class UnknownSubcommandTests(unittest.TestCase):
     """An unknown subcommand names the ones the transport does implement."""
 
