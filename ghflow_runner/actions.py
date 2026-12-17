@@ -1030,6 +1030,11 @@ def run_action(state, step, *, issue_ref, options, deps, monitor, notebook, owne
             step_options["session_cwd"] = existing["path"]
         base_ref = review_base
         step_options["review_base"] = base_ref
+        # Mark the review read-only in the primary checkout (#548): the session
+        # shell gets a `git` shim that refuses a write there. A worker-owned
+        # session's filesystem is not reachable from the controller, so it is
+        # left to the worker's own workspace rules.
+        step_options["refuse_primary_writes"] = not deps.worker_owns_workspace(step_options)
         stacked_note = f" This PR is stacked on base `{stack_base['branch']}`; hosted CI does not run for non-main targets on this repo. Use local worktree gate checks for the review, and keep the PR a draft until hosted checks run." if stack_base else ""
         verdict_rule = " Verdict rules: if '## Blocking findings' is empty or None, verdict MUST be 'clean', even if non-blocking notes or follow-up ideas appear under '## Notes'. Use 'findings' only for actionable blocking defects."
         background_note = (" Do not start `make run` or another unbounded server or full-suite command; "
@@ -1111,17 +1116,23 @@ def run_action(state, step, *, issue_ref, options, deps, monitor, notebook, owne
                           "confirmation gate, or permission boundary, the verdict MUST be `blocked`, not "
                           "`clean` or `findings` — the user decides whether that protection is removed, "
                           "and the builder cannot resolve it. Say plainly which protection the diff removes.")
+        readonly_note = ""
+        if step_options.get("refuse_primary_writes"):
+            readonly_note = (" This review is read-only in the primary checkout. Do not run `git checkout`, "
+                             "`git switch`, `git reset`, or any other Git write there; a session-scoped `git` "
+                             "guard refuses it. Read an older revision with `git show <sha>:<path>` in the "
+                             "review worktree.")
         if earlier_blocking > 0:
             step_options["extra_text"] = (
                 f"{path_note} Scope: Re-review of correction on HEAD. Focus on the commit diff (`git diff HEAD~1..HEAD` or `git diff {base_ref}...HEAD`) "
-                f"and verifying that the earlier finding is resolved. Do not re-audit unchanged components or pre-load shared reference files.{verdict_note}{workspace_note}{model_note}{stacked_note}{verdict_rule}{background_note}{web_note}{gate_note}{guard_note} {gate_instruction}{verification_note}{budget_note}"
+                f"and verifying that the earlier finding is resolved. Do not re-audit unchanged components or pre-load shared reference files.{verdict_note}{workspace_note}{readonly_note}{model_note}{stacked_note}{verdict_rule}{background_note}{web_note}{gate_note}{guard_note} {gate_instruction}{verification_note}{budget_note}"
             )
         else:
             step_options["extra_text"] = (
                 f"{path_note} Scope: Review committed changes on HEAD against the issue requirements (and any discussion comments on {issue}). "
                 f"Inspect the commit diff (`git diff {base_ref}...HEAD`). {gate_instruction} "
                 f"{verdict_note.strip()} "
-                f"Do not write new end-to-end integration test suites, browser harnesses, or query session databases.{workspace_note}{model_note}{stacked_note}{verdict_rule}{background_note}{web_note}{gate_note}{guard_note}{verification_note}{budget_note}"
+                f"Do not write new end-to-end integration test suites, browser harnesses, or query session databases.{workspace_note}{readonly_note}{model_note}{stacked_note}{verdict_rule}{background_note}{web_note}{gate_note}{guard_note}{verification_note}{budget_note}"
             )
     elif step == "implement-issue" and deps.worker_owns_workspace(step_options):
         worktree = None
