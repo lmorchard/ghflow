@@ -26,6 +26,7 @@ REASONS = ("too-large", "decomposed", "premise-wrong", "decision-missing",
            "approach-invalid", "externally-blocked")
 DECOMPOSITION_REASONS = ("too-large", "decomposed")
 SIZES = ("XS", "S", "M", "L", "XL")
+DISCOVERY_FIELDS = ("assumption", "observation", "why_plan_fails", "remaining_work")
 DISPOSITIONS = ("child", "done", "excluded")
 ATTENTION_LABEL = "triage:needs-attention"
 PARKED_LABEL = "triage:parked"
@@ -83,9 +84,11 @@ def _strings(value, field, allow_empty=False):
 
 def _discovery(value):
     if not isinstance(value, dict):
-        raise ProposalError("discovery must be an object with the evidence for the replan")
+        raise ProposalError(
+            "discovery must be an object with the evidence for the replan: "
+            + ", ".join(f"discovery.{field}" for field in DISCOVERY_FIELDS))
     parsed = {}
-    for field in ("assumption", "observation", "why_plan_fails", "remaining_work"):
+    for field in DISCOVERY_FIELDS:
         parsed[field] = _text(value.get(field), f"discovery.{field}")
     partial = value.get("partial_work")
     if partial is not None and not isinstance(partial, str):

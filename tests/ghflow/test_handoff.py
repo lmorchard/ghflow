@@ -164,8 +164,12 @@ class HandoffTests(unittest.TestCase):
         self.assertEqual(status, 0)
         text = (tmp / "replan.md").read_text()
         self.assertIn("replan.json", text)
-        self.assertIn("discovery record", text)
         self.assertIn("Do not edit code", text)
+        # The proposal is validated field by field, so the directive must name
+        # the shape. A model that has to guess parks the issue (#2622 run).
+        for field in ('"discovery"', '"assumption"', '"observation"', '"why_plan_fails"',
+                      '"remaining_work"', '"summary"', '"reason"'):
+            self.assertIn(field, text)
         self.assertNotIn("Identity:", text)
 
     def test_write_handoff_review_changes_with_verdict(self):

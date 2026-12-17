@@ -72,6 +72,23 @@ def assert_agent_input_path(raw_path, flag):
 
 
 
+# A replan proposal is machine-validated field by field, so the directive has to
+# name every required key: a model that guesses the shape produces a proposal
+# the validator discards, and the issue parks for a person (#2622 run, six parks
+# on 2026-12-17, all "discovery must be an object").
+REPLAN_SCHEMA = (
+    "The proposal is one JSON object: `{\"reason\": one of \"too-large\", \"premise-wrong\", "
+    "\"decision-missing\", \"approach-invalid\", \"externally-blocked\"; \"summary\": a non-empty string; "
+    "\"discovery\": {\"assumption\": the assumption that failed, \"observation\": what the code showed and where, "
+    "\"why_plan_fails\": why the plan cannot meet the success conditions, \"remaining_work\": what is left, "
+    "\"partial_work\": optional string}}. Add per reason: decision-missing adds a non-empty \"question\"; "
+    "approach-invalid adds \"plan\" with the new approach and a non-empty \"verification\" list; externally-blocked "
+    "adds a non-empty \"blocked_by\" list of issue numbers; premise-wrong adds \"correction\": "
+    "{\"product_change\": true or false, \"draft\": the corrected statement}, and when product_change is true also "
+    "a \"question\" and no body or title edit. "
+)
+
+
 HANDOFF_SCOPE = {
     "implement-issue": "Implement the issue, then publish it as a draft through submit-pr in the same session. "
                        "Publish the first significant committed checkpoint as a draft and keep working on the same branch. "
@@ -90,10 +107,9 @@ HANDOFF_SCOPE = {
                        "testable children, a coverage map, and reusable partial work. Do not edit code, commit, push, "
                        "or open a pull request. If it is not too large, write nothing and name the next step.",
     "replan-issue": "Diagnose why the implementation plan did not survive contact with the code. Write one JSON "
-                    "replan proposal to `$GHFLOW_NOTES_DIR/replan.json` with a discovery record and one reason: "
-                    "too-large, premise-wrong, decision-missing, approach-invalid, or externally-blocked. Do not edit "
-                    "code, commit, push, or open a pull request. If the issue is not replannable, write nothing and "
-                    "name the next step.",
+                    "replan proposal to `$GHFLOW_NOTES_DIR/replan.json`. Do not edit code, commit, push, or open a "
+                    "pull request. If the issue is not replannable, write nothing and name the next step. "
+                    + REPLAN_SCHEMA,
 }
 HANDOFF_WRITE_OPERATIONS = frozenset(HANDOFF_SCOPE) - {"review-changes", "decompose-issue", "replan-issue"}
 ISSUELESS_OPERATIONS = ("prepare-project-facts",)
