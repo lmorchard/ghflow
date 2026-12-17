@@ -1,9 +1,9 @@
 ---
 ghflow_project_facts: 1
-written: 2026-12-12
+written: 2026-12-16
 sources:
   - AGENTS.md a888d729eac1b24607b942a2c784d1b1a91a9f58
-  - Makefile 54fa1e8ea0223b5c09a2f3af67c92a26ca443825
+  - Makefile 60b512f5967cbdce9ab2bca818c929478474404b
   - .github/workflows/ci.yml 77fb7ad896922530cfca8dcf36e81d38a2da55ce
 ---
 # Project facts
