@@ -193,7 +193,17 @@ def main():
         repo = flag(argv, "--repo")
         sub = argv[1]
         if sub == "list":
-            reply(replies, f"pr.list:{repo}", argv)
+            # Two PR list reads reach the facts and acquisition paths: the
+            # title/body --search and the open-PR branch scan (#535). A test
+            # can serve them separately; without a specific entry, both keep
+            # using the single pr.list:{repo} reply.
+            keys = []
+            if "--search" in argv:
+                keys.append(f"pr.list:{repo}:search")
+            elif flag(argv, "--state") == "open":
+                keys.append(f"pr.list:{repo}:open")
+            keys.append(f"pr.list:{repo}")
+            reply(replies, next((key for key in keys if key in replies), keys[-1]), argv)
         number = argv[2]
         if sub in ("review", "comment", "merge"):
             reply(replies, f"pr.{sub}:{repo}:{number}", argv)

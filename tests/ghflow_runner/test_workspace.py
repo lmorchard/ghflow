@@ -482,6 +482,8 @@ class PublishCommittedTests(unittest.TestCase):
 
         def fake_cli(*args, cwd=None):
             calls.append(args)
+            if args[:2] == ("pr", "list"):
+                return ([], 0)
             return ({"url": "https://github.com/o/r/pull/9"}, 0) if args[0] == "pr" else ({}, 0)
 
         def fake_git(args, cwd=None):
@@ -492,7 +494,7 @@ class PublishCommittedTests(unittest.TestCase):
              patch("ghflow_runner.workspace.git_output", side_effect=fake_git):
             result = runner_workspace.publish_committed("https://github.com/o/r/issues/9", "Fix it", self.worktree(),
                                                  "o/r", Path(tmp), {}, cli_fn=fake_cli)
-            create = calls[1]
+            create = calls[2]
             body = Path(create[create.index("--body-file") + 1]).read_text()
         self.assertEqual(result["url"], "https://github.com/o/r/pull/9")
         self.assertEqual(calls[0], ("exec", "--", "git", "-C", "/repo/.claude/worktrees/issue-9-fix",
@@ -524,7 +526,7 @@ class PublishCommittedTests(unittest.TestCase):
             runner_workspace.publish_committed("https://github.com/o/r/issues/9", "Fix it", self.worktree(),
                                                "o/r", Path(tmp), {}, base_branch="issue-8-parent",
                                                stack={"pr": 8}, cli_fn=fake_cli)
-            create = calls[1]
+            create = next(call for call in calls if call[:2] == ("pr", "create"))
             body = Path(create[create.index("--body-file") + 1]).read_text()
         self.assertEqual(create[create.index("--base") + 1], "issue-8-parent")
         self.assertIn("Part of #9", body)
@@ -535,6 +537,8 @@ class PublishCommittedTests(unittest.TestCase):
 
         def fake_cli(*args, cwd=None):
             calls.append(args)
+            if args[:2] == ("pr", "list"):
+                return ([], 0)
             return ({"url": "https://github.com/o/r/pull/9"}, 0) if args[0] == "pr" else ({}, 0)
 
         def fake_git(args, cwd=None):
@@ -575,6 +579,8 @@ class PublishCommittedTests(unittest.TestCase):
 
         def fake_cli(*args, cwd=None):
             calls.append(args)
+            if args[:2] == ("pr", "list"):
+                return ([], 0)
             return ({"pr": {"url": "https://github.com/o/r/pull/8"}}, 3) if args[0] == "pr" else ({}, 0)
 
         with tempfile.TemporaryDirectory() as tmp, \
@@ -593,6 +599,8 @@ class PublishCommittedTests(unittest.TestCase):
         # publish". The action guard must see the PR so a retry cannot record a
         # real publication as a no-change.
         def fake_cli(*args, cwd=None):
+            if args[:2] == ("pr", "list"):
+                return ([], 0)
             return ({"pr": {"url": "https://github.com/o/r/pull/8", "number": 8}}, 3) \
                 if args[0] == "pr" else ({}, 0)
 
@@ -607,11 +615,39 @@ class PublishCommittedTests(unittest.TestCase):
                                   "number": 8, "head": self.HEAD,
                                   "head_branch": "issue-9-fix"})
 
+    def test_refuses_a_second_pr_when_another_open_pr_references_the_issue(self):
+        # #535: the issue's only open PR is linked by its head branch, which a
+        # title/body search does not cover. Publishing must not open a second PR.
+        calls = []
+
+        def fake_cli(*args, cwd=None):
+            calls.append(args)
+            if args[:2] == ("pr", "list"):
+                return ([{"number": 8, "url": "https://github.com/o/r/pull/8",
+                          "headRefName": "feat/9-source-ingest-profile"}], 0)
+            return ({"url": "https://github.com/o/r/pull/9"}, 0)
+
+        def fake_git(args, cwd=None):
+            return self.HEAD if args[0] == "rev-parse" else "- `abc1234` Change"
+
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch("ghflow_runner.workspace.committed_count", return_value=2), \
+             patch("ghflow_runner.workspace.git_output", side_effect=fake_git):
+            result = runner_workspace.publish_committed(
+                "https://github.com/o/r/issues/9", "Fix it", self.worktree(),
+                "o/r", Path(tmp), {}, cli_fn=fake_cli)
+
+        self.assertEqual(result.get("outcome"), "failed")
+        self.assertIn("https://github.com/o/r/pull/8", result.get("reason") or "")
+        self.assertEqual([call for call in calls if call[:2] == ("pr", "create")], [])
+
     def test_stacked_pr_body_names_the_base_pr(self):
         calls = []
 
         def fake_cli(*args, cwd=None):
             calls.append(args)
+            if args[:2] == ("pr", "list"):
+                return ([], 0)
             return ({"url": "https://github.com/o/r/pull/9"}, 0) if args[0] == "pr" else ({}, 0)
 
         def fake_git(args, cwd=None):
@@ -639,6 +675,8 @@ class PublishCommittedTests(unittest.TestCase):
 
         def fake_cli(*args, cwd=None):
             calls.append(args)
+            if args[:2] == ("pr", "list"):
+                return ([], 0)
             return ({"url": "https://github.com/o/r/pull/9"}, 0) if args[0] == "pr" else ({}, 0)
 
         def fake_git(args, cwd=None):
@@ -661,6 +699,8 @@ class PublishCommittedTests(unittest.TestCase):
 
         def fake_cli(*args, cwd=None):
             calls.append(args)
+            if args[:2] == ("pr", "list"):
+                return ([], 0)
             return ({"url": "https://github.com/o/r/pull/9"}, 0) if args[0] == "pr" else ({}, 0)
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -683,6 +723,8 @@ class PublishCommittedTests(unittest.TestCase):
 
         def fake_cli(*args, cwd=None):
             calls.append(args)
+            if args[:2] == ("pr", "list"):
+                return ([], 0)
             return ({"url": "https://github.com/o/r/pull/9"}, 0) if args[0] == "pr" else ({}, 0)
 
         with tempfile.TemporaryDirectory() as tmp:

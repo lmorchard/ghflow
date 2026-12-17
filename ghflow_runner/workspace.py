@@ -28,6 +28,33 @@ def _cli(cli_fn):
     return cli_fn
 
 
+def find_issue_open_pr(repo, issue_url, branch, cwd, cli_fn=None):
+    """Return the first open PR whose head branch names the issue, other than ``branch``.
+
+    A PR linked only by its head branch never appears in a title/body search,
+    so a create site must scan the repository's open PRs before it opens
+    another one (#535). A failed or malformed read raises ``ValueError``; a
+    caller must not mistake it for "no PR".
+    """
+    cli = _cli(cli_fn)
+    number = str(issue_url).rstrip("/").split("/")[-1]
+    pattern = re.compile(rf"(^|[^0-9]){re.escape(number)}([^0-9]|$)")
+    found, code = cli("pr", "list", "--repo", repo, "--state", "open", "--limit", "100",
+                      "--json", "number,url,headRefName", cwd=cwd)
+    if code != 0:
+        raise ValueError(f"the open PR scan for {repo} exited {code}")
+    if not isinstance(found, list):
+        raise ValueError("the open PR scan response is not a list")
+    for pr in found:
+        if not isinstance(pr, dict):
+            continue
+        head_branch = pr.get("headRefName") or ""
+        if head_branch == branch or not pattern.search(head_branch):
+            continue
+        return {"number": pr.get("number"), "url": pr.get("url"), "head_branch": head_branch}
+    return None
+
+
 def worker_owns_workspace(options=None):
     """Return whether the worker backend has its own filesystem workspace.
 
@@ -299,6 +326,16 @@ def publish_committed(issue_url, title, worktree, repo, notes_dir, options, base
         remote_heads = git_output(["ls-remote", "--heads", "origin", base_branch], cwd=path)
         if not remote_heads:
             base = base_ref.removeprefix("origin/") or "main"
+    try:
+        other_pr = find_issue_open_pr(repo, issue_url, branch, options.get("cwd"), cli_fn=cli_fn)
+    except ValueError as error:
+        print(f"[{time.strftime('%X')}] Cannot check for an existing open PR: {error}", flush=True)
+        return {"outcome": "failed", "reason": f"could not check for an existing open PR: {error}"}
+    if other_pr:
+        url = other_pr.get("url") or f"#{other_pr.get('number')}"
+        print(f"[{time.strftime('%X')}] An open PR already references this issue: {url}; no duplicate created",
+              flush=True)
+        return {"outcome": "failed", "reason": f"an open PR already references this issue: {url}"}
     out, code = cli("pr", "create", "--repo", repo, "--head", branch, "--base", base,
                     "--title", title or branch, "--body-file", str(body_file), "--draft",
                     "--expect-head", head, cwd=options.get("cwd"))
