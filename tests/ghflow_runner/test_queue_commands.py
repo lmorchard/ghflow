@@ -251,6 +251,50 @@ class QueuePreflightTests(unittest.TestCase):
         self.assertEqual(result["checkout_repo"], "Lmorchard/DecafClaw")
         self.assertEqual(result["checkout_path"], str(self.checkout.resolve()))
 
+    def real_git_repo(self, name, origin):
+        """Make a clean ``main`` checkout with a GitHub ``origin``, for a real-git test."""
+        root = Path(self.tmp) / name
+        root.mkdir()
+        subprocess.run(["git", "init", "-q", "-b", "main", str(root)], check=True,
+                       capture_output=True, text=True)
+
+        def git(*args):
+            subprocess.run(["git", "-C", str(root), *args], check=True,
+                           capture_output=True, text=True)
+
+        git("remote", "add", "origin", origin)
+        (root / "file.txt").write_text("content\n", encoding="utf-8")
+        git("add", "-A")
+        git("commit", "-qm", "init")
+        git("update-ref", "refs/remotes/origin/main", "HEAD")
+        git("symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
+        return root
+
+    def test_real_git_refuses_a_working_directory_in_another_repository(self):
+        """A launch from the wrong checkout stops fast, before the board read."""
+        working = self.real_git_repo("working", "git@github.com:lmorchard/ghflow.git")
+        checkout = self.real_git_repo("target", "git@github.com:lmorchard/decafclaw.git")
+        original = Path.cwd()
+        os.chdir(working)
+        self.addCleanup(os.chdir, original)
+
+        def no_board_read(owner, project):
+            raise AssertionError("preflight must not read the board on a repository mismatch")
+
+        started = time.monotonic()
+        result, status = queue_preflight("o", 6, checkout, self.out,
+                                         identity_fn=lambda: self.identity,
+                                         account_fn=lambda identity: "FakeBot",
+                                         select_fn=no_board_read)
+        elapsed = time.monotonic() - started
+        self.assertEqual(status, 3)
+        self.assertEqual(result["failed"], "checkout_repo")
+        self.assertEqual(result["checkout_repo"], "lmorchard/decafclaw")
+        self.assertLess(elapsed, 5.0)
+        error = result["checks"][-1]["detail"]["error"]
+        self.assertIn("lmorchard/ghflow", error)
+        self.assertIn("lmorchard/decafclaw", error)
+
 
 class QueueStatusTests(unittest.TestCase):
     def setUp(self):
