@@ -57,6 +57,26 @@ MUTATING_TOOLS = ("edit", "write")
 BACKGROUND_JOB_PATTERN = re.compile(
     r"Command moved to the background \(shell ID: ([^)\s]+)\)")
 
+# The one shell call that closes a review is ``review verdict`` with its
+# required ``--verdict`` flag. That post anchors the review's post-verdict
+# tail (#538). The command token matters: the directive text also names the
+# command, so a bare phrase match would anchor on a grep of that text.
+REVIEW_VERDICT_POST_PATTERN = re.compile(r"(?:^|\s)review\s+verdict(?:\s|$)")
+
+
+def is_review_verdict_post(tool_name, command):
+    """Return whether a tool call published a review verdict (#538).
+
+    Only a ``shell`` call to ``review verdict`` carrying ``--verdict`` counts:
+    that is the command the handoff tells the review to publish. A read that
+    merely quotes the phrase does not carry the flag and does not anchor.
+    """
+    if tool_name != "shell" or not isinstance(command, str):
+        return False
+    if "--verdict" not in command:
+        return False
+    return REVIEW_VERDICT_POST_PATTERN.search(command) is not None
+
 SESSION_HOOK = "prepare-commit-msg"
 SESSION_HOOK_SCRIPT = """#!/bin/sh
 # Add the ghflow session trailer and keep the repository's own hooks.
@@ -630,7 +650,8 @@ def run_session(step, issue_url, notes_dir, options, cli_fn=None, log_hook=None,
     tail = {"mutating": 0, "non_mutating": 0, "last_mutation_turn": None,
             "last_tool": None, "cap_hit": False,
             "last_info_turn": None, "last_tool_key": None, "budget_hit": False,
-            "background": set(), "waiting_turns": 0}
+            "background": set(), "waiting_turns": 0,
+            "last_verdict_turn": None, "verdict_tail_hit": False}
     monitor_interval = options.get("monitor_interval", monitor_mod.DEFAULT_INTERVAL_SECONDS)
     last_sample = start_ts
 
@@ -707,6 +728,21 @@ def run_session(step, issue_url, notes_dir, options, cli_fn=None, log_hook=None,
                                     f"since turn {tail['last_mutation_turn']}; "
                                     f"threshold {monitor_mod.TAIL_STALL_TURNS})")
                 elif (enforce_review_budget and not abort_reason
+                        and tail["last_verdict_turn"] is not None
+                        and step_num - tail["last_verdict_turn"] >= monitor_mod.TAIL_STALL_TURNS):
+                    # After a review posts its verdict, the same no-mutation
+                    # tail the publishing steps use applies (#538): a different
+                    # command each turn resets the novelty budget, so without
+                    # this anchor a re-reading tail runs unbounded. Stop the
+                    # session and fail the step, so an over-budget review is not
+                    # reported as reviewed.
+                    since = step_num - tail["last_verdict_turn"]
+                    tail["verdict_tail_hit"] = True
+                    abort_reason = (f"Review stopped: no-mutation tail after its verdict "
+                                    f"({since} turns since the verdict at turn "
+                                    f"{tail['last_verdict_turn']}; "
+                                    f"threshold {monitor_mod.TAIL_STALL_TURNS})")
+                elif (enforce_review_budget and not abort_reason
                         and tail["last_info_turn"] is not None
                         and step_num - tail["last_info_turn"] >= review_turn_budget):
                     # The review spent this many turns since its last new tool
@@ -745,6 +781,11 @@ def run_session(step, issue_url, notes_dir, options, cli_fn=None, log_hook=None,
                 tail["last_info_turn"] = step_num
             tail["last_tool_key"] = info_key
             tail["last_tool"] = tool_name
+            if is_review_verdict_post(tool_name, tool_in.get("command")):
+                # The verdict post anchors the review's post-verdict tail
+                # (#538): the session stops once that tail reaches the
+                # threshold.
+                tail["last_verdict_turn"] = step_num
             if tool_name in MUTATING_TOOLS:
                 tail["mutating"] += 1
                 tail["last_mutation_turn"] = step_num
@@ -935,7 +976,9 @@ def run_session(step, issue_url, notes_dir, options, cli_fn=None, log_hook=None,
             last_info_turn=tail["last_info_turn"],
             review_turn_budget=review_turn_budget if enforce_review_budget else None,
             budget_hit=tail["budget_hit"],
-            waiting_turns=tail["waiting_turns"])
+            waiting_turns=tail["waiting_turns"],
+            last_verdict_turn=tail["last_verdict_turn"],
+            verdict_tail_hit=tail["verdict_tail_hit"])
         session_monitor.session_end(step, success, failure_reason or "", session_id,
                                     session_log, observation=observation)
         session_monitor.write(force=True)

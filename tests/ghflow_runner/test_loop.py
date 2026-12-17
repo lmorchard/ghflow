@@ -715,11 +715,139 @@ class ProgressRuleAndLoopTests(unittest.TestCase):
             self.assertEqual(info, "ses_review")
             mock_proc.terminate.assert_not_called()
 
+    def test_review_verdict_tail_stops_twenty_turns_after_the_verdict(self):
+        # #538: once a review posts its verdict, the publishing steps' 20-turn
+        # no-mutation tail anchors on that post and stops the session.
+        mock_proc = MagicMock()
+        mock_proc.stdout = [
+            '{"type": "step_start", "sessionID": "ses_verdict"}\n',
+            '{"type": "tool", "part": {"type": "tool", "tool": "shell", "state": {"input": '
+            '{"command": "bin/ghflow review verdict https://github.com/o/r/pull/1 '
+            '--verdict clean --body-file /notes/verdict.md"}}}}\n',
+        ] + ['{"type": "step_start"}\n'] * 20
+        mock_proc.returncode = 0
+        with tempfile.TemporaryDirectory() as tmp:
+            notes_dir = Path(tmp)
+            running = monitor.Monitor(tmp, write=False)
+            options = {"skill_dir": str(notes_dir), "monitor": running,
+                       "enforce_review_budget": True}
+            with patch("subprocess.Popen", return_value=mock_proc), \
+                 patch("subprocess.run"):
+                ok, reason = run_session("review-changes", "https://github.com/o/r/issues/1",
+                                         notes_dir, options, cli_fn=lambda *a, **k: ({}, 0))
+            self.assertFalse(ok)
+            self.assertIn("after its verdict", reason)
+            self.assertIn("threshold 20", reason)
+            mock_proc.terminate.assert_called()
+            record = running.snapshot()["sessions"][0]
+            self.assertTrue(record["verdict_tail_hit"])
+            self.assertEqual(record["last_verdict_turn"], 1)
+            self.assertEqual(record["turns_since_last_verdict"], 20)
+            names = {entry["name"]: entry for entry in running.checks}
+            self.assertEqual(names["review_verdict_tail"]["state"], monitor.FAIL)
+            self.assertEqual(names["review_verdict_tail"]["evidence"]["threshold"],
+                             monitor.TAIL_STALL_TURNS)
+            self.assertIn("review_verdict_tail", {a["name"] for a in running.alerts()})
+
+    def test_review_verdict_tail_leaves_a_short_tail_running(self):
+        # Fewer than 20 turns after the verdict: the session completes and the
+        # monitor records a passing verdict-tail check.
+        mock_proc = MagicMock()
+        mock_proc.stdout = [
+            '{"type": "step_start", "sessionID": "ses_verdict"}\n',
+            '{"type": "tool", "part": {"type": "tool", "tool": "shell", "state": {"input": '
+            '{"command": "bin/ghflow review verdict https://github.com/o/r/pull/1 '
+            '--verdict findings --body-file /notes/verdict.md"}}}}\n',
+        ] + ['{"type": "step_start"}\n'] * 10
+        mock_proc.returncode = 0
+        with tempfile.TemporaryDirectory() as tmp:
+            notes_dir = Path(tmp)
+            running = monitor.Monitor(tmp, write=False)
+            options = {"skill_dir": str(notes_dir), "monitor": running,
+                       "enforce_review_budget": True}
+            with patch("subprocess.Popen", return_value=mock_proc), \
+                 patch("subprocess.run"):
+                ok, info = run_session("review-changes", "https://github.com/o/r/issues/1",
+                                       notes_dir, options, cli_fn=lambda *a, **k: ({}, 0))
+            self.assertTrue(ok)
+            self.assertEqual(info, "ses_verdict")
+            mock_proc.terminate.assert_not_called()
+            record = running.snapshot()["sessions"][0]
+            self.assertFalse(record["verdict_tail_hit"])
+            self.assertEqual(record["turns_since_last_verdict"], 10)
+            names = {entry["name"]: entry for entry in running.checks}
+            self.assertEqual(names["review_verdict_tail"]["state"], monitor.PASS)
+
+    def test_review_verdict_tail_ignores_commands_that_are_not_a_verdict_post(self):
+        # A read that quotes the phrase but is not the verdict command does not
+        # anchor the tail. A high novelty budget keeps that rule out of the way.
+        mock_proc = MagicMock()
+        mock_proc.stdout = [
+            '{"type": "step_start", "sessionID": "ses_read"}\n',
+            '{"type": "tool", "part": {"type": "tool", "tool": "shell", "state": {"input": '
+            '{"command": "grep -n \\"review verdict\\" docs/handoff.md"}}}}\n',
+        ] + ['{"type": "step_start"}\n'] * 25
+        mock_proc.returncode = 0
+        with tempfile.TemporaryDirectory() as tmp:
+            notes_dir = Path(tmp)
+            running = monitor.Monitor(tmp, write=False)
+            options = {"skill_dir": str(notes_dir), "monitor": running,
+                       "enforce_review_budget": True, "review_turn_budget": 100}
+            with patch("subprocess.Popen", return_value=mock_proc), \
+                 patch("subprocess.run"):
+                ok, info = run_session("review-changes", "https://github.com/o/r/issues/1",
+                                       notes_dir, options, cli_fn=lambda *a, **k: ({}, 0))
+            self.assertTrue(ok)
+            self.assertEqual(info, "ses_read")
+            mock_proc.terminate.assert_not_called()
+            names = {entry["name"]: entry for entry in running.checks}
+            self.assertNotIn("review_verdict_tail", names)
+
+    def test_review_verdict_tail_stops_even_when_every_turn_is_new(self):
+        # Alternating distinct reads keep the novelty budget from firing, so
+        # only the verdict tail can stop the post-verdict re-reading.
+        mock_proc = MagicMock()
+        lines = [
+            '{"type": "step_start", "sessionID": "ses_verdict"}\n',
+            '{"type": "tool", "part": {"type": "tool", "tool": "shell", "state": {"input": '
+            '{"command": "bin/ghflow review verdict https://github.com/o/r/pull/1 '
+            '--verdict clean --body-file /notes/verdict.md"}}}}\n',
+        ]
+        for _ in range(20):
+            lines.append('{"type": "tool", "part": {"type": "tool", "tool": "shell", '
+                         '"state": {"input": {"command": "git diff HEAD~1"}}}}\n')
+            lines.append('{"type": "tool", "part": {"type": "tool", "tool": "shell", '
+                         '"state": {"input": {"command": "git log --oneline"}}}}\n')
+            lines.append('{"type": "step_start"}\n')
+        mock_proc.stdout = lines
+        mock_proc.returncode = 0
+        with tempfile.TemporaryDirectory() as tmp:
+            notes_dir = Path(tmp)
+            running = monitor.Monitor(tmp, write=False)
+            options = {"skill_dir": str(notes_dir), "monitor": running,
+                       "enforce_review_budget": True}
+            with patch("subprocess.Popen", return_value=mock_proc), \
+                 patch("subprocess.run"):
+                ok, reason = run_session("review-changes", "https://github.com/o/r/issues/1",
+                                         notes_dir, options, cli_fn=lambda *a, **k: ({}, 0))
+            self.assertFalse(ok)
+            self.assertIn("after its verdict", reason)
+            record = running.snapshot()["sessions"][0]
+            self.assertTrue(record["verdict_tail_hit"])
+
     def test_describe_session_failure_names_a_write_free_tail(self):
         cause, _detail = run_queue.describe_session_failure(
             "Session stopped: no-mutation tail (20 non-mutating turns since turn 1; "
             "threshold 20); session ses_tail")
         self.assertEqual(cause, "write-free tail")
+
+    def test_describe_session_failure_names_a_verdict_tail(self):
+        # #538: the park record names the post-verdict stop as its own cause,
+        # not the generic write-free tail.
+        cause, _detail = run_queue.describe_session_failure(
+            "Review stopped: no-mutation tail after its verdict (20 turns since "
+            "the verdict at turn 1; threshold 20); session ses_verdict")
+        self.assertEqual(cause, "verdict tail")
 
     def test_describe_session_failure_names_a_review_turn_budget(self):
         # #512: the park record names the budget stop as its own cause.
