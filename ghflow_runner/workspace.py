@@ -304,6 +304,10 @@ def publish_committed(issue_url, title, worktree, repo, notes_dir, options, base
     if base_branch and stack:
         stack_lines = ["## Stack", "",
                        f"Part of a stack on `{base_branch}` (PR #{stack.get('pr')}).", ""]
+    # A draft still closes its issue when it merges, so the body needs the same
+    # closing line a ready submission carries (#516). A stacked draft must not
+    # close early: its issue closes when the base branch lands.
+    linkage_line = f"Part of #{number}" if base_branch and stack else f"Closes #{number}"
     body_file.write_text("\n".join([
         f"Draft checkpoint for {issue_url}.",
         "",
@@ -314,7 +318,7 @@ def publish_committed(issue_url, title, worktree, repo, notes_dir, options, base
         "",
         subjects,
         "",
-        f"Part of #{number}",
+        linkage_line,
         "",
     ]), encoding="utf-8")
     base = base_branch or base_ref.removeprefix("origin/") or "main"

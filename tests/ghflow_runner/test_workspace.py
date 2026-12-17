@@ -504,8 +504,33 @@ class PublishCommittedTests(unittest.TestCase):
         self.assertEqual(create[create.index("--base") + 1], "main")
         self.assertIn("--draft", create)
         self.assertEqual(create[create.index("--expect-head") + 1], self.HEAD)
-        self.assertIn("Part of #9", body)
+        self.assertIn("Closes #9", body)
+        self.assertNotIn("Part of #9", body)
         self.assertIn("`abc1234` Change", body)
+
+    def test_a_stacked_draft_pr_does_not_close_the_issue(self):
+        calls = []
+
+        def fake_cli(*args, cwd=None):
+            calls.append(args)
+            if args[:2] == ("pr", "list"):
+                return ([], 0)
+            return ({"url": "https://github.com/o/r/pull/9"}, 0) if args[0] == "pr" else ({}, 0)
+
+        def fake_git(args, cwd=None):
+            return self.HEAD if args[0] == "rev-parse" else "- `abc1234` Change"
+
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch("ghflow_runner.workspace.committed_count", return_value=1), \
+             patch("ghflow_runner.workspace.git_output", side_effect=fake_git):
+            runner_workspace.publish_committed("https://github.com/o/r/issues/9", "Fix it", self.worktree(),
+                                               "o/r", Path(tmp), {}, base_branch="issue-8-parent",
+                                               stack={"pr": 8}, cli_fn=fake_cli)
+            create = calls[1]
+            body = Path(create[create.index("--body-file") + 1]).read_text()
+        self.assertEqual(create[create.index("--base") + 1], "issue-8-parent")
+        self.assertIn("Part of #9", body)
+        self.assertNotIn("Closes #9", body)
 
     def test_restores_declared_generated_paths_before_pushing(self):
         calls = []
