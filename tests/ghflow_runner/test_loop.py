@@ -3725,6 +3725,49 @@ class AutoMergeTests(unittest.TestCase):
             "project_facts": {"present": True, "origin": {"present": True, "stale_sources": []}},
         }
 
+    def test_auto_merge_pr_retries_a_transient_502_and_reports_the_merge(self):
+        responses = [
+            ({"errors": [{"part": "write", "error": 'non-200 OK status code: 502 Bad Gateway body: "<html>'}]}, 3),
+            ({"merged": [{"merge_commit": "abc1234"}]}, 0),
+        ]
+        seen = []
+
+        def fake_cli(*args, cwd=None):
+            seen.append(args)
+            return responses[len(seen) - 1]
+
+        with patch("ghflow_runner.loop.time.strftime", return_value="02:34:17"):
+            result = run_queue.auto_merge_pr(
+                "https://github.com/o/r/pull/8", "abcdef1", "o/r",
+                cli_fn=fake_cli, sleep=lambda seconds: None)
+        self.assertTrue(result["merged"])
+        self.assertEqual(result["merge_commit"], "abc1234")
+        self.assertEqual(len(seen), 2, "a 502 must be retried, not reported as a refusal")
+
+    def test_auto_merge_pr_gives_up_transient_after_the_attempt_limit(self):
+        calls = []
+
+        def fake_cli(*args, cwd=None):
+            calls.append(args)
+            return ({"errors": [{"part": "write", "error": "non-200 OK status code: 502 Bad Gateway"}]}, 3)
+
+        with patch("ghflow_runner.loop.time.strftime", return_value="02:34:17"):
+            result = run_queue.auto_merge_pr(
+                "https://github.com/o/r/pull/8", "abcdef1", "o/r",
+                cli_fn=fake_cli, attempts=3, sleep=lambda seconds: None)
+        self.assertFalse(result["merged"])
+        self.assertTrue(result["transient"], "an exhausted 502 stays transient, not a refusal")
+        self.assertEqual(len(calls), 3)
+
+    def test_a_genuine_refusal_is_not_treated_as_transient(self):
+        with patch("ghflow_runner.loop.time.strftime", return_value="02:34:17"):
+            result = run_queue.auto_merge_pr(
+                "https://github.com/o/r/pull/8", "abcdef1", "o/r",
+                cli_fn=lambda *a, **k: ({"items": [{"reason": "The PR conflicts with its base."}]}, 3),
+                sleep=lambda seconds: None)
+        self.assertFalse(result["merged"])
+        self.assertFalse(result["transient"])
+
     def test_auto_merge_eligible_respects_hold(self):
         self.assertTrue(run_queue.auto_merge_eligible({"labels": ["merge:auto", "triage:ready"]}))
         self.assertFalse(run_queue.auto_merge_eligible({"labels": ["triage:ready"]}))
@@ -3828,6 +3871,67 @@ class AutoMergeTests(unittest.TestCase):
         self.assertEqual(ret, 0)
         self.assertEqual([c for c in calls if c[:2] == ("pr", "merge-train")], [])
         self.assertIn("In review", board_moves)
+
+    def test_a_transient_502_merge_defers_without_recording_a_refusal(self):
+        """An outage must not become a refusal record, which parks the issue.
+
+        The refusal record is a no-progress completion; once written, the next
+        cycle stops the issue for a person's release. A GitHub 5xx or a dropped
+        connection says nothing about whether the merge should happen.
+        """
+        state = {
+            "issue": "https://github.com/o/r/issues/7", "number": 7,
+            "labels": ["triage:ready", "merge:auto"],
+            "pr": {"url": "https://github.com/o/r/pull/8", "head": "abcdef1234567",
+                   "is_draft": False, "state": "OPEN", "mergeable": "MERGEABLE",
+                   "base_behind_by": 0},
+            "ci": "green", "pending_review_requests": [], "review_summary": {"state": "none"},
+            "review_verdicts": [{"head": "abcdef1234567", "verdict": "clean"}],
+        }
+        board = {"in_flight": [], "parked": [], "selection": [{"number": 7, "issue": state["issue"]}]}
+        merge_calls = []
+        record_writes = []
+
+        def fake_cli(*args, cwd=None):
+            if args and args[0] == "facts":
+                return self._base_facts(), 0
+            if args and args[0] == "identity":
+                return {"login": "MokaGnome", "ready": True}, 0
+            if args and args[0] == "exec":
+                return {"login": "MokaGnome"}, 0
+            if args and args[0] == "pr" and args[1] == "merge-train":
+                merge_calls.append(args)
+                return ({"errors": [{"part": "write",
+                                     "error": "non-200 OK status code: 502 Bad Gateway body: \"<html>\""}]}, 3)
+            if args and args[0] == "queue":
+                return {"rows": [{"issue": "o/r#7"}]}, 0
+            return {}, 0
+
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch("ghflow_runner.loop.discover_project", return_value=("o", 12)), \
+             patch("ghflow_runner.loop.acquire_run_lock"), \
+             patch("ghflow_runner.loop.check_active_runs"), \
+             patch("ghflow_runner.loop.observe_board", return_value=board), \
+             patch("ghflow_runner.loop.observe_issue", return_value=state), \
+             patch("ghflow_runner.loop.set_board_status"), \
+             patch("ghflow_runner.loop.record_merge_refusal",
+                   side_effect=lambda *a, **k: record_writes.append(a) or None), \
+             patch("ghflow_runner.loop.auto_merge_pr",
+                   side_effect=lambda *a, **k: {"merged": False, "transient": True,
+                                                "reason": "502 Bad Gateway"}), \
+             patch("ghflow_runner.loop.run_cli", side_effect=fake_cli):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                ret = runner_cli.main([
+                    "--model", "lmstudio/test", "--review-model", "lmstudio/review",
+                    "--once", "--no-notebook", "--no-symbol-indexing",
+                    "--auto-merge", "--notes-dir", tmp,
+                ])
+
+        self.assertEqual(ret, 0)
+        self.assertEqual(record_writes, [], "a transient error must not write a refusal record")
+        self.assertIn("Auto-merge deferred", out.getvalue())
+        self.assertNotIn("Auto-merge skipped", out.getvalue())
 
     def test_auto_merge_conflict_or_refusal_falls_back_to_in_review_and_continues(self):
         state = {

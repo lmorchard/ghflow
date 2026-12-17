@@ -1109,26 +1109,61 @@ def split_out_of_repo_items(issues, checkout_repo):
     return kept, skipped
 
 
+TRANSIENT_MERGE_MARKERS = (
+    "502", "503", "504", "bad gateway", "service unavailable", "gateway timeout",
+    "connection reset", "connection refused", "timed out", "timeout",
+    "incomplete read", "eof occurred",
+)
+
+
+def transient_merge_failure(out, code):
+    """Return whether a failed merge is an infrastructure blip, not a refusal.
+
+    A GitHub 5xx or a dropped connection says nothing about whether the merge
+    should happen. Recording it as a refusal turns it into a no-progress
+    completion, and the next cycle parks the issue for a person's release over
+    an outage that has already passed (#2610 run, 2026-12-17 02:34).
+    """
+    if code == 0:
+        return False
+    text = out if isinstance(out, str) else json.dumps(out, default=str)
+    return any(marker in text.lower() for marker in TRANSIENT_MERGE_MARKERS)
+
+
 def auto_merge_pr(pr_url, head, repo, owner=None, project=None, authorization=None,
-                  cli_fn=run_cli, cwd=None):
-    """Merge one merge:auto PR via ghflow pr merge-train --require-auto-label."""
+                  cli_fn=run_cli, cwd=None, attempts=3, sleep=time.sleep):
+    """Merge one merge:auto PR via ghflow pr merge-train --require-auto-label.
+
+    A transient transport failure is retried before it is reported, and an
+    exhausted retry returns ``transient`` so the caller defers instead of
+    recording a refusal.
+    """
     auth = (authorization or "").strip() or "User authorized eager merge via --auto-merge"
     cmd = ["pr", "merge-train", "--repo", repo, "--method", "squash",
            "--authorization", auth, "--require-auto-label",
            "--item", f"{pr_url}={head}"]
     if owner and project is not None:
         cmd += ["--owner", str(owner), "--project", str(project)]
-    out, code = cli_fn(*cmd, cwd=cwd)
-    merged = (out.get("merged") or []) if isinstance(out, dict) else []
-    if code == 0 and merged:
-        return {"merged": True, "merge_commit": merged[0].get("merge_commit"), "result": out}
+    out, code = None, 0
+    for attempt in range(max(1, attempts)):
+        out, code = cli_fn(*cmd, cwd=cwd)
+        merged = (out.get("merged") or []) if isinstance(out, dict) else []
+        if code == 0 and merged:
+            return {"merged": True, "merge_commit": merged[0].get("merge_commit"), "result": out}
+        if not transient_merge_failure(out, code) or attempt + 1 >= max(1, attempts):
+            break
+        delay = 5 * (attempt + 1)
+        print(f"[{time.strftime('%X')}] Auto-merge for {pr_url} hit a transient GitHub error; "
+              f"retrying in {delay}s (attempt {attempt + 2}/{max(1, attempts)})...", flush=True)
+        sleep(delay)
     reason = None
     if isinstance(out, dict):
         items = out.get("items") or []
         if items and isinstance(items[0], dict):
             reason = items[0].get("reason")
         reason = reason or out.get("errors") or out.get("error")
-    return {"merged": False, "reason": reason or f"merge-train exited {code}", "result": out}
+    return {"merged": False, "reason": reason or f"merge-train exited {code}",
+            "transient": transient_merge_failure(out, code), "result": out}
 
 
 def record_merge_refusal(state, reason, cli_fn=run_cli, cwd=None):
@@ -4893,6 +4928,20 @@ def run(args, raw_argv, exclude, parser):
                     break
                 continue
             reason = mres.get("reason") or "merge was refused"
+            if mres.get("transient"):
+                # Do not turn an outage into a refusal record: a refusal record
+                # becomes a no-progress completion, and the next cycle parks the
+                # issue for a person's release. Leave it eligible and retry on
+                # the next reconciliation instead.
+                print(f"[{time.strftime('%X')}] Auto-merge deferred for {pr_url} after a "
+                      f"transient GitHub error: {reason}", flush=True)
+                session_monitor.add("merge_transient", "issue", monitor_mod.ALERT,
+                                    monitor_mod.FAIL, reason,
+                                    {"issue": issue_ref, "pr": pr_url, "head": merge_head})
+                session_monitor.write(force=True)
+                if args.once or direct_issue:
+                    break
+                continue
             print(f"[{time.strftime('%X')}] Auto-merge skipped for {pr_url}: {reason}", flush=True)
             error = record_merge_refusal(state, reason, cli_fn=run_cli, cwd=options.get("cwd"))
             if error:
