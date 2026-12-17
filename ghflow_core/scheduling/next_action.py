@@ -148,7 +148,12 @@ def _branch_matches(number, branch):
 
 
 def _discover_pr_numbers(gh, repo, number, data, errors, part):
-    """Return candidate PR numbers from closing references and a filtered search."""
+    """Return candidate PR numbers from closing references, search, and an open-PR scan.
+
+    GitHub's ``--search`` does not search head refs, so a PR whose only link to
+    the issue is its branch name never appears in the title/body search. The
+    scan adds those branch-only candidates (#535).
+    """
     numbers = set(_closed_by_numbers(data))
     try:
         found = gh(["pr", "list", "--repo", repo, "--state", "all",
@@ -170,6 +175,21 @@ def _discover_pr_numbers(gh, repo, number, data, errors, part):
         closes_this = any(isinstance(ref, dict) and ref.get("number") == number
                           for ref in closing if isinstance(closing, list))
         if closes_this or _branch_matches(number, pr.get("headRefName")):
+            numbers.add(pr["number"])
+    try:
+        scanned = gh(["pr", "list", "--repo", repo, "--state", "open", "--limit", "100",
+                      "--json", "number,headRefName"])
+    except READ_ERRORS as error:
+        _error(errors, part, error)
+        return None
+    if not isinstance(scanned, list):
+        _error(errors, part, "the open PR scan response is not a list")
+        return None
+    for pr in scanned:
+        if not isinstance(pr, dict) or not isinstance(pr.get("number"), int):
+            _error(errors, part, "the open PR scan response has a malformed entry")
+            return None
+        if _branch_matches(number, pr.get("headRefName")):
             numbers.add(pr["number"])
     return sorted(numbers)
 

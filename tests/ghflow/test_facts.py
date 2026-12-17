@@ -352,7 +352,7 @@ class ProjectFactsTests(unittest.TestCase):
                     "projectItems": [],
                 }
             },
-            "pr.list:o/r": {
+            "pr.list:o/r:search": {
                 "out": [
                     {
                         "number": 12,
@@ -366,11 +366,52 @@ class ProjectFactsTests(unittest.TestCase):
                     },
                 ]
             },
+            "pr.list:o/r:open": {"out": []},
         }
         h = FakeGhHarness(replies)
         result, out, _ = h.run(["facts", "--issue", "https://github.com/o/r/issues/5"], cwd=self.clone)
         self.assertEqual(result.returncode, 0, out.get("errors"))
         self.assertEqual([p["number"] for p in out["issue"]["prs"]], [12])
+
+    def test_facts_issue_includes_open_pr_linked_only_by_head_branch(self):
+        head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=self.clone, capture_output=True, text=True, check=True).stdout.strip()
+        replies = {
+            "api:repos/o/r": {"out": {"default_branch": "main"}},
+            "api:repos/o/r/commits/" + head + "/check-runs?per_page=100": {"out": {"check_runs": []}},
+            "api:repos/o/r/commits/" + head + "/status": {"out": {"statuses": []}},
+            "api.paginate:repos/o/r/rules/branches/main": {"out": []},
+            "graphql:repository.issue": {"out": {"data": {"repository": {"issue": {
+                "blockedBy": {"nodes": []}, "blocking": {"nodes": []}}}}}},
+            "issue.view:o/r:5": {
+                "out": {
+                    "url": "https://github.com/o/r/issues/5",
+                    "title": "Fix it",
+                    "state": "OPEN",
+                    "labels": [],
+                    "projectItems": [],
+                }
+            },
+            # The title/body search misses a PR linked only by its head branch.
+            "pr.list:o/r:search": {"out": []},
+            "pr.list:o/r:open": {
+                "out": [
+                    {
+                        "number": 16,
+                        "url": "https://github.com/o/r/pull/16",
+                        "state": "OPEN",
+                        "isDraft": False,
+                        "headRefName": "feat/5-source-ingest-profile",
+                        "headRefOid": head,
+                        "title": "Source ingest profile",
+                        "closingIssuesReferences": [],
+                    },
+                ]
+            },
+        }
+        h = FakeGhHarness(replies)
+        result, out, _ = h.run(["facts", "--issue", "https://github.com/o/r/issues/5"], cwd=self.clone)
+        self.assertEqual(result.returncode, 0, out.get("errors"))
+        self.assertEqual([p["number"] for p in out["issue"]["prs"]], [16])
 
     def test_preamble_names_only_issue_own_prs(self):
         head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=self.clone, capture_output=True, text=True, check=True).stdout.strip()

@@ -366,6 +366,32 @@ class BuildPublishTests(unittest.TestCase):
         self.assertIsNone(res["board"])
         self.assertEqual(board_calls, [])
 
+    def test_publish_refuses_a_second_pr_when_another_open_pr_references_the_issue(self):
+        # #535: the issue's only open PR is linked by its head branch, which a
+        # title/body search does not cover. Publish must not open a second PR.
+        create_calls = []
+
+        def fake_gh(args, cwd=None):
+            if args[0:2] == ["pr", "list"]:
+                if "--head" in args:
+                    return []
+                return [{"number": 2516, "url": "https://github.com/o/r/pull/2516",
+                         "headRefName": "feat/42-source-ingest-profile"}]
+            return {}
+
+        def fake_pr_create(*args, **kwargs):
+            create_calls.append((args, kwargs))
+            return {"url": "https://github.com/o/r/pull/1", "number": 1}, 0
+
+        deps = dict(BUILD_DEPS)
+        deps["pr_create"] = fake_pr_create
+        res, code = build_publish(issue="42", cwd=self.wt, repo="o/r", gh=fake_gh, **deps)
+
+        self.assertFalse(res["success"])
+        self.assertEqual(code, 1)
+        self.assertIn("https://github.com/o/r/pull/2516", res["error"])
+        self.assertEqual(create_calls, [])
+
 
 class BuildCompleteTests(unittest.TestCase):
     PR_URL = "https://github.com/o/r/pull/1"

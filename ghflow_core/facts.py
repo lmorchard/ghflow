@@ -602,25 +602,45 @@ def project_facts(cwd=None, issue=None, gh=run_gh, git=run_git, gh_paginated=run
                                         if w.get("branch") and re.search(rf"(^|[^0-9]){re.escape(pattern)}([^0-9]|$)", w["branch"])]
 
         def read_prs():
+            # GitHub's --search does not search head refs, so a PR whose only
+            # link to the issue is its branch name never enters that list. One
+            # open-PR scan supplies those branch-only links (#535). Both reads
+            # stay in this part so a failed scan is an error, not "no PR".
             prs = gh(["pr", "list", "--repo", issue_repo, "--state", "all", "--search", f"{number} in:title,body", "--json",
                       "number,url,state,isDraft,headRefName,headRefOid,title,closingIssuesReferences"])
             response_type(prs, list, "The PR list")
+            open_prs = gh(["pr", "list", "--repo", issue_repo, "--state", "open", "--limit", "100", "--json",
+                           "number,url,state,isDraft,headRefName,headRefOid,title,closingIssuesReferences"])
+            response_type(open_prs, list, "The open PR list")
             result_prs = []
+            seen = set()
+
+            def row(pr):
+                return {"number": pr.get("number"), "url": pr.get("url"), "state": pr.get("state"), "is_draft": pr.get("isDraft"),
+                        "head_branch": pr.get("headRefName"), "head": pr.get("headRefOid"), "title": pr.get("title")}
+
+            def branch_matches(pr):
+                return bool(re.search(rf"(^|[^0-9]){re.escape(pattern)}([^0-9]|$)", pr.get("headRefName") or ""))
+
             for pr in prs:
                 if not isinstance(pr, dict):
                     continue
                 pr_num = pr.get("number")
-                head_branch = pr.get("headRefName") or ""
-                branch_matches = bool(re.search(rf"(^|[^0-9]){re.escape(pattern)}([^0-9]|$)", head_branch))
                 closing_refs = pr.get("closingIssuesReferences") or []
                 if isinstance(closing_refs, dict):
                     closing_refs = closing_refs.get("nodes") or []
                 closes_issue = False
                 if isinstance(closing_refs, list):
                     closes_issue = any(isinstance(ref, dict) and ref.get("number") == number for ref in closing_refs)
-                if pr_num in linked_pr_numbers or closes_issue or branch_matches:
-                    result_prs.append({"number": pr_num, "url": pr.get("url"), "state": pr.get("state"), "is_draft": pr.get("isDraft"),
-                                       "head_branch": pr.get("headRefName"), "head": pr.get("headRefOid"), "title": pr.get("title")})
+                if pr_num in linked_pr_numbers or closes_issue or branch_matches(pr):
+                    result_prs.append(row(pr))
+                    seen.add(pr_num)
+            for pr in open_prs:
+                if not isinstance(pr, dict) or pr.get("number") in seen:
+                    continue
+                if branch_matches(pr):
+                    result_prs.append(row(pr))
+                    seen.add(pr.get("number"))
             return result_prs
 
         issue_facts["prs"] = part("issue_prs", read_prs)

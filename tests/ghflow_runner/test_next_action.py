@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
 
+from ghflow_runner import narrative
 from ghflow_runner.cli import main
 
 from ghflow_core.scheduling import next_action
@@ -487,6 +488,7 @@ class FakeGh:
         self.issue_views = {}
         self.relationships = {}
         self.pr_lists = {}
+        self.open_pr_lists = {}
 
     def __call__(self, args):
         self.calls.append(list(args))
@@ -501,6 +503,8 @@ class FakeGh:
                 raise transport.GhError(f"relationships {number} missing")
             return self.relationships[number]
         if args[:2] == ["pr", "list"]:
+            if "--search" not in args:
+                return self.open_pr_lists.get(args[args.index("--repo") + 1], [])
             search = args[args.index("--search") + 1]
             number = int(search.split()[0])
             if number not in self.pr_lists:
@@ -711,6 +715,29 @@ class AcquisitionTests(unittest.TestCase):
         self.live([board_item(1)], fake)
         allowed = {("issue", "view"), ("api", "graphql"), ("pr", "list")}
         self.assertTrue(all(tuple(call[:2]) in allowed for call in fake.calls), fake.calls)
+
+    def test_open_pr_on_non_convention_head_branch_is_acquired(self):
+        # #535: the issue's only open PR carries no closing reference and a head
+        # branch that does not match the runner's generated name. The title/body
+        # search misses it; the open-PR scan must find it.
+        fake = FakeGh()
+        fake.issue_views[2490] = issue_view(2490)
+        fake.relationships[2490] = empty_relationships()
+        fake.pr_lists[2490] = []
+        fake.open_pr_lists["o/r"] = [{"number": 2516,
+                                      "headRefName": "feat/2490-source-ingest-profile"}]
+        pr, _ = pr_state(2516, ci="failing")
+        pr["head_branch"] = "feat/2490-source-ingest-profile"
+        snapshot = self.live([board_item(2490)], fake, pr_states={2516: (pr, 0)})
+        self.assertTrue(snapshot["complete"], snapshot["errors"])
+        record = snapshot["issues"][0]
+        self.assertEqual(record["pr"]["number"], 2516)
+        self.assertEqual(record["pr"]["url"], "https://github.com/o/r/pull/2516")
+        decision = scheduler.decide(snapshot)
+        self.assertEqual(decision["chosen"]["step"], "address-pr-review")
+        summary = narrative.deterministic_summary(decision["chosen"]["step"], record, True, "",
+                                                  pr_url=record["pr"]["url"])
+        self.assertIn("https://github.com/o/r/pull/2516", summary)
 
 
 class ReplayAndCliTests(unittest.TestCase):

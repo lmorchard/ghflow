@@ -258,6 +258,29 @@ def build_publish(issue=None, cwd=None, repo=None, draft=False, title=None, body
         pr_url = pr_items[0].get("url")
         pr_number = pr_items[0].get("number")
     else:
+        if issue_num:
+            # A PR linked only by its head branch never appears in a
+            # title/body search, and pr_create refuses only this same head
+            # branch, so scan the open PRs before opening a second one (#535).
+            scanned = gh(["pr", "list", "--repo", repo, "--state", "open", "--limit", "100",
+                          "--json", "number,url,headRefName"])
+            if isinstance(scanned, str) and scanned.strip():
+                try:
+                    scanned = json.loads(scanned)
+                except Exception:
+                    scanned = []
+            rows = scanned if isinstance(scanned, list) else []
+            pattern = re.compile(rf"(^|[^0-9]){re.escape(str(issue_num))}([^0-9]|$)")
+            match = next((row for row in rows if isinstance(row, dict)
+                          and row.get("headRefName") != branch
+                          and pattern.search(row.get("headRefName") or "")), None)
+            if match:
+                other_url = match.get("url") or f"#{match.get('number')}"
+                return {
+                    "success": False,
+                    "error": f"An open PR {other_url} already references issue #{issue_num}; "
+                             "update that branch instead of opening a second PR.",
+                }, 1
         action = "created"
         if not title:
             try:
