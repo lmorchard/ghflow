@@ -520,19 +520,16 @@ def decide(snapshot):
     excluded = {int(value) for value in scope.get("exclude") or []}
     # #526: issues the run itself held after a park are a different thing from
     # an operator's --exclude, and the refusal must say which one it was.
-    stopped_here = {int(value) for value in scope.get("stopped") or []}
+    held_here = {int(value) for value in scope.get("stopped") or []}
     require_labels = [label for label in scope.get("require_labels") or [] if label]
     exclude_labels = [label for label in scope.get("exclude_labels") or [] if label]
     policy = state["policy"]
     ranked = []
     refusals = []
 
+    hold_reason = "stopped earlier in this run and held until the next run; not excluded by the operator"
+
     for issue in state["issues"]:
-        if issue["number"] in stopped_here:
-            refusals.append(_refusal(
-                issue, None,
-                "stopped earlier in this run and held until the next run; not excluded by the operator"))
-            continue
         if issue["number"] in excluded:
             refusals.append(_refusal(issue, None, "excluded by the operator"))
             continue
@@ -562,6 +559,18 @@ def decide(snapshot):
         stack, stack_refusal = _stack(issue)
         if stack_refusal:
             refusals.append(_refusal(issue, None, stack_refusal))
+            continue
+
+        # #536: a hold the run put on itself stops re-implementation, not a
+        # merge the PR has already earned. The earned-merge gate is the same
+        # one an unheld issue passes; every other step stays refused with the
+        # hold reason, and a base-behind PR is not repaired from a hold.
+        if issue["number"] in held_here:
+            step = next_step(_oracle_state(issue), correction_limit=policy["correction_limit"])
+            if step != "DONE" or _merge_refusal(issue, policy) is not None:
+                refusals.append(_refusal(issue, None, hold_reason))
+                continue
+            ranked.append(_candidate(issue, "merge", stack=stack))
             continue
 
         step = next_step(_oracle_state(issue), correction_limit=policy["correction_limit"])

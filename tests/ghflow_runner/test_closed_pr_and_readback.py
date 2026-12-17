@@ -103,5 +103,68 @@ class InRunStopRefusalTests(unittest.TestCase):
         self.assertIsNone(result["chosen"])
 
 
+def held_scope():
+    return {"kind": "queue", "owner": "o", "project": 12, "exclude": [],
+            "stopped": [1], "require_labels": [], "exclude_labels": []}
+
+
+def clean_pr(**overrides):
+    fields = {"draft": False, "ci": "green", "review_summary": {"state": "approved"}}
+    fields.update(overrides)
+    return pr_record(10, **fields)
+
+
+class HeldMergeTests(unittest.TestCase):
+    """#536: a hold stops re-work, not a merge the PR has already earned."""
+
+    def test_a_held_issue_with_an_earned_merge_is_selected(self):
+        result = scheduler.decide(snapshot(
+            [issue_record(1, labels=["merge:auto", "triage:agent-error"], pr=clean_pr())],
+            scope=held_scope()))
+        self.assertIsNotNone(result["chosen"])
+        self.assertEqual(result["chosen"]["step"], "merge")
+
+    def test_a_held_issue_without_a_clean_review_stays_held(self):
+        result = scheduler.decide(snapshot(
+            [issue_record(1, labels=["merge:auto", "triage:agent-error"],
+                          pr=clean_pr(review_summary={"state": "pending"}))],
+            scope=held_scope()))
+        self.assertIsNone(result["chosen"])
+        self.assertIn("held until the next run", result["refusals"][0]["reason"])
+
+    def test_a_held_issue_with_a_base_behind_merge_is_not_repaired(self):
+        result = scheduler.decide(snapshot(
+            [issue_record(1, labels=["merge:auto", "triage:agent-error"],
+                          pr=clean_pr(base_behind_by=2))],
+            scope=held_scope()))
+        self.assertIsNone(result["chosen"])
+        self.assertEqual([refusal["step"] for refusal in result["refusals"]], [None])
+        self.assertIn("held until the next run", result["refusals"][0]["reason"])
+
+    def test_a_held_issue_never_starts_implementation(self):
+        result = scheduler.decide(snapshot([issue_record(1)], scope=held_scope()))
+        self.assertIsNone(result["chosen"])
+        self.assertIn("not excluded by the operator", result["refusals"][0]["reason"])
+
+    def test_a_held_issue_with_needs_attention_stays_refused(self):
+        result = scheduler.decide(snapshot(
+            [issue_record(1, labels=["merge:auto", "triage:needs-attention"], pr=clean_pr())],
+            scope=held_scope()))
+        self.assertIsNone(result["chosen"])
+        self.assertIn("triage:needs-attention", result["refusals"][0]["reason"])
+
+    def test_a_held_issue_with_merge_hold_is_refused(self):
+        result = scheduler.decide(snapshot(
+            [issue_record(1, labels=["merge:auto", "merge:hold"], pr=clean_pr())],
+            scope=held_scope()))
+        self.assertIsNone(result["chosen"])
+
+    def test_a_held_draft_pr_is_not_merged(self):
+        result = scheduler.decide(snapshot(
+            [issue_record(1, labels=["merge:auto", "triage:agent-error"], pr=clean_pr(draft=True))],
+            scope=held_scope()))
+        self.assertIsNone(result["chosen"])
+
+
 if __name__ == "__main__":
     unittest.main()
