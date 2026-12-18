@@ -2889,6 +2889,78 @@ def recover_action_history(issue_ref, cli_fn=run_cli, cwd=None):
     return runner_records.recover(records), None
 
 
+def held_stop_record_count(issue_ref, cli_fn=run_cli, cwd=None):
+    """Return the count of the run's own stop records, or None when unreadable.
+
+    This is one hold-fingerprint part (#576): a removed stop record is evidence
+    that a person cleared the cause. An unreadable history returns None so the
+    hold stands instead of admitting the issue on a failed read.
+    """
+    recovery, error = recover_action_history(issue_ref, cli_fn=cli_fn, cwd=cwd)
+    if error or recovery is None:
+        return None
+    return len(recovery.get("stops") or [])
+
+
+def reconcile_held_issues(snapshot, *, held_fingerprints, stopped_issues,
+                          reconsider_granted=(), reconsider_flag=False,
+                          record_count=None):
+    """Reconcile a run's holds against one fresh observation (#576).
+
+    A held issue is admitted, with one message naming the difference, when a
+    person cleared the cause: its labels, project status, branch head, or the
+    run's own stop-record count differs from the fingerprint recorded when the
+    run stopped it. ``--reconsider-held`` admits every held issue once per run
+    and the message says an operator asked. An unchanged hold stays in the
+    stopped set so the scheduler still refuses the action.
+
+    ``held_fingerprints`` is updated in place with a baseline for every held
+    issue observed for the first time. ``record_count`` reads the current
+    stop-record count for one issue; it is optional so a test can pass values
+    directly.
+
+    Returns ``(snapshot, outcome)``. ``outcome`` holds the new ``stopped`` and
+    ``granted`` sets and one ``messages`` entry ``(number, reason, ref)`` per
+    admitted issue. The returned snapshot carries the reduced ``scope.stopped``
+    when a hold was admitted.
+    """
+    stopped = {int(value) for value in stopped_issues}
+    granted = {int(value) for value in reconsider_granted}
+    outcome = {"stopped": sorted(stopped), "granted": sorted(granted), "messages": []}
+    if not stopped:
+        return snapshot, outcome
+    issues = snapshot.get("issues") or []
+    for issue in issues:
+        number = issue.get("number")
+        if number is None or number not in stopped:
+            continue
+        if record_count is None:
+            issue["stop_records"] = None
+        else:
+            ref = issue.get("url") or number
+            issue["stop_records"] = record_count(ref)
+    reconsider = ([number for number in stopped if number not in granted]
+                  if reconsider_flag else [])
+    admissions, baselines = scheduler.hold_reconsideration(
+        issues, held_fingerprints=held_fingerprints, stopped=stopped,
+        reconsider_held=reconsider)
+    held_fingerprints.update(baselines)
+    if not admissions:
+        outcome.update(stopped=sorted(stopped), granted=sorted(granted))
+        return snapshot, outcome
+    for number in sorted(admissions):
+        stopped.discard(number)
+        if number in reconsider:
+            granted.add(number)
+        ref = next((issue.get("url") for issue in issues
+                    if issue.get("number") == number), None) or number
+        outcome["messages"].append((number, admissions[number], ref))
+    scope = dict(snapshot.get("scope") or {})
+    scope["stopped"] = sorted(stopped)
+    outcome.update(stopped=sorted(stopped), granted=sorted(granted))
+    return {**snapshot, "scope": scope}, outcome
+
+
 def _start_identity(record):
     fields = (record or {}).get("fields") or {}
     def value(key):
@@ -4468,6 +4540,12 @@ def run(args, raw_argv, exclude, parser):
     # source; this run-local projection keeps the controller from dispatching
     # them again while other authorized work continues.
     stopped_issues = set()
+    # #576: the fingerprint each held issue had when the run stopped it, and
+    # the set of issues an operator already admitted once with
+    # --reconsider-held. A hold whose fingerprint changed is reconsidered; an
+    # unchanged hold still prevents a loop.
+    held_fingerprints = {}
+    reconsider_granted = set()
     run_stop_reason = None
     # #513: the refusal reasons of the last complete observation, so the run
     # summary can state why each issue had no executable action.
@@ -4540,6 +4618,32 @@ def run(args, raw_argv, exclude, parser):
                                      "item_repo": repo, "issue": ref})
             return snapshot
 
+        def hold_issue(number):
+            """Hold an issue and drop its stale fingerprint so it is re-recorded."""
+            stopped_issues.add(number)
+            held_fingerprints.pop(number, None)
+
+        def reconcile_held(snapshot):
+            """Reconsider a hold whose recorded fingerprint changed (#576)."""
+            updated, admitted = reconcile_held_issues(
+                snapshot, held_fingerprints=held_fingerprints,
+                stopped_issues=stopped_issues,
+                reconsider_granted=reconsider_granted,
+                reconsider_flag=args.reconsider_held,
+                record_count=lambda ref: held_stop_record_count(
+                    ref, cli_fn=run_cli, cwd=options.get("cwd")))
+            stopped_issues.clear()
+            stopped_issues.update(admitted["stopped"])
+            reconsider_granted.clear()
+            reconsider_granted.update(admitted["granted"])
+            for _number, reason, ref in admitted["messages"]:
+                message = f"reconsidering held issue {ref}: {reason}"
+                print(f"[{time.strftime('%X')}] {message}", flush=True)
+                session_monitor.add("held_reconsideration", "selection",
+                                    monitor_mod.INFO, monitor_mod.PASS, message,
+                                    {"issue": ref, "reason": reason})
+            return updated
+
         def observe_scope(prefetch, use_cache=None):
             nonlocal fresh_observation
             if use_cache is None:
@@ -4552,7 +4656,7 @@ def run(args, raw_argv, exclude, parser):
                 auto_merge=args.auto_merge, correction_limit=CORRECTION_LIMIT,
                 cwd=options.get("cwd"), prefetched=prefetch,
                 cache_path=args.state_cache if use_cache else None, **scope_args)
-            return reject_out_of_repo(snapshot)
+            return reconcile_held(reject_out_of_repo(snapshot))
 
         def note_scope(state):
             remember_scope(state.get("issues") or [])
@@ -4787,7 +4891,7 @@ def run(args, raw_argv, exclude, parser):
                 if code != 0 and park_failed_on_closed_pr(last_park["out"]):
                     # #526: a park refused only because its PR is CLOSED or
                     # MERGED is retryable, not a reason to stop the run.
-                    stopped_issues.add(chosen["number"])
+                    hold_issue(chosen["number"])
                     record_result(issue_ref, pr=pr_url, endpoint="skipped-closed-pr")
                     print(f"[{time.strftime('%X')}] skipped {issue_ref}: the park write was "
                           "refused because its PR is closed; nothing to write.", flush=True)
@@ -4805,7 +4909,7 @@ def run(args, raw_argv, exclude, parser):
                     return 1
                 record_result(issue_ref, pr=pr_url, endpoint="parked")
                 remember_state(state)
-                stopped_issues.add(chosen["number"])
+                hold_issue(chosen["number"])
                 if args.once or direct_issue:
                     break
                 continue
@@ -4817,7 +4921,7 @@ def run(args, raw_argv, exclude, parser):
             pr_url = parked_pr_url(state, published_pr, cli_fn=run_cli, cwd=options.get("cwd"))
             record_result(issue_ref, pr=pr_url, endpoint="parked")
             remember_state(state)
-            stopped_issues.add(chosen["number"])
+            hold_issue(chosen["number"])
             print(f"[{time.strftime('%X')}] {issue_ref} has an exhausted-action stop at "
                   f"{(required_release.get('url') or 'an unknown comment')}; a person's release "
                   "is required before it is selected again.", flush=True)
@@ -4852,7 +4956,7 @@ def run(args, raw_argv, exclude, parser):
                 code = record_park(state["issue"], pr_url, cause, kind="agent-error")
                 if code != 0 and park_failed_on_closed_pr(last_park["out"]):
                     # #526: closed-PR park refusal is retryable; skip and keep going.
-                    stopped_issues.add(chosen["number"])
+                    hold_issue(chosen["number"])
                     record_result(issue_ref, pr=pr_url, endpoint="skipped-closed-pr")
                     print(f"[{time.strftime('%X')}] skipped {issue_ref}: the park write was "
                           "refused because its PR is closed; nothing to write.", flush=True)
@@ -4870,7 +4974,7 @@ def run(args, raw_argv, exclude, parser):
                     return 1
                 record_result(issue_ref, pr=pr_url, endpoint="parked")
                 remember_state(state)
-                stopped_issues.add(chosen["number"])
+                hold_issue(chosen["number"])
                 print(f"[{time.strftime('%X')}] {issue_ref} stopped: {cause}", flush=True)
                 if args.once or direct_issue:
                     break
@@ -4905,7 +5009,7 @@ def run(args, raw_argv, exclude, parser):
                                    kind="blocker")
                 if code != 0 and park_failed_on_closed_pr(last_park["out"]):
                     # #526: closed-PR park refusal is retryable; skip and keep going.
-                    stopped_issues.add(chosen["number"])
+                    hold_issue(chosen["number"])
                     record_result(issue_ref, pr=pr_url, endpoint="skipped-closed-pr")
                     print(f"[{time.strftime('%X')}] skipped {issue_ref}: the park write was "
                           "refused because its PR is closed; nothing to write.", flush=True)
@@ -4923,7 +5027,7 @@ def run(args, raw_argv, exclude, parser):
                     return 1
                 record_result(issue_ref, pr=pr_url, endpoint="parked")
                 remember_state(state)
-                stopped_issues.add(chosen["number"])
+                hold_issue(chosen["number"])
                 print(f"[{time.strftime('%X')}] {issue_ref} stopped: {cause}", flush=True)
                 if args.once or direct_issue:
                     break
@@ -5095,7 +5199,7 @@ def run(args, raw_argv, exclude, parser):
             record_result(issue_ref, pr=action.pr_url, endpoint=endpoint,
                           replan=action.replan)
             remember_state(state)
-            stopped_issues.add(chosen["number"])
+            hold_issue(chosen["number"])
             if args.once or direct_issue:
                 break
             continue
@@ -5124,7 +5228,7 @@ def run(args, raw_argv, exclude, parser):
             return 1
         record_result(issue_ref, pr=action.pr_url, endpoint="parked")
         remember_state(state)
-        stopped_issues.add(chosen["number"])
+        hold_issue(chosen["number"])
         delivered.append(issue_ref)
         if args.once or direct_issue:
             break
