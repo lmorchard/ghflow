@@ -19,12 +19,16 @@ This checkpoint covers the path that target needs:
 - merge train discovers one group per repository and runs each group under its
   own repository lock, sequentially;
 - triage label categories accept repeated `--repo` and `--all-board-repos`;
-  board categories keep each issue's repository.
+  board categories keep each issue's repository;
+- `queue preflight` accepts the checkout map/root and validates every selected
+  item's checkout;
+- snapshot observation routes each item through its checkout; facts refresh
+  runs once per item repository;
+- the run summary lists every checkout with its source;
+- `--exclude` accepts a bare number, `OWNER/REPO#N`, or an issue URL.
 
-Remaining #593 scope, not in this checkpoint: `queue preflight` accepts the
-checkout map/root; per-item observation routing and per-repository facts
-refresh; a run-summary checkout list; URL support for `--exclude`. The issue
-stays open for those.
+Remaining #593 scope: a live cross-repository run and merge train against the
+board. Unit coverage is complete; the issue stays open for that live check.
 
 ## Decisions
 
@@ -40,4 +44,5 @@ stays open for those.
 
 - `make check` after the last edit.
 - Targeted tests for checkouts, queue rank, worktree guard, runner routing,
-  merge-train groups, and triage repository unions.
+  merge-train groups, triage repository unions, per-repo preflight checks,
+  observation routing, facts refresh, summary checkouts, and URL excludes.

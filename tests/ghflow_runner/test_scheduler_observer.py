@@ -264,6 +264,16 @@ class RefusalEvidenceTests(unittest.TestCase):
                             "issue": "https://github.com/o/r/issues/1"},
                      "excluded by the operator")
 
+    def test_repository_qualified_exclusion_only_matches_its_repository(self):
+        snap = snapshot([issue_record(1, repo="o/a"), issue_record(1, repo="o/b")],
+                        scope={"kind": "queue", "owner": "o", "project": 12,
+                               "exclude": ["o/a#1"], "require_labels": [],
+                               "exclude_labels": []})
+        result = decide(snap)
+        self.assertEqual(result["chosen"]["url"], "https://github.com/o/b/issues/1")
+        self.assertIn("https://github.com/o/a/issues/1",
+                      [entry["url"] for entry in result["refusals"]])
+
     def test_missing_required_label(self):
         snap = snapshot([issue_record(1), issue_record(2, labels=["triage:ready"])],
                         scope={"kind": "queue", "owner": "o", "project": 12,

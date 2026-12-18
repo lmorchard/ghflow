@@ -1346,11 +1346,13 @@ def parked_pr_url(state, published=None, cli_fn=run_cli, cwd=None):
     return ((refreshed.get("pr") or {}).get("url")) or ""
 
 
-def observe_board(owner, project, cli_fn=run_cli, cwd=None):
+def observe_board(owner, project, cli_fn=run_cli, cwd=None, checkout_for=None):
     """Read the whole board and categorize in-flight, parked, and ready items.
 
     ``complete`` is false when a required board read failed, so the caller can
     refuse to dispatch instead of treating a failed read as an empty queue.
+    ``checkout_for`` maps an item repository to its checkout, so an item from
+    another repository is observed from its own checkout.
     """
     q_sel, q_code = cli_fn("queue", "select", "--owner", owner, "--project", str(project), cwd=cwd)
     q_sel = q_sel if isinstance(q_sel, dict) else {}
@@ -1367,7 +1369,16 @@ def observe_board(owner, project, cli_fn=run_cli, cwd=None):
             complete = False
             errors.append({"part": col, "error": f"queue select exited {col_code} without a complete column"})
         for it in col_data.get("selection") or []:
-            st = observe_issue(it.get("url") or it.get("number"), cli_fn=cli_fn, cwd=cwd)
+            item_cwd = cwd
+            repo = it.get("repo") or repo_from_github_url(it.get("url"))
+            if checkout_for and repo:
+                try:
+                    item_cwd = checkout_for(repo)
+                except Exception as error:
+                    complete = False
+                    errors.append({"part": repo, "error": str(error)})
+                    continue
+            st = observe_issue(it.get("url") or it.get("number"), cli_fn=cli_fn, cwd=item_path)
             st["status"] = col
             in_flight.append(st)
     counts = q_sel.get("status_counts")
@@ -1481,7 +1492,7 @@ def scheduler_issue_record(state, board_fields=None, cli_fn=run_cli, cwd=None, b
 def acquire_runner_snapshot(*, kind, owner=None, project=None, issue=None, parents=(),
                             exclude=(), stopped=(), require_labels=(), exclude_labels=(),
                             auto_merge=False, correction_limit=CORRECTION_LIMIT,
-                            cwd=None, cli_fn=None, observe_issue_fn=None,
+                            cwd=None, checkout_for=None, cli_fn=None, observe_issue_fn=None,
                             observe_board_fn=None, observe_parent_fn=None,
                             board_index_fn=None, prefetched=None,
                             cache_path=None, cache_max_age=state_cache.DEFAULT_MAX_AGE,
@@ -1540,7 +1551,7 @@ def acquire_runner_snapshot(*, kind, owner=None, project=None, issue=None, paren
         "project": project,
         "issue": str(issue) if issue is not None else None,
         "parents": [str(parent) for parent in parents],
-        "exclude": sorted({int(value) for value in exclude}),
+        "exclude": scheduler.normalize_exclude(exclude),
         "stopped": sorted({int(value) for value in stopped}),
         "require_labels": [label for label in require_labels if label],
         "exclude_labels": [label for label in exclude_labels if label],
@@ -1548,15 +1559,38 @@ def acquire_runner_snapshot(*, kind, owner=None, project=None, issue=None, paren
     board_fields = {}
     blocker_cache = {}
     board_counts = None
+
+    def resolve_item_cwd(ref=None, repo=None):
+        """Return the checkout for one item, or ``(None, error)``."""
+        if not checkout_for:
+            return cwd, None
+        repo = repo or repo_from_github_url(ref)
+        if not repo:
+            return cwd, None
+        try:
+            return checkout_for(repo), None
+        except Exception as error:
+            return None, str(error)
+
     if kind == "issue":
-        state = cached(issue) or observe_issue_fn(issue, cli_fn=cli_fn, cwd=cwd)
-        issues.append(scheduler_issue_record(state, cli_fn=cli_fn, cwd=cwd,
-                                             blocker_cache=blocker_cache))
+        scope_cwd, scope_error = resolve_item_cwd(issue)
+        if scope_error:
+            errors.append({"part": str(issue), "error": scope_error})
+            complete = False
+        else:
+            state = cached(issue) or observe_issue_fn(issue, cli_fn=cli_fn, cwd=scope_cwd)
+            issues.append(scheduler_issue_record(state, cli_fn=cli_fn, cwd=scope_cwd,
+                                                 blocker_cache=blocker_cache))
     elif kind == "parent":
         board_fields = board_index_fn(owner, project, cli_fn=cli_fn) if owner and project else {}
         for parent_ref in parents:
+            scope_cwd, scope_error = resolve_item_cwd(parent_ref)
+            if scope_error:
+                errors.append({"part": f"parent {parent_ref}", "error": scope_error})
+                complete = False
+                continue
             try:
-                parent_data = observe_parent_fn(parent_ref, cwd=cwd)
+                parent_data = observe_parent_fn(parent_ref, cwd=scope_cwd)
             except Exception as error:
                 errors.append({"part": f"parent {parent_ref}", "error": str(error)})
                 complete = False
@@ -1564,15 +1598,16 @@ def acquire_runner_snapshot(*, kind, owner=None, project=None, issue=None, paren
             for child in parent_data.get("children") or []:
                 children.append(child)
                 ref = child.get("url") or child.get("number")
-                state = cached(ref) or observe_issue_fn(ref, cli_fn=cli_fn, cwd=cwd)
+                state = cached(ref) or observe_issue_fn(ref, cli_fn=cli_fn, cwd=scope_cwd)
                 state.setdefault("state", child.get("state"))
                 state.setdefault("title", child.get("title"))
                 fields = board_fields.get(child.get("number")) or {}
                 issues.append(scheduler_issue_record(state, board_fields=fields,
-                                                     cli_fn=cli_fn, cwd=cwd,
+                                                     cli_fn=cli_fn, cwd=scope_cwd,
                                                      blocker_cache=blocker_cache))
     else:
-        board = observe_board_fn(owner, project, cli_fn=cli_fn, cwd=cwd)
+        board = observe_board_fn(owner, project, cli_fn=cli_fn, cwd=cwd,
+                                 checkout_for=checkout_for)
         complete = bool(board.get("complete", True))
         errors.extend(board.get("errors") or [])
         counts = board.get("status_counts")
@@ -1585,26 +1620,36 @@ def acquire_runner_snapshot(*, kind, owner=None, project=None, issue=None, paren
             if not ref or ref in seen:
                 continue
             seen.add(ref)
+            item_path, item_error = resolve_item_cwd(ref, item.get("repo"))
+            if item_error:
+                errors.append({"part": str(ref), "error": item_error})
+                complete = False
+                continue
             fields = board_fields.get(item.get("number")) or {}
             if fields.get("status") is None:
                 fields = {**fields, "status": item.get("status")}
             observed = cached(ref) or item
             issues.append(scheduler_issue_record(observed, board_fields=fields,
-                                                 cli_fn=cli_fn, cwd=cwd,
+                                                 cli_fn=cli_fn, cwd=item_path,
                                                  blocker_cache=blocker_cache))
         for item in board.get("selection") or []:
             ref = item_identity(item)
             if not ref or ref in seen:
                 continue
             seen.add(ref)
+            item_path, item_error = resolve_item_cwd(ref, item.get("repo"))
+            if item_error:
+                errors.append({"part": str(ref), "error": item_error})
+                complete = False
+                continue
             ref = item.get("url") or item.get("issue") or item.get("number")
-            state = cached(ref) or observe_issue_fn(ref, cli_fn=cli_fn, cwd=cwd)
+            state = cached(ref) or observe_issue_fn(ref, cli_fn=cli_fn, cwd=item_path)
             fields = board_fields.get(item.get("number")) or {
                 key: item.get(key) for key in ("priority", "size")}
             if fields.get("status") is None:
                 fields = {**fields, "status": "Ready"}
             issues.append(scheduler_issue_record(state, board_fields=fields,
-                                                 cli_fn=cli_fn, cwd=cwd,
+                                                 cli_fn=cli_fn, cwd=item_path,
                                                  blocker_cache=blocker_cache))
     for record in issues:
         if not record["evidence_complete"]:
@@ -2451,6 +2496,27 @@ def prepare_facts_worktree(repo_root, default_branch, cli_fn=run_cli):
         return None
     print(f"[{time.strftime('%X')}] Facts refresh worktree at {path} on branch {branch}", flush=True)
     return {"branch": branch, "path": str(path)}
+
+
+def refresh_repository_facts(repo, checkout, options, notes_dir, cli_fn=run_cli,
+                             dispatch_fn=None):
+    """Refresh one item repository's project facts from its checkout.
+
+    Return ``(record, path)``, where both are ``None`` when origin reports no
+    stale sources. A facts read failure returns a failed record and no path, so
+    the caller can apply ``--require-facts-refresh`` without guessing.
+    """
+    dispatch_fn = dispatch_fn or dispatch_facts_refresh
+    try:
+        facts_out, code = cli_fn("facts", cwd=checkout)
+    except Exception as error:
+        return {"status": "failed", "reason": f"The facts read failed: {error}",
+                "stale_sources": [], "remaining_stale_sources": []}, None
+    if code != 0 or not isinstance(facts_out, dict):
+        return {"status": "failed",
+                "reason": f"The facts read failed (exit {code}).",
+                "stale_sources": [], "remaining_stale_sources": []}, None
+    return dispatch_fn(facts_out, {**options, "cwd": checkout}, notes_dir, cli_fn=cli_fn)
 
 
 def dispatch_facts_refresh(facts_out, options, notes_dir, cli_fn=run_cli, session_fn=None):
@@ -3742,7 +3808,7 @@ def refusal_reason_lines(refusals):
 def format_run_summary(records, park_failures, notes_dir, start_time, cwd=None, facts_refresh=None,
                        session_monitor=None, model_note=None, remote_workspace=False,
                        board_reconcile=None, stop_reason=None, queue_note=None,
-                       no_action_reasons=None):
+                       no_action_reasons=None, checkouts=None):
     """Render the run's deliveries, parked items, worktree state, and token totals."""
     lines = ["", "## Run summary", ""]
     if model_note:
@@ -3818,6 +3884,14 @@ def format_run_summary(records, park_failures, notes_dir, start_time, cwd=None, 
                     str(record.get("last_tool") or "-"),
                     "yes" if record.get("cap_hit") else "no",
                 ]) + " |")
+        lines.append("")
+    if checkouts:
+        lines += ["## Checkouts", "",
+                  "| Repository | Path | Source |",
+                  "| --- | --- | --- |"]
+        for entry in sorted(checkouts, key=lambda item: str(item.get("repo") or "").casefold()):
+            lines.append(f"| {entry.get('repo')} | `{entry.get('path')}` | "
+                         f"{entry.get('source') or 'unknown'} |")
         lines.append("")
     if facts_refresh:
         lines += ["## Project facts refresh", ""]
@@ -4647,6 +4721,8 @@ def run(args, raw_argv, exclude, parser):
     # refused for transient mergeable UNKNOWN. Bounded by MERGE_RETRY_LIMIT;
     # a chosen action starts a new stall episode.
     merge_retries = 0
+    repo_facts_refresh = {}
+    repo_facts_checked = False
     while True:
         options = base_options
         if session_monitor.stopped:
@@ -4712,7 +4788,8 @@ def run(args, raw_argv, exclude, parser):
                 exclude=exclude, stopped=stopped_issues,
                 require_labels=require_labels, exclude_labels=exclude_labels,
                 auto_merge=args.auto_merge, correction_limit=CORRECTION_LIMIT,
-                cwd=options.get("cwd"), prefetched=prefetch,
+                cwd=options.get("cwd"), checkout_for=resolve_checkout_for,
+                prefetched=prefetch,
                 cache_path=args.state_cache if use_cache else None, **scope_args)
             return reconcile_held(snapshot)
 
@@ -4807,6 +4884,48 @@ def run(args, raw_argv, exclude, parser):
         # #513: keep the last complete observation's refusals so the run
         # summary can state why each issue had no executable action.
         last_refusals = decision.get("refusals") or []
+
+        if not repo_facts_checked:
+            repo_facts_checked = True
+            controller_repo = (checkout_repo or "").casefold()
+            repos = []
+            for issue_record in snapshot.get("issues") or []:
+                repo = issue_record.get("repo")
+                if repo and repo.casefold() != controller_repo \
+                        and repo.casefold() not in {known.casefold() for known in repos}:
+                    repos.append(repo)
+            for repo in repos:
+                try:
+                    repo_checkout = resolve_checkout_for(repo)
+                except RuntimeError as error:
+                    print(f"[{time.strftime('%X')}] Facts checkout for {repo} failed: {error}",
+                          flush=True)
+                    if args.require_facts_refresh:
+                        return 1
+                    continue
+                record, path = refresh_repository_facts(
+                    repo, repo_checkout, options, notes_dir, cli_fn=run_cli)
+                repo_facts_refresh[repo.casefold()] = {"record": record, "path": path,
+                                                       "checkout": repo_checkout}
+                if not record:
+                    continue
+                status = record.get("status")
+                print(f"[{time.strftime('%X')}] Project facts for {repo}: {status} "
+                      f"({record.get('pr') or record.get('branch') or 'no write'}).",
+                      flush=True)
+                passed = status in ("refreshed", "current", "pending")
+                session_monitor.add(f"facts_refresh:{repo}", "preflight",
+                                    monitor_mod.ALERT,
+                                    monitor_mod.PASS if passed else monitor_mod.FAIL,
+                                    f"Project facts for {repo}: {status}. "
+                                    f"{record.get('reason') or ''}".strip(),
+                                    {"repo": repo, "pr": record.get("pr"),
+                                     "path": record.get("copy") or path})
+                if not passed and args.require_facts_refresh:
+                    print(f"[{time.strftime('%X')}] Stopping: --require-facts-refresh and "
+                          f"the {repo} refresh failed.", flush=True)
+                    return 1
+            session_monitor.write(force=True)
 
         # Selection is recorded once per boundary, and only for a complete
         # observation: a failed read must not publish a selection it could not
@@ -4919,13 +5038,17 @@ def run(args, raw_argv, exclude, parser):
                          and str(repo).casefold() == str(checkout_repo).casefold())
         item_options = {**base_options, "cwd": item_checkout,
                         "checkout": item_checkout, "repo": repo}
+        item_facts_refresh = facts_refresh if (same_repo or not checkout_repo) else None
         if not same_repo and checkout_repo:
             # The controller's refreshed facts path and notes describe another
-            # repository. The item's session reads its own worktree facts.
+            # repository. Use the facts refresh for this item's repository.
             item_options.pop("facts_path", None)
+            entry = repo_facts_refresh.get(str(repo).casefold()) or {}
+            item_facts_refresh = entry.get("record")
+            if entry.get("path"):
+                item_options["facts_path"] = entry["path"]
         options = item_options
         item_stale_note = stale_note if (same_repo or not checkout_repo) else None
-        item_facts_refresh = facts_refresh if (same_repo or not checkout_repo) else None
         item_generated_paths = generated_paths if (same_repo or not checkout_repo) else []
 
         state = action_state(issue_record)
@@ -5449,13 +5572,18 @@ def run(args, raw_argv, exclude, parser):
             queue_note = (f"Queue empty: {backlog} in Backlog. Promote an item "
                           f"with: \"$GHFLOW_CLI\" board set-status ISSUE_URL --owner {owner} "
                           f"--project {project} --status \"Ready\"")
+    checkout_rows = [
+        {"repo": value.get("repo"), "path": value.get("path"), "source": value.get("source")}
+        for value in checkout_cache.values() if value.get("path")
+    ]
     print(format_run_summary(delivery_records, park_failures, notes_dir, start_time,
                              options.get("cwd"), facts_refresh=facts_refresh,
                              session_monitor=session_monitor, model_note=model_note,
                              remote_workspace=worker_owns_workspace(options),
                              board_reconcile=reconcile, stop_reason=run_stop_reason,
                              queue_note=queue_note,
-                             no_action_reasons=refusal_reason_lines(last_refusals)),
+                             no_action_reasons=refusal_reason_lines(last_refusals),
+                             checkouts=checkout_rows),
           flush=True)
     notebook.finish(delivered, park_failures, stop_reason=run_stop_reason,
                     toil_report=toil_report,

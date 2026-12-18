@@ -21,9 +21,28 @@ from . import queue_commands
 from . import session as runner_session
 from . import orphan as orphan_view
 from . import watch as watch_view
+from ghflow_core.transport import parse_issue
 from .loop import (DEFAULT_FLOOR_MINUTES, DEFAULT_LOCAL_STEP_IDLE_TIMEOUT, LOCAL_MODEL_PROVIDERS_ENV,
                    setting)
 from .providers import worker
+
+
+def parse_exclude(text):
+    """Parse ``--exclude`` into issue numbers and repository-qualified keys."""
+    values = []
+    for token in str(text or "").split(","):
+        token = token.strip()
+        if not token:
+            continue
+        if token.lstrip("#").isdigit():
+            values.append(int(token.lstrip("#")))
+            continue
+        try:
+            repo, number = parse_issue(token, None)
+        except SystemExit as error:
+            raise ValueError("--exclude takes issue numbers, OWNER/REPO#N, or issue URLs") from error
+        values.append(f"{repo}#{number}")
+    return values
 
 
 def build_parser():
@@ -35,7 +54,9 @@ def build_parser():
                         help="parent issue number, URL, or OWNER/REPO#NUMBER to burndown; repeat for several parents")
     parser.add_argument("--issue",
                         help="drive one issue URL directly, bypassing parent and board selection")
-    parser.add_argument("--exclude", help="comma-separated issue numbers to skip when selecting from --parent (e.g. 1294,1295)")
+    parser.add_argument("--exclude",
+                        help="comma-separated issue numbers, OWNER/REPO#N, or issue URLs to skip "
+                             "(e.g. 1294,lmorchard/ghflow#593)")
     parser.add_argument("--state-cache", metavar="FILE",
                         help="read and refresh a warmed ProjectState cache; a miss does a full observation")
     parser.add_argument("--require-label", action="append", default=[],
@@ -184,12 +205,10 @@ def main(argv=None):
     if args.merge_train and args.dry_run_scheduler:
         parser.error("--dry-run-scheduler observes queue boundaries; it is not supported with --merge-train")
 
-    exclude = set()
-    if args.exclude:
-        try:
-            exclude = {int(n.strip().lstrip("#")) for n in args.exclude.split(",") if n.strip()}
-        except ValueError:
-            parser.error("--exclude takes comma-separated issue numbers")
+    try:
+        exclude = parse_exclude(args.exclude)
+    except ValueError as error:
+        parser.error(str(error))
     return loop.run(args, raw_argv, exclude, parser)
 
 

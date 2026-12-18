@@ -23,6 +23,49 @@ from ghflow_core import merge as _merge
 
 SCHEMA_VERSION = 1
 CORRECTION_LIMIT = 2
+
+
+def normalize_exclude(values):
+    """Return sorted exclude keys: ``#N`` for any repository, ``owner/repo#N`` for one.
+
+    A bare number excludes that issue number in every repository. A repository
+    qualified number excludes only that repository's issue. Keys are
+    case-folded so a state cache and a fresh observation compare equal.
+    """
+    result = set()
+    for value in values or ():
+        text = str(value).strip()
+        if not text:
+            continue
+        if text.isdigit():
+            result.add(f"#{int(text)}")
+            continue
+        if text.startswith("#") and text[1:].isdigit():
+            result.add(f"#{int(text[1:])}")
+            continue
+        match = re.match(r"^([^#\s]+/[^#\s]+)#([0-9]+)$", text)
+        if match:
+            result.add(f"{match.group(1).casefold()}#{int(match.group(2))}")
+    return sorted(result)
+
+
+def exclude_matches(issue, keys):
+    """Whether an issue matches an ``--exclude`` key from ``normalize_exclude``."""
+    number = issue.get("number")
+    if number is None:
+        return False
+    repo = str(issue.get("repo") or "").casefold()
+    for key in keys or ():
+        if key.startswith("#"):
+            if int(key[1:]) == number:
+                return True
+            continue
+        name, _, value = key.partition("#")
+        if name == repo and int(value) == number:
+            return True
+    return False
+
+
 RETRYABLE_PARK_LABEL = "triage:agent-error"
 PRIORITY_ORDER = ("P0", "P1")
 SIZE_ORDER = ("XS", "S", "M", "L", "XL")
@@ -618,7 +661,7 @@ def decide(snapshot):
 
     scope = state["scope"]
     queue_scope = str(scope.get("kind") or "").lower() == "queue"
-    excluded = {int(value) for value in scope.get("exclude") or []}
+    excluded = normalize_exclude(scope.get("exclude"))
     # #526: issues the run itself held after a park are a different thing from
     # an operator's --exclude, and the refusal must say which one it was.
     held_here = {int(value) for value in scope.get("stopped") or []}
@@ -632,7 +675,7 @@ def decide(snapshot):
                    "unchanged; not excluded by the operator")
 
     for issue in state["issues"]:
-        if issue["number"] in excluded:
+        if exclude_matches(issue, excluded):
             refusals.append(_refusal(issue, None, "excluded by the operator"))
             continue
         if str(issue.get("state") or "").upper() == "CLOSED":
