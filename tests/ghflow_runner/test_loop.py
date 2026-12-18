@@ -1993,32 +1993,6 @@ class ParentSubIssueTests(unittest.TestCase):
         self.assertIn("`/work/b`", summary)
         self.assertIn("clone", summary)
 
-    def test_refresh_repository_facts_uses_the_item_checkout(self):
-        calls = []
-
-        def cli(*args, cwd=None):
-            calls.append(("facts", cwd))
-            return {"repository": {"remote": "o/r"}}, 0
-
-        def dispatch(facts, options, notes_dir, cli_fn=None):
-            calls.append(("dispatch", options["cwd"], notes_dir))
-            return {"status": "current"}, "/copy/project.md"
-
-        record, path = run_queue.refresh_repository_facts(
-            "o/r", "/work/r", {"cwd": "/controller"}, Path("/notes"),
-            cli_fn=cli, dispatch_fn=dispatch)
-        self.assertEqual(record["status"], "current")
-        self.assertEqual(path, "/copy/project.md")
-        self.assertEqual(calls, [("facts", "/work/r"),
-                                 ("dispatch", "/work/r", Path("/notes"))])
-
-    def test_refresh_repository_facts_reports_a_failed_facts_read(self):
-        record, path = run_queue.refresh_repository_facts(
-            "o/r", "/work/r", {"cwd": "/controller"}, Path("/notes"),
-            cli_fn=lambda *args, **kwargs: ({}, 1))
-        self.assertEqual(record["status"], "failed")
-        self.assertIn("exit 1", record["reason"])
-        self.assertIsNone(path)
 
     def test_run_summary_lists_followups(self):
         with tempfile.TemporaryDirectory() as tmp:

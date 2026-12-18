@@ -7,6 +7,41 @@ setUpModule = _support.setUpModule
 tearDownModule = _support.tearDownModule
 
 
+class ObserveBoardTests(unittest.TestCase):
+    def test_in_flight_items_use_their_repository_checkout(self):
+        seen = []
+
+        def fake_cli(*args, cwd=None):
+            self.assertEqual(args[:2], ("queue", "select"))
+            status = next((arg.split("=", 1)[1] for arg in args
+                           if arg.startswith("--status=")), None)
+            if status == "In progress":
+                return {"complete": True, "selection": [
+                    {"number": 1, "repo": "o/b",
+                     "url": "https://github.com/o/b/issues/1"}]}, 0
+            if status == "In review":
+                return {"complete": True, "selection": [
+                    {"number": 2, "repo": "o/a",
+                     "url": "https://github.com/o/a/issues/2"}]}, 0
+            return {"complete": True, "status_counts": {"Ready": 0},
+                    "parked": [], "selection": []}, 0
+
+        def fake_observe(ref, **kwargs):
+            seen.append((str(ref), kwargs.get("cwd")))
+            return {"issue": str(ref)}
+
+        with patch("ghflow_runner.loop.observe_issue", side_effect=fake_observe):
+            board = run_queue.observe_board(
+                "o", 12, cli_fn=fake_cli, cwd="/controller",
+                checkout_for=lambda repo: f"/work/{repo}")
+        self.assertTrue(board["complete"])
+        self.assertEqual([item["status"] for item in board["in_flight"]],
+                         ["In progress", "In review"])
+        self.assertEqual(seen, [
+            ("https://github.com/o/b/issues/1", "/work/o/b"),
+            ("https://github.com/o/a/issues/2", "/work/o/a")])
+
+
 class PrepareConflictMergeTests(unittest.TestCase):
     class Result:
         def __init__(self, returncode, stdout="", stderr=""):

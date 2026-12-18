@@ -1378,7 +1378,7 @@ def observe_board(owner, project, cli_fn=run_cli, cwd=None, checkout_for=None):
                     complete = False
                     errors.append({"part": repo, "error": str(error)})
                     continue
-            st = observe_issue(it.get("url") or it.get("number"), cli_fn=cli_fn, cwd=item_path)
+            st = observe_issue(it.get("url") or it.get("number"), cli_fn=cli_fn, cwd=item_cwd)
             st["status"] = col
             in_flight.append(st)
     counts = q_sel.get("status_counts")
@@ -2496,27 +2496,6 @@ def prepare_facts_worktree(repo_root, default_branch, cli_fn=run_cli):
         return None
     print(f"[{time.strftime('%X')}] Facts refresh worktree at {path} on branch {branch}", flush=True)
     return {"branch": branch, "path": str(path)}
-
-
-def refresh_repository_facts(repo, checkout, options, notes_dir, cli_fn=run_cli,
-                             dispatch_fn=None):
-    """Refresh one item repository's project facts from its checkout.
-
-    Return ``(record, path)``, where both are ``None`` when origin reports no
-    stale sources. A facts read failure returns a failed record and no path, so
-    the caller can apply ``--require-facts-refresh`` without guessing.
-    """
-    dispatch_fn = dispatch_fn or dispatch_facts_refresh
-    try:
-        facts_out, code = cli_fn("facts", cwd=checkout)
-    except Exception as error:
-        return {"status": "failed", "reason": f"The facts read failed: {error}",
-                "stale_sources": [], "remaining_stale_sources": []}, None
-    if code != 0 or not isinstance(facts_out, dict):
-        return {"status": "failed",
-                "reason": f"The facts read failed (exit {code}).",
-                "stale_sources": [], "remaining_stale_sources": []}, None
-    return dispatch_fn(facts_out, {**options, "cwd": checkout}, notes_dir, cli_fn=cli_fn)
 
 
 def dispatch_facts_refresh(facts_out, options, notes_dir, cli_fn=run_cli, session_fn=None):
@@ -4721,8 +4700,6 @@ def run(args, raw_argv, exclude, parser):
     # refused for transient mergeable UNKNOWN. Bounded by MERGE_RETRY_LIMIT;
     # a chosen action starts a new stall episode.
     merge_retries = 0
-    repo_facts_refresh = {}
-    repo_facts_checked = False
     while True:
         options = base_options
         if session_monitor.stopped:
@@ -4885,48 +4862,6 @@ def run(args, raw_argv, exclude, parser):
         # summary can state why each issue had no executable action.
         last_refusals = decision.get("refusals") or []
 
-        if not repo_facts_checked:
-            repo_facts_checked = True
-            controller_repo = (checkout_repo or "").casefold()
-            repos = []
-            for issue_record in snapshot.get("issues") or []:
-                repo = issue_record.get("repo")
-                if repo and repo.casefold() != controller_repo \
-                        and repo.casefold() not in {known.casefold() for known in repos}:
-                    repos.append(repo)
-            for repo in repos:
-                try:
-                    repo_checkout = resolve_checkout_for(repo)
-                except RuntimeError as error:
-                    print(f"[{time.strftime('%X')}] Facts checkout for {repo} failed: {error}",
-                          flush=True)
-                    if args.require_facts_refresh:
-                        return 1
-                    continue
-                record, path = refresh_repository_facts(
-                    repo, repo_checkout, options, notes_dir, cli_fn=run_cli)
-                repo_facts_refresh[repo.casefold()] = {"record": record, "path": path,
-                                                       "checkout": repo_checkout}
-                if not record:
-                    continue
-                status = record.get("status")
-                print(f"[{time.strftime('%X')}] Project facts for {repo}: {status} "
-                      f"({record.get('pr') or record.get('branch') or 'no write'}).",
-                      flush=True)
-                passed = status in ("refreshed", "current", "pending")
-                session_monitor.add(f"facts_refresh:{repo}", "preflight",
-                                    monitor_mod.ALERT,
-                                    monitor_mod.PASS if passed else monitor_mod.FAIL,
-                                    f"Project facts for {repo}: {status}. "
-                                    f"{record.get('reason') or ''}".strip(),
-                                    {"repo": repo, "pr": record.get("pr"),
-                                     "path": record.get("copy") or path})
-                if not passed and args.require_facts_refresh:
-                    print(f"[{time.strftime('%X')}] Stopping: --require-facts-refresh and "
-                          f"the {repo} refresh failed.", flush=True)
-                    return 1
-            session_monitor.write(force=True)
-
         # Selection is recorded once per boundary, and only for a complete
         # observation: a failed read must not publish a selection it could not
         # verify, and retries must not duplicate the record.
@@ -5041,12 +4976,8 @@ def run(args, raw_argv, exclude, parser):
         item_facts_refresh = facts_refresh if (same_repo or not checkout_repo) else None
         if not same_repo and checkout_repo:
             # The controller's refreshed facts path and notes describe another
-            # repository. Use the facts refresh for this item's repository.
+            # repository. The item session reads its own worktree's project file.
             item_options.pop("facts_path", None)
-            entry = repo_facts_refresh.get(str(repo).casefold()) or {}
-            item_facts_refresh = entry.get("record")
-            if entry.get("path"):
-                item_options["facts_path"] = entry["path"]
         options = item_options
         item_stale_note = stale_note if (same_repo or not checkout_repo) else None
         item_generated_paths = generated_paths if (same_repo or not checkout_repo) else []

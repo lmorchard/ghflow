@@ -23,7 +23,8 @@ This checkpoint covers the path that target needs:
 - `queue preflight` accepts the checkout map/root and validates every selected
   item's checkout;
 - snapshot observation routes each item through its checkout; facts refresh
-  runs once per item repository;
+  stays limited to the controller checkout and other repositories' stale facts
+  are reported and skipped;
 - the run summary lists every checkout with its source;
 - `--exclude` accepts a bare number, `OWNER/REPO#N`, or an issue URL.
 
@@ -45,4 +46,4 @@ board. Unit coverage is complete; the issue stays open for that live check.
 - `make check` after the last edit.
 - Targeted tests for checkouts, queue rank, worktree guard, runner routing,
   merge-train groups, triage repository unions, per-repo preflight checks,
-  observation routing, facts refresh, summary checkouts, and URL excludes.
+  observation routing, facts reporting, summary checkouts, and URL excludes.
