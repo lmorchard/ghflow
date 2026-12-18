@@ -38,13 +38,14 @@ from ghflow_core import replan as replan_core
 from ghflow_core import worktree as worktree_core
 from ghflow_core.board import board_set_status as _board_set_status
 from ghflow_core.board import board_set_status_guarded
-from ghflow_core.pr import parse_pr, pr_body, pr_create, pr_ready
+from ghflow_core.pr import parse_pr, pr_body, pr_create, pr_list, pr_ready
 from ghflow_core.transport import (GhError, bare_gh_login, checkout_repo, guard_primary_checkout,
                                    identity_env, is_git_commit_command, parse_issue, resolve_identity,
                                    resolve_identity_or_none, run_gh)
 
 from . import monitor as monitor_mod
 from . import narrative
+from . import prompts as runner_prompts
 from . import records as runner_records
 
 
@@ -52,6 +53,21 @@ PUBLISHING_STEPS = ("implement-issue", "repair-conflict", "address-pr-review")
 REPLAN_STEP = "replan-issue"
 REPLAN_MAX_TURNS = 40
 REPLAN_FAILURE_MARKERS = ("turn limit", "context reached", "context limit")
+# A reasoning-loop stall spends its reasoning budget without output. The retry
+# runs with a smaller turn budget, and a second stall falls back to the review
+# model (#578). The floor keeps the smaller budget usable.
+REASONING_LOOP_MARKER = "reasoning loop"
+REASONING_LOOP_MIN_TURNS = 20
+
+
+def reasoning_loop_stall(info):
+    """Return whether a session result reason is a reasoning-loop stall (#578).
+
+    The stall is read from the session result the adapter returns, not from a
+    line of log text: the runner's stall abort carries this marker, and an
+    unrelated log line cannot turn a healthy session into an abort.
+    """
+    return REASONING_LOOP_MARKER in str(info or "").lower()
 
 
 def is_replan_candidate(info):
@@ -201,79 +217,126 @@ def _identity():
     return identity, (0 if identity["ready"] else 1)
 
 
+def _dispatch(group, sub, rest, cwd, handlers):
+    """Run one group's subcommand from its table, or name the supported ones.
+
+    A table is the single source of the transport's surface: the conformance
+    test reads the same keys, so a subcommand cannot exist in the runner's calls
+    without appearing here and in the operations CLI parser (#572).
+    """
+    handler = handlers.get(sub)
+    if handler is None:
+        supported = ", ".join(sorted(handlers))
+        return _cli_error(f"Unknown {group} subcommand {sub!r}. "
+                          f"Supported {group} subcommands: {supported}.")
+    return handler(rest, cwd)
+
+
+def _pr_create(rest, cwd):
+    _, flags = _split_args(rest)
+    return pr_create(flags["repo"], flags["head"], flags["base"], flags["title"],
+                     flags["body-file"], bool(flags.get("draft")), flags.get("expect-head"))
+
+
+def _pr_body(rest, cwd):
+    positionals, flags = _split_args(rest)
+    repo, number = parse_pr(positionals[0], flags.get("repo"))
+    try:
+        return pr_body(repo, number, flags["out"], flags.get("issue-number"),
+                       flags.get("summary"), flags.get("review"), flags.get("decisions"))
+    except (GhError, OSError, json.JSONDecodeError, TypeError, KeyError, ValueError) as error:
+        return {"errors": [{"part": "body", "error": str(error)}]}, 1
+
+
+def _pr_ready(rest, cwd):
+    positionals, flags = _split_args(rest)
+    repo, number = parse_pr(positionals[0], flags.get("repo"))
+    board = None
+    if flags.get("issue") or flags.get("owner") or flags.get("project") is not None:
+        if not (flags.get("issue") and flags.get("owner") and flags.get("project") is not None):
+            return _cli_error("--issue, --owner, and --project are required together for a board move.")
+        issue_repo, issue_number = parse_issue(flags["issue"], repo, cwd=cwd)
+        board = (issue_repo, issue_number, flags["owner"], int(flags["project"]),
+                 flags.get("status", "In review"))
+    return pr_ready(repo, number, flags.get("body-file"), flags.get("expect-head"), board)
+
+
+def _pr_files(rest, cwd):
+    positionals, flags = _split_args(rest)
+    repo, number = parse_pr(positionals[0], flags.get("repo"))
+    return observe_core.pr_changed_files(repo, number)
+
+
+def _pr_list(rest, cwd):
+    # The runner's publication guard scans a repository's open PRs before
+    # creating another one (#535), and it reaches GitHub through this transport.
+    # ``pr_list`` is shared with the operations CLI so the two surfaces cannot
+    # drift again (#572).
+    _, flags = _split_args(rest)
+    if not flags.get("repo"):
+        return _cli_error("--repo is required for pr list.")
+    return pr_list(flags["repo"], state=flags.get("state"), limit=flags.get("limit"),
+                   search=flags.get("search"), head=flags.get("head"), base=flags.get("base"),
+                   fields=flags.get("json"), gh=run_gh)
+
+
+def _pr_merge_train(rest, cwd):
+    _, flags = _split_args(rest)
+    if bool(flags.get("owner")) != (flags.get("project") is not None):
+        return _cli_error("--owner and --project are required together for board updates.")
+    items = merge_train_core.parse_train_items(_as_list(flags.get("item")))
+    return merge_train_core.run_train(
+        flags["repo"], items, flags["method"], flags["authorization"],
+        owner=flags.get("owner"), project=int(flags["project"]) if flags.get("project") is not None else None,
+        timeout=flags.get("timeout", 1800),
+        poll_interval=flags.get("poll-interval", 15.0),
+        continue_on_conflict=bool(flags.get("continue-on-conflict")),
+        require_auto_label=bool(flags.get("require-auto-label")))
+
+
+PR_HANDLERS = {
+    "body": _pr_body,
+    "create": _pr_create,
+    "files": _pr_files,
+    "list": _pr_list,
+    "merge-train": _pr_merge_train,
+    "ready": _pr_ready,
+}
+
+
 def _pr(words, cwd):
     if not words:
         return _cli_error("Give a pr subcommand.")
-    sub, rest = words[0], words[1:]
-    if sub == "merge-train":
-        _, flags = _split_args(rest)
-        if bool(flags.get("owner")) != (flags.get("project") is not None):
-            return _cli_error("--owner and --project are required together for board updates.")
-        items = merge_train_core.parse_train_items(_as_list(flags.get("item")))
-        return merge_train_core.run_train(
-            flags["repo"], items, flags["method"], flags["authorization"],
-            owner=flags.get("owner"), project=int(flags["project"]) if flags.get("project") is not None else None,
-            timeout=flags.get("timeout", 1800),
-            poll_interval=flags.get("poll-interval", 15.0),
-            continue_on_conflict=bool(flags.get("continue-on-conflict")),
-            require_auto_label=bool(flags.get("require-auto-label")))
+    return _dispatch("pr", words[0], words[1:], cwd, PR_HANDLERS)
+
+
+def _queue_items(rest, cwd):
+    _, flags = _split_args(rest)
+    return queue_core.queue_items(flags["owner"], int(flags["project"]))
+
+
+def _queue_select(rest, cwd):
+    _, flags = _split_args(rest)
+    return queue_core.queue_select(flags["owner"], int(flags["project"]), flags.get("status", "Ready"))
+
+
+def _queue_summary(rest, cwd):
     positionals, flags = _split_args(rest)
-    if sub == "create":
-        return pr_create(flags["repo"], flags["head"], flags["base"], flags["title"],
-                         flags["body-file"], bool(flags.get("draft")), flags.get("expect-head"))
-    if sub == "body":
-        repo, number = parse_pr(positionals[0], flags.get("repo"))
-        try:
-            return pr_body(repo, number, flags["out"], flags.get("issue-number"),
-                           flags.get("summary"), flags.get("review"), flags.get("decisions"))
-        except (GhError, OSError, json.JSONDecodeError, TypeError, KeyError, ValueError) as error:
-            return {"errors": [{"part": "body", "error": str(error)}]}, 1
-    if sub == "ready":
-        repo, number = parse_pr(positionals[0], flags.get("repo"))
-        board = None
-        if flags.get("issue") or flags.get("owner") or flags.get("project") is not None:
-            if not (flags.get("issue") and flags.get("owner") and flags.get("project") is not None):
-                return _cli_error("--issue, --owner, and --project are required together for a board move.")
-            issue_repo, issue_number = parse_issue(flags["issue"], repo, cwd=cwd)
-            board = (issue_repo, issue_number, flags["owner"], int(flags["project"]),
-                     flags.get("status", "In review"))
-        return pr_ready(repo, number, flags.get("body-file"), flags.get("expect-head"), board)
-    if sub == "files":
-        repo, number = parse_pr(positionals[0], flags.get("repo"))
-        return observe_core.pr_changed_files(repo, number)
-    if sub == "list":
-        # The runner's publication guard scans a repository's open PRs before
-        # creating another one (#535), and it reaches GitHub through this
-        # transport. Without this branch the scan failed every publish with
-        # "Unknown pr subcommand 'list'" and no PR could be created at all.
-        if not flags.get("repo"):
-            return _cli_error("--repo is required for pr list.")
-        args = ["pr", "list", "--repo", flags["repo"]]
-        for name in ("state", "limit", "search", "head", "base", "json"):
-            value = flags.get(name)
-            if value is not None and value is not True:
-                args += [f"--{name}", str(value)]
-        try:
-            return run_gh(args), 0
-        except GhError as error:
-            return _cli_error(str(error))
-    return _cli_error(f"Unknown pr subcommand {sub!r}.")
+    issues = [parse_issue(issue, flags.get("repo"), cwd=cwd) for issue in positionals]
+    return queue_core.queue_summary(issues, flags["owner"], int(flags["project"]))
+
+
+QUEUE_HANDLERS = {
+    "items": _queue_items,
+    "select": _queue_select,
+    "summary": _queue_summary,
+}
 
 
 def _queue(words, cwd):
     if not words:
         return _cli_error("Give a queue subcommand.")
-    sub, rest = words[0], words[1:]
-    positionals, flags = _split_args(rest)
-    owner, project = flags["owner"], int(flags["project"])
-    if sub == "items":
-        return queue_core.queue_items(owner, project)
-    if sub == "select":
-        return queue_core.queue_select(owner, project, flags.get("status", "Ready"))
-    if sub == "summary":
-        issues = [parse_issue(issue, flags.get("repo"), cwd=cwd) for issue in positionals]
-        return queue_core.queue_summary(issues, owner, project)
-    return _cli_error(f"Unknown queue subcommand {sub!r}.")
+    return _dispatch("queue", words[0], words[1:], cwd, QUEUE_HANDLERS)
 
 
 def _handoff(words, cwd):
@@ -287,27 +350,74 @@ def _handoff(words, cwd):
         verdict=bool(flags.get("verdict")), runner=bool(flags.get("runner")))
 
 
+def _board_pair(flags):
+    """Return the board ``(owner, project)`` pair and an error when only one is given."""
+    owner, project = flags.get("owner"), flags.get("project")
+    if not (owner or project is not None):
+        return None, None
+    if not (owner and project is not None):
+        return None, _cli_error("--owner and --project are required together for a board move.")
+    return (owner, int(project)), None
+
+
+def _worktree_prepare(rest, cwd):
+    positionals, flags = _split_args(rest)
+    board, error = _board_pair(flags)
+    if error:
+        return error
+    return worktree_core.worktree_prepare(
+        positionals[0], branch=flags.get("branch"), cwd=cwd, path=flags.get("path"),
+        board=board, base=flags.get("base"), board_write=_board_set_status,
+        parse_issue=parse_issue)
+
+
+def _worktree_create(rest, cwd):
+    positionals, flags = _split_args(rest)
+    board, error = _board_pair(flags)
+    if error:
+        return error
+    return worktree_core.worktree_create(
+        positionals[0], flags["branch"], cwd=cwd, path=flags.get("path"),
+        copy=_as_list(flags.get("copy")), setup=_as_list(flags.get("setup")),
+        notes=bool(flags.get("notes")), board=board, base=flags.get("base"),
+        board_write=_board_set_status, parse_issue=parse_issue)
+
+
+WORKTREE_HANDLERS = {
+    "create": _worktree_create,
+    "ensure": _worktree_prepare,
+    "prepare": _worktree_prepare,
+}
+
+
 def _worktree(words, cwd):
     if not words:
         return _cli_error("Give a worktree subcommand.")
-    sub, rest = words[0], words[1:]
+    return _dispatch("worktree", words[0], words[1:], cwd, WORKTREE_HANDLERS)
+
+
+def _issue_comment(rest, cwd):
     positionals, flags = _split_args(rest)
-    owner, project = flags.get("owner"), flags.get("project")
-    board = (owner, int(project)) if owner and project is not None else None
-    if (owner or project is not None) and board is None:
-        return _cli_error("--owner and --project are required together for a board move.")
-    if sub in ("prepare", "ensure"):
-        return worktree_core.worktree_prepare(
-            positionals[0], branch=flags.get("branch"), cwd=cwd, path=flags.get("path"),
-            board=board, base=flags.get("base"), board_write=_board_set_status,
-            parse_issue=parse_issue)
-    if sub == "create":
-        return worktree_core.worktree_create(
-            positionals[0], flags["branch"], cwd=cwd, path=flags.get("path"),
-            copy=_as_list(flags.get("copy")), setup=_as_list(flags.get("setup")),
-            notes=bool(flags.get("notes")), board=board, base=flags.get("base"),
-            board_write=_board_set_status, parse_issue=parse_issue)
-    return _cli_error(f"Unknown worktree subcommand {sub!r}.")
+    repo, number = parse_issue(positionals[0], flags.get("repo"), cwd=cwd)
+    return issue_core.issue_comment(repo, number, flags["text"],
+                                    identity=resolve_identity_or_none())
+
+
+ISSUE_HANDLERS = {"comment": _issue_comment}
+
+
+def _board_status_command(rest, cwd):
+    positionals, flags = _split_args(rest)
+    repo, number = parse_issue(positionals[0], flags.get("repo"), cwd=cwd)
+    return board_set_status_guarded(repo, number, flags["owner"], int(flags["project"]),
+                                    flags["status"], bool(flags.get("allow-backward")))
+
+
+BOARD_HANDLERS = {"set-status": _board_status_command}
+
+# ``facts`` has one real subcommand (``refresh``); a bare ``facts`` call carries
+# flags only, so the transport must not treat its first word as a subcommand.
+FACTS_SUBCOMMANDS = ("refresh",)
 
 
 def run_cli(*args, cwd=None):
@@ -336,10 +446,9 @@ def run_cli(*args, cwd=None):
     if command == "queue":
         return _queue(rest, cwd)
     if command == "issue":
-        positionals, flags = _split_args(rest[1:])
-        repo, number = parse_issue(positionals[0], flags.get("repo"), cwd=cwd)
-        return issue_core.issue_comment(repo, number, flags["text"],
-                                        identity=resolve_identity_or_none())
+        if not rest:
+            return _cli_error("Give an issue subcommand.")
+        return _dispatch("issue", rest[0], rest[1:], cwd, ISSUE_HANDLERS)
     if command == "discussion":
         _, flags = _split_args(rest[1:])
         repo = flags.get("repo") or checkout_repo(cwd)
@@ -349,10 +458,9 @@ def run_cli(*args, cwd=None):
                                                flags["body-file"],
                                                identity=resolve_identity_or_none())
     if command == "board":
-        positionals, flags = _split_args(rest[1:])
-        repo, number = parse_issue(positionals[0], flags.get("repo"), cwd=cwd)
-        return board_set_status_guarded(repo, number, flags["owner"], int(flags["project"]),
-                                        flags["status"], bool(flags.get("allow-backward")))
+        if not rest:
+            return _cli_error("Give a board subcommand.")
+        return _dispatch("board", rest[0], rest[1:], cwd, BOARD_HANDLERS)
     if command == "worktree":
         return _worktree(rest, cwd)
     if command == "handoff":
@@ -1322,6 +1430,10 @@ def run_action(state, step, *, issue_ref, options, deps, monitor, notebook, owne
             print(f"[{time.strftime('%X')}] Model unload failed: {unload.get('reason')}", flush=True)
         last_model = step_model
     print(f"[{time.strftime('%X')}] Starting {step} session for {issue_ref}...")
+    # The directive the first attempt ran with, before any retry appends to it.
+    # The reasoning-loop fallback rebuilds from this so it does not stack two
+    # retry directives on top of each other (#578).
+    first_attempt_extra = step_options.get("extra_text")
     success, info = deps.run_session(step, state["issue"], notes_dir, step_options,
                                      log_hook=lambda path: captured.update(log=path))
     attempts.append({"step": step, "success": success, "reason": info})
@@ -1396,7 +1508,19 @@ def run_action(state, step, *, issue_ref, options, deps, monitor, notebook, owne
         if not success:
             print(f"[{time.strftime('%X')}] Session failed, retrying once in fresh session...")
             prior_actions = deps.recent_session_actions(captured.get("log"))
-            if prior_actions:
+            if reasoning_loop_stall(info):
+                # #578: the session spent its reasoning budget without output.
+                # Retry with a smaller turn budget and a directive that names
+                # the stall and the previous actions, so the retry does not
+                # repeat completed work.
+                reduced = max(REASONING_LOOP_MIN_TURNS,
+                              (step_options.get("max_turns") or 0) // 2)
+                step_options["max_turns"] = reduced
+                step_options["extra_text"] = runner_prompts.reasoning_loop_directive(
+                    step_options.get("extra_text"), prior_actions, max_turns=reduced)
+                print(f"[{time.strftime('%X')}] Reasoning-loop stall; retrying once with a "
+                      f"smaller turn budget ({reduced} turns)", flush=True)
+            elif prior_actions:
                 step_options["extra_text"] = deps.retry_directive(step_options.get("extra_text"),
                                                                   prior_actions, step=step)
         else:
@@ -1447,6 +1571,69 @@ def run_action(state, step, *, issue_ref, options, deps, monitor, notebook, owne
             lost_worker = deps.worker_unreachable_reason(info)
             if lost_worker:
                 return finish_stop(lost_worker)
+            fallback_model = (selected_models or {}).get("review")
+            if (reasoning_loop_stall(info) and fallback_model
+                    and fallback_model != step_options.get("model")):
+                # #578: the smaller-budget retry stalled too. Fall back to the
+                # review model for this step instead of parking and losing the
+                # session's remaining work. Record the model and the outcome.
+                print(f"[{time.strftime('%X')}] Reasoning loop stalled again after the "
+                      f"smaller-budget retry; falling back to the {fallback_model} "
+                      f"model for {step}", flush=True)
+                step_options["model"] = fallback_model
+                step_options["step_idle_timeout"] = deps.resolve_step_idle_timeout(
+                    fallback_model, options["step_idle_timeout"],
+                    options["local_step_idle_timeout"], local_providers)
+                if fallback_model != last_model:
+                    unload = deps.unload_local_models(fallback_model)
+                    if unload.get("status") in ("prepared", "unloaded"):
+                        print(f"[{time.strftime('%X')}] Prepared local model before the "
+                              f"fallback: {unload.get('reason')}", flush=True)
+                last_model = fallback_model
+                retry_actions = deps.recent_session_actions(captured.get("log"))
+                step_options["extra_text"] = runner_prompts.reasoning_loop_directive(
+                    first_attempt_extra, retry_actions, model=fallback_model)
+                captured = {}
+                success, info = deps.run_session(step, state["issue"], notes_dir, step_options,
+                                                 log_hook=lambda path: captured.update(log=path))
+                attempts.append({"step": step, "success": success, "reason": info,
+                                 "model": fallback_model})
+                note_session(notebook, step, state["issue"], success, info,
+                             captured.get("log"), state, step_options, deps)
+                published_attempt = publish_step_work()
+                publication_events.append(published_attempt)
+                if isinstance(published_attempt, dict) and published_attempt.get("url"):
+                    published = published_attempt
+                    action_publication = published_attempt
+                pending["entry"] = {"step": step, "success": success, "info": info,
+                                    "published": published,
+                                    "worktree": deps.worktree_snapshot(issue, step_options,
+                                                                       cwd=options.get("cwd"))}
+                reason = park_if_remote_outcome_unknown(step, success)
+                if reason:
+                    return finish_park(reason,
+                                       limit=("unknown remote publication" if "remote-outcome-unknown" in reason
+                                              else "unchanged head"),
+                                       evidence=reason, release_required=True,
+                                       publication=f"unknown: {reason}")
+                reason = left_head_reason(step, success, before_head, published_attempt)
+                if reason:
+                    print(f"[{time.strftime('%X')}] {reason}", flush=True)
+                    return finish_park(reason,
+                                       limit=("unknown remote publication" if "remote-outcome-unknown" in reason
+                                              else "unchanged head"),
+                                       evidence=reason, release_required=True,
+                                       publication=(f"failed: {reason}" if "failed to publish" in reason
+                                                    else f"unchanged: {reason}"))
+                reason = no_published_change(step, success, before_head, published_attempt,
+                                             published=action_publication)
+                if reason:
+                    print(f"[{time.strftime('%X')}] {reason}", flush=True)
+                    return finish_park(reason, limit="no published change",
+                                       evidence=runner_records.describe_attempts(attempts),
+                                       publication=f"unchanged: {reason}")
+                if success:
+                    return finish_continue()
             return finish_park(deps.format_session_failure(step, attempts),
                                limit="two failed worker sessions",
                                evidence=runner_records.describe_attempts(attempts))

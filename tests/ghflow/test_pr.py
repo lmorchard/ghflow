@@ -1255,6 +1255,51 @@ class PrCreateTests(unittest.TestCase):
         self.assertEqual(captured["args"], ("o/r", "task", "main", "Fix it", str(self.body), True, HEAD))
 
 
+class PrListCommandTests(unittest.TestCase):
+    """``pr list`` is a shared read, reachable from the operations CLI (#572)."""
+
+    def test_cli_list_passes_filters_and_prints_the_gh_result(self):
+        captured = {}
+
+        def fake_list(*args, **kwargs):
+            captured["args"] = args
+            captured["kwargs"] = kwargs
+            return [{"number": 7, "url": "https://github.com/o/r/pull/7"}], 0
+
+        argv = ["pr", "list", "--repo", "o/r", "--state", "open", "--limit", "100",
+                "--json", "number,url"]
+        with patch("ghflow.commands.pr.pr_list", side_effect=fake_list), \
+             contextlib.redirect_stdout(io.StringIO()) as out:
+            status = main(argv)
+        self.assertEqual(status, 0)
+        self.assertEqual(captured["args"], ("o/r",))
+        self.assertEqual(captured["kwargs"], {"state": "open", "limit": "100", "search": None,
+                                              "head": None, "base": None, "fields": "number,url"})
+        self.assertEqual(json.loads(out.getvalue()),
+                         [{"number": 7, "url": "https://github.com/o/r/pull/7"}])
+
+    def test_pr_list_builds_the_gh_command_and_reports_a_failure(self):
+        from ghflow_core.pr import pr_list
+
+        calls = []
+
+        def fake_gh(args):
+            calls.append(args)
+            return [{"number": 7}]
+
+        result, status = pr_list("o/r", state="open", limit="100", fields="number,url", gh=fake_gh)
+        self.assertEqual((result, status), ([{"number": 7}], 0))
+        self.assertEqual(calls, [["pr", "list", "--repo", "o/r", "--state", "open",
+                                  "--limit", "100", "--json", "number,url"]])
+
+        def failing_gh(args):
+            raise GhError("no network")
+
+        result, status = pr_list("o/r", gh=failing_gh)
+        self.assertEqual(status, 1)
+        self.assertEqual(result["errors"], [{"part": "list", "error": "no network"}])
+
+
 class PrStateSubprocessTests(unittest.TestCase):
     def _harness(self, head=HEAD, reviews=None, comments=None, issue_comments=None,
                  timeline=None, rules_data=None, rules_pages=None, behind_by=0, missing=(),
@@ -2402,6 +2447,184 @@ class MergeTrainTests(unittest.TestCase):
         self.assertEqual(status, 3)
         self.assertEqual(result["items"][0]["result"], "refused")
         self.assertIn("merge:hold", result["items"][0]["reason"])
+
+    def test_reports_a_start_line_per_item_before_any_write(self):
+        lines = []
+        states = {1: iter([self._state(self.HEAD_A)]), 2: iter([self._state(self.HEAD_C)])}
+
+        def fake_state(repo, number, **kwargs):
+            return next(states[number]), 0
+
+        def fake_gh(args, **kwargs):
+            if args[:2] == ["pr", "view"]:
+                return {"closingIssuesReferences": []}
+            raise AssertionError(args)
+
+        def fake_merge(repo, number, method, head, **kwargs):
+            # Every item's start line must already be written when it merges.
+            self.assertIn(f"[merge-train] item {number}/2 o/r#{number}: start", "\n".join(lines))
+            return {"merge_commit": f"m{number}", "merged_at": "now"}, 0
+
+        result, status = pr_merge_train(
+            "o/r",
+            [{"pr": "1", "head": self.HEAD_A}, {"pr": "2", "head": self.HEAD_C}],
+            "squash", "authorized",
+            state=fake_state, merge_fn=fake_merge, gh=fake_gh,
+            sleep=lambda _s: None, now=lambda: 0, progress=lines.append,
+            **MERGE_DEPS,
+        )
+
+        self.assertEqual(status, 0)
+        starts = [line for line in lines if ": start" in line]
+        outcomes = [line for line in lines if ": merged " in line]
+        self.assertEqual(len(starts), 2)
+        self.assertEqual(len(outcomes), 2)
+        self.assertIn("item 1/2 o/r#1: start", starts[0])
+        self.assertIn("item 2/2 o/r#2: start", starts[1])
+        self.assertIn("item 1/2 o/r#1: merged m1.", outcomes[0])
+        self.assertIn("item 2/2 o/r#2: merged m2.", outcomes[1])
+
+    def test_reports_an_update_and_the_ci_wait_for_a_behind_pr(self):
+        lines = []
+        states = {1: iter([self._state(self.HEAD_A, base=1), self._state(self.HEAD_B)])}
+
+        def fake_state(repo, number, **kwargs):
+            return next(states[number]), 0
+
+        def fake_gh(args, **kwargs):
+            if args[:2] == ["pr", "view"]:
+                return {"closingIssuesReferences": []}
+            if args[:3] == ["api", "-X", "PUT"]:
+                return {}
+            raise AssertionError(args)
+
+        result, status = pr_merge_train(
+            "o/r", [{"pr": "1", "head": self.HEAD_A}], "squash", "authorized",
+            state=fake_state, merge_fn=lambda *a, **k: ({"merge_commit": "m1"}, 0),
+            gh=fake_gh, sleep=lambda _s: None, now=lambda: 0, progress=lines.append,
+            **MERGE_DEPS,
+        )
+
+        self.assertEqual(status, 0)
+        text = "\n".join(lines)
+        self.assertIn("update-branch onto the new base", text)
+        self.assertIn("waiting for checks", text)
+        self.assertIn("checks green", text)
+
+    def test_reports_a_refusal_line_naming_the_reason(self):
+        lines = []
+
+        def fake_state(repo, number, **kwargs):
+            return self._state(self.HEAD_A, ci="failed"), 0
+
+        def fake_gh(args, **kwargs):
+            if args[:2] == ["pr", "view"]:
+                return {"closingIssuesReferences": []}
+            raise AssertionError(args)
+
+        result, status = pr_merge_train(
+            "o/r", [{"pr": "1", "head": self.HEAD_A}], "squash", "authorized",
+            state=fake_state, merge_fn=lambda *a, **k: self.fail("must not merge"),
+            gh=fake_gh, sleep=lambda _s: None, now=lambda: 0, progress=lines.append,
+            **MERGE_DEPS,
+        )
+
+        self.assertEqual(status, 3)
+        refusals = [line for line in lines if ": refused " in line and "not green" in line]
+        self.assertEqual(len(refusals), 1)
+        self.assertIn("item 1/1 o/r#1", refusals[0])
+
+    def test_reports_a_hold_refusal_line_naming_the_label(self):
+        lines = []
+
+        def fake_state(repo, number, **kwargs):
+            return self._state(self.HEAD_A), 0
+
+        def fake_gh(args, **kwargs):
+            if args[:2] == ["pr", "view"]:
+                return {"closingIssuesReferences": [{"number": 5, "repository": {"nameWithOwner": "o/r"}}]}
+            if args[:2] == ["issue", "view"]:
+                return {"labels": [{"name": "merge:hold"}]}
+            raise AssertionError(args)
+
+        result, status = pr_merge_train(
+            "o/r", [{"pr": "1", "head": self.HEAD_A}], "squash", "authorized",
+            state=fake_state, merge_fn=lambda *a, **k: self.fail("must not merge"),
+            gh=fake_gh, sleep=lambda _s: None, now=lambda: 0, progress=lines.append,
+            **MERGE_DEPS,
+        )
+
+        self.assertEqual(status, 3)
+        self.assertTrue(any("merge:hold" in line and ": refused " in line for line in lines))
+
+    def test_reports_a_conflict_line_naming_the_reason(self):
+        lines = []
+
+        def fake_state(repo, number, **kwargs):
+            state = self._state(self.HEAD_A)
+            state["mergeable"] = "CONFLICTING"
+            return state, 0
+
+        def fake_gh(args, **kwargs):
+            if args[:2] == ["pr", "view"]:
+                return {"closingIssuesReferences": []}
+            raise AssertionError(args)
+
+        result, status = pr_merge_train(
+            "o/r", [{"pr": "1", "head": self.HEAD_A}], "squash", "authorized",
+            state=fake_state, merge_fn=lambda *a, **k: self.fail("must not merge"),
+            gh=fake_gh, sleep=lambda _s: None, now=lambda: 0, progress=lines.append,
+            **MERGE_DEPS,
+        )
+
+        self.assertEqual(status, 3)
+        self.assertTrue(any("conflicts with its base" in line and ": refused " in line
+                            for line in lines))
+
+    def test_reports_an_already_merged_outcome(self):
+        lines = []
+
+        def fake_state(repo, number, **kwargs):
+            state = self._state(self.HEAD_A)
+            state["state"] = "MERGED"
+            return state, 0
+
+        def fake_gh(args, **kwargs):
+            if args[:2] == ["pr", "view"]:
+                return {"closingIssuesReferences": []}
+            raise AssertionError(args)
+
+        result, status = pr_merge_train(
+            "o/r", [{"pr": "1", "head": self.HEAD_A}], "squash", "authorized",
+            state=fake_state, merge_fn=lambda *a, **k: self.fail("must not merge"),
+            gh=fake_gh, sleep=lambda _s: None, now=lambda: 0, progress=lines.append,
+            **MERGE_DEPS,
+        )
+
+        self.assertEqual(status, 0)
+        self.assertTrue(any(": already-merged at " in line for line in lines))
+
+    def test_no_progress_writer_emits_nothing(self):
+        captured = io.StringIO()
+
+        def fake_state(repo, number, **kwargs):
+            return self._state(self.HEAD_A), 0
+
+        def fake_gh(args, **kwargs):
+            if args[:2] == ["pr", "view"]:
+                return {"closingIssuesReferences": []}
+            raise AssertionError(args)
+
+        with contextlib.redirect_stderr(captured), contextlib.redirect_stdout(captured):
+            result, status = pr_merge_train(
+                "o/r", [{"pr": "1", "head": self.HEAD_A}], "squash", "authorized",
+                state=fake_state, merge_fn=lambda *a, **k: ({"merge_commit": "m1"}, 0),
+                gh=fake_gh, sleep=lambda _s: None, now=lambda: 0, progress=None,
+                **MERGE_DEPS,
+            )
+
+        self.assertEqual(status, 0)
+        self.assertEqual(captured.getvalue(), "")
 
 
 class FakeReviewGitHub:

@@ -29,6 +29,7 @@ from datetime import datetime
 from pathlib import Path
 
 from ghflow_core.board import board_items, field_name
+from ghflow_core.facts import parse_remote
 from ghflow_core.queue import queue_select, queue_summary
 from ghflow_core.scheduling import next_action, scheduler, state_cache
 from ghflow_core.transport import GhError, identity_env, parse_issue, resolve_identity
@@ -131,6 +132,22 @@ def gh_account_login(identity, run=subprocess.run):
     return login.strip()
 
 
+def origin_repo(path, run=subprocess.run):
+    """Return OWNER/NAME from the origin remote of the checkout at ``path``, or None.
+
+    The runner resolves the repository it works on from the working directory it
+    starts in, so preflight compares that value with the ``--checkout`` value.
+    """
+    try:
+        proc = run(["git", "-C", str(path), "remote", "get-url", "origin"],
+                   capture_output=True, text=True, check=False)
+    except (OSError, ValueError):
+        return None
+    if proc.returncode != 0:
+        return None
+    return parse_remote(proc.stdout or "")
+
+
 def queue_preflight(owner, project, checkout, out, worker_cmd=None, fast_forward=False,
                     write_aborted=False, identity_fn=None, select_fn=None,
                     run=subprocess.run, proc_root=None, skill_checkout=None, now=None,
@@ -150,6 +167,7 @@ def queue_preflight(owner, project, checkout, out, worker_cmd=None, fast_forward
         return {"ok": False, "failed": "out_dir", "checks": [],
                 "errors": [{"part": "out", "error": str(error)}]}, 3
     result = {"ok": False, "checkout": str(Path(checkout)), "out": str(out_path),
+              "checkout_path": str(Path(checkout).resolve()), "checkout_repo": None,
               "checks": [], "errors": []}
 
     def finish():
@@ -262,6 +280,22 @@ def queue_preflight(owner, project, checkout, out, worker_cmd=None, fast_forward
     if not record("checkout", checkout_ok, checkout_detail):
         return finish()
 
+    checkout_repo_name = origin_repo(root, run=run)
+    working_repo_name = origin_repo(Path.cwd(), run=run)
+    result["checkout_repo"] = checkout_repo_name
+    result["checkout_path"] = str(root.resolve())
+    repo_detail = {"checkout_repo": checkout_repo_name, "working_dir_repo": working_repo_name}
+    repo_ok = True
+    if (checkout_repo_name and working_repo_name
+            and checkout_repo_name.casefold() != working_repo_name.casefold()):
+        repo_ok = False
+        repo_detail["error"] = (
+            f"Target repository mismatch: the working directory is `{working_repo_name}` "
+            f"but --checkout is `{checkout_repo_name}`. Start the runner from the "
+            f"`{checkout_repo_name}` checkout.")
+    if not record("checkout_repo", repo_ok, repo_detail):
+        return finish()
+
     if fast_forward:
         skill_root = Path(skill_checkout) if skill_checkout else SKILL_ROOT
         targets = [root]
@@ -328,6 +362,45 @@ def _heartbeat_state(out_path, now):
     return (data if isinstance(data, dict) else None), age
 
 
+CURRENT_NAME = "current.json"
+
+
+def _current_state(out_path, now):
+    """Return the live-session record and its file age, or (None, None).
+
+    A missing or malformed record is not an error. An old or interrupted run
+    directory must still report, so the reader returns no session instead of
+    failing (#574).
+    """
+    path = Path(out_path) / CURRENT_NAME
+    try:
+        age = max(0.0, now - path.stat().st_mtime)
+    except OSError:
+        return None, None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, ValueError):
+        return None, None
+    if not isinstance(data, dict):
+        return None, None
+    return data, age
+
+
+def _activity(current, age, running, stale_after):
+    """State the session plainly: active with its turn, or quiet for its age.
+
+    The record is a live session only while the run process is alive and the
+    record is fresh. Otherwise the session is quiet, and the age is the
+    seconds since its last turn (#574).
+    """
+    if current is None or age is None:
+        return None
+    turn = current.get("turn")
+    if running and age <= stale_after:
+        return f"session active, turn {turn}" if isinstance(turn, int) else "session active"
+    return f"no session for {int(age)}s"
+
+
 def _write_json_atomic(path, data):
     tmp = path.with_name(path.name + ".tmp")
     tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
@@ -387,15 +460,21 @@ def queue_status(out, tail=50, owner=None, project=None, select_fn=None,
     exit_code = data.get("exit_code")
     log_path = data.get("log_path")
     heartbeat, heartbeat_age = _heartbeat_state(out_path, now)
+    current, current_age = _current_state(out_path, now)
     result.update({
         "pid": pid, "running": running, "state": "running" if running else "exited",
         "start_time": data.get("start_time"), "stop_time": data.get("stop_time"),
         "exit_code": exit_code, "log_path": log_path,
+        "checkout_repo": data.get("checkout_repo"),
+        "checkout_path": data.get("checkout_path"),
         "stop_reason": data.get("stop_reason"),
         "heartbeat": heartbeat,
         "heartbeat_age_s": round(heartbeat_age, 1) if heartbeat_age is not None else None,
         "heartbeat_stale": (heartbeat_age is not None
                             and heartbeat_age > stale_after),
+        "current": current,
+        "current_age_s": round(current_age, 1) if current_age is not None else None,
+        "activity": _activity(current, current_age, running, stale_after),
         "tail": tail_lines(log_path, tail) if isinstance(log_path, str) and log_path else [],
     })
     if not running:
@@ -508,7 +587,7 @@ def add_arguments(commands):
                              help="pull --ff-only the clean target and skill checkouts")
     q_preflight.add_argument("--write-aborted", action="store_true",
                              help="write aborted-YYYY-MM-DD.json on the first failed precondition")
-    q_status = queue_commands.add_parser("status", help="Report a detached run's liveness, log tail, and optional board counts.")
+    q_status = queue_commands.add_parser("status", help="Report a detached run's liveness, live session, log tail, and optional board counts.")
     q_status.add_argument("--out", required=True, help="state directory holding latest.json")
     q_status.add_argument("--tail", type=int, default=50, help="log lines to return (default 50)")
     q_status.add_argument("--owner", help="project owner login to join queue counts")

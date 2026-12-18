@@ -13,6 +13,7 @@ exit codes.
 """
 
 import json
+import sys
 import time
 
 from ghflow_core import merge as merge_core
@@ -233,6 +234,11 @@ def train_plan(repo, refs=None, *, owner=None, project=None, refreshed_numbers=N
     return refresh_items(repo, refs, refreshed_numbers=refreshed_numbers, gh=gh)
 
 
+def default_progress(text):
+    """Write one train progress line to stderr, flushed, keeping stdout clean."""
+    print(text, file=sys.stderr, flush=True)
+
+
 def run_train(repo, items, method, authorization, *, owner=None, project=None,
               continue_on_conflict=False, require_auto_label=False,
               timeout=1800, poll_interval=15.0, mergeability_timeout=120,
@@ -242,14 +248,21 @@ def run_train(repo, items, method, authorization, *, owner=None, project=None,
               confirm=confirm_write_identity, state=observe.pr_state,
               merge_fn=merge_core.pr_merge, gh_paginated=run_gh_paginated,
               identity=_UNSET, sleep=time.sleep, now=time.time,
-              cwd=None, git_run=None, lock_dir=None):
+              cwd=None, git_run=None, lock_dir=None, progress=_UNSET):
     """Execute the merge train over ``{"pr", "head"}`` items.
 
     The train holds ``repo``'s single-flight merge lock for the run, so a
     merge train and an active ``--auto-merge`` burndown cannot merge the same
     repo at once. When another authority holds the lock, the train refuses
     with a clear error instead of merging beside it (#497).
+
+    ``progress`` is the per-item progress writer threaded to
+    ``merge.pr_merge_train``; it defaults to ``default_progress`` (stderr,
+    flushed) so a running train is distinguishable from a hung one. Pass None
+    to silence it.
     """
+    if progress is _UNSET:
+        progress = default_progress
     if identity is _UNSET:
         identity = resolve_identity_or_none()
     try:
@@ -268,7 +281,7 @@ def run_train(repo, items, method, authorization, *, owner=None, project=None,
             identity=identity, timeout=timeout, poll_interval=poll_interval,
             mergeability_timeout=mergeability_timeout, sleep=sleep, now=now,
             continue_on_conflict=continue_on_conflict, require_auto_label=require_auto_label,
-            cwd=cwd, git_run=git_run)
+            cwd=cwd, git_run=git_run, progress=progress)
     finally:
         fp.close()
 

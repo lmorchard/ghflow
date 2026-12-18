@@ -47,6 +47,23 @@ class QueuePreflightTests(unittest.TestCase):
         return lambda owner, project: ({"status_counts": {"Ready": ready},
                                         "selection": selection, "parked": [{}] * parked}, 0)
 
+    def repo_run(self, checkout_repo="lmorchard/decafclaw", working_repo="lmorchard/ghflow"):
+        """Answer ``git remote get-url origin`` for the checkout and the working directory."""
+        base = self.fake_run()
+        checkout = str(self.checkout)
+
+        def run(args, **kwargs):
+            if (len(args) >= 5 and args[0] == "git" and args[1] == "-C" and args[2] == checkout
+                    and args[3:5] == ["remote", "get-url"]):
+                return subprocess.CompletedProcess(
+                    args, 0, f"git@github.com:{checkout_repo}.git\n", "")
+            if (len(args) >= 5 and args[0] == "git" and args[3:5] == ["remote", "get-url"]
+                    and args[2] == str(Path.cwd())):
+                return subprocess.CompletedProcess(
+                    args, 0, f"git@github.com:{working_repo}.git\n", "")
+            return base(args, **kwargs)
+        return run
+
     def test_detects_a_live_pid_from_proc_and_stops(self):
         self.out.mkdir()
         (self.out / "run.pid").write_text("4242\n", encoding="utf-8")
@@ -204,8 +221,81 @@ class QueuePreflightTests(unittest.TestCase):
         self.assertTrue(result["ok"])
         self.assertEqual([check["name"] for check in result["checks"]],
                          ["active_pid", "identity", "identity_account", "worker_cmd", "checkout",
-                          "queue_select"])
+                          "checkout_repo", "queue_select"])
         self.assertEqual(result["checks"][-1]["detail"]["ready"], 1)
+
+    def test_rejects_a_working_directory_in_another_repository(self):
+        result, status = queue_preflight("o", 6, self.checkout, self.out,
+                                         identity_fn=lambda: self.identity,
+                                         select_fn=self.select(),
+                                         run=self.repo_run(checkout_repo="lmorchard/decafclaw",
+                                                           working_repo="lmorchard/ghflow"))
+        self.assertEqual(status, 3)
+        self.assertEqual(result["failed"], "checkout_repo")
+        self.assertEqual(result["checkout_repo"], "lmorchard/decafclaw")
+        self.assertEqual(result["checkout_path"], str(self.checkout.resolve()))
+        error = result["checks"][-1]["detail"]["error"]
+        self.assertIn("lmorchard/decafclaw", error)
+        self.assertIn("lmorchard/ghflow", error)
+
+    def test_accepts_a_matching_working_directory_and_checkout(self):
+        result, status = queue_preflight("o", 6, self.checkout, self.out,
+                                         identity_fn=lambda: self.identity,
+                                         select_fn=self.select(),
+                                         run=self.repo_run(checkout_repo="Lmorchard/DecafClaw",
+                                                           working_repo="lmorchard/decafclaw"))
+        self.assertEqual(status, 0)
+        self.assertTrue(result["ok"])
+        check = next(check for check in result["checks"] if check["name"] == "checkout_repo")
+        self.assertTrue(check["ok"])
+        self.assertEqual(result["checkout_repo"], "Lmorchard/DecafClaw")
+        self.assertEqual(result["checkout_path"], str(self.checkout.resolve()))
+
+    def real_git_repo(self, name, origin):
+        """Make a clean ``main`` checkout with a GitHub ``origin``, for a real-git test."""
+        root = Path(self.tmp) / name
+        root.mkdir()
+        subprocess.run(["git", "init", "-q", "-b", "main", str(root)], check=True,
+                       capture_output=True, text=True)
+
+        def git(*args):
+            subprocess.run(["git", "-C", str(root), *args], check=True,
+                           capture_output=True, text=True)
+
+        git("config", "user.email", "t@example.com")
+        git("config", "user.name", "Test")
+        git("remote", "add", "origin", origin)
+        (root / "file.txt").write_text("content\n", encoding="utf-8")
+        git("add", "-A")
+        git("commit", "-qm", "init")
+        git("update-ref", "refs/remotes/origin/main", "HEAD")
+        git("symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
+        return root
+
+    def test_real_git_refuses_a_working_directory_in_another_repository(self):
+        """A launch from the wrong checkout stops fast, before the board read."""
+        working = self.real_git_repo("working", "git@github.com:lmorchard/ghflow.git")
+        checkout = self.real_git_repo("target", "git@github.com:lmorchard/decafclaw.git")
+        original = Path.cwd()
+        os.chdir(working)
+        self.addCleanup(os.chdir, original)
+
+        def no_board_read(owner, project):
+            raise AssertionError("preflight must not read the board on a repository mismatch")
+
+        started = time.monotonic()
+        result, status = queue_preflight("o", 6, checkout, self.out,
+                                         identity_fn=lambda: self.identity,
+                                         account_fn=lambda identity: "FakeBot",
+                                         select_fn=no_board_read)
+        elapsed = time.monotonic() - started
+        self.assertEqual(status, 3)
+        self.assertEqual(result["failed"], "checkout_repo")
+        self.assertEqual(result["checkout_repo"], "lmorchard/decafclaw")
+        self.assertLess(elapsed, 5.0)
+        error = result["checks"][-1]["detail"]["error"]
+        self.assertIn("lmorchard/ghflow", error)
+        self.assertIn("lmorchard/decafclaw", error)
 
 
 class QueueStatusTests(unittest.TestCase):
@@ -233,6 +323,72 @@ class QueueStatusTests(unittest.TestCase):
             os.utime(path, (then, then))
         return path
 
+    def write_current(self, age=0.0, **overrides):
+        data = {"schema": "ghflow-current/1", "issue": "https://github.com/o/r/issues/1",
+                "action": "implement-issue", "session_id": "ses_live", "turn": 42,
+                "started_at": "2026-12-08T10:00:00+0000",
+                "updated_at": "2026-12-08T10:05:00+0000"}
+        data.update(overrides)
+        path = self.out / "current.json"
+        path.write_text(json.dumps(data), encoding="utf-8")
+        if age:
+            then = time.time() - age
+            os.utime(path, (then, then))
+        return path
+
+    def test_reports_a_live_session_with_its_issue_action_and_turn(self):
+        self.write_latest()
+        self.write_current(age=3)
+        proc = self.out / "proc"
+        (proc / "4242").mkdir(parents=True)
+        result, status = queue_status(self.out, tail=0, run=self.fake_run(), proc_root=proc)
+        self.assertEqual(status, 0)
+        self.assertEqual(result["activity"], "session active, turn 42")
+        self.assertEqual(result["current"]["issue"], "https://github.com/o/r/issues/1")
+        self.assertEqual(result["current"]["action"], "implement-issue")
+        self.assertEqual(result["current"]["session_id"], "ses_live")
+        self.assertLess(result["current_age_s"], 10)
+
+    def test_reports_no_session_when_the_record_is_stale_and_the_pid_is_dead(self):
+        self.write_latest(stop_time="2026-12-08T12:00:00+0000", exit_code=1)
+        self.write_current(age=600)
+        empty = self.out / "emptyproc"
+        empty.mkdir()
+        result, status = queue_status(self.out, tail=0, run=self.fake_run(), proc_root=empty)
+        self.assertEqual(status, 0)
+        self.assertEqual(result["activity"], "no session for 600s")
+        self.assertEqual(result["state"], "exited")
+
+    def test_reports_no_session_when_a_live_run_is_stale(self):
+        self.write_latest()
+        self.write_current(age=600)
+        proc = self.out / "proc"
+        (proc / "4242").mkdir(parents=True)
+        result, status = queue_status(self.out, tail=0, run=self.fake_run(), proc_root=proc)
+        self.assertEqual(status, 0)
+        self.assertTrue(result["running"])
+        self.assertEqual(result["activity"], "no session for 600s")
+
+    def test_a_malformed_current_record_is_not_an_error(self):
+        self.write_latest()
+        (self.out / "current.json").write_text("{not json", encoding="utf-8")
+        empty = self.out / "emptyproc"
+        empty.mkdir()
+        result, status = queue_status(self.out, tail=0, run=self.fake_run(), proc_root=empty)
+        self.assertEqual(status, 0)
+        self.assertIsNone(result["activity"])
+        self.assertIsNone(result["current"])
+        self.assertIsNone(result["current_age_s"])
+
+    def test_a_missing_current_record_reports_no_activity(self):
+        self.write_latest()
+        empty = self.out / "emptyproc"
+        empty.mkdir()
+        result, status = queue_status(self.out, tail=0, run=self.fake_run(), proc_root=empty)
+        self.assertEqual(status, 0)
+        self.assertIsNone(result["activity"])
+        self.assertIsNone(result["current"])
+
     def test_reports_a_running_process_and_a_bounded_tail(self):
         self.write_latest()
         proc = self.out / "proc"
@@ -242,6 +398,15 @@ class QueueStatusTests(unittest.TestCase):
         self.assertTrue(result["running"])
         self.assertEqual(result["state"], "running")
         self.assertEqual(result["tail"], ["three", "four"])
+
+    def test_reports_the_checkout_repository_from_latest(self):
+        self.write_latest(checkout_repo="lmorchard/decafclaw", checkout_path="/work/decafclaw")
+        empty = self.out / "emptyproc"
+        empty.mkdir()
+        result, status = queue_status(self.out, tail=0, run=self.fake_run(), proc_root=empty)
+        self.assertEqual(status, 0)
+        self.assertEqual(result["checkout_repo"], "lmorchard/decafclaw")
+        self.assertEqual(result["checkout_path"], "/work/decafclaw")
 
     def test_reports_an_exited_process_outcome(self):
         self.write_latest(stop_time="2026-12-08T12:00:00+0000", exit_code=0)
