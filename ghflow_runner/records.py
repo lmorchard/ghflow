@@ -30,7 +30,12 @@ from ghflow_core.transport import transient_github_error
 START_HEADING = "## Action started"
 COMPLETED_HEADING = "## Action completed"
 RELEASE_HEADING = "## Release"
-RECORD_HEADINGS = (START_HEADING, COMPLETED_HEADING, RELEASE_HEADING)
+# A park released by the scheduler is written by ghflow_core.replan, not by a
+# person, so it carries no authorization field. It is still a release: the
+# blocker that justified the park is gone, and the actions recorded before it
+# describe work that may now run (#602).
+PARK_RELEASED_HEADING = "## Park released"
+RECORD_HEADINGS = (START_HEADING, COMPLETED_HEADING, RELEASE_HEADING, PARK_RELEASED_HEADING)
 
 # The stop limit a killed run leaves when its action's effect cannot be probed.
 INTERRUPTED_LIMIT = "interrupted action outcome could not be established"
@@ -270,7 +275,8 @@ def _parse_body(body, url=None, author=None):
     kind = None
     for heading, name in ((START_HEADING, "started"),
                           (COMPLETED_HEADING, "completed"),
-                          (RELEASE_HEADING, "release")):
+                          (RELEASE_HEADING, "release"),
+                          (PARK_RELEASED_HEADING, "park-released")):
         if first_line == heading:
             kind = name
             break
@@ -509,6 +515,22 @@ def release_index(records):
     return index
 
 
+def action_boundary_index(records):
+    """Return the index of the latest boundary that resets action history, or -1.
+
+    A person's release and a scheduler park release both close the earlier
+    history: the first authorizes another repair cycle, the second says the
+    blocker is gone (#602). Reading only ``## Release`` left a released park
+    stopped by the no-change record that caused the park, one selection per run,
+    with no session ever started.
+    """
+    index = -1
+    for position, record in enumerate(records or []):
+        if is_release(record) or record.get("kind") == "park-released":
+            index = position
+    return index
+
+
 def repair_start_records(records):
     """Return repair starts after the latest explicit release boundary."""
     records = list(records or [])
@@ -536,7 +558,7 @@ def repeated_action(records, step, head):
     commit eligible while stopping a restart from re-running a no-op action.
     """
     records = list(records or [])
-    boundary = release_index(records) + 1
+    boundary = action_boundary_index(records) + 1
     for record in reversed(records[boundary:]):
         if record.get("kind") != "completed":
             continue

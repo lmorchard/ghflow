@@ -760,6 +760,41 @@ class TriageBucketHelpersTests(unittest.TestCase):
     def test_verification_of_no_citations_is_not_a_pass(self):
         self.assertFalse(triage_verify_citations([], "o/r", gh=FakeTriageStatusGh())["verified"])
 
+    def test_a_source_path_in_this_repository_is_extracted(self):
+        # #603: the allowlist named another project's directories, so a citation
+        # to this repository's own source was never extracted, and an
+        # unextracted citation cannot fail.
+        body = "The retry is at `ghflow_runner/loop.py:5075` and `ghflow_core/replan.py`."
+        keys = [(item["kind"], item["citation"]) for item in triage_citations(body)]
+        self.assertIn(("path", "ghflow_runner/loop.py"), keys)
+        self.assertIn(("path", "ghflow_core/replan.py"), keys)
+
+    def test_a_url_is_not_extracted_as_a_path(self):
+        body = "See https://github.com/lmorchard/decafclaw/pull/2674 and `docs/x.md`."
+        citations = [item["citation"] for item in triage_citations(body)
+                     if item["kind"].startswith("path")]
+        self.assertEqual(citations, ["docs/x.md"])
+
+    def test_a_version_stamp_is_not_a_path(self):
+        # The #557 fix must survive the wider shape rule.
+        body = "prompt=ghflow-sweep-triage-2026-12-17 model=otari/deepseek-v4.1"
+        kinds = [item["kind"] for item in triage_citations(body)]
+        self.assertNotIn("path", kinds)
+        self.assertNotIn("path-absent", kinds)
+
+    def test_a_cross_repository_issue_reference_is_not_a_path(self):
+        # "o/r#1" is neither a path here nor a local issue number, because the
+        # issue pattern needs whitespace before the hash.
+        body = "lmorchard/decafclaw#2691 is open."
+        kinds = [item["kind"] for item in triage_citations(body)]
+        self.assertNotIn("path", kinds)
+        self.assertNotIn("path-absent", kinds)
+
+    def test_a_leading_dot_slash_is_stripped_from_the_path(self):
+        body = "./ghflow_core/facts.py holds the writer."
+        keys = [(item["kind"], item["citation"]) for item in triage_citations(body)]
+        self.assertIn(("path", "ghflow_core/facts.py"), keys)
+
 
 class TriageCitationVerificationTests(unittest.TestCase):
     def verify_in(self, directory, citations, gh=None):

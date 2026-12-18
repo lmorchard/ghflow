@@ -551,7 +551,19 @@ def triage_eligibility(stage, bucket, blockers, evidence, children=None, park=No
 
 
 CITATION_SHA = re.compile(r"\b([0-9a-f]{7,40})\b")
-CITATION_PATH = re.compile(r"\b((?:src|tests|docs|scripts|contrib|references|skills|evals)/[\w./-]+\.\w+)\b")
+# A repository path is derived from its shape, not from a list of directory
+# names (#603). The earlier allowlist named the directories of one Python
+# project, so a citation to ghflow_core/… or ghflow_runner/… was never
+# extracted, and an unextracted citation cannot fail: verification reported
+# success while the central evidence of an assessment went unchecked.
+#
+# Shape: at least one slash, a final alphabetic extension of up to five
+# characters, and no URL in front. The lookbehind rejects a match that starts
+# inside a URL or a longer path, so https://github.com/o/r/pull/1 yields
+# nothing rather than github.com/o/r/pull. The extension must start with a
+# letter so a model id such as otari/deepseek-v4.1 is not a path.
+CITATION_PATH = re.compile(
+    r"(?<![\w./:\\-])(?:\./)?((?:[\w.-]+/)+[\w.-]+\.[A-Za-z]\w{0,4})\b")
 CITATION_ISSUE = re.compile(r"(?:^|\s)#(\d+)\b")
 # An absent path is marked explicitly, so a claim that a file is missing stays
 # an exact token rather than an inference from prose.
