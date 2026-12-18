@@ -77,6 +77,7 @@ def is_review_verdict_post(tool_name, command):
         return False
     return REVIEW_VERDICT_POST_PATTERN.search(command) is not None
 
+HOOKS_ORIGIN_MARKER = "ghflow-original-hooks"
 SESSION_HOOK = "prepare-commit-msg"
 SESSION_HOOK_SCRIPT = """#!/bin/sh
 # Add the ghflow session trailer and keep the repository's own hooks.
@@ -218,16 +219,54 @@ def session_reference(notes_dir, session_log):
     return str(relative.with_suffix(""))
 
 
+def hooks_origin(path):
+    """Follow a session wrapper's recorded origin to the repository's own hooks.
+
+    Every wrapper directory the runner installs records the hooks path it
+    replaced in ``ghflow-original-hooks`` (#608). Following that record keeps
+    one wrapper instead of a chain: a run that starts with a previous run's
+    wrapper configured would otherwise wrap the wrapper, and the oldest link
+    in the chain eventually points at a directory that no longer exists.
+
+    Returns None when a wrapper recorded that nothing was configured, and the
+    path itself when it is not a wrapper directory.
+    """
+    path = Path(path)
+    seen = set()
+    while len(seen) < 8:
+        marker = path / HOOKS_ORIGIN_MARKER
+        if not marker.is_file():
+            return path
+        try:
+            recorded = marker.read_text(encoding="utf-8").strip()
+        except OSError:
+            return path
+        if not recorded:
+            return None
+        if recorded in seen:
+            return path
+        seen.add(recorded)
+        path = Path(recorded)
+    return path
+
+
 def original_hooks_path(session_cwd, exclude=None):
     """Return the repository's hook directory before the session override.
 
     ``exclude`` names the session hook directory. When the repository's own
     config already points there, an earlier session installed it, so the
     configured value is the override itself: fall back to the common
-    directory's hooks instead of wrapping the session hooks in themselves.
+    directory's hooks instead of wrapping the session hooks in themselves. A
+    wrapper left by an earlier run records the path it replaced, so following
+    that record returns the repository's own hooks (#608).
     """
     if not session_cwd or not Path(session_cwd).is_dir():
         return None
+
+    def common_hooks():
+        common = git_output(["rev-parse", "--path-format=absolute", "--git-common-dir"], cwd=session_cwd)
+        return str(Path(common) / "hooks") if common else None
+
     configured = git_output(["config", "--get", "core.hooksPath"], cwd=session_cwd)
     if configured:
         path = Path(configured).expanduser()
@@ -235,14 +274,40 @@ def original_hooks_path(session_cwd, exclude=None):
             root = git_output(["rev-parse", "--show-toplevel"], cwd=session_cwd)
             if root:
                 path = Path(root) / path
-        if exclude is not None and Path(path).resolve() == Path(exclude).resolve():
-            configured = ""
-    if not configured:
-        common = git_output(["rev-parse", "--path-format=absolute", "--git-common-dir"], cwd=session_cwd)
-        if common:
-            return str(Path(common) / "hooks")
-        return None
-    return str(path)
+        origin = hooks_origin(path)
+        if origin is not None:
+            if exclude is None or origin.resolve() != Path(exclude).resolve():
+                return str(origin)
+    return common_hooks()
+
+
+def restore_hooks_path(session_cwd, previous=""):
+    """Put the repository's ``core.hooksPath`` back to its pre-session value.
+
+    The session override is written with ``git config --local``, which in a
+    linked worktree writes the shared repository config. A finished session
+    therefore left the primary checkout pointing at its own wrapper, and once
+    the wrapper's worktree was pruned no commit in the checkout could run its
+    pre-commit hook (#608). ``previous`` is the raw configured value; an empty
+    value unsets the key.
+
+    Returns an error string when the write fails, else None.
+    """
+    if not session_cwd or not Path(session_cwd).is_dir():
+        return "no session working directory"
+    if previous:
+        args = ["config", "--local", "core.hooksPath", str(previous)]
+    else:
+        args = ["config", "--local", "--unset", "core.hooksPath"]
+    try:
+        proc = subprocess.run(["git", *args], cwd=session_cwd, capture_output=True, text=True)
+    except OSError as error:
+        return str(error)
+    # `--unset` exits 5 when the key was already absent, which is the state
+    # the caller asked for and not a failure.
+    if proc.returncode not in (0, 5):
+        return (proc.stderr or proc.stdout or "").strip() or f"git config exited {proc.returncode}"
+    return None
 
 
 def install_session_hooks_path(session_cwd, hooks_dir):
@@ -269,10 +334,16 @@ def install_session_hooks_path(session_cwd, hooks_dir):
 
 
 def write_session_hooks(notes_dir, original_hooks=None):
-    """Create the hook directory and preserve every other repository hook."""
+    """Create the hook directory and preserve every other repository hook.
+
+    The directory records the hooks path it replaced in
+    ``ghflow-original-hooks``, so a later session resolves through this
+    wrapper instead of wrapping it (#608).
+    """
     hooks_dir = Path(notes_dir) / "hooks"
     hooks_dir.mkdir(parents=True, exist_ok=True)
     original = Path(original_hooks) if original_hooks else None
+    (hooks_dir / HOOKS_ORIGIN_MARKER).write_text(str(original or ""), encoding="utf-8")
     if original and original.is_dir() and original.resolve() != hooks_dir.resolve():
         for entry in original.iterdir():
             if (entry.name == SESSION_HOOK or not entry.is_file()
@@ -290,7 +361,7 @@ def write_session_hooks(notes_dir, original_hooks=None):
     return hooks_dir
 
 
-def session_git_environment(notes_dir, session_log, session_cwd):
+def session_git_environment(notes_dir, session_log, session_cwd, restore=None):
     """Build the git environment that adds the session trailer to session commits.
 
     The trailer hook is reached through the worktree's own git config, not
@@ -307,6 +378,14 @@ def session_git_environment(notes_dir, session_log, session_cwd):
     original = original_hooks_path(session_cwd, exclude=hooks_dir)
     if not original:
         return env
+    if restore is not None:
+        # The value to put back is the raw configured one, which can be unset
+        # even when the resolved origin is the common hooks directory. The
+        # override is written to the shared repository config, so leaving it
+        # in place outlives the session (#608).
+        restore.update({"cwd": session_cwd,
+                        "previous": git_output(["config", "--get", "core.hooksPath"],
+                                               cwd=session_cwd) or ""})
     write_session_hooks(notes_dir, original)
     error = install_session_hooks_path(session_cwd, hooks_dir)
     if error:
@@ -753,8 +832,10 @@ def run_session(step, issue_url, notes_dir, options, cli_fn=None, log_hook=None,
     if primary_cwd and session_cwd and Path(session_cwd).resolve() != Path(primary_cwd).resolve():
         primary_before = git_output(["status", "--porcelain"], cwd=primary_cwd)
     session_log = notes_dir / f"session-{step}-{stamp}.log"
+    hooks_restore = {}
     if not remote_worker:
-        env.update(session_git_environment(notes_dir, session_log, session_cwd))
+        env.update(session_git_environment(notes_dir, session_log, session_cwd,
+                                           restore=hooks_restore))
     # A read-only review session gets a session-scoped `git` shim that refuses
     # a write against the primary checkout (#548). The worker's shell resolves
     # `git` to the shim because its directory is first on PATH. A remote
@@ -1142,6 +1223,16 @@ def run_session(step, issue_url, notes_dir, options, cli_fn=None, log_hook=None,
                 pass
         log_fp.close()
         clear_current(current_file)
+
+    if hooks_restore.get("cwd"):
+        # The session override lives in the shared repository config, so it
+        # reaches the primary checkout too. Put the pre-session value back
+        # whatever the session's exit, or every later commit in the checkout
+        # runs the wrapper of a finished run (#608).
+        error = restore_hooks_path(hooks_restore["cwd"], hooks_restore.get("previous", ""))
+        if error:
+            print(f"[{time.strftime('%X')}] Could not restore core.hooksPath in "
+                  f"{hooks_restore['cwd']}: {error}", flush=True)
 
     if log_hook:
         try:

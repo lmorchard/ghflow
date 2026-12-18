@@ -351,6 +351,23 @@ class WorktreePruneTests(unittest.TestCase):
             self.assertIn("dirty", result["worktrees"][0]["reason"])
             self.assertTrue(worktree.exists())
 
+    def test_apply_refuses_a_worktree_the_hooks_path_names(self):
+        """Removing a worktree the configured hooks path points into breaks commits (#608).
+
+        A session wrote its own wrapper into the shared repository config, and
+        pruning that session's worktree left every later commit failing to exec
+        the hook, with no named cause.
+        """
+        with tempfile.TemporaryDirectory() as temp:
+            repo, worktree = self._repo(temp)
+            subprocess.run(["git", "config", "--local", "core.hooksPath",
+                            str(worktree / ".githooks")], cwd=repo, check=True)
+            result, status = worktree_prune_merged(cwd=repo, apply=True, gh=self._gh, checkout_repo=checkout_repo)
+            self.assertEqual(status, 0)
+            self.assertEqual(result["worktrees"][0]["result"], "skipped")
+            self.assertIn("core.hooksPath", result["worktrees"][0]["reason"])
+            self.assertTrue(worktree.exists())
+
     def test_cli_dry_run_needs_no_owner_or_project(self):
         # The prune-merged subparser declares neither --owner nor --project;
         # the shared worktree dispatch must not read them (issue #381).
