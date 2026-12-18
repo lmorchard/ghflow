@@ -6,11 +6,11 @@ Apply [Authorization](../shared/authorization.md) before you write to the subjec
 
 ## Decide whether the file needs work
 
-Run `"$GHFLOW_CLI" facts` from the subject checkout, as [CLI results](../cli.md#reading-project-facts) describes. If `project_facts.present` is false, write the file. If `stale_sources` is not empty, refresh the sections drawn from those sources and update their hashes. When a changed source alters no fact, update its hash alone and say so. If the file is present and no source is stale, report that and stop; a new session alone is no reason to rewrite it.
+Run `"$GHFLOW_CLI" facts` from the subject checkout, as [CLI results](../cli.md#reading-project-facts) describes. If `project_facts.present` is false, write the file. If `stale_sources` is not empty, refresh the sections drawn from those sources. `facts` derives that list from `git diff --name-only since..HEAD -- <sources>`, so a changed source is a prompt to re-read the prose, not proof the prose is wrong. When a changed source alters no fact, say so and leave the prose alone. If the file is present and no source is stale, report that and stop; a new session alone is no reason to rewrite it.
 
-A queue coordinator dispatches this task under [Check the project facts](burndown-ready-queue.md#check-the-project-facts) when `facts` reports stale sources before a burndown. The handoff authorizes the refresh and a ready PR for it. Publish the PR ready, not as a draft, with the publication steps in [submit-pr](submit-pr.md). The facts file needs no independent agent review: the user reviews it in the PR, so submit-pr's review conditions do not apply, and you do not request or wait for a review. Do not merge it, and return the worktree path of the refreshed file so the coordinator can point every worker at it.
+A queue coordinator dispatches this task under [Check the project facts](burndown-ready-queue.md#check-the-project-facts) when `facts` reports stale sources before a burndown, and only when the changed source can alter a fact. The handoff authorizes the edit and a ready PR for it. Publish the PR ready, not as a draft, with the publication steps in [submit-pr](submit-pr.md). The facts file needs no independent agent review: the user reviews it in the PR, so submit-pr's review conditions do not apply, and you do not request or wait for a review. Do not merge it. Bump `since:` in the same commit, so the file stops reporting the sources you just re-read.
 
-The deterministic runner before its first issue does not dispatch this task. It runs `"$GHFLOW_CLI" facts refresh` as deterministic code, commits the file, and pushes it to the default branch. When the default branch requires a pull request or status checks, that push is refused: the runner then publishes or reuses one ready `facts-refresh-` PR that changes only `.ghflow/project.md`. Origin stays stale until the user merges that PR, so the runner reports the PR as pending and points later handoffs at the verified copy. That command starts no model session, so the run's model configuration does not apply.
+The deterministic runner before its first issue reports drift and never writes the file. It prints the stale paths and records a `facts_drift` monitor entry; `--require-facts-refresh` stops the run instead. A run continues with the stale-source note in every handoff, which tells each worker to read the current files and not rely on the stale sections. No command writes a hash, so no refresh pull request is opened (#553).
 
 ## Read the sources
 
@@ -31,19 +31,21 @@ Keep the file under about 40 lines. Use these sections, and omit a section that 
 
 Write facts, not procedures that ghflow already owns. Leave live state out: the default branch head, local or remote branches, open PRs, board status of an issue, worktrees, and identity readiness change between sessions, and `ghflow facts --issue ISSUE_URL` reads them on demand. End the file with that command as the way to get live state.
 
-Start the file with this frontmatter. Use `git hash-object PATH` for each hash:
+Start the file with this frontmatter. `since:` is a commit SHA, and the source list holds bare paths:
 
 ```text
 ---
 ghflow_project_facts: 1
-written: YYYY-MM-DD
+since: COMMIT_SHA
 sources:
-  - AGENTS.md BLOB_HASH
-  - Makefile BLOB_HASH
+  - AGENTS.md
+  - docs/setup/config.md
 ---
 ```
 
-`facts` later compares these hashes with the current files and reports the changed ones as stale, so list every file that supplied a fact.
+`facts` compares each source against `since` at read time and reports the changed ones as stale, so list every file that supplied a fact. Set `since` to the commit where the prose was last true, and bump it in the same commit that edits the prose or the source list. A squash merge replaces the commit a branch recorded, so `since` may become unreachable; `facts` then falls back to the last commit that touched the file.
+
+List a source only when its content decides a fact in the prose. Files that change on nearly every feature commit, such as a task runner's `Makefile` or a dependency manifest, belong in the prose as a command or a path, not in `sources:`. Hashing them produced a refresh pull request per merge that changed nothing a reader cares about.
 
 ## Declare the worktree setup
 

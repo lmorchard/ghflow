@@ -233,11 +233,6 @@ def _exec_command(words, cwd):
 
 
 def _facts(words, cwd):
-    if words[:1] == ["refresh"]:
-        _, flags = _split_args(words[1:])
-        target = Path(flags.get("path")).resolve() if flags.get("path") else Path(cwd or Path.cwd())
-        result = facts_core.refresh_facts_sources(target)
-        return result, (0 if not result.get("error") else 1)
     _, flags = _split_args(words)
     issue = parse_issue(flags["issue"], flags.get("repo"), cwd=cwd) if flags.get("issue") else None
     return facts_core.project_facts(cwd=cwd, issue=issue, bare_login=bare_gh_login)
@@ -450,9 +445,9 @@ def _board_status_command(rest, cwd):
 
 BOARD_HANDLERS = {"set-status": _board_status_command}
 
-# ``facts`` has one real subcommand (``refresh``); a bare ``facts`` call carries
-# flags only, so the transport must not treat its first word as a subcommand.
-FACTS_SUBCOMMANDS = ("refresh",)
+# ``facts`` takes flags only, with no subcommand, so the transport must not
+# treat its first word as a subcommand.
+FACTS_SUBCOMMANDS = ()
 
 
 def run_cli(*args, cwd=None):
@@ -692,7 +687,7 @@ def run_action(state, step, *, issue_ref, options, deps, monitor, notebook, owne
                project=None, notes_dir=None, published=None, repair_attempts=0,
                last_model=None, parent_children=None, max_turns=None,
                selected_models=None, local_providers=None, stale_note=None,
-               facts_refresh=None, generated_paths=None, remaining_minutes=None,
+               generated_paths=None, remaining_minutes=None,
                correction_limit, deadline_time=None, floor_minutes=0,
                last_release=None):
     """Run one complete selected controller action and return its result.
@@ -1371,14 +1366,8 @@ def run_action(state, step, *, issue_ref, options, deps, monitor, notebook, owne
             )
         step_options["extra_text"] = directive
     if stale_note:
-        note = stale_note
-        if facts_refresh and facts_refresh.get("status") == "pending":
-            note += (f" The verified copy at "
-                     f"{facts_refresh.get('copy') or options.get('facts_path')} is current; "
-                     f"origin stays stale until {facts_refresh.get('pr')} merges.")
-        else:
-            note += (" Read the current files in your worktree and do not rely on the "
-                     "stale facts sections.")
+        note = (stale_note + " Read the current files in your worktree and do not rely "
+                "on the stale facts sections.")
         step_options["extra_text"] = (
             (step_options.get("extra_text") or "") + " " + note
         ).strip()

@@ -21,8 +21,8 @@ ROLE_SKILLS = {
     "address-pr-review": ("ghflow-build-slim", "skills/build-slim/SKILL.md"),
     "repair-conflict": ("ghflow-build-slim", "skills/build-slim/SKILL.md"),
     "review-changes": ("ghflow-review-slim", "skills/review-slim/SKILL.md"),
-    # The facts refresh has no slim role; inline its task procedure so the
-    # session does not have to read a reference file.
+    # Project facts have no slim role; inline the task procedure so the session
+    # does not have to read a reference file.
     "prepare-project-facts": ("ghflow:prepare-project-facts",
                               "references/tasks/prepare-project-facts.md"),
     "decompose-issue": ("ghflow:decompose-parent-issue",
