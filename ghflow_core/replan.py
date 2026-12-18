@@ -25,6 +25,20 @@ import tempfile
 from pathlib import Path
 
 PROPOSAL_NAME = "replan.json"
+PARKED_QUERY = """query($owner: String!, $name: String!, $label: String!) {
+  repository(owner: $owner, name: $name) {
+    issues(first: 100, labels: [$label], states: OPEN) {
+      nodes {
+        number
+        url
+        labels(first: 20) { nodes { name } }
+        blockedBy(first: 20) { nodes { number state } }
+        comments(last: 6) { nodes { body } }
+      }
+    }
+  }
+}"""
+REPLAN_COMMENT = re.compile(r"## Replan: `([a-z-]+)`")
 MAX_REPLAN_DEPTH = 2
 DEPTH_MARKER = re.compile(r"<!--\s*ghflow:replan-depth=(\d+)\s*-->")
 REASONS = ("too-large", "decomposed", "premise-wrong", "decision-missing",
@@ -547,17 +561,67 @@ def apply_other_replan(issue_url, proposal, *, cli_fn, cwd=None, owner=None, pro
     return result
 
 
+def park_reason(comments):
+    """Return the reason of the last replan comment, or None.
+
+    Only a park the replan applied releases itself. A park a person set is a
+    judgement with no recorded edge semantics, and a closed edge elsewhere on
+    the issue does not overrule it.
+    """
+    for body in reversed(comments or []):
+        match = REPLAN_COMMENT.search(body or "")
+        if match:
+            return match.group(1)
+    return None
+
+
+def parked_records(repo, *, cli_fn, cwd=None):
+    """Read every open issue carrying the parked label, with edges and reason.
+
+    Reading the label rather than the queue snapshot matters: a parked card sits
+    in ``Backlog``, which the snapshot never carries, so a snapshot-driven
+    release can never see the issues it is meant to free (#2669).
+    """
+    owner, name = repo.split("/", 1)
+    out = _gh(cli_fn, "api", "graphql", "-f", f"query={PARKED_QUERY}",
+              "-f", f"owner={owner}", "-f", f"name={name}",
+              "-f", f"label={PARKED_LABEL}", cwd=cwd)
+    data = _json(out)
+    if data.get("errors"):
+        raise ProposalError(f"the parked-issue query has GraphQL errors: {data['errors']}")
+    nodes = ((data.get("data") or {}).get("repository") or {}).get("issues", {}).get("nodes") or []
+    records = []
+    for node in nodes:
+        comments = [entry.get("body") or "" for entry in
+                    (node.get("comments") or {}).get("nodes") or []]
+        records.append({
+            "url": node.get("url"),
+            "issue": node.get("url"),
+            "repo": repo,
+            "number": node.get("number"),
+            "labels": [{"name": label.get("name")} for label in
+                       (node.get("labels") or {}).get("nodes") or []],
+            "blocked_by": [{"number": edge.get("number"), "state": edge.get("state")}
+                           for edge in (node.get("blockedBy") or {}).get("nodes") or []],
+            "park_reason": park_reason(comments),
+        })
+    return records
+
+
 def cleared_park_edges(record):
     """Return the closed blocked-by edges of a parked record, else None.
 
     A park written for ``externally-blocked`` exists to wait for its blockers.
     Once every blocker is closed the wait is over, and the label alone would
     hold the issue for as long as a person ignores it (#2668). A park with no
-    edges, or with one blocker still open, is not this function's business.
+    edges, with one blocker still open, or with any other recorded reason is
+    not this function's business.
     """
     labels = record.get("labels") or []
     names = [label.get("name") if isinstance(label, dict) else label for label in labels]
     if PARKED_LABEL not in names:
+        return None
+    if record.get("park_reason") != "externally-blocked":
         return None
     edges = record.get("blocked_by") or []
     if not edges:

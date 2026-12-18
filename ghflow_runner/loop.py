@@ -4765,9 +4765,19 @@ def run(args, raw_argv, exclude, parser):
               + (f" {parent_ref}" if parent_ref else "") + "...", flush=True)
         snapshot = observe_scope(prefetched)
         prefetched = {}
-        if kind == "queue":
+        if kind == "queue" and checkout_repo:
+            parked = []
+            try:
+                parked = replan_core.parked_records(checkout_repo, cli_fn=run_cli,
+                                                    cwd=options.get("cwd"))
+            except replan_core.ProposalError as error:
+                message = f"parked-issue read failed: {error}"
+                print(f"[{time.strftime('%X')}] {message}", flush=True)
+                session_monitor.add("park_release", "selection",
+                                    monitor_mod.INFO, monitor_mod.FAIL, message,
+                                    {"error": str(error)})
             released = replan_core.release_cleared_parks(
-                snapshot.get("issues") or [], cli_fn=run_cli, cwd=options.get("cwd"),
+                parked, cli_fn=run_cli, cwd=options.get("cwd"),
                 owner=owner, project=project)
             for entry in released:
                 ref = entry.get("issue") or "unknown issue"
@@ -4784,7 +4794,7 @@ def run(args, raw_argv, exclude, parser):
                 session_monitor.add("park_release", "selection",
                                     monitor_mod.INFO, monitor_mod.PASS, message,
                                     {"issue": ref, "blockers": entry.get("blockers")})
-            if released:
+            if any(entry.get("released") for entry in released):
                 snapshot = observe_scope(prefetched, use_cache=False)
         final_snapshot = snapshot
         note_scope(snapshot)
