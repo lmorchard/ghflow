@@ -375,9 +375,15 @@ def project_facts(cwd=None, issue=None, gh=run_gh, git=run_git, gh_paginated=run
                               "branch": current.get("branch", "").removeprefix("refs/heads/") or None,
                               "bare": "bare" in current})
         primary = next((w["path"] for w in worktrees if not w["bare"]), str(root))
-        dirty = bool(git(["status", "--porcelain"], root).strip())
+        status_lines = [line for line in git(["status", "--porcelain"], root).splitlines() if line.strip()]
+        # Name the uncommitted paths and their count so a preflight refusal can
+        # point at them (#571). `--porcelain` prefixes each line with two
+        # status columns and a space, so the path starts at index 3.
+        dirty_paths = [line[3:].strip() if len(line) > 3 else line for line in status_lines]
         return {"root": str(root), "primary_root": primary, "is_linked_worktree": str(root) != primary,
-                "branch": branch, "head": head, "dirty": dirty, "worktrees": worktrees}
+                "branch": branch, "head": head, "dirty": bool(status_lines),
+                "dirty_paths": dirty_paths, "dirty_count": len(status_lines),
+                "worktrees": worktrees}
 
     checkout = part("checkout", read_checkout)
 

@@ -162,6 +162,51 @@ class PreflightTests(unittest.TestCase):
         self.assertEqual(names["skill_source"]["state"], monitor.FAIL)
         self.assertIn("skill_source", running.stopped)
 
+    def test_dirty_checkout_names_the_paths_count_and_fix(self):
+        facts = healthy_facts()
+        facts["checkout"].update({"dirty": True, "dirty_count": 7, "root": "/repo",
+                                  "dirty_paths": ["one", "two", "three", "four", "five", "six", "seven"]})
+        running = monitor.Monitor(".", write=False)
+        running.preflight(facts, identity={"login": "MokaGnome", "ready": True},
+                          exec_login="MokaGnome", lock={"pid": 1})
+        message = {entry["name"]: entry for entry in running.checks}["checkout"]["message"]
+        self.assertIn("7 uncommitted path(s)", message)
+        for path in ("one", "two", "three", "four", "five"):
+            self.assertIn(path, message)
+        self.assertNotIn("six", message)
+        self.assertNotIn("seven", message)
+        self.assertIn("and 2 more", message)
+        self.assertIn("git -C /repo stash push --include-untracked", message)
+
+    def test_checkout_current_names_the_branch_counts_and_fix(self):
+        facts = healthy_facts()
+        facts["checkout"]["root"] = "/repo"
+        facts["repository"].update({"origin_default_head": "b", "default_branch": "main",
+                                    "local_default_ahead": 1, "local_default_behind": 3})
+        running = monitor.Monitor(".", write=False)
+        running.preflight(facts, identity={"login": "MokaGnome", "ready": True},
+                          exec_login="MokaGnome", lock={"pid": 1})
+        message = {entry["name"]: entry for entry in running.checks}["checkout_current"]["message"]
+        self.assertIn("branch main", message)
+        self.assertIn("3 behind", message)
+        self.assertIn("1 ahead", message)
+        self.assertIn("git -C /repo fetch origin", message)
+        self.assertIn("git -C /repo merge --ff-only origin/main", message)
+
+    def test_skill_source_names_the_branch_path_and_fix(self):
+        facts = healthy_facts()
+        facts["skill_source"] = {"head": "a", "up_to_date": False, "remote_head": "b",
+                                 "branch": "main", "upstream": "origin/main",
+                                 "path": "/skills/ghflow"}
+        running = monitor.Monitor(".", write=False)
+        running.preflight(facts, identity={"login": "MokaGnome", "ready": True},
+                          exec_login="MokaGnome", lock={"pid": 1})
+        message = {entry["name"]: entry for entry in running.checks}["skill_source"]["message"]
+        self.assertIn("branch main", message)
+        self.assertIn("/skills/ghflow", message)
+        self.assertIn("origin/main", message)
+        self.assertIn("git -C /skills/ghflow pull --ff-only", message)
+
     def test_unreadable_checkout_and_skill_source_do_not_stop(self):
         # An unable-to-check must not be mistaken for a checked-and-behind:
         # UNKNOWN stays an alert so a detached checkout with no upstream does
