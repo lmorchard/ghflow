@@ -902,7 +902,8 @@ def run_action(state, step, *, issue_ref, options, deps, monitor, notebook, owne
         }
         applied = replan_core.apply_replan(
             issue_ref, proposal, cli_fn=deps.run_cli, cwd=options.get("cwd"),
-            owner=owner, project=project, seed=seed)
+            owner=owner, project=project, seed=seed,
+            published_pr=(published or {}).get("url") if isinstance(published, dict) else None)
         if applied.get("errors"):
             details = "; ".join(
                 f"{entry.get('part')}: {entry.get('error')}"

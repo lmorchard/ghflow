@@ -41,6 +41,7 @@ from .workspace import (
     worktree_status,
 )
 from ghflow_core import observe as observe_core
+from ghflow_core import replan as replan_core
 from ghflow_core.facts import strip_jsonc
 from ghflow_core.park import AGENT_ERROR_LABEL
 from ghflow_core.scheduling import scheduler, state_cache
@@ -4764,6 +4765,26 @@ def run(args, raw_argv, exclude, parser):
               + (f" {parent_ref}" if parent_ref else "") + "...", flush=True)
         snapshot = observe_scope(prefetched)
         prefetched = {}
+        if kind == "queue":
+            released = replan_core.release_cleared_parks(
+                snapshot.get("issues") or [], cli_fn=run_cli, cwd=options.get("cwd"))
+            for entry in released:
+                ref = entry.get("issue") or "unknown issue"
+                if entry.get("error"):
+                    message = f"park release failed for {ref}: {entry['error']}"
+                    print(f"[{time.strftime('%X')}] {message}", flush=True)
+                    session_monitor.add("park_release", "selection",
+                                        monitor_mod.INFO, monitor_mod.FAIL, message,
+                                        {"issue": ref, "error": entry["error"]})
+                    continue
+                message = (f"released parked issue {ref}: every blocker is closed "
+                           f"({', '.join('#' + str(n) for n in entry.get('blockers') or [])})")
+                print(f"[{time.strftime('%X')}] {message}", flush=True)
+                session_monitor.add("park_release", "selection",
+                                    monitor_mod.INFO, monitor_mod.PASS, message,
+                                    {"issue": ref, "blockers": entry.get("blockers")})
+            if released:
+                snapshot = observe_scope(prefetched, use_cache=False)
         final_snapshot = snapshot
         note_scope(snapshot)
         if kind == "queue":

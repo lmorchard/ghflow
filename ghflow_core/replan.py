@@ -10,7 +10,12 @@ record and routes it:
 - ``premise-wrong``: apply a factual correction, or park for a product decision.
 - ``decision-missing``: park with the exact question.
 - ``approach-invalid``: record the replacement plan and return the issue to Ready.
-- ``externally-blocked``: add native blocked-by edges and park.
+- ``externally-blocked``: add native blocked-by edges and park, unless the issue
+  already published a draft; a published issue keeps its review path and the
+  discovery becomes a note on the issue.
+
+A park written for blocked-by edges releases itself once every blocker closes
+(``release_cleared_parks``), so one stale edge cannot hold an issue for weeks.
 """
 
 import json
@@ -397,22 +402,28 @@ def _comment_text(proposal):
 
 
 def apply_replan(issue_url, proposal, *, cli_fn, cwd=None, owner=None, project=None,
-                 seed=None):
+                 seed=None, published_pr=None):
     """Apply a normalized replan proposal by reason."""
     if proposal["reason"] in DECOMPOSITION_REASONS:
         return apply_decomposition(issue_url, proposal, cli_fn=cli_fn, cwd=cwd,
                                    owner=owner, project=project, seed=seed)
     return apply_other_replan(issue_url, proposal, cli_fn=cli_fn, cwd=cwd,
-                              owner=owner, project=project, seed=seed)
+                              owner=owner, project=project, seed=seed,
+                              published_pr=published_pr)
 
 
 def apply_other_replan(issue_url, proposal, *, cli_fn, cwd=None, owner=None, project=None,
-                       seed=None):
+                       seed=None, published_pr=None):
     """Record a non-decomposition replan and route it to Ready or a park.
 
     Every write is followed by a label readback. A board status is read back
     when a board is configured. The result names the endpoint and the next
     action so the run summary can distinguish a replan from a failure.
+
+    ``published_pr`` is the open pull request for this issue, when the runner
+    already published one. A published issue keeps its review path: the replan
+    records the discovery but neither parks the issue nor adds blocked-by edges,
+    because an edge would make the published draft unselectable (#2668).
     """
     repo, number = _repo_number(issue_url)
     result = {"issue": issue_url, "reason": proposal["reason"],
@@ -456,10 +467,19 @@ def apply_other_replan(issue_url, proposal, *, cli_fn, cwd=None, owner=None, pro
         add = [READY_LABEL]
         target_status = "Ready"
     elif reason == "externally-blocked":
-        result["endpoint"] = "parked"
-        result["next_action"] = "Wait for the native blocked-by edge to clear; the blocker prevents selection."
-        remove += [READY_LABEL]
-        add = [PARKED_LABEL]
+        if published_pr:
+            result["endpoint"] = "review-pending"
+            result["next_action"] = (
+                "Review the published draft; the discovered blocker is recorded "
+                "but does not park an issue that already published.")
+            result["published_pr"] = published_pr
+            target_status = None
+        else:
+            result["endpoint"] = "parked"
+            result["next_action"] = ("Wait for the native blocked-by edge to clear; "
+                                     "the blocker prevents selection.")
+            remove += [READY_LABEL]
+            add = [PARKED_LABEL]
     else:
         result["errors"].append({"part": "reason", "error": f"unsupported reason {reason!r}"})
         return result
@@ -477,7 +497,7 @@ def apply_other_replan(issue_url, proposal, *, cli_fn, cwd=None, owner=None, pro
             result["writes"].append("issue body: factual correction")
         except ProposalError as error:
             result["errors"].append({"part": "issue body", "error": str(error)})
-    if reason == "externally-blocked":
+    if reason == "externally-blocked" and not published_pr:
         for reference in proposal["blocked_by"]:
             try:
                 blocker_repo, blocker_number = _blocked_ref(reference, repo)
@@ -506,11 +526,11 @@ def apply_other_replan(issue_url, proposal, *, cli_fn, cwd=None, owner=None, pro
                 "part": "labels",
                 "error": f"readback still shows {READY_LABEL}: {names}",
             })
-        elif not result["errors"]:
+        elif not result["errors"] and expected:
             result["writes"].append(f"labels: {expected}")
     except ProposalError as error:
         result["errors"].append({"part": "labels", "error": str(error)})
-    if not result["errors"]:
+    if not result["errors"] and target_status:
         try:
             after = _set_status(cli_fn, issue_url, repo, owner, project,
                                 target_status, cwd)
@@ -525,6 +545,68 @@ def apply_other_replan(issue_url, proposal, *, cli_fn, cwd=None, owner=None, pro
         except ProposalError as error:
             result["errors"].append({"part": "status", "error": str(error)})
     return result
+
+
+def cleared_park_edges(record):
+    """Return the closed blocked-by edges of a parked record, else None.
+
+    A park written for ``externally-blocked`` exists to wait for its blockers.
+    Once every blocker is closed the wait is over, and the label alone would
+    hold the issue for as long as a person ignores it (#2668). A park with no
+    edges, or with one blocker still open, is not this function's business.
+    """
+    labels = record.get("labels") or []
+    names = [label.get("name") if isinstance(label, dict) else label for label in labels]
+    if PARKED_LABEL not in names:
+        return None
+    edges = record.get("blocked_by") or []
+    if not edges:
+        return None
+    if any(edge.get("state") == "OPEN" for edge in edges):
+        return None
+    return edges
+
+
+def release_cleared_parks(records, *, cli_fn, cwd=None):
+    """Release a park whose blocked-by edges have all closed.
+
+    Each release posts the reason before it relabels, so a reader sees why an
+    issue left the parked bucket. A failed write is reported, never retried
+    inside one observation.
+    """
+    results = []
+    for record in records or []:
+        edges = cleared_park_edges(record)
+        if edges is None:
+            continue
+        issue_url = record.get("url") or record.get("issue")
+        repo = record.get("repo")
+        number = record.get("number")
+        if not issue_url or not repo or number is None:
+            results.append({"issue": issue_url, "error": "record lacks repo or number"})
+            continue
+        blockers = ", ".join(f"#{edge.get('number')}" for edge in edges)
+        text = (
+            f"## Park released\n\n"
+            f"- Blocked by: {blockers}\n"
+            f"- State: every blocker is closed, so the wait is over.\n"
+            f"- Next: the issue returns to `{READY_LABEL}` for selection.\n")
+        try:
+            _comment(cli_fn, repo, number, text, cwd)
+            names = _mutate_labels(cli_fn, repo, number, [PARKED_LABEL], [READY_LABEL], cwd)
+        except ProposalError as error:
+            results.append({"issue": issue_url, "error": str(error)})
+            continue
+        if READY_LABEL not in names or PARKED_LABEL in names:
+            results.append({
+                "issue": issue_url,
+                "error": f"readback did not show {READY_LABEL} without {PARKED_LABEL}: {names}",
+            })
+            continue
+        results.append({"issue": issue_url, "released": True,
+                        "blockers": [edge.get("number") for edge in edges],
+                        "labels": names})
+    return results
 
 
 def child_body(parent_url, index, child, parent_depth):
