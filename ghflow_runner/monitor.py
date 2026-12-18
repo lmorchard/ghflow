@@ -63,7 +63,8 @@ def session_observation(step, issue, session, total_turns, mutating_calls,
                         cap_hit, max_turns, context_tokens, tokens,
                         last_info_turn=None, review_turn_budget=None,
                         budget_hit=False, waiting_turns=0,
-                        last_verdict_turn=None, verdict_tail_hit=False):
+                        last_verdict_turn=None, verdict_tail_hit=False,
+                        leftover_processes=None):
     """Build one session's tail record from the event-stream tallies."""
     total = int(total_turns or 0)
     mutating = int(mutating_calls or 0)
@@ -94,6 +95,7 @@ def session_observation(step, issue, session, total_turns, mutating_calls,
         "turns_since_last_verdict": None if last_verdict_turn is None
         else max(0, total - int(last_verdict_turn)),
         "verdict_tail_hit": bool(verdict_tail_hit),
+        "leftover_processes": list(leftover_processes or []),
         "last_tool": last_tool or None,
         "cap_hit": bool(cap_hit),
         "max_turns": max_turns,
@@ -745,6 +747,31 @@ class Monitor:
                 self.add("review_verdict_tail", "step", ALERT, PASS,
                          f"The {step} session stayed within {TAIL_STALL_TURNS} turns "
                          f"of its verdict.", verdict_evidence)
+        leftover = record.get("leftover_processes") or []
+        if leftover:
+            # #577: a child the session left running outlives the worktree and
+            # can hold a port open. Name each one, and warn separately when it
+            # holds a listening socket, which is the case the issue reported.
+            named = "; ".join(
+                f"pid {child.get('pid')} `{child.get('command') or 'unknown command'}` "
+                f"(cwd {child.get('cwd') or 'unknown directory'})"
+                for child in leftover if isinstance(child, dict))
+            if not named:
+                named = "; ".join(f"pid {child}" for child in leftover)
+            self.add("session_leftover_processes", "step", ALERT, FAIL,
+                     f"The {step} session left {len(leftover)} process(es) running: "
+                     f"{named}.",
+                     {"step": step, "issue": record.get("issue"), "session": session_id,
+                      "leftover_processes": leftover})
+            addresses = [str(address)
+                         for child in leftover if isinstance(child, dict)
+                         for address in (child.get("listening") or [])]
+            if addresses:
+                self.add("session_leftover_listener", "step", ALERT, FAIL,
+                         f"The {step} session left a listening socket behind: "
+                         f"{', '.join(addresses)}.",
+                         {"step": step, "issue": record.get("issue"),
+                          "session": session_id, "addresses": addresses})
 
     # -- phases and issues ---------------------------------------------
 

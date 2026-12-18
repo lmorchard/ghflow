@@ -4,8 +4,8 @@ import json
 
 from ghflow_core import merge, merge_train, observe
 from ghflow_core.board import board_set_status as _board_set_status
-from ghflow_core.pr import (REVIEW_STATES, _open_pr_guard, pr_body, pr_comment, pr_create, pr_ready,
-                            pr_review_post)
+from ghflow_core.pr import (REVIEW_STATES, _open_pr_guard, pr_body, pr_comment, pr_create, pr_list,
+                            pr_ready, pr_review_post)
 from ghflow_core.pr import parse_pr
 from ghflow_core.transport import GhError, bare_gh_login, parse_issue, resolve_identity_or_none
 
@@ -71,6 +71,15 @@ def add_pr_write_arguments(pr_commands):
     pr_files_cmd = pr_commands.add_parser("files", help="List every changed file of a PR, including both sides of renames.")
     pr_files_cmd.add_argument("pr", help="PR URL, or PR number with --repo")
     pr_files_cmd.add_argument("--repo", help="OWNER/NAME when giving a PR number")
+    pr_list_cmd = pr_commands.add_parser("list", help="List a repository's pull requests through `gh pr list`.")
+    pr_list_cmd.add_argument("--repo", required=True, help="OWNER/NAME of the repository")
+    pr_list_cmd.add_argument("--state", help="filter by state: open, closed, merged, or all")
+    pr_list_cmd.add_argument("--limit", help="maximum number of pull requests to return")
+    pr_list_cmd.add_argument("--search", help="GitHub search query")
+    pr_list_cmd.add_argument("--head", metavar="BRANCH", help="filter by head branch")
+    pr_list_cmd.add_argument("--base", metavar="BRANCH", help="filter by base branch")
+    pr_list_cmd.add_argument("--json", dest="list_fields", metavar="FIELDS",
+                             help="comma-separated fields to return")
     pr_merge_cmd = pr_commands.add_parser("merge", help="Merge a PR with a verified head and read the merged state back.")
     pr_merge_cmd.add_argument("pr", help="PR URL, or PR number with --repo")
     pr_merge_cmd.add_argument("--repo", help="OWNER/NAME when giving a PR number")
@@ -108,6 +117,9 @@ def add_pr_write_arguments(pr_commands):
                               help="record a conflicting PR in conflicts and merge the remaining independent PRs")
     pr_train_cmd.add_argument("--require-auto-label", action="store_true",
                               help="require a linked closing issue labeled merge:auto before merging")
+    pr_train_cmd.add_argument("--inline-progress", action="store_true",
+                              help="write per-item progress to stdout with the JSON document "
+                                   "instead of to stderr (default: stderr)")
 
 def add_all_arguments(commands):
     """Register the whole ``pr`` group in the order it is listed in ``--help``."""
@@ -149,6 +161,10 @@ def run(args, parser):
     elif args.pr_command == "files":
         repo, number = parse_pr(args.pr, args.repo)
         result, status = observe.pr_changed_files(repo, number)
+    elif args.pr_command == "list":
+        result, status = pr_list(args.repo, state=args.state, limit=args.limit,
+                                 search=args.search, head=args.head, base=args.base,
+                                 fields=args.list_fields)
     elif args.pr_command == "merge":
         repo, number = parse_pr(args.pr, args.repo)
         result, status = merge.pr_merge(repo, number, args.method, args.expect_head,
@@ -174,12 +190,17 @@ def run(args, parser):
             items = merge_train.parse_train_items(args.item)
         except ValueError:
             parser.error("--item takes PR=HEAD.")
+        progress = None
+        if getattr(args, "inline_progress", False):
+            progress = lambda text: print(text, flush=True)
+        extra = {} if progress is None else {"progress": progress}
         result, status = merge_train.run_train(
             args.repo, items, args.method, args.authorization,
             owner=args.owner, project=args.project,
             timeout=args.timeout, poll_interval=args.poll_interval,
             continue_on_conflict=args.continue_on_conflict,
-            require_auto_label=args.require_auto_label)
+            require_auto_label=args.require_auto_label,
+            **extra)
     else:
         repo, number = parse_pr(args.pr, args.repo)
         board = None
