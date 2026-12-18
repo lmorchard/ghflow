@@ -102,7 +102,9 @@ def facts_drift(root, sources, since, ref="HEAD", git=run_git):
         try:
             out = git(["diff", "--name-only", f"{base}..{ref}", "--", *sources], root)
         except GhError as error:
-            return None, str(error)
+            # An empty set with an error reports every source as unverified. Returning
+            # None would crash the caller on `source in changed`.
+            return set(), str(error)
         return {line.strip() for line in out.splitlines() if line.strip()}, None
 
     def last_facts_commit():
@@ -430,10 +432,10 @@ def project_facts(cwd=None, issue=None, gh=run_gh, git=run_git, gh_paginated=run
         for source in sources:
             if not (root / source).exists():
                 stale.append({"path": source, "reason": "missing"})
-            elif source in changed:
-                stale.append({"path": source, "reason": "changed"})
             elif drift_error:
                 stale.append({"path": source, "reason": "unverified", "error": drift_error})
+            elif source in (changed or ()):
+                stale.append({"path": source, "reason": "changed"})
         return {"path": str(PROJECT_FACTS_PATH), "present": True, "since": since, "sources": len(sources),
                 "stale_sources": stale, "drift_error": drift_error, "lines": len(text.splitlines()),
                 "worktree": declaration, "worktree_errors": declaration_errors}
@@ -465,10 +467,10 @@ def project_facts(cwd=None, issue=None, gh=run_gh, git=run_git, gh_paginated=run
         for source in sources:
             if blob_at(source) is None:
                 stale.append({"path": source, "reason": "missing"})
-            elif source in changed:
-                stale.append({"path": source, "reason": "changed"})
             elif drift_error:
                 stale.append({"path": source, "reason": "unverified", "error": drift_error})
+            elif source in (changed or ()):
+                stale.append({"path": source, "reason": "changed"})
         return {"ref": ref, "present": True, "since": since, "stale_sources": stale,
                 "drift_error": drift_error}
 

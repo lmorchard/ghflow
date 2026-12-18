@@ -526,6 +526,42 @@ class ProjectFactsTests(unittest.TestCase):
         self.assertEqual(result["project_facts"]["stale_sources"],
                          [{"path": "AGENTS.md", "reason": "changed"}])
 
+    def test_a_failed_diff_reports_an_empty_set_and_the_error(self):
+        # A diff that git refuses must surface the error, not None: the caller
+        # tests `source in changed`, so None raises instead of reporting unverified.
+        def failing_git(args, cwd):
+            if args[0] == "rev-list":
+                return "b" * 40
+            raise facts.GhError("fatal: bad revision")
+
+        changed, error = facts.facts_drift(Path("."), ["AGENTS.md"], "a" * 40, git=failing_git)
+        self.assertEqual(changed, set())
+        self.assertEqual(error, "fatal: bad revision")
+
+    def test_no_comparable_commit_reports_the_reason_not_none(self):
+        def failing_git(args, cwd):
+            raise facts.GhError("fatal: not a git repository")
+
+        changed, error = facts.facts_drift(Path("."), ["AGENTS.md"], "a" * 40, git=failing_git)
+        self.assertEqual(changed, set())
+        self.assertEqual(error, "no commit to compare against for HEAD")
+
+    def test_an_undiffable_source_is_unverified_not_current(self):
+        since = self.commit_all("docs: record since")
+        self.write(".ghflow/project.md", f"---\nghflow_project_facts: 1\nsince: {since}\nsources:\n  - AGENTS.md\n---\n# Facts\n")
+        self.commit_all("docs: facts")
+
+        def drift_that_cannot_compare(root, sources, base, ref="HEAD", git=None):
+            # None is what a diff failure used to produce; the caller must still
+            # report unverified rather than raise on `source in changed`.
+            return None, "fatal: bad revision"
+
+        with patch.object(facts, "facts_drift", drift_that_cannot_compare):
+            result, status = self.facts()
+        self.assertEqual(status, 0, result["errors"])
+        self.assertEqual(result["project_facts"]["stale_sources"],
+                         [{"path": "AGENTS.md", "reason": "unverified", "error": "fatal: bad revision"}])
+
     def test_origin_facts_staleness_follows_origin_and_symlinks(self):
         self.write("CLAUDE.md", "# Claude\n")
         os.remove(os.path.join(self.clone, "AGENTS.md"))
