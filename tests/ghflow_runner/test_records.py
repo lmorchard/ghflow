@@ -389,6 +389,51 @@ class RecoveryTests(unittest.TestCase):
                           "a changed head is new relevant state")
         self.assertIsNone(runner_records.repeated_action(records, "submit-pr", "abc"))
 
+    def test_a_released_park_clears_the_record_that_caused_the_park(self):
+        # #602: the scheduler released a park because its blocker closed. The
+        # completion before the release describes a run against code that has
+        # since changed, so it must not stop the retry.
+        completion = self.completion_for_review()
+        park_release = comment("https://x/14", "\n".join([
+            "## Park released", "",
+            "- Blocked by: #2653",
+            "- State: every blocker is closed, so the wait is over.",
+            "- Next: the issue returns to `triage:ready` for selection.", ""]))
+        records = runner_records.parse_records([
+            self.start_for_review(), completion, park_release])
+        self.assertIsNone(runner_records.repeated_action(records, "review-changes", "abc"),
+                          "a park release is a new boundary")
+
+    def test_a_no_change_record_after_the_release_still_stops_the_repeat(self):
+        # The loop guard keeps its value: only history before the release is
+        # cleared, so a repeat after the release is still detected.
+        completion = self.completion_for_review()
+        later = comment("https://x/15", runner_records.format_completion(
+            ISSUE, "review-changes", start=START_URL, repo="o/r",
+            pr={"url": "https://github.com/o/r/pull/9", "number": 9},
+            branch="issue-1-fix", base="main", initial_pr={"head": "abc"},
+            initial_head="abc", final_pr={"head": "abc"}, final_head="abc",
+            attempts=[{"success": True, "reason": "ses"}],
+            publication="not applicable"))
+        park_release = comment("https://x/14", "## Park released\n\n- Blocked by: #2653\n")
+        records = runner_records.parse_records([
+            self.start_for_review(), completion, park_release, later])
+        self.assertIsNotNone(runner_records.repeated_action(records, "review-changes", "abc"))
+
+    def completion_for_review(self):
+        return comment(OUTCOME_URL, runner_records.format_completion(
+            ISSUE, "review-changes", start=START_URL, repo="o/r",
+            pr={"url": "https://github.com/o/r/pull/9", "number": 9},
+            branch="issue-1-fix", base="main", initial_pr={"head": "abc"},
+            initial_head="abc", final_pr={"head": "abc"}, final_head="abc",
+            attempts=[{"success": True, "reason": "ses"}],
+            publication="not applicable"))
+
+    def start_for_review(self):
+        return comment(START_URL, runner_records.format_start(
+            ISSUE, "review-changes", repo="o/r", branch="issue-1-fix",
+            base="main", initial_pr={"head": "abc"}, initial_head="abc"))
+
     def test_failure_stop_is_not_a_repeated_action_guard(self):
         stop = runner_records.stop_details(
             "review-changes failed in 2 session(s)", limit="two failed worker sessions",

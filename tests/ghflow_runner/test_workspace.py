@@ -625,7 +625,8 @@ class PublishCommittedTests(unittest.TestCase):
                 runner_workspace.publish_committed("https://github.com/o/r/issues/9", "Fix it", self.worktree(),
                                             "o/r", Path(tmp), {}, base_branch="issue-8", cli_fn=fake_cli),
                 {"outcome": "exists", "url": "https://github.com/o/r/pull/8",
-                 "number": None, "head": self.HEAD, "head_branch": "issue-9-fix"})
+                 "number": None, "head": self.HEAD, "head_branch": "issue-9-fix",
+                 "commit_count": 1})
         counted.assert_called_once_with("/repo/.claude/worktrees/issue-9-fix", "issue-8")
         self.assertEqual(calls[-1][calls[-1].index("--base") + 1], "issue-8")
 
@@ -648,7 +649,7 @@ class PublishCommittedTests(unittest.TestCase):
 
         self.assertEqual(result, {"outcome": "exists", "url": "https://github.com/o/r/pull/8",
                                   "number": 8, "head": self.HEAD,
-                                  "head_branch": "issue-9-fix"})
+                                  "head_branch": "issue-9-fix", "commit_count": 1})
 
     def test_refuses_a_second_pr_when_another_open_pr_references_the_issue(self):
         # #535: the issue's only open PR is linked by its head branch, which a
