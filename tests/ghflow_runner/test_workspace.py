@@ -1245,3 +1245,85 @@ class CheckoutRepoValidationTests(unittest.TestCase):
         extra = captured[0][1]
         self.assertNotIn('--cmd "make test"', extra)
         self.assertIn(".ghflow/project.md", extra)
+
+
+class PrimaryCheckoutRestoreTests(unittest.TestCase):
+    """The read-only backstop for a session that writes the primary checkout (#548).
+
+    The Git shim only sees Git arguments, so a `cp` or an editor write slips
+    past it. These tests exercise the real Git behaviour in a throwaway repo.
+    """
+
+    def make_repo(self, root):
+        def run(*args):
+            return subprocess.run(["git", *args], cwd=root, capture_output=True, text=True)
+        run("init", "-q", "-b", "main")
+        run("config", "user.email", "t@example.invalid")
+        run("config", "user.name", "Test")
+        Path(root, "tracked.py").write_text("original\n", encoding="utf-8")
+        run("add", ".")
+        run("commit", "-q", "-m", "init")
+        return run
+
+    def status(self, root):
+        return subprocess.run(["git", "status", "--porcelain"], cwd=root,
+                              capture_output=True, text=True).stdout
+
+    def test_parses_codes_renames_and_untracked(self):
+        entries = runner_workspace.status_entries(
+            " M src/a.py\n?? notes/x.md\nR  old.py -> new.py\n")
+        self.assertEqual(entries["src/a.py"], " M")
+        self.assertEqual(entries["notes/x.md"], "??")
+        self.assertEqual(entries["new.py"], "R ")
+
+    def test_restores_a_modified_file_and_removes_an_added_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run = self.make_repo(tmp)
+            before = self.status(tmp)
+            Path(tmp, "tracked.py").write_text("session edit\n", encoding="utf-8")
+            Path(tmp, "added.py").write_text("session addition\n", encoding="utf-8")
+            after = self.status(tmp)
+
+            outcome = runner_workspace.restore_primary_checkout(before, after, cwd=tmp)
+
+            self.assertCountEqual(outcome["restored"], ["added.py", "tracked.py"])
+            self.assertEqual(outcome["refused"], [])
+            self.assertEqual(self.status(tmp), "")
+            self.assertEqual(Path(tmp, "tracked.py").read_text(encoding="utf-8"), "original\n")
+            self.assertFalse(Path(tmp, "added.py").exists())
+
+    def test_leaves_a_preexisting_change_alone(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run = self.make_repo(tmp)
+            Path(tmp, "tracked.py").write_text("user edit\n", encoding="utf-8")
+            before = self.status(tmp)
+            Path(tmp, "tracked.py").write_text("session edit\n", encoding="utf-8")
+            after = self.status(tmp)
+
+            outcome = runner_workspace.restore_primary_checkout(before, after, cwd=tmp)
+
+            self.assertEqual(outcome["restored"], [])
+            self.assertEqual(Path(tmp, "tracked.py").read_text(encoding="utf-8"), "session edit\n")
+
+    def test_refuses_a_preexisting_change_whose_state_moved(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run = self.make_repo(tmp)
+            Path(tmp, "tracked.py").write_text("user edit\n", encoding="utf-8")
+            before = self.status(tmp)
+            run("add", "tracked.py")
+            after = self.status(tmp)
+            self.assertNotEqual(before, after)
+
+            outcome = runner_workspace.restore_primary_checkout(before, after, cwd=tmp)
+
+            self.assertEqual(outcome["restored"], [])
+            self.assertEqual(outcome["refused"][0]["path"], "tracked.py")
+            self.assertIn("already dirty", outcome["refused"][0]["reason"])
+            self.assertEqual(Path(tmp, "tracked.py").read_text(encoding="utf-8"), "user edit\n")
+
+    def test_does_nothing_when_the_status_is_unchanged(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.make_repo(tmp)
+            before = self.status(tmp)
+            outcome = runner_workspace.restore_primary_checkout(before, before, cwd=tmp)
+            self.assertEqual(outcome, {"restored": [], "refused": [], "error": None})

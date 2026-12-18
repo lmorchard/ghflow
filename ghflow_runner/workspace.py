@@ -11,6 +11,7 @@ parking, retry, and publishing-step sets stay with the action executor.
 """
 
 import re
+import shutil
 import subprocess
 import time
 from pathlib import Path
@@ -198,6 +199,82 @@ def git_output(args, cwd=None):
         return proc.stdout.strip() if proc.returncode == 0 else None
     except OSError:
         return None
+
+
+def status_entries(porcelain_text):
+    """Parse `git status --porcelain` into {path: two-letter code}.
+
+    A rename reports both names; the entry is keyed by the new path, which is
+    the one a restore has to touch.
+    """
+    entries = {}
+    for line in (porcelain_text or "").splitlines():
+        if len(line) < 4 or line[2] != " ":
+            continue
+        code, path = line[:2], line[3:]
+        if " -> " in path:
+            path = path.split(" -> ", 1)[1]
+        entries[path.strip().strip('"')] = code
+    return entries
+
+
+def restore_primary_checkout(before, after, *, cwd, run=subprocess.run):
+    """Undo the primary-checkout changes a session made, and report the rest.
+
+    A session's shell can run in the project checkout instead of its task
+    worktree, so a copy, an edit, or a stray `git` command leaves files that
+    belong to no branch (#548). The `git` shim only covers Git writes a review
+    session runs, so this restore is the backstop that also catches a plain
+    file copy.
+
+    Only paths whose status changed during the session are touched. A path that
+    was already dirty before the session is left alone: the runner cannot tell
+    the user's concurrent edit from the session's, and guessing would discard
+    real work.
+
+    Returns ``{"restored": [path], "refused": [{"path", "reason"}], "error"}``.
+    """
+    before_entries = status_entries(before)
+    after_entries = status_entries(after)
+    outcome = {"restored": [], "refused": [], "error": None}
+    if not cwd:
+        outcome["error"] = "no primary checkout path"
+        return outcome
+    for path, code in sorted(after_entries.items()):
+        if before_entries.get(path) == code:
+            continue
+        if path in before_entries:
+            outcome["refused"].append({"path": path, "reason": "already dirty before the session"})
+            continue
+        target = Path(cwd) / path
+        if code == "??":
+            try:
+                if target.is_dir() and not target.is_symlink():
+                    shutil.rmtree(target)
+                else:
+                    target.unlink()
+            except FileNotFoundError:
+                pass
+            except OSError as error:
+                outcome["refused"].append({"path": path, "reason": str(error)})
+                continue
+            outcome["restored"].append(path)
+            continue
+        try:
+            proc = run(["git", "checkout", "HEAD", "--", path], cwd=cwd,
+                       capture_output=True, text=True)
+        except OSError as error:
+            outcome["error"] = str(error)
+            return outcome
+        if proc.returncode != 0:
+            outcome["refused"].append({"path": path,
+                                       "reason": (proc.stderr or "").strip() or "checkout failed"})
+            continue
+        outcome["restored"].append(path)
+    for path in before_entries:
+        if path not in after_entries:
+            outcome["refused"].append({"path": path, "reason": "pre-existing change removed by the session"})
+    return outcome
 
 
 def prepare_conflict_merge(path, base, run=subprocess.run, git=git_output):

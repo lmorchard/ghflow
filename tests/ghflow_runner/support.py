@@ -58,6 +58,7 @@ def session_deps():
         worker_run_flags=run_queue.worker_run_flags,
         worker_major=run_queue.worker_major,
         primary_checkout_change=run_queue.primary_checkout_change,
+        restore_primary_checkout=run_queue.restore_primary_checkout,
         default_max_turns=run_queue.DEFAULT_MAX_TURNS,
     )
 
