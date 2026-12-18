@@ -287,5 +287,106 @@ class OtherReplanTests(unittest.TestCase):
             self.assertNotIn("triage:agent-error", result.get("labels", []), reason)
 
 
+class ExternallyBlockedAfterPublishTests(unittest.TestCase):
+    """A published draft keeps its review path; the park is for unpublished work."""
+
+    def blocked(self):
+        return replan.parse_proposal({
+            "reason": "externally-blocked",
+            "summary": "The dial already owns this state.",
+            "discovery": DISCOVERY,
+            "blocked_by": ["https://github.com/o/r/issues/12"],
+        })
+
+    def test_published_issue_is_not_parked(self):
+        cli = FakeCli(parent_labels=[{"name": "triage:ready"}, {"name": "merge:auto"}])
+        result = replan.apply_replan(ISSUE, self.blocked(), cli_fn=cli,
+                                     owner="o", project=6, published_pr=PR)
+        self.assertEqual(result["endpoint"], "review-pending")
+        self.assertEqual(result["errors"], [])
+        names = [label["name"] for label in cli.parent_labels]
+        self.assertNotIn("triage:parked", names)
+        self.assertIn("triage:ready", names)
+        self.assertEqual(result["published_pr"], PR)
+
+    def test_published_issue_gets_no_blocked_by_edge(self):
+        cli = FakeCli()
+        replan.apply_replan(ISSUE, self.blocked(), cli_fn=cli, owner="o", project=6,
+                            published_pr=PR)
+        self.assertFalse(any(call[0] == "exec" and "api" in call for call in cli.calls))
+
+    def test_published_issue_keeps_its_board_status(self):
+        cli = FakeCli()
+        result = replan.apply_replan(ISSUE, self.blocked(), cli_fn=cli,
+                                     owner="o", project=6, published_pr=PR)
+        self.assertNotIn("status", result)
+
+    def test_unpublished_issue_still_parks(self):
+        cli = FakeCli()
+        result = replan.apply_replan(ISSUE, self.blocked(), cli_fn=cli, owner="o", project=6)
+        self.assertEqual(result["endpoint"], "parked")
+        self.assertIn("triage:parked", result["labels"])
+
+
+class ClearedParkReleaseTests(unittest.TestCase):
+    def record(self, edges, labels=None):
+        return {"url": ISSUE, "issue": ISSUE, "repo": "o/r", "number": 10,
+                "labels": labels if labels is not None else [{"name": "triage:parked"}],
+                "blocked_by": edges}
+
+    def test_closed_blocker_releases_the_park(self):
+        cli = FakeCli(parent_labels=[{"name": "triage:parked"}])
+        results = replan.release_cleared_parks(
+            [self.record([{"number": 12, "state": "CLOSED"}])], cli_fn=cli)
+        self.assertEqual(len(results), 1)
+        self.assertTrue(results[0]["released"])
+        self.assertEqual(results[0]["blockers"], [12])
+        self.assertIn("Park released", cli.comments[0])
+        names = [label["name"] for label in cli.parent_labels]
+        self.assertIn("triage:ready", names)
+        self.assertNotIn("triage:parked", names)
+
+    def test_open_blocker_keeps_the_park(self):
+        cli = FakeCli()
+        results = replan.release_cleared_parks(
+            [self.record([{"number": 12, "state": "OPEN"}])], cli_fn=cli)
+        self.assertEqual(results, [])
+        self.assertEqual(cli.comments, [])
+
+    def test_one_open_blocker_among_closed_keeps_the_park(self):
+        cli = FakeCli()
+        results = replan.release_cleared_parks(
+            [self.record([{"number": 12, "state": "CLOSED"},
+                          {"number": 13, "state": "OPEN"}])], cli_fn=cli)
+        self.assertEqual(results, [])
+
+    def test_a_park_without_edges_is_left_alone(self):
+        cli = FakeCli()
+        results = replan.release_cleared_parks([self.record([])], cli_fn=cli)
+        self.assertEqual(results, [])
+        self.assertEqual(cli.comments, [])
+
+    def test_an_unparked_issue_is_left_alone(self):
+        cli = FakeCli()
+        results = replan.release_cleared_parks(
+            [self.record([{"number": 12, "state": "CLOSED"}],
+                         labels=[{"name": "triage:ready"}])], cli_fn=cli)
+        self.assertEqual(results, [])
+
+    def test_a_failed_readback_is_reported(self):
+        class Stubborn(FakeCli):
+            def __call__(self, *args, cwd=None):
+                out = super().__call__(*args, cwd=cwd)
+                if args[:3] == ("exec", "--", "gh") and list(args[3:5]) == ["issue", "edit"]:
+                    self.parent_labels = [{"name": "triage:parked"}]
+                return out
+
+        cli = Stubborn(parent_labels=[{"name": "triage:parked"}])
+        results = replan.release_cleared_parks(
+            [self.record([{"number": 12, "state": "CLOSED"}])], cli_fn=cli)
+        self.assertEqual(len(results), 1)
+        self.assertIn("readback", results[0]["error"])
+
+
 if __name__ == "__main__":
     unittest.main()
