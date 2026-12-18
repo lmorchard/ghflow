@@ -343,6 +343,7 @@ def publish_committed(issue_url, title, worktree, repo, notes_dir, options, base
     if code == 0:
         if isinstance(out, dict):
             out["head"] = head
+            out["commit_count"] = count
         print(f"[{time.strftime('%X')}] Opened draft PR {url} at {head[:7]}", flush=True)
         return out
     if code == 3:
@@ -350,7 +351,7 @@ def publish_committed(issue_url, title, worktree, repo, notes_dir, options, base
         pr = (out or {}).get("pr") if isinstance(out, dict) else None
         pr = pr if isinstance(pr, dict) else {}
         return {"outcome": "exists", "url": pr.get("url"), "number": pr.get("number"),
-                "head": head, "head_branch": branch}
+                "head": head, "head_branch": branch, "commit_count": count}
     print(f"[{time.strftime('%X')}] Draft PR creation failed (exit {code}): {out}", flush=True)
     return {"outcome": "failed", "reason": f"draft PR creation failed (exit {code})"}
 

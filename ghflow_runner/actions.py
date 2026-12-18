@@ -70,6 +70,40 @@ def reasoning_loop_stall(info):
     return REASONING_LOOP_MARKER in str(info or "").lower()
 
 
+def no_mutation_tail_stop(info):
+    """Return whether a session result reason is the no-mutation tail abort.
+
+    The tail stop means the session stopped writing, not that its work failed.
+    A session that committed before the stop has its work on the worktree, and
+    the publish that follows the session pushes it (#601). Retrying such a
+    session spends the budget twice and can re-apply edits the first session
+    already made, so the caller continues to publish instead.
+    """
+    return "no-mutation tail" in str(info or "").lower()
+
+
+def published_amount(before_head, published_attempt):
+    """Return how much committed work a publish attempt left visible on the PR.
+
+    Zero means the attempt published nothing, which is the only case where a
+    tail-stopped session has no work to keep. A pushed head, an open PR that
+    already claims the branch, or a commit count the publisher reported all
+    mean the work exists (#601).
+    """
+    if not isinstance(published_attempt, dict):
+        return 0
+    outcome = published_attempt.get("outcome")
+    if outcome in ("nothing", "failed"):
+        return 0
+    count = published_attempt.get("commit_count")
+    if isinstance(count, int) and count > 0:
+        return count
+    head = published_attempt.get("head")
+    if head and (not before_head or head != before_head):
+        return 1
+    return 1 if (outcome == "exists" or published_attempt.get("url")) else 0
+
+
 def is_replan_candidate(info):
     """Return whether a failed implementation is a decomposition candidate.
 
@@ -1490,6 +1524,19 @@ def run_action(state, step, *, issue_ref, options, deps, monitor, notebook, owne
                            evidence=runner_records.describe_attempts(attempts),
                            publication=f"unchanged: {reason}")
     if publish_failure is not None or not success:
+        if not success and no_mutation_tail_stop(info):
+            # #601: the session stopped writing, not working. When its commits
+            # published, continuing keeps the work and skips a second session
+            # that would re-do it. With nothing published there is no work to
+            # keep, so the ordinary retry stands.
+            kept = published_amount(before_head, published_attempt)
+            if kept:
+                print(f"[{time.strftime('%X')}] Continuing to publish after a tail stop "
+                      f"({kept} change(s) committed); the session's work is on the PR",
+                      flush=True)
+                return finish_continue()
+            print(f"[{time.strftime('%X')}] Retrying after a tail stop (no commits); "
+                  f"the session wrote nothing to keep", flush=True)
         lost_worker = None
         if not success:
             if deps.model_not_running(info):

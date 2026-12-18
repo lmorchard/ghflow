@@ -474,23 +474,20 @@ class RunnerActionTests(unittest.TestCase):
         self.assertIn("published no change", result.failure)
 
     def test_a_published_tail_stop_is_not_recorded_as_no_change(self):
-        # #547: the first session was stopped on the no-mutation tail after it
-        # committed, and its publish opened the draft PR. The retry then finds
-        # that same PR; the action must not park "published no change" over a
-        # real publication.
-        runs = [(False, "Session stopped: no-mutation tail (20 non-mutating turns)"),
-                (True, "ses_ok")]
-        publications = [
-            {"url": self.pr, "number": 9, "head": "pushed1", "head_branch": "issue-1-fix"},
-            {"outcome": "exists", "url": self.pr, "number": 9, "head": "pushed1",
-             "head_branch": "issue-1-fix"},
-        ]
+        # #547, #601: the session was stopped on the no-mutation tail after it
+        # committed, and its publish left the work on the PR. The action must
+        # not park "published no change" over a real publication, and it must
+        # not start a second session to re-do work that already published.
+        sessions = []
 
         def session(step, issue, notes, options, log_hook=None, cli_fn=None):
-            return runs.pop(0)
+            sessions.append(step)
+            return False, "Session stopped: no-mutation tail (20 non-mutating turns)"
 
+        publication = {"outcome": "exists", "url": self.pr, "number": 9, "head": "pushed1",
+                       "head_branch": "issue-1-fix", "commit_count": 3}
         deps = self.deps(run_session=session,
-                         publish_committed=lambda *a, **k: publications.pop(0))
+                         publish_committed=lambda *a, **k: dict(publication))
         with tempfile.TemporaryDirectory() as tmp:
             mon = monitor.Monitor(Path(tmp), write=False)
             result = self.run_step(deps, mon)
@@ -499,6 +496,30 @@ class RunnerActionTests(unittest.TestCase):
         self.assertNotIn("published no change", result.failure or "")
         self.assertNotIn("published no change", result.observation_error or "")
         self.assertEqual(result.published["url"], self.pr)
+        self.assertEqual(len(sessions), 1,
+                         "a tail stop with published work keeps its session's work")
+
+    def test_a_tail_stop_with_nothing_published_still_retries(self):
+        # #601: the tail stop only skips the retry when work exists. A session
+        # that committed nothing leaves nothing to keep, so the retry stands.
+        runs = [(False, "Session stopped: no-mutation tail (20 non-mutating turns)"),
+                (True, "ses_ok")]
+        sessions = []
+
+        def session(step, issue, notes, options, log_hook=None, cli_fn=None):
+            sessions.append(step)
+            return runs.pop(0)
+
+        deps = self.deps(run_session=session,
+                         publish_committed=lambda *a, **k: {"outcome": "nothing"})
+        with tempfile.TemporaryDirectory() as tmp:
+            mon = monitor.Monitor(Path(tmp), write=False)
+            result = self.run_step(deps, mon)
+
+        self.assertEqual(len(sessions), 2, "a tail stop with no commits retries once")
+        # The retry that then publishes nothing keeps the #493 record.
+        self.assertEqual(result.outcome, "park", result.failure)
+        self.assertIn("published no change", result.failure or "")
 
     def test_no_change_guard_is_limited_to_publishing_steps(self):
         # A non-publishing step (review-changes) that published nothing is not
