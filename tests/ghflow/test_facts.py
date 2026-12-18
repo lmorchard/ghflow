@@ -480,25 +480,61 @@ class ProjectFactsTests(unittest.TestCase):
         self.assertEqual(os.path.realpath(result["checkout"]["primary_root"]), os.path.realpath(self.clone))
         self.assertEqual(result["checkout"]["branch"], "task")
 
+    def commit_all(self, message):
+        git(["add", "-A"], self.clone)
+        git(["commit", "-q", "--allow-empty", "-m", message], self.clone)
+        return subprocess.run(["git", "rev-parse", "HEAD"], cwd=self.clone, check=True,
+                              capture_output=True, text=True).stdout.strip()
+
     def test_facts_file_current_and_stale_sources(self):
-        agents = self.blob("AGENTS.md")
-        self.write(".ghflow/project.md", f"---\nghflow_project_facts: 1\nwritten: 2026-10-12\nsources:\n  - AGENTS.md {agents}\n  - Makefile {'0' * 40}\n  - docs/gone.md {'1' * 40}\n---\n# Facts\n")
+        since = self.commit_all("docs: record since")
+        self.write(".ghflow/project.md", f"---\nghflow_project_facts: 1\nsince: {since}\nsources:\n  - AGENTS.md\n  - Makefile\n  - docs/gone.md\n---\n# Facts\n")
+        self.commit_all("docs: facts")
+        with open(os.path.join(self.clone, "Makefile"), "a", encoding="utf-8") as out:
+            out.write("policy:\n\ttrue\n")
+        self.commit_all("build: change the policy gate")
         result, status = self.facts()
         self.assertEqual(status, 0, result["errors"])
         facts = result["project_facts"]
         self.assertTrue(facts["present"])
-        self.assertEqual(facts["written"], "2026-10-12")
+        self.assertEqual(facts["since"], since)
         self.assertEqual(facts["sources"], 3)
-        self.assertEqual([(s["path"], s["reason"]) for s in facts["stale_sources"]], [("Makefile", "changed"), ("docs/gone.md", "missing")])
-        self.assertEqual(facts["stale_sources"][0]["current"], self.blob("Makefile"))
+        self.assertEqual([(s["path"], s["reason"]) for s in facts["stale_sources"]],
+                         [("Makefile", "changed"), ("docs/gone.md", "missing")])
+
+    def test_an_unchanged_source_is_not_stale_without_any_hash(self):
+        since = self.commit_all("docs: record since")
+        self.write(".ghflow/project.md", f"---\nghflow_project_facts: 1\nsince: {since}\nsources:\n  - AGENTS.md\n---\n# Facts\n")
+        self.commit_all("docs: facts")
+        result, status = self.facts()
+        self.assertEqual(status, 0, result["errors"])
+        self.assertEqual(result["project_facts"]["stale_sources"], [])
+
+    def test_unreachable_since_falls_back_to_the_facts_commit(self):
+        # A squash merge replaces the recorded commit, so `since` can dangle. The
+        # check then compares against the commit that last touched the facts file.
+        self.commit_all("docs: record since")
+        self.write(".ghflow/project.md", f"---\nghflow_project_facts: 1\nsince: {'f' * 40}\nsources:\n  - AGENTS.md\n---\n# Facts\n")
+        self.commit_all("docs: facts")
+        result, status = self.facts()
+        self.assertEqual(status, 0, result["errors"])
+        self.assertEqual(result["project_facts"]["stale_sources"], [])
+        self.write("AGENTS.md", "# Agents\n\nNew rule.\n")
+        self.commit_all("docs: change the agent rules")
+        result, status = self.facts()
+        self.assertEqual(status, 0, result["errors"])
+        self.assertEqual(result["project_facts"]["stale_sources"],
+                         [{"path": "AGENTS.md", "reason": "changed"}])
 
     def test_origin_facts_staleness_follows_origin_and_symlinks(self):
         self.write("CLAUDE.md", "# Claude\n")
         os.remove(os.path.join(self.clone, "AGENTS.md"))
         os.symlink("CLAUDE.md", os.path.join(self.clone, "AGENTS.md"))
-        agents = self.blob("AGENTS.md")
-        self.assertEqual(agents, self.blob("CLAUDE.md"))
-        self.write(".ghflow/project.md", f"---\nghflow_project_facts: 1\nwritten: 2026-10-15\nsources:\n  - AGENTS.md {agents}\n  - Makefile {self.blob('Makefile')}\n---\n# Facts\n")
+        git(["add", "-A"], self.clone)
+        git(["commit", "-q", "-m", "docs: agents"], self.clone)
+        since = subprocess.run(["git", "rev-parse", "HEAD"], cwd=self.clone, check=True,
+                               capture_output=True, text=True).stdout.strip()
+        self.write(".ghflow/project.md", f"---\nghflow_project_facts: 1\nsince: {since}\nsources:\n  - AGENTS.md\n  - Makefile\n---\n# Facts\n")
         git(["add", "-A"], self.clone)
         git(["commit", "-q", "-m", "docs: facts"], self.clone)
         git(["push", "-q", "origin", "main"], self.clone)
@@ -549,11 +585,16 @@ class ProjectFactsTests(unittest.TestCase):
         self.assertEqual(parse_remote("https://github.com/o/r"), "o/r")
         self.assertIsNone(parse_remote("https://example.com/o/r.git"))
 
-    def test_parse_facts_sources_ignores_other_frontmatter(self):
-        written, sources = parse_facts_sources("---\nwritten: 2026-10-12\nother:\n  - a b\nsources:\n  - X 1\n  - bad\n  - Y 2\nafter: z\n---\nbody")
-        self.assertEqual(written, "2026-10-12")
-        self.assertEqual(sources, [("X", "1"), ("Y", "2")])
+    def test_parse_facts_sources_reads_since_and_drops_a_legacy_hash(self):
+        since, sources = parse_facts_sources("---\nsince: abc123\nother:\n  - a b\nsources:\n  - X\n  - Y 1\n  - bad\nafter: z\n---\nbody")
+        self.assertEqual(since, "abc123")
+        self.assertEqual(sources, ["X", "Y", "bad"])
         self.assertEqual(parse_facts_sources("no frontmatter"), (None, []))
+
+    def test_a_legacy_written_file_still_reads(self):
+        written, sources = parse_facts_sources("---\nwritten: 2026-10-12\nsources:\n  - AGENTS.md " + "a" * 40 + "\n---\nbody")
+        self.assertIsNone(written)
+        self.assertEqual(sources, ["AGENTS.md"])
 
     def test_parse_facts_worktree_reads_copy_and_setup(self):
         text = ("---\nwritten: 2026-11-16\nworktree:\n  copy:\n    - .env\n    - config/local.json\n"

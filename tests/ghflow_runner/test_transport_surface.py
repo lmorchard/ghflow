@@ -41,7 +41,6 @@ RUNNER_COMMANDS = {
     "board": {"set-status"},
     "worktree": {"create", "ensure"},
     "queue": {"items", "select", "summary"},
-    "facts": {"refresh"},
 }
 
 # The transport's implemented subcommands per group. ``pr``/``issue``/``board``/

@@ -112,7 +112,7 @@ def build_parser():
     parser.add_argument("--no-precompute-gates", action="store_true",
                         help="do not run pre-computed test gates before review-changes")
     parser.add_argument("--require-facts-refresh", action="store_true",
-                        help="stop before the first issue when a stale-facts refresh fails")
+                        help="stop before the first issue when project facts name stale sources")
     parser.add_argument("--no-symbol-indexing", action="store_true",
                         help="do not index subsystem symbols before implement-issue")
     parser.add_argument("--no-reap-orphans", action="store_true",
