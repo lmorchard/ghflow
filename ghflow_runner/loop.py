@@ -4767,7 +4767,8 @@ def run(args, raw_argv, exclude, parser):
         prefetched = {}
         if kind == "queue":
             released = replan_core.release_cleared_parks(
-                snapshot.get("issues") or [], cli_fn=run_cli, cwd=options.get("cwd"))
+                snapshot.get("issues") or [], cli_fn=run_cli, cwd=options.get("cwd"),
+                owner=owner, project=project)
             for entry in released:
                 ref = entry.get("issue") or "unknown issue"
                 if entry.get("error"):

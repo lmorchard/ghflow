@@ -567,12 +567,15 @@ def cleared_park_edges(record):
     return edges
 
 
-def release_cleared_parks(records, *, cli_fn, cwd=None):
+def release_cleared_parks(records, *, cli_fn, cwd=None, owner=None, project=None):
     """Release a park whose blocked-by edges have all closed.
 
     Each release posts the reason before it relabels, so a reader sees why an
     issue left the parked bucket. A failed write is reported, never retried
     inside one observation.
+
+    The park moved the card to `Backlog`, so a release restores `Ready` when a
+    board is configured; a label without the column is invisible to selection.
     """
     results = []
     for record in records or []:
@@ -603,9 +606,22 @@ def release_cleared_parks(records, *, cli_fn, cwd=None):
                 "error": f"readback did not show {READY_LABEL} without {PARKED_LABEL}: {names}",
             })
             continue
-        results.append({"issue": issue_url, "released": True,
-                        "blockers": [edge.get("number") for edge in edges],
-                        "labels": names})
+        entry = {"issue": issue_url, "released": True,
+                 "blockers": [edge.get("number") for edge in edges],
+                 "labels": names}
+        if owner is not None and project is not None:
+            try:
+                after = _set_status(cli_fn, issue_url, repo, owner, project, "Ready", cwd)
+            except ProposalError as error:
+                entry["error"] = f"labels released, board write failed: {error}"
+                results.append(entry)
+                continue
+            if after not in (None, "Ready"):
+                entry["error"] = f"labels released, board readback showed {after}"
+                results.append(entry)
+                continue
+            entry["status"] = after
+        results.append(entry)
     return results
 
 
