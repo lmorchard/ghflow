@@ -1255,6 +1255,51 @@ class PrCreateTests(unittest.TestCase):
         self.assertEqual(captured["args"], ("o/r", "task", "main", "Fix it", str(self.body), True, HEAD))
 
 
+class PrListCommandTests(unittest.TestCase):
+    """``pr list`` is a shared read, reachable from the operations CLI (#572)."""
+
+    def test_cli_list_passes_filters_and_prints_the_gh_result(self):
+        captured = {}
+
+        def fake_list(*args, **kwargs):
+            captured["args"] = args
+            captured["kwargs"] = kwargs
+            return [{"number": 7, "url": "https://github.com/o/r/pull/7"}], 0
+
+        argv = ["pr", "list", "--repo", "o/r", "--state", "open", "--limit", "100",
+                "--json", "number,url"]
+        with patch("ghflow.commands.pr.pr_list", side_effect=fake_list), \
+             contextlib.redirect_stdout(io.StringIO()) as out:
+            status = main(argv)
+        self.assertEqual(status, 0)
+        self.assertEqual(captured["args"], ("o/r",))
+        self.assertEqual(captured["kwargs"], {"state": "open", "limit": "100", "search": None,
+                                              "head": None, "base": None, "fields": "number,url"})
+        self.assertEqual(json.loads(out.getvalue()),
+                         [{"number": 7, "url": "https://github.com/o/r/pull/7"}])
+
+    def test_pr_list_builds_the_gh_command_and_reports_a_failure(self):
+        from ghflow_core.pr import pr_list
+
+        calls = []
+
+        def fake_gh(args):
+            calls.append(args)
+            return [{"number": 7}]
+
+        result, status = pr_list("o/r", state="open", limit="100", fields="number,url", gh=fake_gh)
+        self.assertEqual((result, status), ([{"number": 7}], 0))
+        self.assertEqual(calls, [["pr", "list", "--repo", "o/r", "--state", "open",
+                                  "--limit", "100", "--json", "number,url"]])
+
+        def failing_gh(args):
+            raise GhError("no network")
+
+        result, status = pr_list("o/r", gh=failing_gh)
+        self.assertEqual(status, 1)
+        self.assertEqual(result["errors"], [{"part": "list", "error": "no network"}])
+
+
 class PrStateSubprocessTests(unittest.TestCase):
     def _harness(self, head=HEAD, reviews=None, comments=None, issue_comments=None,
                  timeline=None, rules_data=None, rules_pages=None, behind_by=0, missing=(),
