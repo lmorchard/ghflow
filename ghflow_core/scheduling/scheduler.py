@@ -130,6 +130,101 @@ def auto_merge_eligible(state):
     return "merge:auto" in labels and "merge:hold" not in labels
 
 
+def hold_fingerprint(issue):
+    """Return the small fingerprint that records a run's hold on one issue (#576).
+
+    The fingerprint names the facts a person would change to clear the cause of
+    a stop: the issue's labels, its project status, the head commit of its
+    branch, and the count of the run's own stop records. ``stop_records`` is
+    ``None`` when the observer could not read it.
+    """
+    pr = issue.get("pr") or {}
+    if not isinstance(pr, dict):
+        pr = {}
+    head = pr.get("head")
+    return {
+        "labels": sorted(str(label) for label in (issue.get("labels") or [])),
+        "status": issue.get("status"),
+        "head": head or None,
+        "records": issue.get("stop_records"),
+    }
+
+
+def hold_change(recorded, current):
+    """Return why a recorded hold no longer applies, or None when it stands.
+
+    ``recorded`` and ``current`` are two ``hold_fingerprint`` values. Any
+    difference is evidence that a person acted, so the hold is reconsidered;
+    an unchanged fingerprint keeps the loop protection from #536.
+    """
+    if not isinstance(recorded, dict) or not isinstance(current, dict):
+        return None
+    reasons = []
+    recorded_labels = set(recorded.get("labels") or [])
+    current_labels = set(current.get("labels") or [])
+    added = sorted(current_labels - recorded_labels)
+    removed = sorted(recorded_labels - current_labels)
+    if added or removed:
+        parts = []
+        if added:
+            parts.append("added " + ", ".join(added))
+        if removed:
+            parts.append("removed " + ", ".join(removed))
+        reasons.append("the issue's labels changed since the stop (" + "; ".join(parts) + ")")
+    if recorded.get("status") != current.get("status"):
+        reasons.append(f"the project status changed since the stop "
+                       f"({recorded.get('status') or 'unset'} -> {current.get('status') or 'unset'})")
+    if recorded.get("head") != current.get("head"):
+        reasons.append(f"the branch head changed since the stop "
+                       f"({_short_head(recorded.get('head'))} -> {_short_head(current.get('head'))})")
+    recorded_records = recorded.get("records")
+    current_records = current.get("records")
+    if (recorded_records is not None and current_records is not None
+            and recorded_records != current_records):
+        reasons.append(f"the run's stop records changed since the stop "
+                       f"({recorded_records} -> {current_records})")
+    return "; ".join(reasons) or None
+
+
+def _short_head(head):
+    return str(head)[:12] if head else "none"
+
+
+def hold_reconsideration(issues, *, held_fingerprints, stopped, reconsider_held=()):
+    """Return the held issues whose hold no longer applies, and new baselines.
+
+    Returns ``(admissions, baselines)``. ``admissions`` maps an issue number to
+    the reason its recorded hold was cleared. ``baselines`` maps an issue number
+    to the fingerprint to record for a held issue observed for the first time,
+    so the next comparison has a reference. An issue with no recorded
+    fingerprint and no ``--reconsider-held`` admission is only baselined.
+
+    ``reconsider_held`` names issues an operator asked to admit with
+    ``--reconsider-held``. The caller decides when that grant is spent, so the
+    same issue is admitted once per run.
+    """
+    held_fingerprints = held_fingerprints or {}
+    stopped = {int(value) for value in stopped}
+    reconsider = {int(value) for value in reconsider_held}
+    admissions = {}
+    baselines = {}
+    for issue in issues or []:
+        number = issue.get("number")
+        if number is None or number not in stopped:
+            continue
+        if number in reconsider:
+            admissions[number] = "an operator asked to reconsider it (--reconsider-held)"
+            continue
+        recorded = held_fingerprints.get(number)
+        if recorded is None:
+            baselines[number] = hold_fingerprint(issue)
+            continue
+        change = hold_change(recorded, hold_fingerprint(issue))
+        if change:
+            admissions[number] = change
+    return admissions, baselines
+
+
 def _label_list(value, where):
     if value is None:
         return []
@@ -227,6 +322,11 @@ def _validate_issue(raw, index):
     labels = _label_list(raw.get("labels"), f"{where}.labels")
     for key in ("status", "priority", "size"):
         _string_or_none(raw.get(key), f"{where}.{key}")
+    # #576: the current count of the run's own stop records, when the observer
+    # read it. It is part of the hold fingerprint, never a selection fact.
+    stop_records = raw.get("stop_records")
+    if stop_records is not None:
+        stop_records = _int_field(stop_records, f"{where}.stop_records", 0)
     errors = raw.get("errors") or []
     if not isinstance(errors, list):
         raise SnapshotError(f"{where}.errors must be a list.")
@@ -247,6 +347,7 @@ def _validate_issue(raw, index):
         "status": raw.get("status"),
         "priority": raw.get("priority"),
         "size": raw.get("size"),
+        "stop_records": stop_records,
         "pr": pr,
         "blocked_by": [_validate_blocker(entry, f"{where}.blocked_by[{position}]", repo)
                        for position, entry in enumerate(blocked_by)],
@@ -527,7 +628,8 @@ def decide(snapshot):
     ranked = []
     refusals = []
 
-    hold_reason = "stopped earlier in this run and held until the next run; not excluded by the operator"
+    hold_reason = ("stopped earlier in this run and held until the next run; the recorded hold is "
+                   "unchanged; not excluded by the operator")
 
     for issue in state["issues"]:
         if issue["number"] in excluded:
