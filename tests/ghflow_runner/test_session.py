@@ -212,6 +212,28 @@ class RealStreamReaderTests(unittest.TestCase):
             self.assertIn('"type": "runner_abort"', log_text)
             self.assertIn("reasoning=32000", log_text)
 
+    def test_log_text_reasoning_loop_does_not_abort_without_a_result(self):
+        # #578: the stall is detected from the session result event, not from a
+        # line of log text. Free-form console text that merely mentions a
+        # reasoning loop, with a healthy step result, is not an abort.
+        with tempfile.TemporaryDirectory() as tmp:
+            notes, skill = self._setup(tmp)
+            worker = self._write_worker(notes, """
+                print("Session stalled in reasoning loop (output=0, reasoning=99999)",
+                      flush=True)
+                print(json.dumps({"type": "step_start", "sessionID": "ses_txt"}),
+                      flush=True)
+                print(json.dumps({"type": "step_finish",
+                                  "part": {"tokens": {"input": 100, "output": 5,
+                                                      "reasoning": 1}}}), flush=True)
+                """)
+
+            (ok, reason), _ = self._run(notes, skill, worker)
+
+            self.assertTrue(ok, reason)
+            log_text = next(notes.glob("session-*.log")).read_text(encoding="utf-8")
+            self.assertNotIn('"type": "runner_abort"', log_text)
+
     def test_session_writes_a_turn_record_and_clears_it_at_the_end(self):
         # #574: the live-session record names the issue, action, session, and
         # turn while the session runs, and is removed when it ends.

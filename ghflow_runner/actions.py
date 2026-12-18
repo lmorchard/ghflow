@@ -45,6 +45,7 @@ from ghflow_core.transport import (GhError, bare_gh_login, checkout_repo, guard_
 
 from . import monitor as monitor_mod
 from . import narrative
+from . import prompts as runner_prompts
 from . import records as runner_records
 
 
@@ -52,6 +53,21 @@ PUBLISHING_STEPS = ("implement-issue", "repair-conflict", "address-pr-review")
 REPLAN_STEP = "replan-issue"
 REPLAN_MAX_TURNS = 40
 REPLAN_FAILURE_MARKERS = ("turn limit", "context reached", "context limit")
+# A reasoning-loop stall spends its reasoning budget without output. The retry
+# runs with a smaller turn budget, and a second stall falls back to the review
+# model (#578). The floor keeps the smaller budget usable.
+REASONING_LOOP_MARKER = "reasoning loop"
+REASONING_LOOP_MIN_TURNS = 20
+
+
+def reasoning_loop_stall(info):
+    """Return whether a session result reason is a reasoning-loop stall (#578).
+
+    The stall is read from the session result the adapter returns, not from a
+    line of log text: the runner's stall abort carries this marker, and an
+    unrelated log line cannot turn a healthy session into an abort.
+    """
+    return REASONING_LOOP_MARKER in str(info or "").lower()
 
 
 def is_replan_candidate(info):
@@ -1414,6 +1430,10 @@ def run_action(state, step, *, issue_ref, options, deps, monitor, notebook, owne
             print(f"[{time.strftime('%X')}] Model unload failed: {unload.get('reason')}", flush=True)
         last_model = step_model
     print(f"[{time.strftime('%X')}] Starting {step} session for {issue_ref}...")
+    # The directive the first attempt ran with, before any retry appends to it.
+    # The reasoning-loop fallback rebuilds from this so it does not stack two
+    # retry directives on top of each other (#578).
+    first_attempt_extra = step_options.get("extra_text")
     success, info = deps.run_session(step, state["issue"], notes_dir, step_options,
                                      log_hook=lambda path: captured.update(log=path))
     attempts.append({"step": step, "success": success, "reason": info})
@@ -1488,7 +1508,19 @@ def run_action(state, step, *, issue_ref, options, deps, monitor, notebook, owne
         if not success:
             print(f"[{time.strftime('%X')}] Session failed, retrying once in fresh session...")
             prior_actions = deps.recent_session_actions(captured.get("log"))
-            if prior_actions:
+            if reasoning_loop_stall(info):
+                # #578: the session spent its reasoning budget without output.
+                # Retry with a smaller turn budget and a directive that names
+                # the stall and the previous actions, so the retry does not
+                # repeat completed work.
+                reduced = max(REASONING_LOOP_MIN_TURNS,
+                              (step_options.get("max_turns") or 0) // 2)
+                step_options["max_turns"] = reduced
+                step_options["extra_text"] = runner_prompts.reasoning_loop_directive(
+                    step_options.get("extra_text"), prior_actions, max_turns=reduced)
+                print(f"[{time.strftime('%X')}] Reasoning-loop stall; retrying once with a "
+                      f"smaller turn budget ({reduced} turns)", flush=True)
+            elif prior_actions:
                 step_options["extra_text"] = deps.retry_directive(step_options.get("extra_text"),
                                                                   prior_actions, step=step)
         else:
@@ -1539,6 +1571,69 @@ def run_action(state, step, *, issue_ref, options, deps, monitor, notebook, owne
             lost_worker = deps.worker_unreachable_reason(info)
             if lost_worker:
                 return finish_stop(lost_worker)
+            fallback_model = (selected_models or {}).get("review")
+            if (reasoning_loop_stall(info) and fallback_model
+                    and fallback_model != step_options.get("model")):
+                # #578: the smaller-budget retry stalled too. Fall back to the
+                # review model for this step instead of parking and losing the
+                # session's remaining work. Record the model and the outcome.
+                print(f"[{time.strftime('%X')}] Reasoning loop stalled again after the "
+                      f"smaller-budget retry; falling back to the {fallback_model} "
+                      f"model for {step}", flush=True)
+                step_options["model"] = fallback_model
+                step_options["step_idle_timeout"] = deps.resolve_step_idle_timeout(
+                    fallback_model, options["step_idle_timeout"],
+                    options["local_step_idle_timeout"], local_providers)
+                if fallback_model != last_model:
+                    unload = deps.unload_local_models(fallback_model)
+                    if unload.get("status") in ("prepared", "unloaded"):
+                        print(f"[{time.strftime('%X')}] Prepared local model before the "
+                              f"fallback: {unload.get('reason')}", flush=True)
+                last_model = fallback_model
+                retry_actions = deps.recent_session_actions(captured.get("log"))
+                step_options["extra_text"] = runner_prompts.reasoning_loop_directive(
+                    first_attempt_extra, retry_actions, model=fallback_model)
+                captured = {}
+                success, info = deps.run_session(step, state["issue"], notes_dir, step_options,
+                                                 log_hook=lambda path: captured.update(log=path))
+                attempts.append({"step": step, "success": success, "reason": info,
+                                 "model": fallback_model})
+                note_session(notebook, step, state["issue"], success, info,
+                             captured.get("log"), state, step_options, deps)
+                published_attempt = publish_step_work()
+                publication_events.append(published_attempt)
+                if isinstance(published_attempt, dict) and published_attempt.get("url"):
+                    published = published_attempt
+                    action_publication = published_attempt
+                pending["entry"] = {"step": step, "success": success, "info": info,
+                                    "published": published,
+                                    "worktree": deps.worktree_snapshot(issue, step_options,
+                                                                       cwd=options.get("cwd"))}
+                reason = park_if_remote_outcome_unknown(step, success)
+                if reason:
+                    return finish_park(reason,
+                                       limit=("unknown remote publication" if "remote-outcome-unknown" in reason
+                                              else "unchanged head"),
+                                       evidence=reason, release_required=True,
+                                       publication=f"unknown: {reason}")
+                reason = left_head_reason(step, success, before_head, published_attempt)
+                if reason:
+                    print(f"[{time.strftime('%X')}] {reason}", flush=True)
+                    return finish_park(reason,
+                                       limit=("unknown remote publication" if "remote-outcome-unknown" in reason
+                                              else "unchanged head"),
+                                       evidence=reason, release_required=True,
+                                       publication=(f"failed: {reason}" if "failed to publish" in reason
+                                                    else f"unchanged: {reason}"))
+                reason = no_published_change(step, success, before_head, published_attempt,
+                                             published=action_publication)
+                if reason:
+                    print(f"[{time.strftime('%X')}] {reason}", flush=True)
+                    return finish_park(reason, limit="no published change",
+                                       evidence=runner_records.describe_attempts(attempts),
+                                       publication=f"unchanged: {reason}")
+                if success:
+                    return finish_continue()
             return finish_park(deps.format_session_failure(step, attempts),
                                limit="two failed worker sessions",
                                evidence=runner_records.describe_attempts(attempts))
