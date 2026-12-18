@@ -373,6 +373,28 @@ class ClearedParkReleaseTests(unittest.TestCase):
                          labels=[{"name": "triage:ready"}])], cli_fn=cli)
         self.assertEqual(results, [])
 
+    def test_release_restores_the_board_column(self):
+        cli = FakeCli(parent_labels=[{"name": "triage:parked"}])
+        results = replan.release_cleared_parks(
+            [self.record([{"number": 12, "state": "CLOSED"}])], cli_fn=cli,
+            owner="o", project=6)
+        self.assertEqual(results[0].get("status"), "Ready")
+        self.assertTrue(any(call[:2] == ("board", "set-status") for call in cli.calls))
+
+    def test_a_failed_board_readback_is_reported(self):
+        class WrongColumn(FakeCli):
+            def __call__(self, *args, cwd=None):
+                if args[:2] == ("board", "set-status"):
+                    self.calls.append(args)
+                    return {"after": "Backlog"}, 0
+                return super().__call__(*args, cwd=cwd)
+
+        cli = WrongColumn(parent_labels=[{"name": "triage:parked"}])
+        results = replan.release_cleared_parks(
+            [self.record([{"number": 12, "state": "CLOSED"}])], cli_fn=cli,
+            owner="o", project=6)
+        self.assertIn("board readback", results[0]["error"])
+
     def test_a_failed_readback_is_reported(self):
         class Stubborn(FakeCli):
             def __call__(self, *args, cwd=None):
