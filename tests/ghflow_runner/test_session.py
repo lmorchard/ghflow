@@ -411,6 +411,174 @@ class WorkerReapingTests(unittest.TestCase):
             runner_session._live_workers.clear()
 
 
+class SessionLeftoverProcessTests(unittest.TestCase):
+    """A session's background child must not outlive the session (#577).
+
+    A review session started ``python -m http.server`` in its worktree and the
+    process was still listening hours after the session ended. The worker runs
+    in its own process group (``start_new_session``), so the runner can signal
+    the whole group even after the leader exits: the child keeps the group id
+    when it reparents to pid 1.
+    """
+
+    def _setup(self, tmp):
+        notes = Path(tmp)
+        skill = notes / "skill"
+        skill.mkdir()
+        (skill / "SKILL.md").write_text("# skill\n", encoding="utf-8")
+        return notes, skill
+
+    def _run(self, notes, skill, worker, **settings):
+        options = {"skill_dir": str(skill), "worker_cmd": worker,
+                   "model": None, "standalone": False}
+        options.update(settings)
+
+        def fake_cli(*args, cwd=None):
+            return {"dispatch_prompt": "do it"}, 0
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            result = run_session(
+                "review-changes", "https://github.com/o/r/issues/1", notes,
+                options, cli_fn=fake_cli)
+        return result, out.getvalue()
+
+    def test_a_server_child_does_not_outlive_a_clean_session(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            notes, skill = self._setup(tmp)
+            pid_file = notes / "child.pid"
+            worker = notes / "worker.py"
+            worker.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, subprocess, sys, time\n"
+                "if len(sys.argv) > 1 and sys.argv[1] == 'session':\n"
+                "    sys.exit(0)\n"
+                "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'])\n"
+                f"open({str(pid_file)!r}, 'w').write(str(child.pid))\n"
+                "print(json.dumps({'type': 'step_start', 'sessionID': 'ses_srv'}), flush=True)\n"
+                "print(json.dumps({'type': 'step_finish'}), flush=True)\n",
+                encoding="utf-8")
+            worker.chmod(0o755)
+
+            (ok, reason), _ = self._run(notes, skill, str(worker))
+
+            self.assertTrue(ok, reason)
+            child_pid = int(pid_file.read_text(encoding="utf-8"))
+            with self.assertRaises(ProcessLookupError):
+                os.kill(child_pid, 0)
+
+    def test_a_surviving_child_is_named_in_the_log_and_monitor(self):
+        mock_proc = MagicMock()
+        mock_proc.stdout = ['{"type": "step_start", "sessionID": "ses_left"}\n',
+                            '{"type": "step_finish"}\n']
+        mock_proc.returncode = 0
+        survivor = {"pid": 4321, "command": "python -m http.server 8888",
+                    "cwd": "/w/review", "listening": ["*:8888"]}
+        with tempfile.TemporaryDirectory() as tmp:
+            notes_dir = Path(tmp)
+            skill = notes_dir / "skill"
+            skill.mkdir()
+            (skill / "SKILL.md").write_text("# skill\n", encoding="utf-8")
+            running = monitor.Monitor(tmp, write=False)
+            options = {"skill_dir": str(skill), "monitor": running, "worker_cmd": "fake"}
+            with patch("subprocess.Popen", return_value=mock_proc), \
+                 patch("subprocess.run"), \
+                 patch("ghflow_runner.session.reap_session_processes",
+                       return_value=[survivor]):
+                ok, _ = run_session("review-changes", "https://github.com/o/r/issues/1",
+                                    notes_dir, options, cli_fn=lambda *a, **k: ({}, 0))
+            self.assertTrue(ok)
+            log_text = next(notes_dir.glob("session-*.log")).read_text(encoding="utf-8")
+            self.assertIn("runner_child_survived", log_text)
+            self.assertIn("4321", log_text)
+            self.assertIn("http.server 8888", log_text)
+            names = {entry["name"]: entry for entry in running.checks}
+            self.assertEqual(names["session_leftover_processes"]["state"], monitor.FAIL)
+            self.assertIn("4321", names["session_leftover_processes"]["message"])
+            self.assertIn("8888", names["session_leftover_processes"]["message"])
+
+    def test_process_group_pids_filters_by_group(self):
+        result = MagicMock(returncode=0,
+                           stdout="  1     1\n 42  4242\n 43  4242\n 44  9999\n")
+        run = MagicMock(return_value=result)
+        self.assertEqual(runner_session.process_group_pids(4242, run=run), [42, 43])
+        self.assertEqual(run.call_args[0][0][0], "ps")
+
+    def test_process_group_pids_ignores_a_bogus_group(self):
+        run = MagicMock()
+        for bad in (MagicMock(), 0, 1, -5, "4242"):
+            self.assertEqual(runner_session.process_group_pids(bad, run=run), [])
+        run.assert_not_called()
+
+    def test_reap_session_processes_leaves_nothing_when_the_group_drains(self):
+        proc = MagicMock()
+        proc.pid = 4242
+        members = MagicMock(side_effect=[[4242, 7], []])
+        describe = MagicMock()
+        with patch("os.killpg") as killpg:
+            survivors = runner_session.reap_session_processes(
+                proc, members=members, run=MagicMock(), sleep=MagicMock(),
+                grace_seconds=1, describe=describe)
+        self.assertEqual(survivors, [])
+        self.assertEqual([c[0][1] for c in killpg.call_args_list], [signal.SIGTERM])
+        describe.assert_not_called()
+
+    def test_reap_session_processes_escalates_and_reports_survivors(self):
+        proc = MagicMock()
+        proc.pid = 4242
+        members = MagicMock(return_value=[4242])
+        record = {"pid": 4242, "command": "python -m http.server 8888",
+                  "cwd": "/w/review", "listening": ["*:8888"]}
+        describe = MagicMock(return_value=record)
+        with patch("os.killpg") as killpg:
+            survivors = runner_session.reap_session_processes(
+                proc, members=members, run=MagicMock(), sleep=MagicMock(),
+                grace_seconds=0, describe=describe)
+        self.assertEqual([c[0][1] for c in killpg.call_args_list],
+                         [signal.SIGTERM, signal.SIGKILL])
+        self.assertEqual(survivors, [record])
+
+    def test_reap_session_processes_noop_without_children(self):
+        proc = MagicMock()
+        proc.pid = 4242
+        with patch("os.killpg") as killpg:
+            survivors = runner_session.reap_session_processes(
+                proc, members=MagicMock(return_value=[]), run=MagicMock(),
+                sleep=MagicMock())
+        self.assertEqual(survivors, [])
+        killpg.assert_not_called()
+
+    def test_describe_process_reads_command_cwd_and_listening(self):
+        def fake_run(cmd, **kwargs):
+            if cmd[0] == "ps":
+                return MagicMock(returncode=0, stdout="python -m http.server 8888\n")
+            if "-d" in cmd:
+                return MagicMock(returncode=0, stdout="p42\nfcwd\nn/w/review\n")
+            return MagicMock(returncode=0, stdout="p42\nn*:8888\n")
+
+        record = runner_session.describe_process(
+            42, run=fake_run, which=lambda name: "/usr/sbin/lsof")
+        self.assertEqual(record["command"], "python -m http.server 8888")
+        self.assertEqual(record["cwd"], "/w/review")
+        self.assertEqual(record["listening"], ["*:8888"])
+
+    def test_describe_process_without_lsof_reports_no_cwd_or_sockets(self):
+        run = MagicMock(return_value=MagicMock(returncode=1, stdout=""))
+        record = runner_session.describe_process(42, run=run, which=lambda name: None)
+        self.assertIsNone(record["command"])
+        self.assertIsNone(record["cwd"])
+        self.assertEqual(record["listening"], [])
+
+    def test_format_leftover_process_names_pid_command_and_cwd(self):
+        line = runner_session.format_leftover_process(
+            {"pid": 4321, "command": "python -m http.server 8888",
+             "cwd": "/w/review", "listening": ["*:8888"]})
+        self.assertIn("pid 4321", line)
+        self.assertIn("python -m http.server 8888", line)
+        self.assertIn("/w/review", line)
+        self.assertIn("*:8888", line)
+
+
 class _NoGitConfigEnvMixin:
     """Hide inherited GIT_CONFIG_* overrides so tests read only repository config.
 
