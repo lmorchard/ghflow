@@ -15,10 +15,16 @@ This checkpoint covers the path that target needs:
 - checkout resolution: flag/env/config map, matching controller checkout, clone;
 - per-item runner routing through the item checkout;
 - worktree create/prepare refuse a cross-repository issue;
-- queue selection ties on repository before issue number.
+- queue selection ties on repository before issue number;
+- merge train discovers one group per repository and runs each group under its
+  own repository lock, sequentially;
+- triage label categories accept repeated `--repo` and `--all-board-repos`;
+  board categories keep each issue's repository.
 
-Remaining #593 scope, not in this checkpoint: merge-train grouping and
-triage label/board grouping. The issue stays open for those.
+Remaining #593 scope, not in this checkpoint: `queue preflight` accepts the
+checkout map/root; per-item observation routing and per-repository facts
+refresh; a run-summary checkout list; URL support for `--exclude`. The issue
+stays open for those.
 
 ## Decisions
 
@@ -33,4 +39,5 @@ triage label/board grouping. The issue stays open for those.
 ## Verification
 
 - `make check` after the last edit.
-- Targeted tests for checkouts, queue rank, worktree guard, runner routing.
+- Targeted tests for checkouts, queue rank, worktree guard, runner routing,
+  merge-train groups, and triage repository unions.

@@ -222,9 +222,9 @@ Board categories read every board page and validate each page, as `ghflow-runner
 
 `blocked` has no label. It is derived from native blocked-by edges, so there is nothing to apply, nothing to keep in sync, and no way for the queue to disagree with the relationship.
 
-Label categories read one repository. `triage list needs-attention`, `triage list parked`, and `triage list agent-closed` with `--repo OWNER/NAME` select issues carrying `triage:needs-attention`, `triage:parked`, and `triage:agent-closed` respectively; `agent-closed` reads closed issues, the other two open. The label and state come from the category map, never input, and every page is validated.
+Label categories read one or more repositories. `triage list needs-attention`, `triage list parked`, and `triage list agent-closed` with `--repo OWNER/NAME` select issues carrying `triage:needs-attention`, `triage:parked`, and `triage:agent-closed` respectively; `agent-closed` reads closed issues, the other two open. Repeat `--repo` for a union, or pass `--all-board-repos` with `--owner` and `--project` to derive the repository set from one board read. The label and state come from the category map, never input, and every page is validated.
 
-Each selection entry carries `issue`, `number`, `title`, `url`, `repo`, and `state`; board entries also carry `status`, `priority`, `size`, and `labels`. `complete: true` means every page was read. A failed or partial read returns no selection and exits 2. Missing `--owner`/`--project` for a board category or `--repo` for a label category is a usage error.
+Each selection entry carries `issue`, `number`, `title`, `url`, `repo`, and `state`; board entries also carry `status`, `priority`, `size`, and `labels`. `complete: true` means every page was read. A failed or partial read returns no selection and exits 2. Missing `--owner`/`--project` for a board category, or neither `--repo` nor `--all-board-repos` for a label category, is a usage error.
 
 `triage status ISSUE --repo OWNER/NAME [--verify-evidence]` derives one issue's `bucket`, `stage`, `blockers`, `children`, `park`, `attempts`, `label_stale`, and `next_step` without storing anything. `stage` is `blocked` whenever an open blocked-by edge exists, whatever the label says: the relationship outranks the claim.
 

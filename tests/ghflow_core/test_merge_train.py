@@ -17,6 +17,25 @@ from ghflow_core.transport import GhError
 from ghflow_runner import merge_train as runner_merge_train
 
 
+_CHECKOUT_PATCH = None
+
+
+def setUpModule():
+    global _CHECKOUT_PATCH
+    _CHECKOUT_PATCH = patch(
+        "ghflow_runner.merge_train.checkout_mod.resolve_checkout",
+        side_effect=lambda repo, **kwargs: {
+            "repo": repo, "path": os.getcwd(), "source": "controller", "errors": []})
+    _CHECKOUT_PATCH.start()
+
+
+def tearDownModule():
+    global _CHECKOUT_PATCH
+    if _CHECKOUT_PATCH is not None:
+        _CHECKOUT_PATCH.stop()
+        _CHECKOUT_PATCH = None
+
+
 def _proc(returncode, stdout, stderr=""):
     return subprocess.CompletedProcess(args=[], returncode=returncode,
                                        stdout=stdout, stderr=stderr)
@@ -63,6 +82,13 @@ class MergeTrainCoordinatorTests(unittest.TestCase):
         # The repair must waive the needs-attention veto: the issue it is repairing
         # carries the label the train's own park applied for this very conflict.
         self.assertIn("--conflict-repair", cmd)
+
+    def test_repair_command_forwards_the_group_checkout_flags(self):
+        cmd = runner_merge_train.build_repair_command(
+            self._args(checkout_repo=["o/r=/work/repo"], checkout_root="/work/checkouts"),
+            "https://github.com/o/r/issues/5")
+        self.assertEqual(cmd[cmd.index("--checkout-repo") + 1], "o/r=/work/repo")
+        self.assertEqual(cmd[cmd.index("--checkout-root") + 1], "/work/checkouts")
 
     def test_repair_command_forwards_the_worker_descriptor(self):
         cmd = runner_merge_train.build_repair_command(
@@ -381,6 +407,46 @@ class BoardDiscoveryTests(unittest.TestCase):
         self.assertEqual(
             merge_train.discover_board_prs("o/r", "o", 6, select_fn=self._select(10), gh=fake_gh), [])
 
+    def test_discover_board_pr_groups_returns_one_group_per_repository(self):
+        def select(owner, project):
+            return [{"number": 1, "repo": "o/a", "url": "https://github.com/o/a/issues/1"},
+                    {"number": 2, "repo": "o/b", "url": "https://github.com/o/b/issues/2"}]
+
+        def fake_gh(args):
+            repo = args[args.index("--repo") + 1]
+            if args[:2] == ["pr", "list"]:
+                number = 10 if repo == "o/a" else 20
+                issue = 1 if repo == "o/a" else 2
+                return [{"number": number, "headRefOid": f"h{number}", "isDraft": False,
+                         "closingIssuesReferences": [{"number": issue}]}]
+            if args[:2] == ["issue", "view"]:
+                return {"labels": []}
+            raise AssertionError(args)
+
+        groups = merge_train.discover_board_pr_groups(
+            "o", 6, select_fn=select, gh=fake_gh)
+        self.assertEqual(groups, [
+            {"repo": "o/a", "items": ["10=h10"]},
+            {"repo": "o/b", "items": ["20=h20"]},
+        ])
+
+    def test_discover_board_pr_groups_keeps_repo_as_a_filter(self):
+        def select(owner, project):
+            return [{"number": 1, "repo": "o/a", "url": "https://github.com/o/a/issues/1"},
+                    {"number": 2, "repo": "o/b", "url": "https://github.com/o/b/issues/2"}]
+
+        def fake_gh(args):
+            if args[:2] == ["pr", "list"]:
+                return [{"number": 20, "headRefOid": "h20", "isDraft": False,
+                         "closingIssuesReferences": [{"number": 2}]}]
+            if args[:2] == ["issue", "view"]:
+                return {"labels": []}
+            raise AssertionError(args)
+
+        groups = merge_train.discover_board_pr_groups(
+            "o", 6, repo="o/b", select_fn=select, gh=fake_gh)
+        self.assertEqual(groups, [{"repo": "o/b", "items": ["20=h20"]}])
+
     def test_run_from_queue_args_refuses_when_board_discovery_fails(self):
         ns = argparse.Namespace(
             repo="o/r", pr=[], authorization="User authorized", method="squash",
@@ -389,7 +455,7 @@ class BoardDiscoveryTests(unittest.TestCase):
             worker_skill_dir=None, local_provider=[], allow_remote_models=True,
             no_notebook=False,
         )
-        with patch("ghflow_runner.merge_train.discover_board_prs", return_value=None), \
+        with patch("ghflow_runner.merge_train.discover_board_pr_groups", return_value=None), \
                 patch("ghflow_runner.merge_train.coordinate_merge_train") as coord:
             rc = runner_merge_train.run_from_queue_args(ns, model="m", review_model="r",
                                                  owner="o", project=6)
@@ -417,13 +483,40 @@ class BoardDiscoveryTests(unittest.TestCase):
             worker_skill_dir=None, local_provider=[], allow_remote_models=True,
             no_notebook=False,
         )
-        with patch("ghflow_runner.merge_train.discover_board_prs", return_value=["10=h10"]) as discover, \
+        with patch("ghflow_runner.merge_train.discover_board_pr_groups",
+                   return_value=[{"repo": "o/r", "items": ["10=h10"]}]) as discover, \
                 patch("ghflow_runner.merge_train.coordinate_merge_train", return_value=0) as coord:
             rc = runner_merge_train.run_from_queue_args(ns, model="m", review_model="r",
                                                  owner="o", project=6)
         self.assertEqual(rc, 0)
-        discover.assert_called_once_with("o/r", "o", 6)
+        discover.assert_called_once_with("o", 6, repo="o/r")
+        self.assertEqual(coord.call_args[0][0].repo, "o/r")
         self.assertEqual(coord.call_args[0][1], ["10=h10"])
+
+    def test_run_from_queue_args_runs_a_conflict_group_and_keeps_later_groups(self):
+        ns = argparse.Namespace(
+            repo=None, pr=[], authorization="User authorized", method="squash",
+            hours=2.0, floor=15, step_idle_timeout=1800, session_timeout=7200,
+            context_warn_tokens=100000, skill_dir="/skill",
+            worker_skill_dir=None, local_provider=[], allow_remote_models=True,
+            no_notebook=False,
+        )
+        groups = [{"repo": "o/a", "items": ["10=h10"]},
+                  {"repo": "o/b", "items": ["20=h20"]}]
+        calls = []
+
+        def fake_coordinate(group_args, refs, **kwargs):
+            calls.append((group_args.repo, refs))
+            return 3 if group_args.repo == "o/a" else 0
+
+        with patch("ghflow_runner.merge_train.discover_board_pr_groups",
+                   return_value=groups), \
+                patch("ghflow_runner.merge_train.coordinate_merge_train",
+                      side_effect=fake_coordinate):
+            rc = runner_merge_train.run_from_queue_args(ns, model="m", review_model="r",
+                                                 owner="o", project=6)
+        self.assertEqual(rc, 3)
+        self.assertEqual(calls, [("o/a", ["10=h10"]), ("o/b", ["20=h20"])])
 
 
 class SharedImplementationTests(unittest.TestCase):
@@ -892,6 +985,26 @@ class SingleFlightLockTests(unittest.TestCase):
         self.assertEqual(first_status, 0)
         self.assertEqual(second_status, 0)
         self.assertEqual(self.merged_heads, ["aaaaaaa", "aaaaaaa"])
+
+    def test_two_repositories_take_distinct_locks(self):
+        real_acquire = singleflight.acquire
+        seen = []
+
+        def recording_acquire(repo, operation, **kwargs):
+            seen.append(repo)
+            return real_acquire(repo, operation, **kwargs)
+
+        deps = self._deps()
+        with patch("ghflow_core.merge_train.singleflight.acquire",
+                   side_effect=recording_acquire):
+            _first, first_status = merge_train.run_train(
+                "o/a", [{"pr": "10", "head": "aaaaaaa"}], "squash", "User authorized",
+                lock_dir=self.lock_dir, **deps)
+            _second, second_status = merge_train.run_train(
+                "o/b", [{"pr": "10", "head": "aaaaaaa"}], "squash", "User authorized",
+                lock_dir=self.lock_dir, **deps)
+        self.assertEqual((first_status, second_status), (0, 0))
+        self.assertEqual(seen, ["o/a", "o/b"])
 
     def test_lock_path_names_the_repo_and_honors_the_lock_dir(self):
         self.assertEqual(self.lock_path, self.lock_dir / "o+r.lock")

@@ -13,6 +13,7 @@ exit codes.
 """
 
 import json
+import re
 import sys
 import time
 
@@ -138,29 +139,22 @@ def issue_merge_hold(repo, number, *, gh=run_gh):
     return "merge:hold" in labels
 
 
-def discover_board_prs(repo, owner, project, *, select_fn=None, gh=run_gh):
-    """Build PR=HEAD items for the board's open In review issues.
+def repo_from_board_url(url):
+    """Return ``OWNER/NAME`` from a GitHub issue or PR URL."""
+    match = re.match(r"^https?://github\.com/([^/]+/[^/]+)/", str(url or ""))
+    return match.group(1) if match else None
 
-    Return None when any discovery read fails so the caller refuses the run
-    instead of merging an unrelated, partial, or unverified list.
+
+def _discover_group_items(repo, entries, gh=run_gh):
+    """Build PR=HEAD items for one repository's In review entries.
+
+    ``entries`` maps issue number strings to their board order. Return None
+    when any read fails or an In review issue has no open PR, so a partial
+    group is never merged.
     """
-    if select_fn is None:
-        select_fn = lambda owner, project: select_in_review(owner, project, gh=gh)
-    selection = select_fn(owner, project)
-    if selection is None:
-        return None
-    order = {}
-    for index, entry in enumerate(selection):
-        number = (entry or {}).get("number")
-        if number is not None:
-            order[str(number)] = index
-    if not order:
-        return []
-
     rows = list_open_prs(repo, gh=gh)
     if rows is None:
         return None
-
     covered, found = set(), []
     for row in rows:
         if not isinstance(row, dict) or row.get("isDraft") or not row.get("number") \
@@ -168,7 +162,7 @@ def discover_board_prs(repo, owner, project, *, select_fn=None, gh=run_gh):
             continue
         linked = {str(ref.get("number")) for ref in row.get("closingIssuesReferences") or []
                   if isinstance(ref, dict) and ref.get("number") is not None}
-        matched = linked & set(order)
+        matched = linked & set(entries)
         if not matched:
             continue
         held = False
@@ -179,11 +173,71 @@ def discover_board_prs(repo, owner, project, *, select_fn=None, gh=run_gh):
             held = held or state
         covered |= matched
         if not held:
-            found.append((min(order[n] for n in matched), f"{row['number']}={row['headRefOid']}"))
-    if set(order) - covered:
+            found.append((min(entries[n] for n in matched), f"{row['number']}={row['headRefOid']}"))
+    if set(entries) - covered:
         return None
     found.sort(key=lambda entry: entry[0])
     return [item for _rank, item in found]
+
+
+def discover_board_pr_groups(owner, project, *, repo=None, select_fn=None, gh=run_gh):
+    """Group the board's In review issues by repository and plan each train.
+
+    Return one ``{"repo", "items"}`` entry per repository, in first-seen board
+    order. ``items`` is empty when every issue in the group carries
+    ``merge:hold``. ``repo`` filters discovery to one repository.
+
+    Return None when any discovery read fails, an In review issue has no open
+    PR, or merge:hold cannot be read. A conflict in one group is decided by
+    the caller's train run; discovery itself never merges or drops a group.
+    """
+    if select_fn is None:
+        select_fn = lambda owner, project: select_in_review(owner, project, gh=gh)
+    selection = select_fn(owner, project)
+    if selection is None:
+        return None
+
+    groups = {}
+    for index, entry in enumerate(selection):
+        entry = entry or {}
+        number = entry.get("number")
+        if number is None:
+            continue
+        repo_name = entry.get("repo") or repo_from_board_url(entry.get("url")) \
+            or (repo if not entry.get("url") else None)
+        if not repo_name:
+            return None
+        if repo and str(repo_name).casefold() != str(repo).casefold():
+            continue
+        group = groups.setdefault(str(repo_name), {"repo": str(repo_name), "_entries": {}})
+        group["_entries"][str(number)] = index
+    if not groups:
+        return [{"repo": str(repo), "items": []}] if repo else []
+
+    result = []
+    for group in groups.values():
+        items = _discover_group_items(group["repo"], group["_entries"], gh=gh)
+        if items is None:
+            return None
+        result.append({"repo": group["repo"], "items": items})
+    return result
+
+
+def discover_board_prs(repo, owner, project, *, select_fn=None, gh=run_gh):
+    """Build PR=HEAD items for one repository's open In review issues.
+
+    This is the single-repository view of ``discover_board_pr_groups``. Return
+    None when any discovery read fails so the caller refuses the run instead
+    of merging an unrelated, partial, or unverified list.
+    """
+    groups = discover_board_pr_groups(owner, project, repo=repo,
+                                      select_fn=select_fn, gh=gh)
+    if groups is None:
+        return None
+    for group in groups:
+        if str(group["repo"]).casefold() == str(repo).casefold():
+            return group["items"]
+    return []
 
 
 def refresh_items(repo, refs, *, refreshed_numbers=None,

@@ -4266,12 +4266,21 @@ def run(args, raw_argv, exclude, parser):
         parser.error(str(error))
     resolved_cmd = descriptor.cmd
     print(f"[{time.strftime('%X')}] {descriptor.diagnostic()}", flush=True)
+    try:
+        checkout_config = load_config()
+        checkout_map = checkout_mod.build_checkout_map(
+            args.checkout_repo, os.environ, checkout_config)
+        checkout_root = checkout_mod.build_checkout_root(
+            args.checkout_root, os.environ, checkout_config)
+    except ValueError as error:
+        parser.error(str(error))
     if args.merge_train:
         from . import merge_train as merge_train_runner
         return merge_train_runner.run_from_queue_args(
             args, model=model, review_model=review_model,
             owner=owner, project=project, worker_cmd=resolved_cmd,
             worker_descriptor=json.dumps(descriptor.as_config()),
+            checkout_map=checkout_map, checkout_root=checkout_root,
         )
     options = {
         "model": model, "review_model": review_model,
@@ -4310,14 +4319,6 @@ def run(args, raw_argv, exclude, parser):
     options["monitor"] = session_monitor
     options["monitor_interval"] = args.monitor_interval
     base_options = options
-    try:
-        checkout_config = load_config()
-        checkout_map = checkout_mod.build_checkout_map(
-            args.checkout_repo, os.environ, checkout_config)
-        checkout_root = checkout_mod.build_checkout_root(
-            args.checkout_root, os.environ, checkout_config)
-    except ValueError as error:
-        parser.error(str(error))
     controller_checkout = options["cwd"]
     checkout_cache = {}
 
