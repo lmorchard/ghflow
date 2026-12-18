@@ -2974,13 +2974,26 @@ def _start_identity(record):
     }
 
 
-def resolve_interrupted_action(issue_ref, start_record, state, cli_fn=run_cli, cwd=None):
-    """Read the live PR for an unmatched action start before further writes.
+def parse_ls_remote_head(output, branch):
+    """Return the head hash of ``branch`` from `git ls-remote --heads` output."""
+    for line in (output or "").splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[1].endswith(f"/{branch}"):
+            return parts[0]
+    return None
 
-    Returns a dict with ``status`` ``published`` when the live PR proves the
-    action produced a publication, or ``unknown`` when it cannot be
-    established. The caller records the resolved outcome or an unknown-outcome
-    attention stop; it never repeats the action or creates a second PR.
+
+def resolve_interrupted_action(issue_ref, start_record, state, cli_fn=run_cli, cwd=None,
+                               git_fn=None):
+    """Probe an unmatched action start before further writes (#573).
+
+    The probe answers, in order: is an open PR present for the branch, and is
+    its head past the recorded head; does the remote branch exist, and is its
+    head past the recorded head. It returns ``published`` when the action
+    produced a commit, ``unchanged`` when the branch is at the recorded head or
+    absent (a retryable no-progress stop), and ``unknown`` only when a probe
+    read fails. A kill is not evidence the issue is unready, so the caller never
+    repeats the action and never strips the ready label for an interruption.
     """
     identity = _start_identity(start_record)
     live_pr = state.get("pr") or {}
@@ -2992,19 +3005,38 @@ def resolve_interrupted_action(issue_ref, start_record, state, cli_fn=run_cli, c
                        "head_branch": identity["branch"],
                        "is_draft": found.get("isDraft"),
                        "state": "OPEN"}
-    if not live_pr.get("url"):
-        return {"status": "unknown", "identity": identity, "pr": None,
-                "cause": ("Interrupted action outcome unknown: no open PR was found "
-                          f"for branch `{identity.get('branch') or 'unknown'}`.")}
-    live_head = live_pr.get("head")
     initial_head = identity.get("head")
-    moved = bool(initial_head and live_head and live_head != initial_head)
-    if moved or not identity.get("pr"):
-        return {"status": "published", "pr": live_pr, "identity": identity}
-    return {"status": "unknown", "identity": identity, "pr": live_pr,
-            "cause": (f"Interrupted action outcome unknown: PR `{live_pr.get('url')}` "
-                      f"is still at `{initial_head or 'unknown'}`; the action's effect "
-                      "cannot be established.")}
+    if live_pr.get("url"):
+        live_head = live_pr.get("head")
+        moved = bool(initial_head and live_head and live_head != initial_head)
+        if moved or not identity.get("pr"):
+            return {"status": "published", "pr": live_pr, "identity": identity}
+        return {"status": "unchanged", "pr": live_pr, "identity": identity,
+                "cause": (f"Interrupted action left branch `{identity.get('branch')}` "
+                          f"unchanged at `{initial_head}`; PR `{live_pr.get('url')}` did "
+                          "not move, so nothing was published.")}
+    branch = identity.get("branch")
+    if not branch:
+        return {"status": "unknown", "identity": identity, "pr": None,
+                "cause": ("Interrupted action outcome unknown: the record names no "
+                          "head branch to probe.")}
+    git = git_fn or git_output
+    remote = git(["ls-remote", "--heads", "origin", branch], cwd=cwd)
+    if remote is None:
+        return {"status": "unknown", "identity": identity, "pr": None,
+                "cause": (f"Interrupted action outcome unknown: the remote branch "
+                          f"`{branch}` probe failed.")}
+    remote_head = parse_ls_remote_head(remote, branch)
+    if remote_head and initial_head and remote_head != initial_head:
+        return {"status": "published", "pr": None, "identity": identity,
+                "remote_head": remote_head}
+    if remote_head:
+        cause = (f"Interrupted action left branch `{branch}` unchanged at "
+                 f"`{remote_head}`; no new commit was published.")
+    else:
+        cause = (f"Interrupted action never pushed branch `{branch}`; no new commit "
+                 "was published.")
+    return {"status": "unchanged", "pr": None, "identity": identity, "cause": cause}
 
 
 def record_recovered_outcome(issue_ref, start_record, pr, cli_fn=run_cli, cwd=None):
@@ -3012,18 +3044,25 @@ def record_recovered_outcome(issue_ref, start_record, pr, cli_fn=run_cli, cwd=No
     identity = _start_identity(start_record)
     start_url = (start_record or {}).get("url")
     issue = (start_record or {}).get("fields", {}).get("issue") or issue_ref
-    publication = (f"published: recovered effect from PR `{pr.get('url')}` at head "
-                   f"`{pr.get('head') or 'unknown'}`; the action was not repeated")
+    pr = pr or {}
+    head = pr.get("head")
+    if pr.get("url"):
+        publication = (f"published: recovered effect from PR `{pr['url']}` at head "
+                       f"`{head or 'unknown'}`; the action was not repeated")
+    else:
+        publication = (f"published: recovered effect from remote branch "
+                       f"`{identity.get('branch')}` at head `{head or 'unknown'}`; the "
+                       "action was not repeated")
     text = runner_records.format_completion(
         issue, (start_record or {}).get("fields", {}).get("step", "").strip("`"),
         start=start_url, repo=identity.get("repo"),
         pr={"url": identity.get("pr")} if identity.get("pr") else pr,
         branch=identity.get("branch"), base=identity.get("base"),
         initial_pr={"head": identity.get("head")},
-        initial_head=identity.get("head"), final_pr=pr, final_head=pr.get("head"),
+        initial_head=identity.get("head"), final_pr=pr, final_head=head,
         initial_evidence=((start_record or {}).get("fields", {}).get("initial evidence")
                           or "unknown"),
-        final_evidence=(f"recovered PR state: head `{pr.get('head') or 'unknown'}`; "
+        final_evidence=(f"recovered PR state: head `{head or 'unknown'}`; "
                         "no second publication attempted"),
         attempts=[{"success": True,
                    "reason": "recovered after restart; no second publication was attempted"}],
@@ -3055,12 +3094,12 @@ def record_unknown_outcome(issue_ref, start_record, resolution, state,
     cause = resolution.get("cause") or "Interrupted action outcome is unknown."
     stop = runner_records.stop_details(
         cause,
-        limit="interrupted action outcome could not be established",
+        limit=runner_records.INTERRUPTED_LIMIT,
         evidence=(f"start `{(start_record or {}).get('url') or 'unknown'}`; live head "
                   f"`{head or 'unknown'}`"),
-        next_action=("Inspect the live PR and the interrupted action. Record a release "
-                     "comment naming this action and the authorization before the "
-                     "attention label is replaced."),
+        next_action=("Inspect the live PR and the interrupted action, or clear the "
+                     "record with `ghflow-runner queue release --interrupted` before the "
+                     "issue is selected again."),
         release_required=True)
     text = runner_records.format_completion(
         issue, step, start=(start_record or {}).get("url"),
@@ -3076,6 +3115,51 @@ def record_unknown_outcome(issue_ref, start_record, resolution, state,
         stop=stop)
     _url, error = runner_records.post_required(
         cli_fn, issue, text, "unknown-outcome stop checkpoint", cwd=cwd)
+    return error
+
+
+def record_unchanged_outcome(issue_ref, start_record, resolution, state,
+                             cli_fn=run_cli, cwd=None):
+    """Record the retryable stop for an interrupted action that changed nothing.
+
+    The probe proved the branch is at the recorded head or absent, so the action
+    produced no publication. The completion carries a stop without a release
+    requirement: a later run selects the issue again and retries the action
+    (#573). Returns the write error, if any.
+    """
+    identity = resolution.get("identity") or _start_identity(start_record)
+    fields = (start_record or {}).get("fields") or {}
+    step = (fields.get("step") or "").strip("`")
+    issue = (fields.get("issue") or "").strip() or state.get("issue") or issue_ref
+    live = resolution.get("pr") or state.get("pr") or {}
+    if live.get("url"):
+        pr, head = live, live.get("head")
+    elif identity.get("pr"):
+        pr, head = {"url": identity["pr"]}, identity.get("head")
+    else:
+        pr, head = None, None
+    cause = resolution.get("cause") or ("Interrupted action left the branch unchanged; "
+                                        "the action is retryable.")
+    stop = runner_records.stop_details(
+        cause, limit="interrupted action left no new commit",
+        evidence=(f"start `{(start_record or {}).get('url') or 'unknown'}`; live head "
+                  f"`{head or 'unknown'}`"),
+        next_action="Retry the action; the interrupted run left no new commit.",
+        release_required=False)
+    text = runner_records.format_completion(
+        issue, step, start=(start_record or {}).get("url"),
+        repo=identity.get("repo"), pr=pr,
+        branch=identity.get("branch"), base=identity.get("base"),
+        initial_pr={"head": identity.get("head")} if identity.get("head") else {},
+        initial_head=identity.get("head"), final_pr=pr, final_head=head,
+        initial_evidence=(fields.get("initial evidence") or "unknown"),
+        final_evidence=(f"live head `{head or 'unknown'}`; the branch is unchanged, so "
+                        "the action is retried instead of parked"),
+        attempts=[{"success": False, "reason": cause}],
+        publication="unchanged: the interrupted action published no new commit",
+        stop=stop)
+    _url, error = runner_records.post_required(
+        cli_fn, issue, text, "unchanged-outcome stop checkpoint", cwd=cwd)
     return error
 
 
@@ -3228,6 +3312,9 @@ def park_issue(issue_url, pr_url, kind, text_or_reason, notes_dir, cli_fn=run_cl
     """Park an issue with ghflow park, naming the PR only when one exists."""
     if kind == "time":
         next_step = "Resume with the local model after the time budget resets."
+    elif kind == "interrupted":
+        next_step = ("The next run retries this item. A killed run is not evidence "
+                     "that the issue is unready, so triage:ready stays in place.")
     elif kind == "agent-error":
         next_step = ("The next run retries this item. After two retries it parks for a person. "
                      "If it fails again, fix the preparation or local model first. Do not use a cloud model.")
@@ -4871,8 +4958,23 @@ def run(args, raw_argv, exclude, parser):
                           flush=True)
                     return 1
                 print(f"[{time.strftime('%X')}] Recovered interrupted action for {issue_ref}: "
-                      f"PR {resolution['pr'].get('url')} at {resolution['pr'].get('head')}; "
+                      f"PR {(resolution.get('pr') or {}).get('url') or 'remote branch'} at "
+                      f"{(resolution.get('pr') or {}).get('head') or resolution.get('remote_head')}; "
                       "the action is not repeated.", flush=True)
+            elif resolution["status"] == "unchanged":
+                error = record_unchanged_outcome(issue_ref, interrupted, resolution, state,
+                                                 cli_fn=run_cli, cwd=options.get("cwd"))
+                if error:
+                    session_monitor.add("record_write", "issue", monitor_mod.STOP,
+                                        monitor_mod.FAIL,
+                                        f"Unchanged-outcome stop record failed: {error}",
+                                        {"issue": issue_ref})
+                    session_monitor.write(force=True)
+                    print(f"[{time.strftime('%X')}] HALT: unchanged-outcome stop record "
+                          f"failed: {error}", flush=True)
+                    return 1
+                print(f"[{time.strftime('%X')}] Interrupted action for {issue_ref} left the "
+                      "branch unchanged; the issue stays ready for a retry.", flush=True)
             else:
                 error = record_unknown_outcome(issue_ref, interrupted, resolution, state,
                                                cli_fn=run_cli, cwd=options.get("cwd"))
@@ -4887,7 +4989,7 @@ def run(args, raw_argv, exclude, parser):
                     return 1
                 pr_url = parked_pr_url(state, published_pr, cli_fn=run_cli,
                                        cwd=options.get("cwd"))
-                code = record_park(state["issue"], pr_url, resolution["cause"], kind="agent-error")
+                code = record_park(state["issue"], pr_url, resolution["cause"], kind="interrupted")
                 if code != 0 and park_failed_on_closed_pr(last_park["out"]):
                     # #526: a park refused only because its PR is CLOSED or
                     # MERGED is retryable, not a reason to stop the run.

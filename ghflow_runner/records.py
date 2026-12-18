@@ -28,6 +28,9 @@ COMPLETED_HEADING = "## Action completed"
 RELEASE_HEADING = "## Release"
 RECORD_HEADINGS = (START_HEADING, COMPLETED_HEADING, RELEASE_HEADING)
 
+# The stop limit a killed run leaves when its action's effect cannot be probed.
+INTERRUPTED_LIMIT = "interrupted action outcome could not be established"
+
 PUBLISHING_STEPS = ("implement-issue", "repair-conflict", "address-pr-review")
 
 # A check whose completion is not a pass. "missing" is a required check that
@@ -312,6 +315,17 @@ def _issue_repo(issue):
     return None, None
 
 
+def issue_repo(issue):
+    """Return ``(owner, repo)`` from an issue URL or shorthand, or ``(None, None)``."""
+    return _issue_repo(issue)
+
+
+def comment_id(record):
+    """Return the REST comment id from a record's ``#issuecomment-<id>`` URL, or None."""
+    match = re.search(r"#issuecomment-(\d+)", (record or {}).get("url") or "")
+    return match.group(1) if match else None
+
+
 def read_records(cli_fn, issue, cwd=None):
     """Read action records from an issue's comments.
 
@@ -579,6 +593,45 @@ def recover(records):
         "interrupted": interrupted,
         "published": published,
     }
+
+
+def is_interrupted_stop(record):
+    """Return True for the stop a killed run's unresolved action leaves.
+
+    Only this limit names an interruption. A conflict-limit or unchanged-action
+    stop also requires a release, so matching the release flag alone would clear
+    the wrong record.
+    """
+    if not _is_stop(record):
+        return False
+    return (record.get("fields", {}).get("limit") or "").strip() == INTERRUPTED_LIMIT
+
+
+def interrupted_release_targets(records):
+    """Return the comments that block reselection after an interruption.
+
+    An unmatched start is the interrupted boundary. A recorded interrupted stop
+    is the case a person must decide. Clearing both removes the boundary without
+    hand-deleting comments, so the next run selects the issue again.
+    """
+    records = list(records or [])
+    recovery = recover(records)
+    start = recovery.get("interrupted")
+    if start:
+        targets = [start]
+        completion = _completion_for(records, start.get("url"))
+        if completion is not None:
+            targets.append(completion)
+        return targets
+    for record in reversed(records):
+        if not is_interrupted_stop(record):
+            continue
+        if (record.get("fields", {}).get("release required") or "").lower() != "yes":
+            continue
+        start_url = (record.get("fields", {}).get("start") or "").strip("`")
+        start_record = next((item for item in records if item.get("url") == start_url), None)
+        return ([start_record] if start_record is not None else []) + [record]
+    return []
 
 
 def stop_details(cause, *, limit, evidence, next_action, release_required=False):
