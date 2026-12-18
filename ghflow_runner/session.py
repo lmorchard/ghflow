@@ -439,6 +439,135 @@ def reap_live_workers():
     _live_workers.clear()
 
 
+# A session's leftover children get this long to exit after the group's SIGTERM
+# before the runner escalates to SIGKILL, and the runner polls the group this
+# often while it waits (#577).
+LEFTOVER_GRACE_SECONDS = 5
+LEFTOVER_POLL_SECONDS = 0.1
+
+
+def process_group_pids(pgid, *, run=subprocess.run):
+    """Return the live pids that still belong to process group ``pgid``.
+
+    A worker runs in its own process group (``start_new_session`` makes its pid
+    the group leader), so a child it spawns keeps the group id even after the
+    worker exits and the child reparents to pid 1. On 2026-12-16 a review
+    session started ``python -m http.server`` and the process was still
+    listening hours after the session ended; this finds it (#577).
+    """
+    if not isinstance(pgid, int) or pgid <= 1:
+        return []
+    try:
+        result = run(["ps", "-A", "-o", "pid=,pgid="], stdin=subprocess.DEVNULL,
+                     capture_output=True, text=True)
+    except (OSError, ValueError):
+        return []
+    if getattr(result, "returncode", 1) != 0:
+        return []
+    members = []
+    for line in (getattr(result, "stdout", "") or "").splitlines():
+        fields = line.split()
+        if len(fields) != 2:
+            continue
+        pid_text, group_text = fields
+        if pid_text.isdigit() and group_text == str(pgid):
+            members.append(int(pid_text))
+    return members
+
+
+def _drain_group(pgid, *, members, run, sleep, grace_seconds):
+    """Wait for a process group to empty; return the pids that remain."""
+    deadline = time.monotonic() + grace_seconds
+    while True:
+        remaining = members(pgid, run=run)
+        if not remaining:
+            return []
+        if time.monotonic() >= deadline:
+            return remaining
+        sleep(LEFTOVER_POLL_SECONDS)
+
+
+def _lsof_names(lsof, args, *, run):
+    """Run lsof and return the names it prints (the ``n``-prefixed fields)."""
+    try:
+        result = run([lsof, *args], stdin=subprocess.DEVNULL,
+                     capture_output=True, text=True)
+    except (OSError, ValueError):
+        return []
+    if getattr(result, "returncode", 1) != 0:
+        return []
+    return [line[1:] for line in (getattr(result, "stdout", "") or "").splitlines()
+            if line.startswith("n")]
+
+
+def describe_process(pid, *, run=subprocess.run, which=shutil.which):
+    """Return pid, command, working directory, and listening sockets.
+
+    The cwd and the listening addresses come from ``lsof``; a host without it
+    reports the command only, so an unreadable working directory is not
+    mistaken for none (#577).
+    """
+    record = {"pid": pid, "command": None, "cwd": None, "listening": []}
+    try:
+        result = run(["ps", "-o", "command=", "-p", str(pid)],
+                     stdin=subprocess.DEVNULL, capture_output=True, text=True)
+    except (OSError, ValueError):
+        result = None
+    if result is not None and getattr(result, "returncode", 1) == 0:
+        command = (getattr(result, "stdout", "") or "").strip()
+        record["command"] = command or None
+    lsof = which("lsof")
+    if not lsof:
+        return record
+    cwd = _lsof_names(lsof, ["-a", "-p", str(pid), "-d", "cwd", "-Fn"], run=run)
+    record["cwd"] = cwd[0] if cwd else None
+    record["listening"] = _lsof_names(
+        lsof, ["-nP", "-a", "-p", str(pid), "-iTCP", "-sTCP:LISTEN", "-Fn"], run=run)
+    return record
+
+
+def reap_session_processes(proc, *, run=subprocess.run, members=process_group_pids,
+                           sleep=time.sleep, grace_seconds=LEFTOVER_GRACE_SECONDS,
+                           describe=describe_process):
+    """Kill any process the session left behind; return the survivors.
+
+    Called after every session, clean or aborted. The worker's own group is
+    signaled even when the leader already exited, so a background child (a
+    server the agent started) cannot outlive the run: SIGTERM the group, wait
+    out the grace, SIGKILL what remains, and describe whatever ignored both.
+    """
+    pgid = getattr(proc, "pid", None)
+    remaining = members(pgid, run=run)
+    if not remaining:
+        return []
+    try:
+        os.killpg(pgid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
+    remaining = _drain_group(pgid, members=members, run=run, sleep=sleep,
+                             grace_seconds=grace_seconds)
+    if remaining:
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+        remaining = _drain_group(pgid, members=members, run=run, sleep=sleep,
+                                 grace_seconds=grace_seconds)
+    return [describe(pid, run=run) for pid in remaining]
+
+
+def format_leftover_process(child):
+    """Name one surviving child: pid, command, working directory, listeners."""
+    child = child or {}
+    command = child.get("command") or "unknown command"
+    cwd = child.get("cwd") or "unknown directory"
+    line = f"pid {child.get('pid')} `{command}` (cwd {cwd})"
+    listening = child.get("listening") or []
+    if listening:
+        line += f" listening on {', '.join(str(item) for item in listening)}"
+    return line
+
+
 CURRENT_FILENAME = "current.json"
 
 
@@ -927,6 +1056,10 @@ def run_session(step, issue_url, notes_dir, options, cli_fn=None, log_hook=None,
     reader = threading.Thread(target=read_output, daemon=True)
     reader.start()
     has_fd = hasattr(proc.stdout, "fileno")
+    # A child the session left running, reported after the group is reaped
+    # (#577). Filled in the finally so a clean session and an aborted one share
+    # the same cleanup path.
+    leftover = []
     try:
         while True:
             now = time.time()
@@ -981,6 +1114,24 @@ def run_session(step, issue_url, notes_dir, options, cli_fn=None, log_hook=None,
         # Remove by identity: a mocked Popen may define __eq__, so list.remove
         # could match the wrong entry (or every equal one).
         _live_workers[:] = [p for p in _live_workers if p is not proc]
+        # A clean `opencode run` can still leave a background child in its
+        # process group: a review session started `python -m http.server` and
+        # the process was still listening hours later (#577). Signal the group
+        # whatever the session's exit, and name anything that survives.
+        try:
+            leftover = reap_session_processes(proc)
+        except Exception as error:
+            print(f"[{time.strftime('%X')}] Could not reap the session's process "
+                  f"group: {error}", flush=True)
+        for child in leftover:
+            warning = f"session left a process running: {format_leftover_process(child)}"
+            print(f"[{time.strftime('%X')}] Warning: {warning}", flush=True)
+            try:
+                log_fp.write(json.dumps({"type": "runner_child_survived", "child": child,
+                                         "timestamp": int(time.time() * 1000)}) + "\n")
+                log_fp.flush()
+            except Exception:
+                pass
         if abort_reason:
             try:
                 log_fp.write(json.dumps({"type": "runner_abort", "reason": abort_reason,
@@ -1049,7 +1200,8 @@ def run_session(step, issue_url, notes_dir, options, cli_fn=None, log_hook=None,
             budget_hit=tail["budget_hit"],
             waiting_turns=tail["waiting_turns"],
             last_verdict_turn=tail["last_verdict_turn"],
-            verdict_tail_hit=tail["verdict_tail_hit"])
+            verdict_tail_hit=tail["verdict_tail_hit"],
+            leftover_processes=leftover)
         session_monitor.session_end(step, success, failure_reason or "", session_id,
                                     session_log, observation=observation)
         session_monitor.write(force=True)
