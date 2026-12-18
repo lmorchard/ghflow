@@ -120,6 +120,33 @@ def worktree_prune_merged(cwd=None, *, apply=False, git=facts.run_git, gh=run_gh
             "skipped": skipped, "errors": []}, 0
 
 
+def checkout_repository(root, git=facts.run_git):
+    """Return the GitHub OWNER/NAME of one checkout, or None when it is not a GitHub checkout."""
+    try:
+        url = git(["remote", "get-url", "origin"], root).strip()
+    except Exception:
+        return None
+    return facts.parse_remote(url)
+
+
+def cross_repo_error(issue_repo, root, git=facts.run_git):
+    """Return a named refusal when the issue is not in the checkout's repository."""
+    checkout = checkout_repository(root, git)
+    if not checkout or not issue_repo:
+        return None
+    if str(checkout).casefold() == str(issue_repo).casefold():
+        return None
+    return {
+        "part": "checkout",
+        "error": (
+            f"Target repository mismatch: checkout is `{checkout}`, but the issue belongs to "
+            f"`{issue_repo}`. Run from a checkout of `{issue_repo}`, or pass `--checkout PATH`."
+        ),
+        "checkout_repo": checkout,
+        "issue_repo": issue_repo,
+    }
+
+
 def worktree_create(issue_url, branch, cwd=None, path=None, copy=(), setup=(), notes=False, board=None,
                     base=None, git=facts.run_git, shell=None, board_write=None, now=None, *, parse_issue):
     """Create an issue worktree from origin's default branch or ``base`` and prepare it.
@@ -138,6 +165,15 @@ def worktree_create(issue_url, branch, cwd=None, path=None, copy=(), setup=(), n
         base_name = base or facts.default_branch(root, git)
     except (GhError, OSError, ValueError) as error:
         result["errors"].append({"part": "checkout", "error": str(error)})
+        return result, 1
+    try:
+        issue_repo, _ = parse_issue(issue_url, None)
+    except (SystemExit, ValueError) as error:
+        result["errors"].append({"part": "issue", "error": str(error)})
+        return result, 1
+    guard = cross_repo_error(issue_repo, root, git)
+    if guard:
+        result["errors"].append(guard)
         return result, 1
     target = Path(path) if path else root / ".claude" / "worktrees" / branch
     result.update(path=str(target), base=f"origin/{base_name}")
@@ -280,6 +316,9 @@ def worktree_prepare(issue_url, branch=None, cwd=None, path=None, copy=(), setup
         issue_repo, issue_number = parse_issue(issue_url, None)
     except ValueError as error:
         return {"issue": issue_url, "ready": False, "errors": [{"part": "issue", "error": str(error)}]}, 1
+    guard = cross_repo_error(issue_repo, root, git)
+    if guard:
+        return {"issue": issue_url, "ready": False, "errors": [guard]}, 1
 
     # Project metadata from facts
     facts_path = root / facts.PROJECT_FACTS_PATH

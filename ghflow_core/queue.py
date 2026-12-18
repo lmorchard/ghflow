@@ -77,7 +77,10 @@ def queue_select(owner, project, status="Ready", gh=run_gh):
         p_rank = PRIORITY_ORDER.index(p) if p in PRIORITY_ORDER else (len(PRIORITY_ORDER) if p else len(PRIORITY_ORDER) + 1)
         s = (entry["size"] or "").upper()
         s_rank = SIZE_ORDER.index(s) if s in SIZE_ORDER else len(SIZE_ORDER)
-        return (p_rank, s_rank, entry["number"])
+        # A board can hold the same issue number in more than one repository.
+        # Put the repository before the number so equal-priority work has one
+        # deterministic order across repos.
+        return (p_rank, s_rank, (entry.get("repo") or "").casefold(), entry["number"])
 
     selection.sort(key=rank)
     parked = []

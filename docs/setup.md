@@ -325,6 +325,22 @@ Check the installed local models with `lms ls` and the OpenCode names with `open
   --model lmstudio/qwen3.8-27b-mlx@4bit --review-model lmstudio/recursivesi/flint
 ```
 
+### Boards that span repositories
+
+A project can hold issues from several repositories. The runner gives each selected issue its own checkout, so facts, gates, worktrees, and pull requests use that issue's repository.
+
+Resolution order for each issue's `OWNER/REPO`:
+
+1. `--checkout-repo OWNER/REPO=PATH` (repeatable).
+2. The `GHFLOW_CHECKOUTS` JSON object.
+3. The `checkouts` object in `~/.config/ghflow/ghflow.json`.
+4. The controller checkout when its `origin` matches.
+5. A full clone under the checkout root.
+
+The root comes from `--checkout-root`, then `GHFLOW_CHECKOUT_ROOT`, then `checkout_root` in the config, then `~/.local/share/ghflow/checkouts`. A mapped path or clone path is used only when `git remote get-url origin` matches the issue repository. A path with another origin is an error. A clone failure stops the run before a session and names the repository, path, and error.
+
+The runner works one issue and one repository at a time. Do not run two repositories concurrently. `worktree create`, `prepare`, and `ensure` accept `--checkout PATH` and refuse an issue from another repository. `--exclude` still uses issue numbers, which can repeat across repositories; use it with care.
+
 A local model can take minutes to process a large context. The runner logs a warning after 120 seconds without events. It stops a step after `--step-idle-timeout` seconds (default 900). A local-model step uses the greater of that value and `--local-step-idle-timeout` (default 1800), because a local endpoint can stay silent for longer than the base limit. Set `--local-step-idle-timeout` to change the local tier.
 OpenCode reports a background job with a `background_wait` event, and the runner also records a shell call that starts one with `background: true` or reports a job id in its output. While a job is active, turns spent waiting on it do not charge the write-free tail budget, so a `make check` or `make test` started in the background cannot stop a session that already committed. The worker stream has no per-job exit event, so the active set clears at the next `edit` or `write`, or at the session end. When the `background_wait` is the last event, the runner treats the session as busy and gives it one extra idle window before it stops the step. The abort reason names the job. A review directive also warns against starting `make run` or another command that does not exit. On macOS it runs under `caffeinate` so the machine does not sleep.
 

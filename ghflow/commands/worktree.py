@@ -17,6 +17,7 @@ def add_arguments(commands):
     wt_create.add_argument("--branch", required=True, help="new branch name")
     wt_create.add_argument("--base", help="branch to start from (default: origin's default branch)")
     wt_create.add_argument("--path", help="worktree path (default .claude/worktrees/BRANCH in the primary checkout)")
+    wt_create.add_argument("--checkout", help="checkout to use instead of the current directory")
     wt_create.add_argument("--copy", action="append", default=[], metavar="FILE", help="file to copy from the primary checkout; replaces the facts declaration")
     wt_create.add_argument("--setup", action="append", default=[], metavar="COMMAND", help="setup command to run in the worktree; replaces the facts declaration")
     wt_create.add_argument("--notes", action="store_true", help="create docs/dev-sessions/STAMP-BRANCH/notes.md with a Resume here skeleton")
@@ -26,6 +27,7 @@ def add_arguments(commands):
     wt_prepare.add_argument("issue", help="issue URL, or issue number from the subject checkout")
     wt_prepare.add_argument("--branch", help="branch name (default: auto-derived from issue title)")
     wt_prepare.add_argument("--path", help="worktree path (default: .claude/worktrees/BRANCH in primary checkout)")
+    wt_prepare.add_argument("--checkout", help="checkout to use instead of the current directory")
     wt_prepare.add_argument("--base", help="branch to start from instead of the repository default branch")
     wt_prepare.add_argument("--owner", help="board owner, with --project, to move the issue In progress")
     wt_prepare.add_argument("--project", type=int, help="board number")
@@ -33,6 +35,7 @@ def add_arguments(commands):
     wt_ensure.add_argument("issue", help="issue URL, or issue number from the subject checkout")
     wt_ensure.add_argument("--branch", help="branch name (default: auto-derived from issue title)")
     wt_ensure.add_argument("--path", help="worktree path (default: .claude/worktrees/BRANCH in primary checkout)")
+    wt_ensure.add_argument("--checkout", help="checkout to use instead of the current directory")
     wt_ensure.add_argument("--base", help="branch to start from instead of the repository default branch")
     wt_ensure.add_argument("--owner", help="board owner, with --project, to move the issue In progress")
     wt_ensure.add_argument("--project", type=int, help="board number")
@@ -65,11 +68,11 @@ def run(args, parser):
         result, status = worktree.worktree_prune_merged(apply=args.apply, checkout_repo=checkout_repo)
     elif args.worktree_command in ("prepare", "ensure"):
         result, status = worktree.worktree_prepare(args.issue, branch=args.branch, path=args.path,
-                                                   board=board, base=args.base,
+                                                   cwd=args.checkout, board=board, base=args.base,
                                                    board_write=board_set_status, parse_issue=parse_issue)
     else:
-        result, status = worktree.worktree_create(args.issue, args.branch, path=args.path, copy=args.copy,
-                                                  setup=args.setup, notes=args.notes, board=board,
+        result, status = worktree.worktree_create(args.issue, args.branch, path=args.path, cwd=args.checkout,
+                                                  copy=args.copy, setup=args.setup, notes=args.notes, board=board,
                                                   base=args.base, board_write=board_set_status,
                                                   parse_issue=parse_issue)
     return emit(result, status)

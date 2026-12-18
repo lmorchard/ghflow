@@ -139,6 +139,10 @@ def build_parser():
     parser.add_argument("--authorization",
                         help="user authorization required for --merge-train and recorded on --auto-merge")
     parser.add_argument("--repo", help="OWNER/NAME repository for --merge-train")
+    parser.add_argument("--checkout-repo", action="append", default=[], metavar="OWNER/REPO=PATH",
+                        help="map an issue repository to an existing checkout; repeatable")
+    parser.add_argument("--checkout-root",
+                        help="root for managed clones (default ~/.local/share/ghflow/checkouts)")
     parser.add_argument("--detach", action="store_true",
                         help="launch the runner in a new session and return immediately")
     parser.add_argument("--out", help="state directory for --detach pid, log, and latest.json files")

@@ -81,6 +81,18 @@ class QueueSelectTests(unittest.TestCase):
         self.assertEqual((result["pages"], result["item_count"]), (2, 7))
         self.assertEqual(result["status_counts"], {"Ready": 6, "Backlog": 1})
 
+    def test_equal_priority_and_size_order_by_repository_then_number(self):
+        first = board_item(5, "Ready", "P1", "XS")
+        first["content"]["repository"] = {"nameWithOwner": "repo-b/x"}
+        first["content"]["url"] = "https://github.com/repo-b/x/issues/5"
+        second = board_item(1, "Ready", "P1", "XS")
+        second["content"]["repository"] = {"nameWithOwner": "repo-a/x"}
+        second["content"]["url"] = "https://github.com/repo-a/x/issues/1"
+        board = FakeQueueBoard([{"nodes": [first, second]}])
+        result, status = queue_select("o", 6, gh=board)
+        self.assertEqual(status, 0)
+        self.assertEqual([e["repo"] for e in result["selection"]], ["repo-a/x", "repo-b/x"])
+
     def test_missing_cursor_is_incomplete_and_returns_no_selection(self):
         board = FakeQueueBoard([{"nodes": [board_item(1, "Ready", "P1")], "info": {"hasNextPage": True, "endCursor": ""}}])
         result, status = queue_select("o", 6, gh=board)
