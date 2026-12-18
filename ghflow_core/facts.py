@@ -1,8 +1,9 @@
-"""Checkout and project facts, the facts refresh, and the premise audit for the ghflow CLI.
+"""Checkout and project facts, facts drift, and the premise audit for the ghflow CLI.
 
 This module owns the read-only facts about a checkout: its repository and worktrees,
 project files, project facts file, runtime, skill source, base CI, and linked issue.
-It also owns the deterministic facts-file refresh and the per-issue premise audit.
+It also owns the facts-drift check, computed at read time, and the per-issue premise
+audit.
 
 ``SKILL_ROOT`` anchors to this installed file, so a source-link install resolves to
 the skill checkout, while the subject checkout comes from the caller's working
@@ -49,100 +50,78 @@ def parse_remote(url):
     return f"{match.group(1)}/{match.group(2)}" if match else None
 
 
-def refresh_facts_sources(root, git=run_git, now=None):
-    """Rewrite recorded source hashes in .ghflow/project.md to the files on disk.
-
-    A facts refresh changes only the frontmatter: the ``written`` date and one hash
-    per listed source. The body is prose that a source-change does not affect, so
-    recomputing hashes is a deterministic edit rather than a writing task. Delegating
-    it to a model session produced a pull request per run, because nothing merged
-    them and the staleness therefore never cleared (ghflow#301).
-
-    Returns a dict with ``changed``, ``written``, ``updated`` and ``missing``. Raises
-    Nothing for an absent or unparseable file: ``changed`` is False and the reason is
-    in ``error``.
-    """
-    path = Path(root) / PROJECT_FACTS_PATH
-    if not path.is_file():
-        return {"changed": False, "error": f"{PROJECT_FACTS_PATH} is not present."}
-    text = path.read_text(encoding="utf-8")
-    start = text.find("\n---", 4)
-    if not text.startswith("---\n") or start < 0:
-        return {"changed": False, "error": f"{PROJECT_FACTS_PATH} has no frontmatter block."}
-    front = text[4:start]
-    body = text[start:]
-
-    updated, missing, changed = [], [], False
-    lines = front.splitlines()
-    out, in_sources = [], False
-    for line in lines:
-        if line.startswith("written:"):
-            in_sources = False
-            out.append(line)
-        elif line.strip() == "sources:":
-            in_sources = True
-            out.append(line)
-        elif in_sources and line.lstrip().startswith("- "):
-            indent = line[: len(line) - len(line.lstrip())]
-            parts = line.lstrip()[2:].split()
-            if len(parts) != 2:
-                out.append(line)
-                continue
-            source, recorded = parts
-            source_path = Path(root) / source
-            if not source_path.is_file():
-                missing.append(source)
-                out.append(line)
-                continue
-            current = git(["hash-object", "--", source], root).strip()
-            if current and current != recorded:
-                changed = True
-                updated.append(source)
-                out.append(f"{indent}- {source} {current}")
-            else:
-                out.append(line)
-        else:
-            if line and not line.startswith(" "):
-                in_sources = False
-            out.append(line)
-
-    if not changed:
-        return {"changed": False, "updated": [], "missing": missing,
-                "path": str(PROJECT_FACTS_PATH)}
-
-    stamp = (now or (lambda: datetime.now().strftime("%Y-%m-%d")))()
-    for index, line in enumerate(out):
-        if line.startswith("written:"):
-            out[index] = f"written: {stamp}"
-            break
-    path.write_text("---\n" + "\n".join(out) + "\n" + body.lstrip("\n"), encoding="utf-8")
-    return {"changed": True, "updated": updated, "missing": missing, "written": stamp,
-            "path": str(PROJECT_FACTS_PATH)}
+BLOB_HASH = re.compile(r"^[0-9a-f]{40}$")
 
 
 def parse_facts_sources(text):
-    """Return (written, [(path, blob_hash)]) from a project facts file's frontmatter."""
+    """Return (since, [path]) from a project facts file's frontmatter.
+
+    ``since: <sha>`` names the commit at which the prose was last known correct.
+    Drift is computed from it at read time, so the file carries no per-file
+    ledger (#553). A file written before the change records one blob hash per
+    source and a ``written:`` date instead; the parser drops that hash token so
+    the same file still reads, and ``since`` is then None.
+    """
     if not text.startswith("---\n"):
         return None, []
     end = text.find("\n---", 4)
     if end < 0:
         return None, []
-    written = None
+    since = None
     sources = []
     in_sources = False
     for line in text[4:end].splitlines():
-        if line.startswith("written:"):
-            written = line.split(":", 1)[1].strip() or None
+        if line.startswith("since:"):
+            since = line.split(":", 1)[1].strip() or None
             in_sources = False
         elif line.strip() == "sources:":
             in_sources = True
         elif in_sources and line.lstrip().startswith("- "):
             parts = line.lstrip()[2:].split()
-            if len(parts) == 2:
-                sources.append((parts[0], parts[1]))
+            if parts:
+                sources.append(parts[0])
         elif line and not line.startswith(" "):
             in_sources = False
-    return written, sources
+    return since, sources
+
+
+def facts_drift(root, sources, since, ref="HEAD", git=run_git):
+    """Return (changed_paths, error) for sources changed between ``since`` and ``ref``.
+
+    The comparison is ``git diff --name-only since..ref -- sources``, so no
+    stored hash is needed. When ``since`` is absent, or names a commit the ref
+    does not reach, such as a squash-merged branch head, the base becomes the
+    last commit that touched the facts file itself. ``error`` names why a diff
+    could not be computed, and the caller then reports every source as
+    unverified rather than as current.
+    """
+    if not sources:
+        return set(), None
+
+    def try_diff(base):
+        try:
+            out = git(["diff", "--name-only", f"{base}..{ref}", "--", *sources], root)
+        except GhError as error:
+            # An empty set with an error reports every source as unverified. Returning
+            # None would crash the caller on `source in changed`.
+            return set(), str(error)
+        return {line.strip() for line in out.splitlines() if line.strip()}, None
+
+    def last_facts_commit():
+        try:
+            return git(["rev-list", "-1", ref, "--", str(PROJECT_FACTS_PATH)], root).strip() or None
+        except GhError:
+            return None
+
+    base = since
+    if base:
+        changed, error = try_diff(base)
+        if error is None:
+            return changed, None
+    base = last_facts_commit()
+    if not base:
+        return set(), f"no commit to compare against for {ref}"
+    return try_diff(base)
 
 
 def parse_facts_worktree(text):
@@ -446,19 +425,19 @@ def project_facts(cwd=None, issue=None, gh=run_gh, git=run_git, gh_paginated=run
         if not path.exists():
             return {"path": str(PROJECT_FACTS_PATH), "present": False, "worktree": None, "worktree_errors": []}
         text = path.read_text(encoding="utf-8")
-        written, sources = parse_facts_sources(text)
+        since, sources = parse_facts_sources(text)
         declaration, declaration_errors = parse_facts_worktree(text)
+        changed, drift_error = facts_drift(root, sources, since, git=git)
         stale = []
-        for source, recorded in sources:
-            source_path = root / source
-            if not source_path.exists():
+        for source in sources:
+            if not (root / source).exists():
                 stale.append({"path": source, "reason": "missing"})
-                continue
-            current = git(["hash-object", "--", source], root).strip()
-            if current != recorded:
-                stale.append({"path": source, "reason": "changed", "recorded": recorded, "current": current})
-        return {"path": str(PROJECT_FACTS_PATH), "present": True, "written": written, "sources": len(sources),
-                "stale_sources": stale, "lines": len(text.splitlines()),
+            elif drift_error:
+                stale.append({"path": source, "reason": "unverified", "error": drift_error})
+            elif source in (changed or ()):
+                stale.append({"path": source, "reason": "changed"})
+        return {"path": str(PROJECT_FACTS_PATH), "present": True, "since": since, "sources": len(sources),
+                "stale_sources": stale, "drift_error": drift_error, "lines": len(text.splitlines()),
                 "worktree": declaration, "worktree_errors": declaration_errors}
 
     facts_file = part("project_facts", read_facts_file)
@@ -482,15 +461,18 @@ def project_facts(cwd=None, issue=None, gh=run_gh, git=run_git, gh_paginated=run
         if blob_at(str(PROJECT_FACTS_PATH)) is None:
             return {"ref": ref, "present": False}
         text = git(["show", f"{ref}:{PROJECT_FACTS_PATH}"], root)
-        written, sources = parse_facts_sources(text)
+        since, sources = parse_facts_sources(text)
+        changed, drift_error = facts_drift(root, sources, since, ref=ref, git=git)
         stale = []
-        for source, recorded in sources:
-            current = blob_at(source)
-            if current is None:
+        for source in sources:
+            if blob_at(source) is None:
                 stale.append({"path": source, "reason": "missing"})
-            elif current != recorded:
-                stale.append({"path": source, "reason": "changed", "recorded": recorded, "current": current})
-        return {"ref": ref, "present": True, "written": written, "stale_sources": stale}
+            elif drift_error:
+                stale.append({"path": source, "reason": "unverified", "error": drift_error})
+            elif source in (changed or ()):
+                stale.append({"path": source, "reason": "changed"})
+        return {"ref": ref, "present": True, "since": since, "stale_sources": stale,
+                "drift_error": drift_error}
 
     if facts_file is not None and repository and repository.get("default_branch"):
         facts_file["origin"] = part("project_facts_origin", read_origin_facts)
