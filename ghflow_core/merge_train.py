@@ -364,6 +364,7 @@ def train_from_args(args, items):
             require_auto_label=bool(getattr(args, "require_auto_label", False)),
             timeout=getattr(args, "timeout", 1800),
             poll_interval=getattr(args, "poll_interval", 15.0),
+            cwd=getattr(args, "checkout", None),
         )
     except Exception as error:
         return {"raw": "", "stderr": f"{type(error).__name__}: {error}"}, 1

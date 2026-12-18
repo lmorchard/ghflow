@@ -122,6 +122,12 @@ class MergeTrainCoordinatorTests(unittest.TestCase):
         self.assertEqual(cmd[cmd.index("--worker-cmd") + 1], "/custom-worker")
         self.assertIn("--worker-descriptor", cmd)
 
+    def test_train_from_args_passes_the_group_checkout(self):
+        args = self._args(checkout="/work/repo")
+        with patch.object(merge_train, "run_train", return_value=({}, 0)) as train:
+            merge_train.train_from_args(args, ["10=aaaaaaa"])
+        self.assertEqual(train.call_args.kwargs["cwd"], "/work/repo")
+
     def test_coordinate_merge_train_repairs_and_merges_conflicts_sequentially(self):
         events = []
         live_heads = {"10": "aaaaaaa", "11": "bbbbbbb"}
