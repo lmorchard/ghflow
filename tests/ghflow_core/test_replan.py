@@ -53,6 +53,7 @@ class FakeCli:
         self.child_bodies = {}
         self.comments = []
         self.bodies = []
+        self.parked_nodes = []
 
     def __call__(self, *args, cwd=None):
         self.calls.append(args)
@@ -94,6 +95,8 @@ class FakeCli:
             if words[:2] == ["pr", "close"]:
                 return {}, 0
             if words[:2] == ["api", "graphql"]:
+                if any(str(part) == "label=triage:parked" for part in words):
+                    return {"data": {"repository": {"issues": {"nodes": self.parked_nodes}}}}, 0
                 if any(str(part).startswith("query=query") for part in words):
                     number = next((int(str(part).split("=", 1)[1]) for part in words
                                    if str(part).startswith("number=")), self.issue_number)
@@ -329,10 +332,10 @@ class ExternallyBlockedAfterPublishTests(unittest.TestCase):
 
 
 class ClearedParkReleaseTests(unittest.TestCase):
-    def record(self, edges, labels=None):
+    def record(self, edges, labels=None, reason="externally-blocked"):
         return {"url": ISSUE, "issue": ISSUE, "repo": "o/r", "number": 10,
                 "labels": labels if labels is not None else [{"name": "triage:parked"}],
-                "blocked_by": edges}
+                "blocked_by": edges, "park_reason": reason}
 
     def test_closed_blocker_releases_the_park(self):
         cli = FakeCli(parent_labels=[{"name": "triage:parked"}])
@@ -380,6 +383,54 @@ class ClearedParkReleaseTests(unittest.TestCase):
             owner="o", project=6)
         self.assertEqual(results[0].get("status"), "Ready")
         self.assertTrue(any(call[:2] == ("board", "set-status") for call in cli.calls))
+
+    def test_a_human_park_is_left_alone(self):
+        cli = FakeCli()
+        results = replan.release_cleared_parks(
+            [self.record([{"number": 12, "state": "CLOSED"}], reason=None)], cli_fn=cli)
+        self.assertEqual(results, [])
+        self.assertEqual(cli.comments, [])
+
+    def test_another_replan_reason_keeps_the_park(self):
+        cli = FakeCli()
+        results = replan.release_cleared_parks(
+            [self.record([{"number": 12, "state": "CLOSED"}], reason="decision-missing")],
+            cli_fn=cli)
+        self.assertEqual(results, [])
+
+    def test_park_reason_reads_the_last_replan_comment(self):
+        comments = ["## Replan: `decision-missing`\n\nWhich tab?", "something else"]
+        self.assertEqual(replan.park_reason(comments), "decision-missing")
+        self.assertIsNone(replan.park_reason(["no replan here"]))
+
+    def test_parked_records_come_from_the_label_query(self):
+        cli = FakeCli()
+        cli.parked_nodes = [{
+            "number": 10, "url": ISSUE,
+            "labels": {"nodes": [{"name": "triage:parked"}]},
+            "blockedBy": {"nodes": [{"number": 12, "state": "CLOSED"}]},
+            "comments": {"nodes": [{"body": "## Replan: `externally-blocked`\n\nwhy"}]},
+        }]
+        records = replan.parked_records("o/r", cli_fn=cli)
+        self.assertEqual(len(records), 1)
+        self.assertEqual(records[0]["number"], 10)
+        self.assertEqual(records[0]["park_reason"], "externally-blocked")
+        self.assertEqual(records[0]["blocked_by"], [{"number": 12, "state": "CLOSED"}])
+        self.assertTrue(any(str(part) == "label=triage:parked"
+                            for call in cli.calls for part in call))
+
+    def test_the_label_query_release_end_to_end(self):
+        cli = FakeCli(parent_labels=[{"name": "triage:parked"}])
+        cli.parked_nodes = [{
+            "number": 10, "url": ISSUE,
+            "labels": {"nodes": [{"name": "triage:parked"}]},
+            "blockedBy": {"nodes": [{"number": 12, "state": "CLOSED"}]},
+            "comments": {"nodes": [{"body": "## Replan: `externally-blocked`"}]},
+        }]
+        released = replan.release_cleared_parks(
+            replan.parked_records("o/r", cli_fn=cli), cli_fn=cli, owner="o", project=6)
+        self.assertTrue(released[0]["released"])
+        self.assertEqual(released[0]["status"], "Ready")
 
     def test_a_failed_board_readback_is_reported(self):
         class WrongColumn(FakeCli):
