@@ -71,6 +71,65 @@ def fake_cli(*args, **kwargs):
     return {}, 0
 
 
+class SnapshotCheckoutTests(unittest.TestCase):
+    def test_issue_snapshot_uses_the_item_checkout(self):
+        seen = []
+
+        def observe(ref, **kwargs):
+            seen.append(kwargs.get("cwd"))
+            return observed()
+
+        snapshot = run_queue.acquire_runner_snapshot(
+            kind="issue", issue="https://github.com/o/r/issues/1",
+            checkout_for=lambda repo: f"/work/{repo}", cli_fn=fake_cli,
+            observe_issue_fn=observe)
+        self.assertTrue(snapshot["complete"])
+        self.assertEqual(seen, ["/work/o/r"])
+
+    def test_queue_selection_observes_each_repository_from_its_checkout(self):
+        seen = []
+
+        def board(owner, project, cli_fn=None, cwd=None, checkout_for=None):
+            return {"complete": True, "errors": [], "in_flight": [], "parked": [],
+                    "selection": [
+                        {"repo": "o/a", "number": 1,
+                         "url": "https://github.com/o/a/issues/1"},
+                        {"repo": "o/b", "number": 2,
+                         "url": "https://github.com/o/b/issues/2"}],
+                    "status_counts": {"Ready": 2}}
+
+        def observe(ref, **kwargs):
+            seen.append(kwargs.get("cwd"))
+            repo = "o/a" if "/o/a/" in str(ref) else "o/b"
+            return observed(number=1 if repo == "o/a" else 2, repo=repo)
+
+        snapshot = run_queue.acquire_runner_snapshot(
+            kind="queue", owner="o", project=12,
+            checkout_for=lambda repo: f"/work/{repo}", cli_fn=fake_cli,
+            observe_issue_fn=observe, observe_board_fn=board,
+            board_index_fn=lambda *args, **kwargs: {})
+        self.assertTrue(snapshot["complete"])
+        self.assertEqual(seen, ["/work/o/a", "/work/o/b"])
+
+    def test_a_failed_checkout_marks_the_snapshot_incomplete(self):
+        def observe(ref, **kwargs):
+            self.fail("an unresolvable checkout must not be observed")
+
+        def board(owner, project, cli_fn=None, cwd=None, checkout_for=None):
+            return {"complete": True, "errors": [], "in_flight": [], "parked": [],
+                    "selection": [{"repo": "o/b", "number": 2,
+                                   "url": "https://github.com/o/b/issues/2"}],
+                    "status_counts": {"Ready": 1}}
+
+        snapshot = run_queue.acquire_runner_snapshot(
+            kind="queue", owner="o", project=12,
+            checkout_for=lambda repo: (_ for _ in ()).throw(RuntimeError("no checkout")),
+            cli_fn=fake_cli, observe_issue_fn=observe, observe_board_fn=board,
+            board_index_fn=lambda *args, **kwargs: {})
+        self.assertFalse(snapshot["complete"])
+        self.assertIn("no checkout", snapshot["errors"][0]["error"])
+
+
 class RunnerCacheTests(unittest.TestCase):
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()

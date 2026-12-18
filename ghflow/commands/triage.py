@@ -14,7 +14,10 @@ def add_arguments(commands):
     triage_list_cmd.add_argument("category", choices=sorted(set(triage.TRIAGE_BOARD_CATEGORIES)
                                                             | set(triage.TRIAGE_REPO_CATEGORIES)),
                                  help="sweep category: untriaged, blocked, and ready read the board; needs-attention, parked, and agent-closed read one label")
-    triage_list_cmd.add_argument("--repo", help="OWNER/NAME for a label-based category")
+    triage_list_cmd.add_argument("--repo", action="append", default=[], metavar="OWNER/NAME",
+                                 help="OWNER/NAME for a label-based category; repeatable")
+    triage_list_cmd.add_argument("--all-board-repos", action="store_true",
+                                 help="derive the label sweep's repositories from one board read")
     triage_list_cmd.add_argument("--owner", help="project owner login for a board-based category")
     triage_list_cmd.add_argument("--project", type=int, help="project number for a board-based category")
     triage_status_cmd = triage_commands.add_parser(
@@ -57,9 +60,14 @@ def run(args, parser):
             parser.error("triage needs a subcommand: list or status.")
         if args.category in triage.TRIAGE_BOARD_CATEGORIES and (not args.owner or args.project is None):
             parser.error(f"triage list {args.category} needs --owner and --project.")
-        if args.category in triage.TRIAGE_REPO_CATEGORIES and not args.repo:
-            parser.error(f"triage list {args.category} needs --repo OWNER/NAME.")
+        if args.category in triage.TRIAGE_REPO_CATEGORIES and not args.repo \
+                and not args.all_board_repos:
+            parser.error(f"triage list {args.category} needs --repo OWNER/NAME "
+                         "or --all-board-repos with --owner and --project.")
+        if args.all_board_repos and (not args.owner or args.project is None):
+            parser.error("triage list --all-board-repos needs --owner and --project.")
         result, status = triage.triage_list(args.category, repo=args.repo, owner=args.owner,
-                                            project=args.project, board_items=board_items,
-                                            field_name=field_name)
+                                            project=args.project,
+                                            all_board_repos=args.all_board_repos,
+                                            board_items=board_items, field_name=field_name)
     return emit(result, status)

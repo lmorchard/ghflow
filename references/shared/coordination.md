@@ -14,6 +14,8 @@ This mode takes precedence over parent and worker separation, fresh-session requ
 
 For review, apply [Single-session review](review.md#single-session-review). Keep task limits, configured [Agent identity](identity.md), GitHub write checks, and separate merge authorization. Mode selection does not authorize more work or waive repository protections. If the user requires an independent reviewer or a fresh context for this task, report that conflict before dependent implementation and ask which requirement to change. Do not silently delegate or call self-review independent.
 
+One runner process can handle issues from many repositories. It works sequentially, one session and one repository at a time, and gives each issue its own checkout. Do not run sessions for two repositories at once.
+
 The remaining role and dispatch instructions apply in delegated mode.
 
 ## Roles

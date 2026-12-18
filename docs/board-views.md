@@ -4,6 +4,8 @@ A view is a saved filter and layout on a GitHub project board. This document giv
 
 The examples come from board 6 for [decafclaw](https://github.com/lmorchard/decafclaw). That board has the Status values `Backlog`, `Ready`, `In progress`, `In review`, and `Done`. It also has a single-select `Priority` field. Change the field names and values to match your board.
 
+A project can include items from more than one repository. A view filter does not need a repository term: the issue's own repository supplies the checkout, facts, gates, and pull-request target. When priority and size are equal, the queue orders by repository before issue number.
+
 ## Filter syntax
 
 The [GitHub filter reference](https://docs.github.com/en/issues/planning-and-tracking-with-projects/customizing-views-in-your-project/filtering-projects) defines the syntax. These rules apply to the views below:

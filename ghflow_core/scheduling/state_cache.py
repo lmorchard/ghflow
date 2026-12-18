@@ -236,8 +236,8 @@ def matches_scope(snapshot, *, kind, owner=None, project=None, issue=None, paren
     if not isinstance(scope, dict) or not isinstance(policy, dict):
         return False
     try:
-        actual_exclude = sorted({int(value) for value in scope.get("exclude") or []})
-        expected_exclude = sorted({int(value) for value in exclude})
+        actual_exclude = scheduler.normalize_exclude(scope.get("exclude"))
+        expected_exclude = scheduler.normalize_exclude(exclude)
         actual_stopped = sorted({int(value) for value in scope.get("stopped") or []})
         expected_stopped = sorted({int(value) for value in stopped})
         actual_limit = int(policy.get("correction_limit"))

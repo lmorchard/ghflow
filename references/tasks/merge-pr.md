@@ -87,6 +87,11 @@ fails. It stops after the runner's `CORRECTION_LIMIT` repair attempts and parks
 each unsettled issue with `triage:needs-attention`; `--no-repair-conflicts`
 merges the clean PRs and reports the conflicts without repairing them.
 
+A board that spans repositories is discovered as one group per repository. The
+runner trains the groups sequentially, each under that repository's single-flight
+lock, and reports one group result per repository. A conflict in one group does
+not discard another group's merge results.
+
 ```bash
 bin/ghflow-runner --merge-train \
   --authorization "AUTHORIZATION TEXT" \

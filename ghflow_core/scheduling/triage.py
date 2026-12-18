@@ -78,6 +78,30 @@ def triage_board_blocked(content):
     return any((node.get("state") or "").upper() == "OPEN" for node in nodes if isinstance(node, dict))
 
 
+def triage_repo_list(repos):
+    """Return unique ``OWNER/NAME`` values in first-seen order, ignoring case."""
+    values = [repos] if isinstance(repos, str) else list(repos or [])
+    seen, result = set(), []
+    for value in values:
+        name = str(value or "").strip()
+        if not name or name.casefold() in seen:
+            continue
+        seen.add(name.casefold())
+        result.append(name)
+    return result
+
+
+def triage_board_repos(items):
+    """Return the repository set of one board read, sorted for stable output."""
+    repos = set()
+    for item in items or []:
+        content = item.get("content") if isinstance(item, dict) else {}
+        repo = ((content or {}).get("repository") or {}).get("nameWithOwner")
+        if repo:
+            repos.add(str(repo))
+    return sorted(repos, key=str.casefold)
+
+
 def triage_select_board(items, category, field_name):
     """Filter whole-board items to one board-based triage category.
 
@@ -709,7 +733,8 @@ def triage_status(repo, number, verify_evidence=False, gh=run_gh, git=None):
     return result, 0
 
 
-def triage_list(category, repo=None, owner=None, project=None, *, gh=run_gh, board_items, field_name):
+def triage_list(category, repo=None, owner=None, project=None, *,
+                all_board_repos=False, gh=run_gh, board_items, field_name):
     """Return the deterministic issue selection for one triage sweep category.
 
     Board categories (``untriaged``, ``blocked``, ``ready``) read the whole board
@@ -718,9 +743,11 @@ def triage_list(category, repo=None, owner=None, project=None, *, gh=run_gh, boa
     of the same board read as ``untriaged``.
 
     Repo categories (``needs-attention``, ``parked``, ``agent-closed``) read one
-    label from one repository and need ``repo``. Exits 2 on an incomplete read
-    and returns no selection then. ``board_items`` and ``field_name`` are the
-    entrypoint's shared board read and field reader.
+    label from one or more repositories. ``repo`` accepts a string or a list;
+    ``--all-board-repos`` derives the set from one board read with ``owner`` and
+    ``project``. Exits 2 on an incomplete read and returns no selection then.
+    ``board_items`` and ``field_name`` are the entrypoint's shared board read
+    and field reader.
     """
     result = {"category": category, "complete": False, "errors": []}
     try:
@@ -731,13 +758,29 @@ def triage_list(category, repo=None, owner=None, project=None, *, gh=run_gh, boa
             result.update(project=f"{owner}/{project}", pages=pages,
                           selection=triage_select_board(items, category, field_name))
         else:
-            if not repo:
+            repos = triage_repo_list(repo)
+            if all_board_repos:
+                if not owner or project is None:
+                    raise ValueError("--all-board-repos needs --owner and --project.")
+                _, items, board_pages = board_items(owner, project, gh)
+                repos = triage_repo_list(repos + triage_board_repos(items))
+                result["board_pages"] = board_pages
+            if not repos:
                 raise ValueError("--repo is required for a label sweep.")
-            if "/" not in repo:
-                raise ValueError("--repo must be OWNER/NAME.")
             state = "CLOSED" if category == "agent-closed" else "OPEN"
-            issues, pages = triage_issues_by_label(repo, TRIAGE_LABELS[category], state, gh)
-            result.update(repo=repo, pages=pages, selection=issues)
+            selection, pages, per_repo = [], 0, {}
+            for repo_name in repos:
+                if "/" not in repo_name:
+                    raise ValueError("--repo must be OWNER/NAME.")
+                issues, repo_pages = triage_issues_by_label(
+                    repo_name, TRIAGE_LABELS[category], state, gh)
+                selection.extend(issues)
+                pages += repo_pages
+                per_repo[repo_name] = len(issues)
+            result.update(repos=repos, pages=pages, per_repo=per_repo,
+                          selection=selection)
+            if len(repos) == 1:
+                result["repo"] = repos[0]
     except (GhError, json.JSONDecodeError, TypeError, KeyError, ValueError) as error:
         result["errors"].append({"part": "triage", "error": str(error)})
         return result, 2

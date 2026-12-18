@@ -78,6 +78,62 @@ class QueuePreflightTests(unittest.TestCase):
         self.assertEqual(result["checks"][0]["detail"]["live"][0]["pid"], 4242)
         self.assertEqual(len(result["checks"]), 1)
 
+    def test_checks_each_selected_repository_checkout(self):
+        first = Path(self.tmp) / "first"
+        second = Path(self.tmp) / "second"
+        first.mkdir()
+        second.mkdir()
+        base = self.fake_run()
+
+        def run(args, **kwargs):
+            for path, repo in ((first, "o/a"), (second, "o/b")):
+                if len(args) >= 4 and args[:3] == ["git", "-C", str(path)]:
+                    rest = args[3:]
+                    if rest[:3] == ["rev-parse", "--abbrev-ref", "HEAD"]:
+                        return subprocess.CompletedProcess(args, 0, "main\n", "")
+                    if rest[:3] == ["symbolic-ref", "--short", "refs/remotes/origin/HEAD"]:
+                        return subprocess.CompletedProcess(args, 0, "origin/main\n", "")
+                    if rest[:2] == ["status", "--short"]:
+                        return subprocess.CompletedProcess(args, 0, "", "")
+                    if rest[:2] == ["remote", "get-url"]:
+                        return subprocess.CompletedProcess(args, 0, f"git@github.com:{repo}.git\n", "")
+            return base(args, **kwargs)
+
+        def select(owner, project):
+            return {"status_counts": {"Ready": 2},
+                    "selection": [{"number": 1, "repo": "o/a"},
+                                  {"number": 2, "repo": "o/b"}],
+                    "parked": []}, 0
+
+        def resolve(repo, **kwargs):
+            return {"repo": repo, "path": str({"o/a": first, "o/b": second}[repo]),
+                    "source": "flag", "errors": []}
+
+        result, status = queue_preflight(
+            "o", 6, self.checkout, self.out, identity_fn=lambda: self.identity,
+            account_fn=lambda identity: "FakeBot", select_fn=select, run=run,
+            resolve_checkout_fn=resolve)
+        self.assertEqual(status, 0, result)
+        self.assertEqual([entry["repo"] for entry in result["checkouts"]], ["o/a", "o/b"])
+        self.assertTrue(all(entry["ok"] if "ok" in entry else True
+                            for entry in result["checkouts"]))
+
+    def test_checks_a_selected_repository_that_cannot_be_resolved(self):
+        def select(owner, project):
+            return {"status_counts": {"Ready": 1},
+                    "selection": [{"number": 1, "repo": "o/b"}], "parked": []}, 0
+
+        result, status = queue_preflight(
+            "o", 6, self.checkout, self.out, identity_fn=lambda: self.identity,
+            account_fn=lambda identity: "FakeBot", select_fn=select,
+            run=self.fake_run(),
+            resolve_checkout_fn=lambda repo, **kwargs: {
+                "repo": repo, "path": None, "source": None,
+                "errors": [{"error": "clone failed: denied"}]})
+        self.assertEqual(status, 3)
+        self.assertEqual(result["failed"], "checkout:o/b")
+        self.assertIn("clone failed: denied", result["checks"][-1]["detail"]["error"])
+
     def test_rejects_an_unready_identity(self):
         result, status = queue_preflight("o", 6, self.checkout, self.out,
                                          identity_fn=lambda: {"ready": False, "login": None},
