@@ -402,6 +402,25 @@ def pr_create(repo, head, base, title, body_file, draft=False, expect_head=None,
     return result, 0
 
 
+def pr_list(repo, *, state=None, limit=None, search=None, head=None, base=None, fields=None,
+            gh=run_gh):
+    """List a repository's pull requests through ``gh pr list``.
+
+    A read-only helper. The runner's in-process transport and the operations CLI
+    both call it, so the two subcommand surfaces cannot drift (#572). ``fields``
+    is the comma-separated ``--json`` list; the result is whatever ``gh`` prints.
+    """
+    args = ["pr", "list", "--repo", repo]
+    for name, value in (("state", state), ("limit", limit), ("search", search),
+                        ("head", head), ("base", base), ("json", fields)):
+        if value is not None:
+            args += [f"--{name}", str(value)]
+    try:
+        return gh(args), 0
+    except GhError as error:
+        return {"errors": [{"part": "list", "error": str(error)}]}, 1
+
+
 def pr_review_post(repo, number, state, body_file, gh=run_gh, gh_text=run_gh_text,
                    confirm=confirm_write_identity, identity=None):
     """Post one PR review with the chosen verdict and read it back.
