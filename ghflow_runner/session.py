@@ -30,7 +30,7 @@ from pathlib import Path
 from . import monitor as monitor_mod
 from . import orphan as orphan_mod
 from .providers import worker
-from .workspace import git_output, worker_owns_workspace
+from .workspace import git_output, restore_primary_checkout, worker_owns_workspace
 
 DEFAULT_SESSION_TIMEOUT = 5400
 DEFAULT_STEP_IDLE_TIMEOUT = 900
@@ -117,6 +117,7 @@ class SessionDeps:
     worker_run_flags: object
     worker_major: object
     primary_checkout_change: object
+    restore_primary_checkout: object
     default_max_turns: int
 
 
@@ -1161,7 +1162,26 @@ def run_session(step, issue_url, notes_dir, options, cli_fn=None, log_hook=None,
     if primary_before is not None:
         change = deps.primary_checkout_change(primary_before,
                                               git_output(["status", "--porcelain"], cwd=primary_cwd))
-        if change:
+        if change and options.get("refuse_primary_writes"):
+            # A read-only session's shell can still write the primary checkout
+            # by absolute path, which no `git` shim intercepts (#548): the
+            # shim sees Git arguments, not a `cp` or an editor. The contract
+            # is read-only there, so any change is undone. Only paths whose
+            # status changed are touched, and a path that was already dirty is
+            # left alone, because the runner cannot tell the user's edit from
+            # the session's.
+            outcome = deps.restore_primary_checkout(
+                change["before"], change["after"], cwd=primary_cwd)
+            if outcome["restored"]:
+                print(f"[{time.strftime('%X')}] Restored primary-checkout change(s) made by the session: "
+                      + ", ".join(outcome["restored"]), flush=True)
+            for refusal in outcome["refused"]:
+                print(f"[{time.strftime('%X')}] Left primary-checkout path '{refusal['path']}' alone: "
+                      f"{refusal['reason']}", flush=True)
+            if outcome["error"]:
+                print(f"[{time.strftime('%X')}] Could not restore the primary checkout: "
+                      f"{outcome['error']}", flush=True)
+        elif change:
             print(f"[{time.strftime('%X')}] Warning: the primary checkout changed during the session. "
                   f"Work only in the task worktree.", flush=True)
     if primary_write_log is not None and primary_write_log.exists():

@@ -35,6 +35,7 @@ from .workspace import (
     published_pr_state,
     remote_outcome_unknown,
     remote_worker_publish,
+    restore_primary_checkout,
     sync_worktree_with_base,
     worker_owns_workspace,
     worktree_snapshot,
@@ -171,6 +172,7 @@ def session_deps():
         worker_run_flags=worker_run_flags,
         worker_major=worker_major,
         primary_checkout_change=primary_checkout_change,
+        restore_primary_checkout=restore_primary_checkout,
         default_max_turns=DEFAULT_MAX_TURNS,
     )
 

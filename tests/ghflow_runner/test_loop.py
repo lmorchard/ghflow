@@ -2329,6 +2329,88 @@ class ParentSubIssueTests(unittest.TestCase):
         self.assertTrue(ok)
         self.assertIn("primary checkout changed", out.getvalue())
 
+    def test_readonly_session_restores_the_primary_checkout(self):
+        """A review session that dirties the primary checkout gets it undone (#548).
+
+        The shim only refuses Git writes, so a plain file copy needs this
+        backstop. The warning path stays for a write session.
+        """
+        class FakeStdout:
+            def __init__(self, lines):
+                self.lines = iter(lines)
+
+            def __iter__(self):
+                return self
+
+            def __next__(self):
+                return next(self.lines)
+
+        class FakeProc:
+            def __init__(self, lines):
+                self.stdout = FakeStdout(lines)
+                self.returncode = 0
+
+            def poll(self):
+                return 0
+
+            def wait(self, timeout=None):
+                return 0
+
+            def terminate(self):
+                pass
+
+            def kill(self):
+                pass
+
+        calls = []
+
+        def restore(before, after, cwd=None):
+            calls.append((before, after, cwd))
+            return {"restored": ["tests/test_metrics.py"], "refused": [], "error": None}
+
+        base = _support.session_deps()
+        deps = runner_session.SessionDeps(
+            cli_fn=base.cli_fn, compose_prompt=base.compose_prompt,
+            resolve_worker_cmd=base.resolve_worker_cmd,
+            worker_run_flags=base.worker_run_flags, worker_major=base.worker_major,
+            primary_checkout_change=base.primary_checkout_change,
+            restore_primary_checkout=restore,
+            default_max_turns=base.default_max_turns)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            notes = Path(tmp)
+            skill = notes / "skill"
+            skill.mkdir()
+            (skill / "SKILL.md").write_text("# skill\n", encoding="utf-8")
+            primary = notes / "primary"
+            primary.mkdir()
+            worktree = notes / "worktree"
+            worktree.mkdir()
+            options = {"cwd": str(primary), "session_cwd": str(worktree),
+                       "skill_dir": str(skill), "model": None, "standalone": False,
+                       "refuse_primary_writes": True}
+            lines = [json.dumps({"type": "text", "sessionID": "s1",
+                                 "part": {"type": "text", "text": "hi"}}) + "\n"]
+
+            def fake_cli(*args, cwd=None):
+                return {"dispatch_prompt": "do it"}, 0
+
+            with patch("ghflow_runner.session.git_output", side_effect=["", "", "", " M changed"]), \
+                 patch("ghflow_runner.session.subprocess.Popen", return_value=FakeProc(lines)), \
+                 patch("ghflow_runner.session.subprocess.run"):
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    ok, _ = run_session(
+                        "review-changes", "https://github.com/o/r/issues/1", notes,
+                        options, cli_fn=fake_cli, deps=deps)
+
+        self.assertTrue(ok)
+        self.assertIn("Restored primary-checkout change(s) made by the session: "
+                      "tests/test_metrics.py", out.getvalue())
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][0], "")
+        self.assertEqual(calls[0][1], " M changed")
+
     def test_slow_step_warning_in_run_session(self):
         class FakeStdout:
             def fileno(self):
