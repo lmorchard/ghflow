@@ -439,6 +439,64 @@ def reap_live_workers():
     _live_workers.clear()
 
 
+CURRENT_FILENAME = "current.json"
+
+
+def current_path(options):
+    """Return the live-session record path, or None when no run directory is known.
+
+    The record lives in the run directory beside ``latest.json`` and
+    ``heartbeat.json``. The run directory comes from the monitor that already
+    writes the heartbeat, so a session does not open a second connection. An
+    interactive run with no monitor writes nothing (#574).
+    """
+    run_dir = options.get("run_dir")
+    if not run_dir:
+        heartbeat = getattr(options.get("monitor"), "heartbeat_path", None)
+        if heartbeat:
+            run_dir = Path(heartbeat).parent
+    return Path(run_dir) / CURRENT_FILENAME if run_dir else None
+
+
+def write_current(path, issue, action, session_id, turn, started_at, now=None):
+    """Write the live-session record that ``queue status`` reads (#574).
+
+    The runner refreshes the record at each turn boundary, so a quiet log no
+    longer looks like a hang. A failed write is ignored: the record is
+    telemetry, and a missing or malformed file is not an error to the reader.
+    """
+    if path is None:
+        return
+    now = time.time() if now is None else float(now)
+    record = {
+        "schema": "ghflow-current/1",
+        "issue": issue,
+        "action": action,
+        "session_id": session_id,
+        "started_at": started_at,
+        "turn": int(turn),
+        "updated_at": time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(now)),
+    }
+    path = Path(path)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+def clear_current(path):
+    """Remove the live-session record when its session ends (#574)."""
+    if path is None:
+        return
+    try:
+        Path(path).unlink()
+    except OSError:
+        pass
+
+
 def install_termination_handlers():
     """Reap worker process groups when the runner is asked to stop.
 
@@ -654,6 +712,15 @@ def run_session(step, issue_url, notes_dir, options, cli_fn=None, log_hook=None,
             "last_verdict_turn": None, "verdict_tail_hit": False}
     monitor_interval = options.get("monitor_interval", monitor_mod.DEFAULT_INTERVAL_SECONDS)
     last_sample = start_ts
+    # The live-session record queue status reads (#574). It is refreshed at each
+    # turn boundary so a quiet log never looks like a hang, and removed when the
+    # session ends so a run between steps reports no active session.
+    current_file = current_path(options)
+    session_started_at = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+
+    def record_current():
+        write_current(current_file, issue_url, step, session_id, step_num,
+                      session_started_at)
 
     def sample_session():
         if session_monitor is None:
@@ -692,6 +759,7 @@ def run_session(step, issue_url, notes_dir, options, cli_fn=None, log_hook=None,
         if not session_id and event.get("sessionID"):
             session_id = event["sessionID"]
             print(f"[{time.strftime('%X')}] Session ID: {session_id}", flush=True)
+            record_current()
             # #528: a session outlives its runner when the runner is stopped
             # hard. The marker lets the next run find and delete it.
             try:
@@ -704,6 +772,7 @@ def run_session(step, issue_url, notes_dir, options, cli_fn=None, log_hook=None,
         part = event.get("part") or {}
         if ev_type == "step_start":
             step_num += 1
+            record_current()
             if step_num > max_turns:
                 abort_reason = f"Session exceeded turn limit ({max_turns})"
                 tail["cap_hit"] = True
@@ -837,6 +906,7 @@ def run_session(step, issue_url, notes_dir, options, cli_fn=None, log_hook=None,
             elif message:
                 last_error = message
 
+    record_current()
     sample_session()
     event_queue = queue.Queue()
 
@@ -919,6 +989,7 @@ def run_session(step, issue_url, notes_dir, options, cli_fn=None, log_hook=None,
             except Exception:
                 pass
         log_fp.close()
+        clear_current(current_file)
 
     if log_hook:
         try:

@@ -31,7 +31,7 @@ ABSOLUTE_SKILL_DIRECTORY/bin/ghflow-runner --project OWNER/NUMBER --detach \
 ABSOLUTE_SKILL_DIRECTORY/bin/ghflow-runner queue status --out /PATH/TO/RUN-STATE --tail 50
 ```
 
-`ghflow-runner queue preflight` stops at the first failed precondition and exits 3. `--detach` writes `run.pid`, a dated log, and `latest.json` in `--out`, then returns. `ghflow-runner queue status` reports liveness, the log tail, and the exit outcome; add `--owner` and `--project` to include queue counts. Run `ABSOLUTE_SKILL_DIRECTORY/bin/ghflow-runner --help` for every runner flag.
+`ghflow-runner queue preflight` stops at the first failed precondition and exits 3. `--detach` writes `run.pid`, a dated log, and `latest.json` in `--out`, then returns. `ghflow-runner queue status` reports liveness, the log tail, the exit outcome, and a live-session `activity` line (`session active, turn N`, or `no session for Ns`) built from the `current.json` the session writes at each turn; add `--owner` and `--project` to include queue counts. Run `ABSOLUTE_SKILL_DIRECTORY/bin/ghflow-runner --help` for every runner flag.
 
 Open shared references when their conditions apply: [Authorization](../../references/shared/authorization.md) when permission or scope boundaries arise; [Evidence](../../references/shared/evidence.md) before reporting results; [Decisions](../../references/shared/decisions.md) when a choice is missing; [Agent identity](../../references/shared/identity.md) before Git or GitHub writes; [GitHub writes](../../references/shared/github-writes.md) before mutating records.
 

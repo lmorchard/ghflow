@@ -212,6 +212,38 @@ class RealStreamReaderTests(unittest.TestCase):
             self.assertIn('"type": "runner_abort"', log_text)
             self.assertIn("reasoning=32000", log_text)
 
+    def test_session_writes_a_turn_record_and_clears_it_at_the_end(self):
+        # #574: the live-session record names the issue, action, session, and
+        # turn while the session runs, and is removed when it ends.
+        with tempfile.TemporaryDirectory() as tmp:
+            notes, skill = self._setup(tmp)
+            run_dir = notes / "run"
+            run_dir.mkdir()
+            body = textwrap.dedent("""
+                print(json.dumps({"type": "step_start", "sessionID": "ses_rec"}), flush=True)
+                target = __TARGET__
+                for _ in range(60):
+                    time.sleep(0.05)
+                    try:
+                        text = open(target).read()
+                    except OSError:
+                        continue
+                    if '"turn": 1' in text:
+                        print(text, flush=True)
+                        break
+                """).replace("__TARGET__", repr(str(run_dir / "current.json")))
+            worker = self._write_worker(notes, body)
+
+            (ok, reason), _ = self._run(notes, skill, worker,
+                                        run_dir=str(run_dir), step_idle_timeout=5)
+
+            self.assertTrue(ok, reason)
+            log_text = next(notes.glob("session-*.log")).read_text(encoding="utf-8")
+            self.assertIn('"turn": 1', log_text)
+            self.assertIn('"session_id": "ses_rec"', log_text)
+            self.assertIn('"action": "implement-issue"', log_text)
+            self.assertFalse((run_dir / "current.json").exists())
+
 
 class TailBudgetTests(unittest.TestCase):
     """The no-mutation tail ignores turns spent waiting on a background job."""
@@ -1252,3 +1284,46 @@ class DescriptorChecksTests(unittest.TestCase):
         with patch.object(monitor.subprocess, "run", return_value=proc) as run:
             self.assertTrue(monitor.probe_model("one", ["myagent", "models"]))
         self.assertEqual(run.call_args[0][0], ["myagent", "models"])
+
+
+class CurrentRecordTests(unittest.TestCase):
+    """The live-session record queue status reads (#574)."""
+
+    def test_current_path_prefers_the_run_directory_option(self):
+        path = runner_session.current_path({"run_dir": "/tmp/runs/one"})
+        self.assertEqual(path, Path("/tmp/runs/one/current.json"))
+
+    def test_current_path_falls_back_to_the_monitor_heartbeat_directory(self):
+        monitor_obj = SimpleNamespace(heartbeat_path="/tmp/runs/two/heartbeat.json")
+        path = runner_session.current_path({"monitor": monitor_obj})
+        self.assertEqual(path, Path("/tmp/runs/two/current.json"))
+
+    def test_current_path_is_none_without_a_run_directory(self):
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertIsNone(runner_session.current_path({}))
+
+    def test_write_current_records_the_session(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "current.json"
+            runner_session.write_current(
+                path, "https://github.com/o/r/issues/1", "implement-issue",
+                "ses_rec", 7, "2026-12-08T10:00:00+0000", now=1000.0)
+            data = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(data["schema"], "ghflow-current/1")
+        self.assertEqual(data["issue"], "https://github.com/o/r/issues/1")
+        self.assertEqual(data["action"], "implement-issue")
+        self.assertEqual(data["session_id"], "ses_rec")
+        self.assertEqual(data["turn"], 7)
+        self.assertEqual(data["started_at"], "2026-12-08T10:00:00+0000")
+        self.assertTrue(data["updated_at"])
+
+    def test_write_current_ignores_a_missing_path(self):
+        runner_session.write_current(None, "issue", "action", None, 0, "start")
+
+    def test_clear_current_removes_the_record(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "current.json"
+            path.write_text("{}", encoding="utf-8")
+            runner_session.clear_current(path)
+            self.assertFalse(path.exists())
+        runner_session.clear_current(None)
