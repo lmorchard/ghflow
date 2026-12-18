@@ -259,6 +259,14 @@ class ProjectFactsTests(unittest.TestCase):
                                                    "origin": {"ref": "origin/main", "present": False}})
         self.assertIsNone(result["issue"])
 
+    def test_checkout_names_the_uncommitted_paths_and_count(self):
+        self.write("scratch/note.txt", "x\n")
+        result, status = self.facts()
+        self.assertEqual(status, 0, result["errors"])
+        self.assertTrue(result["checkout"]["dirty"])
+        self.assertEqual(result["checkout"]["dirty_count"], 1)
+        self.assertEqual(result["checkout"]["dirty_paths"], ["scratch/"])
+
     def test_local_default_behind_origin_is_counted(self):
         self.write("new.txt", "x\n")
         git(["add", "-A"], self.clone)
