@@ -7,6 +7,41 @@ setUpModule = _support.setUpModule
 tearDownModule = _support.tearDownModule
 
 
+class ObserveBoardTests(unittest.TestCase):
+    def test_in_flight_items_use_their_repository_checkout(self):
+        seen = []
+
+        def fake_cli(*args, cwd=None):
+            self.assertEqual(args[:2], ("queue", "select"))
+            status = next((arg.split("=", 1)[1] for arg in args
+                           if arg.startswith("--status=")), None)
+            if status == "In progress":
+                return {"complete": True, "selection": [
+                    {"number": 1, "repo": "o/b",
+                     "url": "https://github.com/o/b/issues/1"}]}, 0
+            if status == "In review":
+                return {"complete": True, "selection": [
+                    {"number": 2, "repo": "o/a",
+                     "url": "https://github.com/o/a/issues/2"}]}, 0
+            return {"complete": True, "status_counts": {"Ready": 0},
+                    "parked": [], "selection": []}, 0
+
+        def fake_observe(ref, **kwargs):
+            seen.append((str(ref), kwargs.get("cwd")))
+            return {"issue": str(ref)}
+
+        with patch("ghflow_runner.loop.observe_issue", side_effect=fake_observe):
+            board = run_queue.observe_board(
+                "o", 12, cli_fn=fake_cli, cwd="/controller",
+                checkout_for=lambda repo: f"/work/{repo}")
+        self.assertTrue(board["complete"])
+        self.assertEqual([item["status"] for item in board["in_flight"]],
+                         ["In progress", "In review"])
+        self.assertEqual(seen, [
+            ("https://github.com/o/b/issues/1", "/work/o/b"),
+            ("https://github.com/o/a/issues/2", "/work/o/a")])
+
+
 class PrepareConflictMergeTests(unittest.TestCase):
     class Result:
         def __init__(self, returncode, stdout="", stderr=""):
@@ -1121,55 +1156,7 @@ class CheckoutRepoValidationTests(unittest.TestCase):
         self.assertEqual(len(pr_state_calls), 1)
         self.assertIn("--repo=lmorchard/decafclaw", pr_state_calls[0])
 
-    def test_checkout_repo_mismatch_checks_urls_and_items(self):
-        self.assertIsNone(run_queue.checkout_repo_mismatch(None, ["https://github.com/o/r/issues/1"]))
-        self.assertIsNone(run_queue.checkout_repo_mismatch(
-            "Lmorchard/DecafClaw",
-            ["https://github.com/lmorchard/decafclaw/issues/2271"],
-        ))
-        msg = run_queue.checkout_repo_mismatch(
-            "lmorchard/ghflow",
-            [{"url": "https://github.com/lmorchard/decafclaw/issues/2271"}],
-        )
-        self.assertIsNotNone(msg)
-        self.assertIn("lmorchard/ghflow", msg)
-        self.assertIn("lmorchard/decafclaw", msg)
-
-    def test_split_out_of_repo_items_partitions_by_checkout_repo(self):
-        issues = [
-            {"repo": "lmorchard/ghflow",
-             "url": "https://github.com/lmorchard/ghflow/issues/488", "number": 488},
-            {"repo": "lmorchard/decafclaw",
-             "url": "https://github.com/lmorchard/decafclaw/issues/2271", "number": 2271},
-            # No repo field: the repository is read from the issue URL.
-            {"url": "https://github.com/lmorchard/ghflow/issues/7", "number": 7},
-            # No readable repository: the filter never drops it.
-            {"issue": "488", "number": 488},
-        ]
-        kept, skipped = run_queue.split_out_of_repo_items(issues, "lmorchard/ghflow")
-        self.assertEqual([record.get("number") for record in kept], [488, 7, 488])
-        self.assertEqual([record.get("number") for record in skipped], [2271])
-
-    def test_split_out_of_repo_items_matches_case_insensitively(self):
-        kept, skipped = run_queue.split_out_of_repo_items(
-            [{"repo": "Lmorchard/GHFlow", "url": "https://github.com/lmorchard/ghflow/issues/1"},
-             {"repo": "lmorchard/decafclaw", "url": "https://github.com/lmorchard/decafclaw/issues/2"}],
-            "lmorchard/ghflow",
-        )
-        self.assertEqual([record["repo"] for record in kept], ["Lmorchard/GHFlow"])
-        self.assertEqual([record["repo"] for record in skipped], ["lmorchard/decafclaw"])
-
-    def test_split_out_of_repo_items_needs_a_checkout_repo_to_skip(self):
-        issues = [{"repo": "lmorchard/decafclaw",
-                   "url": "https://github.com/lmorchard/decafclaw/issues/2271"}]
-        for checkout in (None, "", "   "):
-            kept, skipped = run_queue.split_out_of_repo_items(issues, checkout)
-            self.assertEqual(len(kept), 1)
-            self.assertEqual(skipped, [])
-        self.assertEqual(run_queue.split_out_of_repo_items(None, "lmorchard/ghflow"),
-                         ([], []))
-
-    def test_main_stops_in_preflight_on_direct_issue_repo_mismatch(self):
+    def test_main_stops_when_a_direct_issue_checkout_fails(self):
         facts = {"repository": {"remote": "lmorchard/ghflow", "default_branch": "main"}}
 
         def fake_cli(*args, cwd=None):
@@ -1179,10 +1166,14 @@ class CheckoutRepoValidationTests(unittest.TestCase):
                 return {"ready": True, "login": "MokaGnome"}, 0
             return {}, 0
 
+        failed = {"repo": "lmorchard/decafclaw", "path": None, "source": None,
+                  "errors": [{"part": "checkout", "repo": "lmorchard/decafclaw",
+                              "error": "clone failed: denied"}]}
         with tempfile.TemporaryDirectory() as tmp, \
              patch("ghflow_runner.loop.discover_project", return_value=("lmorchard", 6)), \
              patch("ghflow_runner.loop.acquire_run_lock"), \
              patch("ghflow_runner.loop.check_active_runs"), \
+             patch("ghflow_runner.loop.checkout_mod.resolve_checkout", return_value=failed), \
              patch("ghflow_runner.loop.dispatch_facts_refresh") as refresh, \
              patch("ghflow_runner.session.run_session") as session, \
              patch("ghflow_runner.loop.run_cli", side_effect=fake_cli):
@@ -1194,64 +1185,10 @@ class CheckoutRepoValidationTests(unittest.TestCase):
                     "--no-notebook", "--no-symbol-indexing", "--notes-dir", tmp,
                 ])
         self.assertEqual(ret, 1)
-        self.assertIn("Target repository mismatch", out.getvalue())
-        self.assertIn("lmorchard/ghflow", out.getvalue())
         self.assertIn("lmorchard/decafclaw", out.getvalue())
+        self.assertIn("clone failed: denied", out.getvalue())
         refresh.assert_not_called()
         session.assert_not_called()
-
-    def test_main_skips_board_item_from_another_repo_before_selection(self):
-        facts = {"repository": {"remote": "lmorchard/ghflow", "default_branch": "main"}}
-        board = {
-            "in_flight": [],
-            "parked": [],
-            "selection": [{
-                "number": 2271,
-                "url": "https://github.com/lmorchard/decafclaw/issues/2271",
-                "title": "Fix background",
-            }],
-        }
-
-        def fake_cli(*args, cwd=None):
-            if args == ("facts",):
-                return facts, 0
-            if args == ("identity",):
-                return {"ready": True, "login": "MokaGnome"}, 0
-            return {}, 0
-
-        def fake_observe(ref, **kwargs):
-            return {"issue": "https://github.com/lmorchard/decafclaw/issues/2271",
-                    "number": 2271, "title": "Fix background",
-                    "labels": ["triage:ready"], "state": "OPEN", "pr": None}
-
-        with tempfile.TemporaryDirectory() as tmp, \
-             patch("ghflow_runner.loop.discover_project", return_value=("lmorchard", 6)), \
-             patch("ghflow_runner.loop.acquire_run_lock"), \
-             patch("ghflow_runner.loop.check_active_runs"), \
-             patch("ghflow_runner.loop.observe_board", return_value=board), \
-             patch("ghflow_runner.loop.observe_issue", side_effect=fake_observe), \
-             patch("ghflow_runner.loop.set_board_status") as board_move, \
-             patch("ghflow_runner.session.run_session") as session, \
-             patch("ghflow_runner.loop.run_cli", side_effect=fake_cli):
-            out = io.StringIO()
-            with contextlib.redirect_stdout(out):
-                ret = runner_cli.main([
-                    "--model", "lmstudio/test", "--review-model", "lmstudio/review",
-                    "--no-notebook", "--no-symbol-indexing", "--notes-dir", tmp,
-                ])
-            monitor = json.loads((Path(tmp) / "monitor.json").read_text(encoding="utf-8"))
-        self.assertEqual(ret, 0)
-        text = out.getvalue()
-        self.assertIn("skipped: out-of-repo item", text)
-        self.assertIn("lmorchard/decafclaw", text)
-        self.assertIn("lmorchard/ghflow", text)
-        board_move.assert_not_called()
-        session.assert_not_called()
-        skips = [check for check in monitor["checks"]
-                 if check["name"] == "checkout_repo" and check["state"] == "skip"]
-        self.assertEqual(len(skips), 1)
-        self.assertIn("lmorchard/decafclaw", skips[0]["message"])
-        self.assertIn("lmorchard/ghflow", skips[0]["message"])
 
     def test_remote_implement_directive_forbids_web_tools(self):
         directive = runner_prompts.remote_implement_directive(

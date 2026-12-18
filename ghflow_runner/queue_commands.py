@@ -28,6 +28,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 
+from ghflow_core import checkouts as checkout_mod
 from ghflow_core.board import board_items, field_name
 from ghflow_core.facts import parse_remote
 from ghflow_core.queue import queue_select, queue_summary
@@ -148,10 +149,45 @@ def origin_repo(path, run=subprocess.run):
     return parse_remote(proc.stdout or "")
 
 
+def _item_checkout_detail(root, repo, run):
+    """Check one item repository's checkout: path, branch, cleanliness, and origin."""
+    root = Path(root)
+    if not root.is_dir():
+        return False, {"path": str(root), "error": "checkout directory does not exist"}
+
+    def git(*args):
+        return run(["git", "-C", str(root), *args], capture_output=True, text=True, check=False)
+
+    branch_proc = git("rev-parse", "--abbrev-ref", "HEAD")
+    branch = branch_proc.stdout.strip() if branch_proc.returncode == 0 else None
+    default_proc = git("symbolic-ref", "--short", "refs/remotes/origin/HEAD")
+    default = default_proc.stdout.strip().removeprefix("origin/") if default_proc.returncode == 0 else None
+    status_proc = git("status", "--short")
+    dirty = status_proc.stdout.splitlines() if status_proc.returncode == 0 else []
+    origin = origin_repo(root, run=run)
+    detail = {"repo": repo, "path": str(root), "branch": branch, "default_branch": default,
+              "dirty": dirty, "origin": origin, "status_exit": status_proc.returncode}
+    if not default:
+        detail["error"] = "default branch is unknown"
+    elif branch != default:
+        detail["error"] = f"checkout is on {branch}, not {default}"
+    elif status_proc.returncode != 0:
+        detail["error"] = "git status failed"
+    elif dirty:
+        detail["error"] = "working tree is dirty"
+    elif origin is None:
+        detail["error"] = f"checkout has no readable origin; expected {repo}"
+    elif origin.casefold() != repo.casefold():
+        detail["error"] = f"checkout origin is {origin}, expected {repo}"
+    detail["ok"] = not detail.get("error")
+    return detail["ok"], detail
+
+
 def queue_preflight(owner, project, checkout, out, worker_cmd=None, fast_forward=False,
                     write_aborted=False, identity_fn=None, select_fn=None,
                     run=subprocess.run, proc_root=None, skill_checkout=None, now=None,
-                    account_fn=None):
+                    account_fn=None, checkout_map=None, checkout_root=None,
+                    resolve_checkout_fn=None):
     """Check the queue launch preconditions in one deterministic command.
 
     Returns structured JSON and exits 3 at the first failed precondition. With
@@ -160,6 +196,7 @@ def queue_preflight(owner, project, checkout, out, worker_cmd=None, fast_forward
     identity_fn = identity_fn or resolve_identity
     select_fn = select_fn or queue_select
     account_fn = account_fn or (lambda identity: gh_account_login(identity, run=run))
+    resolve_checkout_fn = resolve_checkout_fn or checkout_mod.resolve_checkout
     out_path = Path(out)
     try:
         out_path.mkdir(parents=True, exist_ok=True)
@@ -341,6 +378,36 @@ def queue_preflight(owner, project, checkout, out, worker_cmd=None, fast_forward
             select_detail["error"] = "queue select returned no status counts"
     if not record("queue_select", select_ok, select_detail):
         return finish()
+
+    repos = []
+    entries = ((selection.get("selection") or []) + (selection.get("parked") or [])
+               if isinstance(selection, dict) else [])
+    for entry in entries:
+        repo = entry.get("repo") if isinstance(entry, dict) else None
+        if repo and repo.casefold() not in {known.casefold() for known in repos}:
+            repos.append(repo)
+    result["checkouts"] = []
+    for repo in repos:
+        try:
+            resolution = resolve_checkout_fn(
+                repo, checkouts=checkout_map or {}, checkout_root=checkout_root,
+                controller=str(root))
+        except (OSError, ValueError, RuntimeError) as error:
+            resolution = {"repo": repo, "path": None, "source": None,
+                          "errors": [{"error": str(error)}]}
+        if resolution.get("errors"):
+            detail = {"repo": repo, "ok": False, "path": resolution.get("path"),
+                      "source": resolution.get("source"),
+                      "error": resolution["errors"][0].get("error")}
+            result["checkouts"].append(detail)
+            record(f"checkout:{repo}", False, detail)
+            return finish()
+        path = Path(resolution["path"])
+        item_ok, detail = _item_checkout_detail(path, repo, run)
+        detail["source"] = resolution.get("source")
+        result["checkouts"].append(detail)
+        if not record(f"checkout:{repo}", item_ok, detail):
+            return finish()
     result["ok"] = True
     return result, 0
 
@@ -581,6 +648,10 @@ def add_arguments(commands):
     q_preflight.add_argument("--owner", required=True, help="project owner login")
     q_preflight.add_argument("--project", required=True, type=int, help="project number")
     q_preflight.add_argument("--checkout", required=True, help="target project checkout to verify")
+    q_preflight.add_argument("--checkout-repo", action="append", default=[], metavar="OWNER/REPO=PATH",
+                             help="map an item repository to an existing checkout; repeatable")
+    q_preflight.add_argument("--checkout-root",
+                             help="root for managed clones (default ~/.local/share/ghflow/checkouts)")
     q_preflight.add_argument("--out", required=True, help="state directory for pid files and aborted records")
     q_preflight.add_argument("--worker-cmd", help="worker executable to require")
     q_preflight.add_argument("--fast-forward", action="store_true",
@@ -648,9 +719,20 @@ def build_parser():
 
 def run_queue(args, parser):
     if args.queue_command == "preflight":
+        from .loop import load_config
+        try:
+            config = load_config()
+            checkout_map = checkout_mod.build_checkout_map(
+                args.checkout_repo, os.environ, config)
+            checkout_root = checkout_mod.build_checkout_root(
+                args.checkout_root, os.environ, config)
+        except ValueError as error:
+            parser.error(str(error))
         result, status = queue_preflight(args.owner, args.project, args.checkout, args.out,
                                          worker_cmd=args.worker_cmd, fast_forward=args.fast_forward,
-                                         write_aborted=args.write_aborted)
+                                         write_aborted=args.write_aborted,
+                                         checkout_map=checkout_map,
+                                         checkout_root=checkout_root)
     elif args.queue_command == "status":
         if bool(args.owner) != (args.project is not None):
             parser.error("--owner and --project are required together to join queue counts.")

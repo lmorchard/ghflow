@@ -12,6 +12,8 @@ Apply [Authorization](../shared/authorization.md), [Evidence](../shared/evidence
 "$GHFLOW_CLI" triage list untriaged --owner OWNER --project NUMBER
 "$GHFLOW_CLI" triage list blocked   --owner OWNER --project NUMBER
 "$GHFLOW_CLI" triage list parked    --repo OWNER/REPO
+"$GHFLOW_CLI" triage list parked    --repo OWNER/REPO --repo OTHER/REPO
+"$GHFLOW_CLI" triage list parked    --all-board-repos --owner OWNER --project NUMBER
 ```
 
 | Queue | Selects | What a pass does |
@@ -21,6 +23,8 @@ Apply [Authorization](../shared/authorization.md), [Evidence](../shared/evidence
 | `parked` | open `triage:parked` | test whether the park reason still holds |
 
 `untriaged` and `blocked` come out of the same board read and partition the unlabelled issues between them: an issue with an open edge never appears in `untriaged`. `blocked` is not label-scoped on purpose — a labelled issue holding an open edge is a contradiction worth surfacing, not hiding.
+
+For a board that spans repositories, `--all-board-repos` reads the board once and sweeps the label in every repository it holds. Each selection row keeps `repo` and `url`. Route `triage status` and every write by the issue URL, not by one subject checkout.
 
 If the queue is empty, say so and stop. An empty queue is a result, not a failure to find work.
 
@@ -37,7 +41,7 @@ Never re-classify an issue whose `triage status` reports a fresh assessment cove
 ## Start every issue with the derived state
 
 ```bash
-"$GHFLOW_CLI" triage status ISSUE --repo OWNER/REPO
+"$GHFLOW_CLI" triage status ISSUE_URL
 ```
 
 Read `bucket`, `stage`, `blockers`, `children`, `park`, `label_stale`, and `next_step` from it. This is the whole starting position; do not reconstruct it from labels.
@@ -75,7 +79,7 @@ Exits 1, 3, and 4 need no person. Exit 5 is the pass admitting a limit, and it i
 Before advancing anything to `triage:ready`, run the gate:
 
 ```bash
-"$GHFLOW_CLI" triage status ISSUE --repo OWNER/REPO --verify-evidence
+"$GHFLOW_CLI" triage status ISSUE_URL --verify-evidence
 ```
 
 `triage:ready` requires `evidence.verified`. An unverified definition is a retry, not a state: post the comment naming each citation that failed to resolve, and leave the issue `untriaged` so the next pass picks it up. Do not apply a label for it, and do not read the failure as a question for the user.
@@ -99,8 +103,8 @@ Note what this queue is *for* now: it is not "issues wearing the blocked label",
 List the queue, then start each issue from its status:
 
 ```bash
-"$GHFLOW_CLI" triage list parked --repo OWNER/REPO
-"$GHFLOW_CLI" triage status ISSUE --repo OWNER/REPO
+"$GHFLOW_CLI" triage list parked --all-board-repos --owner OWNER --project NUMBER
+"$GHFLOW_CLI" triage status ISSUE_URL
 ```
 
 A park records its reason in a comment, so `park.reason_recorded: false` means the issue has no comment at all: nothing records why, and the sweep cannot repair that alone. Collect every such issue and report the set as one batch, with number and title, for the user to annotate or relabel. Do not infer a reason, do not relabel, and do not drop one from the report. A parked parent is still judged by the parent rule below; the batch is for parks that have no other classification.

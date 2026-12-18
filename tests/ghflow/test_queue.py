@@ -81,6 +81,18 @@ class QueueSelectTests(unittest.TestCase):
         self.assertEqual((result["pages"], result["item_count"]), (2, 7))
         self.assertEqual(result["status_counts"], {"Ready": 6, "Backlog": 1})
 
+    def test_equal_priority_and_size_order_by_repository_then_number(self):
+        first = board_item(5, "Ready", "P1", "XS")
+        first["content"]["repository"] = {"nameWithOwner": "repo-b/x"}
+        first["content"]["url"] = "https://github.com/repo-b/x/issues/5"
+        second = board_item(1, "Ready", "P1", "XS")
+        second["content"]["repository"] = {"nameWithOwner": "repo-a/x"}
+        second["content"]["url"] = "https://github.com/repo-a/x/issues/1"
+        board = FakeQueueBoard([{"nodes": [first, second]}])
+        result, status = queue_select("o", 6, gh=board)
+        self.assertEqual(status, 0)
+        self.assertEqual([e["repo"] for e in result["selection"]], ["repo-a/x", "repo-b/x"])
+
     def test_missing_cursor_is_incomplete_and_returns_no_selection(self):
         board = FakeQueueBoard([{"nodes": [board_item(1, "Ready", "P1")], "info": {"hasNextPage": True, "endCursor": ""}}])
         result, status = queue_select("o", 6, gh=board)
@@ -284,6 +296,69 @@ class TriageTests(unittest.TestCase):
     def test_malformed_issues_page_is_incomplete(self):
         repo = FakeIssueRepo([{"errors": [{"message": "boom"}]}])
         result, status = triage_list("needs-attention", repo="o/r", gh=repo, **TRIAGE_DEPS)
+        self.assertEqual(status, 2)
+        self.assertFalse(result["complete"])
+
+    def test_board_category_keeps_repo_for_two_repositories(self):
+        first = triage_item(1, priority="P0")
+        second = triage_item(2, priority="P0")
+        second["content"]["repository"] = {"nameWithOwner": "p/q"}
+        second["content"]["url"] = "https://github.com/p/q/issues/2"
+        deps = {**TRIAGE_DEPS,
+                "board_items": lambda owner, project, gh: (None, [first, second], 1)}
+        result, status = triage_list("untriaged", owner="o", project=6,
+                                     gh=lambda args: self.fail(args), **deps)
+        self.assertEqual(status, 0)
+        self.assertEqual([e["repo"] for e in result["selection"]], ["o/r", "p/q"])
+        self.assertEqual([e["url"] for e in result["selection"]],
+                         ["https://github.com/o/r/issues/1", "https://github.com/p/q/issues/2"])
+
+    def test_repeated_repo_unions_label_selections(self):
+        class FakeRepos:
+            def __call__(self, args):
+                owner = next(a.split("=", 1)[1] for a in args if a.startswith("owner="))
+                name = next(a.split("=", 1)[1] for a in args if a.startswith("name="))
+                repo = f"{owner}/{name}"
+                number = 1 if repo == "o/a" else 2
+                return {"data": {"repository": {"issues": {
+                    "nodes": [{"number": number, "title": repo,
+                               "url": f"https://github.com/{repo}/issues/{number}",
+                               "state": "OPEN"}],
+                    "pageInfo": {"hasNextPage": False, "endCursor": None}}}}}
+        result, status = triage_list("needs-attention", repo=["o/a", "o/b"],
+                                     gh=FakeRepos(), **TRIAGE_DEPS)
+        self.assertEqual(status, 0)
+        self.assertEqual(result["repos"], ["o/a", "o/b"])
+        self.assertEqual([(e["repo"], e["number"]) for e in result["selection"]],
+                         [("o/a", 1), ("o/b", 2)])
+
+    def test_all_board_repos_derives_the_label_repo_set(self):
+        first = triage_item(1, priority="P0")
+        second = triage_item(2, priority="P0")
+        second["content"]["repository"] = {"nameWithOwner": "p/q"}
+        second["content"]["url"] = "https://github.com/p/q/issues/2"
+
+        class FakeRepos:
+            def __call__(self, args):
+                owner = next(a.split("=", 1)[1] for a in args if a.startswith("owner="))
+                name = next(a.split("=", 1)[1] for a in args if a.startswith("name="))
+                repo = f"{owner}/{name}"
+                return {"data": {"repository": {"issues": {
+                    "nodes": [{"number": 1, "title": repo,
+                               "url": f"https://github.com/{repo}/issues/1",
+                               "state": "OPEN"}],
+                    "pageInfo": {"hasNextPage": False, "endCursor": None}}}}}
+        deps = {**TRIAGE_DEPS,
+                "board_items": lambda owner, project, gh: (None, [first, second], 1)}
+        result, status = triage_list("needs-attention", owner="o", project=6,
+                                     all_board_repos=True, gh=FakeRepos(), **deps)
+        self.assertEqual(status, 0)
+        self.assertEqual(result["repos"], ["o/r", "p/q"])
+        self.assertEqual([e["repo"] for e in result["selection"]], ["o/r", "p/q"])
+
+    def test_all_board_repos_needs_owner_and_project(self):
+        result, status = triage_list("needs-attention", all_board_repos=True,
+                                     gh=FakeIssueRepo([{"nodes": []}]), **TRIAGE_DEPS)
         self.assertEqual(status, 2)
         self.assertFalse(result["complete"])
 

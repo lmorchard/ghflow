@@ -137,6 +137,20 @@ class WorktreeCreateTests(unittest.TestCase):
         again, status = self.create()
         self.assertEqual((status, again["action"]), (3, "exists"))
 
+    def test_refuses_an_issue_from_another_repository(self):
+        git(["remote", "set-url", "origin", "https://github.com/o/r.git"], self.clone)
+        result, status = worktree_create(
+            "https://github.com/other/repo/issues/5", "issue-5-other", cwd=self.clone,
+            parse_issue=parse_issue)
+        self.assertEqual(status, 1)
+        message = result["errors"][0]["error"]
+        self.assertIn("o/r", message)
+        self.assertIn("other/repo", message)
+        self.assertFalse((Path(self.clone) / ".claude" / "worktrees" / "issue-5-other").exists())
+        branch = subprocess.run(["git", "branch", "--list", "issue-5-other"], cwd=self.clone,
+                                capture_output=True, text=True, check=True).stdout.strip()
+        self.assertEqual(branch, "")
+
     def test_failed_setup_stops_and_exits_2(self):
         result, status = self.create(setup=["exit 4", "touch later.txt"], board=("o", 6))
         self.assertEqual(status, 2)
@@ -225,6 +239,18 @@ class WorktreeCreateTests(unittest.TestCase):
         self.assertEqual(code2, 0)
         self.assertTrue(res2["ready"])
         self.assertEqual(res2["action"], "reused")
+
+    def test_prepare_refuses_an_issue_from_another_repository(self):
+        git(["remote", "set-url", "origin", "https://github.com/o/r.git"], self.clone)
+        result, status = worktree_prepare(
+            "https://github.com/other/repo/issues/5", branch="issue-5-other", cwd=self.clone,
+            parse_issue=parse_issue)
+        self.assertEqual(status, 1)
+        self.assertFalse(result["ready"])
+        message = result["errors"][0]["error"]
+        self.assertIn("o/r", message)
+        self.assertIn("other/repo", message)
+        self.assertFalse((Path(self.clone) / ".claude" / "worktrees" / "issue-5-other").exists())
 
     def test_prepare_accepts_a_base_branch(self):
         git(["checkout", "-q", "-b", "base-feature"], self.clone)

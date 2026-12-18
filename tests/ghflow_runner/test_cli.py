@@ -8,6 +8,18 @@ setUpModule = _support.setUpModule
 tearDownModule = _support.tearDownModule
 
 
+class ExcludeTests(unittest.TestCase):
+    def test_accepts_numbers_repository_keys_and_urls(self):
+        self.assertEqual(
+            runner_cli.parse_exclude(
+                "12, lmorchard/ghflow#593, https://github.com/o/b/issues/7"),
+            [12, "lmorchard/ghflow#593", "o/b#7"])
+
+    def test_rejects_an_unparseable_entry(self):
+        with self.assertRaises(ValueError):
+            runner_cli.parse_exclude("not-an-issue")
+
+
 class RunLockTests(unittest.TestCase):
     def setUp(self):
         # acquire_run_lock reuses a lock this process already holds; start each test without one.

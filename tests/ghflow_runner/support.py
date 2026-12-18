@@ -119,6 +119,7 @@ _SAVED_PROVIDERS_ENV = None
 _CONFIG_DIR = None
 _SAVED_CONFIG_PATH = None
 _PROBE_PATCH = None
+_CHECKOUT_PATCH = None
 
 
 def setUpModule():
@@ -132,7 +133,7 @@ def setUpModule():
     reads (or is affected by) the operator's real ~/.config/ghflow/ghflow.json.
     Tests that exercise the file point GHFLOW_CONFIG_PATH at their own path.
     """
-    global _LOCK_DIR, _SAVED_LOCK_ENV, _SAVED_PROVIDERS_ENV, _CONFIG_DIR, _SAVED_CONFIG_PATH, _PROBE_PATCH
+    global _LOCK_DIR, _SAVED_LOCK_ENV, _SAVED_PROVIDERS_ENV, _CONFIG_DIR, _SAVED_CONFIG_PATH, _PROBE_PATCH, _CHECKOUT_PATCH
     _LOCK_DIR = tempfile.TemporaryDirectory()
     _SAVED_LOCK_ENV = os.environ.get("GHFLOW_RUNNER_LOCK")
     os.environ["GHFLOW_RUNNER_LOCK"] = str(Path(_LOCK_DIR.name) / "runner.lock")
@@ -143,10 +144,20 @@ def setUpModule():
     run_queue.GHFLOW_CONFIG_PATH = Path(_CONFIG_DIR.name) / "ghflow.json"
     _PROBE_PATCH = patch("ghflow_runner.loop.monitor_mod.probe_model", return_value=True)
     _PROBE_PATCH.start()
+    # Unit tests drive a fake board and transport. Give every item the
+    # controller checkout; tests that exercise resolution patch this locally.
+    _CHECKOUT_PATCH = patch(
+        "ghflow_runner.loop.checkout_mod.resolve_checkout",
+        side_effect=lambda repo, **kwargs: {
+            "repo": repo, "path": os.getcwd(), "source": "controller", "errors": []})
+    _CHECKOUT_PATCH.start()
 
 
 def tearDownModule():
-    global _PROBE_PATCH
+    global _PROBE_PATCH, _CHECKOUT_PATCH
+    if _CHECKOUT_PATCH is not None:
+        _CHECKOUT_PATCH.stop()
+        _CHECKOUT_PATCH = None
     if _PROBE_PATCH is not None:
         _PROBE_PATCH.stop()
         _PROBE_PATCH = None

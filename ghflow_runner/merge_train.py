@@ -8,16 +8,18 @@ core functions in ``ghflow/commands/pr.py``.
 """
 
 import argparse
+import json
 import os
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
 
+from ghflow_core import checkouts as checkout_mod
 from ghflow_core.merge_train import (
     CONFLICT_PARK_REASON,
     coordinate_merge_train,
-    discover_board_prs,
+    discover_board_pr_groups,
     pr_number,
     repo_from_cwd,
 )
@@ -56,16 +58,20 @@ def build_repair_command(args, issue_url):
         cmd += ["--local-provider", prov]
     if getattr(args, "allow_remote_models", False):
         cmd += ["--allow-remote-models"]
+    for entry in (getattr(args, "checkout_repo", None) or []):
+        cmd += ["--checkout-repo", str(entry)]
+    if getattr(args, "checkout_root", None):
+        cmd += ["--checkout-root", str(args.checkout_root)]
     if getattr(args, "no_notebook", False):
         cmd += ["--no-notebook"]
     return cmd
 
 
 def sync_checkout_for_repair(args, *, checkout=None, run=subprocess.run):
-    """Fast-forward the controller checkout to origin before a repair sub-run.
+    """Fast-forward the train's repository checkout to origin before a repair.
 
-    The merge train advances ``origin/<default>`` by merging PRs, but the
-    controller checkout stays where it was. Every repair is a fresh
+    The merge train advances ``origin/<default>`` by merging PRs, but that
+    repository's checkout stays where it was. Every repair is a fresh
     ``run_queue --issue ... --once`` whose preflight stops on
     ``checkout_current`` ("The local default branch is not at origin"), so
     without this the first merge makes every later repair fail preflight and
@@ -76,7 +82,7 @@ def sync_checkout_for_repair(args, *, checkout=None, run=subprocess.run):
     then fails preflight exactly as it did before, with the guard's clear
     reason -- never worse than the pre-fix behaviour).
     """
-    root = str(checkout or os.getcwd())
+    root = str(checkout or getattr(args, "checkout", None) or os.getcwd())
 
     def git(*argv):
         return run(["git", "-C", root, *argv], capture_output=True, text=True)
@@ -155,35 +161,85 @@ def park_conflict(args, issue_url, pr_ref, reason, *, notes_dir=None):
 
 
 def run_from_queue_args(queue_args, *, model, review_model, owner=None, project=None,
-                        worker_cmd=None, worker_descriptor=None):
-    """Bridge ``run_queue.py --merge-train`` into the shared coordinator."""
-    repo = getattr(queue_args, "repo", None) or repo_from_cwd()
-    if not repo:
-        print("[merge-train] could not determine repository; pass --repo OWNER/NAME.", file=sys.stderr)
-        return 1
+                        worker_cmd=None, worker_descriptor=None,
+                        checkout_map=None, checkout_root=None):
+    """Bridge ``run_queue.py --merge-train`` into the shared coordinator.
+
+    Run one train per repository, sequentially. Each train holds that
+    repository's single-flight lock. A conflict in one group is reported and
+    does not discard the other groups' results.
+    """
+    if checkout_map is None:
+        checkout_map = checkout_mod.build_checkout_map(
+            getattr(queue_args, "checkout_repo", None) or [], os.environ, {})
+    if checkout_root is None:
+        checkout_root = checkout_mod.build_checkout_root(
+            getattr(queue_args, "checkout_root", None), os.environ, {})
+    repo_filter = getattr(queue_args, "repo", None)
     refs = list(getattr(queue_args, "pr", None) or [])
-    if not refs:
+    if refs:
+        repo = repo_filter or repo_from_cwd()
+        if not repo:
+            print("[merge-train] could not determine repository; pass --repo OWNER/NAME.",
+                  file=sys.stderr)
+            return 1
+        groups = [{"repo": repo, "items": refs}]
+    else:
         if not owner or project is None:
             print("[merge-train] no --pr and no project board; cannot discover the In review PRs.",
                   file=sys.stderr)
             return 1
-        refs = discover_board_prs(repo, owner, project)
-        if refs is None:
+        groups = discover_board_pr_groups(owner, project, repo=repo_filter)
+        if groups is None:
             print("[merge-train] could not read the board's In review PRs; refusing to run.",
                   file=sys.stderr)
             return 1
-        if not refs:
+        if not groups:
             print("[merge-train] the board has no open In review PRs.", flush=True)
             return 0
-    ns = ns_from_queue_args(
-        queue_args, repo=repo, model=model, review_model=review_model,
-        owner=owner, project=project, worker_cmd=worker_cmd,
-        worker_descriptor=worker_descriptor)
-    return coordinate_merge_train(ns, refs, repair_fn=run_repair, park_fn=park_conflict)
+
+    aggregate = 0
+    results = []
+    for group in groups:
+        repo = str(group.get("repo") or "")
+        if "/" not in repo:
+            print(f"[merge-train] invalid repository {repo!r}; refusing to run.", file=sys.stderr)
+            return 1
+        resolution = checkout_mod.resolve_checkout(
+            repo, checkouts=checkout_map, checkout_root=checkout_root,
+            controller=os.getcwd())
+        if resolution["errors"]:
+            detail = resolution["errors"][0].get("error")
+            print(f"[merge-train] checkout for {repo} failed: {detail}", file=sys.stderr)
+            return 1
+        checkout = resolution["path"]
+        ns = ns_from_queue_args(
+            queue_args, repo=repo, model=model, review_model=review_model,
+            owner=owner, project=project, worker_cmd=worker_cmd,
+            worker_descriptor=worker_descriptor, checkout=checkout)
+        print(f"[merge-train] repository {repo}: checkout {checkout} "
+              f"({resolution['source']}).", flush=True)
+        if not group.get("items"):
+            print(f"[merge-train] repository {repo}: every In review issue has merge:hold.",
+                  flush=True)
+            results.append({"repo": repo, "status": 0, "items": []})
+            continue
+        group_status = coordinate_merge_train(
+            ns, group["items"], repair_fn=run_repair, park_fn=park_conflict)
+        results.append({"repo": repo, "status": group_status, "items": group["items"]})
+        print(json.dumps({"repo": repo, "status": group_status}, indent=2), flush=True)
+        if group_status == 1:
+            aggregate = 1
+        elif group_status != 0 and group_status != 3 and aggregate == 0:
+            aggregate = 1
+        elif group_status == 3 and aggregate == 0:
+            aggregate = 3
+    print(json.dumps({"merge_train": results}, indent=2), flush=True)
+    return aggregate
 
 
 def ns_from_queue_args(queue_args, *, repo, model, review_model, owner=None, project=None,
-                       worker_cmd=None, worker_descriptor=None):
+                       worker_cmd=None, worker_descriptor=None, checkout=None):
     """Build the coordinator's args namespace from the controller's parsed args."""
     return argparse.Namespace(
         repo=repo,
@@ -209,4 +265,7 @@ def ns_from_queue_args(queue_args, *, repo, model, review_model, owner=None, pro
         local_provider=list(getattr(queue_args, "local_provider", None) or []),
         allow_remote_models=getattr(queue_args, "allow_remote_models", False),
         no_notebook=getattr(queue_args, "no_notebook", False),
+        checkout=checkout,
+        checkout_repo=list(getattr(queue_args, "checkout_repo", None) or []),
+        checkout_root=getattr(queue_args, "checkout_root", None),
     )

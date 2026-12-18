@@ -41,6 +41,7 @@ from .workspace import (
     worktree_snapshot,
     worktree_status,
 )
+from ghflow_core import checkouts as checkout_mod
 from ghflow_core import observe as observe_core
 from ghflow_core import replan as replan_core
 from ghflow_core.facts import strip_jsonc
@@ -125,6 +126,18 @@ SETTINGS = {
         "kind": "path",
         "default": None,
         "absent": "defaults to ~/.local/state/ghflow/runner.lock",
+    },
+    "checkouts": {
+        "env": checkout_mod.CHECKOUTS_ENV,
+        "kind": "object",
+        "default": {},
+        "absent": "each item repository falls back to the controller checkout or a managed clone",
+    },
+    "checkout_root": {
+        "env": checkout_mod.CHECKOUT_ROOT_ENV,
+        "kind": "path",
+        "default": str(checkout_mod.DEFAULT_CHECKOUT_ROOT),
+        "absent": "managed clones go under ~/.local/share/ghflow/checkouts",
     },
     "no_model_unload": {
         "env": "GHFLOW_NO_MODEL_UNLOAD",
@@ -1063,56 +1076,6 @@ def repo_from_github_url(url):
     return match.group(1) if match else None
 
 
-def checkout_repo_mismatch(checkout_repo, target_refs):
-    """Return an error when target issue refs belong to another repo than checkout_repo."""
-    checkout_norm = str(checkout_repo or "").strip()
-    if not checkout_norm:
-        return None
-    mismatched = []
-    for ref in target_refs or ():
-        if isinstance(ref, dict):
-            repo = ref.get("repo") or repo_from_github_url(ref.get("url") or ref.get("issue"))
-        else:
-            repo = repo_from_github_url(ref)
-        if repo and repo.lower() != checkout_norm.lower() and repo not in mismatched:
-            mismatched.append(repo)
-    if not mismatched:
-        return None
-    targets = ", ".join(f"`{repo}`" for repo in mismatched)
-    return (
-        f"Target repository mismatch: current checkout is `{checkout_norm}`, "
-        f"but target issue(s) belong to {targets}. "
-        "Run bin/ghflow-runner from a checkout of the target repository."
-    )
-
-
-def split_out_of_repo_items(issues, checkout_repo):
-    """Return ``(kept, skipped)`` issue records for one checkout repository.
-
-    A record is skipped when its repository differs from ``checkout_repo``;
-    the board can hold items from more than one repository, and only the
-    checkout's own items may reach a session (#500). The comparison is
-    case-insensitive, like ``checkout_repo_mismatch``. An empty
-    ``checkout_repo`` skips nothing: without a known checkout repository
-    there is nothing to compare against. Records without a readable
-    repository are kept, so this filter never drops an item it cannot place.
-    """
-    checkout_norm = str(checkout_repo or "").strip()
-    if not checkout_norm:
-        return list(issues or []), []
-    kept, skipped = [], []
-    for record in issues or []:
-        if isinstance(record, dict):
-            repo = record.get("repo") or repo_from_github_url(record.get("url") or record.get("issue"))
-        else:
-            repo = repo_from_github_url(record)
-        if repo and repo.lower() != checkout_norm.lower():
-            skipped.append(record)
-        else:
-            kept.append(record)
-    return kept, skipped
-
-
 TRANSIENT_MERGE_MARKERS = (
     "502", "503", "504", "bad gateway", "service unavailable", "gateway timeout",
     "connection reset", "connection refused", "timed out", "timeout",
@@ -1385,11 +1348,13 @@ def parked_pr_url(state, published=None, cli_fn=run_cli, cwd=None):
     return ((refreshed.get("pr") or {}).get("url")) or ""
 
 
-def observe_board(owner, project, cli_fn=run_cli, cwd=None):
+def observe_board(owner, project, cli_fn=run_cli, cwd=None, checkout_for=None):
     """Read the whole board and categorize in-flight, parked, and ready items.
 
     ``complete`` is false when a required board read failed, so the caller can
     refuse to dispatch instead of treating a failed read as an empty queue.
+    ``checkout_for`` maps an item repository to its checkout, so an item from
+    another repository is observed from its own checkout.
     """
     q_sel, q_code = cli_fn("queue", "select", "--owner", owner, "--project", str(project), cwd=cwd)
     q_sel = q_sel if isinstance(q_sel, dict) else {}
@@ -1406,7 +1371,16 @@ def observe_board(owner, project, cli_fn=run_cli, cwd=None):
             complete = False
             errors.append({"part": col, "error": f"queue select exited {col_code} without a complete column"})
         for it in col_data.get("selection") or []:
-            st = observe_issue(it.get("url") or it.get("number"), cli_fn=cli_fn, cwd=cwd)
+            item_cwd = cwd
+            repo = it.get("repo") or repo_from_github_url(it.get("url"))
+            if checkout_for and repo:
+                try:
+                    item_cwd = checkout_for(repo)
+                except Exception as error:
+                    complete = False
+                    errors.append({"part": repo, "error": str(error)})
+                    continue
+            st = observe_issue(it.get("url") or it.get("number"), cli_fn=cli_fn, cwd=item_cwd)
             st["status"] = col
             in_flight.append(st)
     counts = q_sel.get("status_counts")
@@ -1520,7 +1494,7 @@ def scheduler_issue_record(state, board_fields=None, cli_fn=run_cli, cwd=None, b
 def acquire_runner_snapshot(*, kind, owner=None, project=None, issue=None, parents=(),
                             exclude=(), stopped=(), require_labels=(), exclude_labels=(),
                             auto_merge=False, correction_limit=CORRECTION_LIMIT,
-                            cwd=None, cli_fn=None, observe_issue_fn=None,
+                            cwd=None, checkout_for=None, cli_fn=None, observe_issue_fn=None,
                             observe_board_fn=None, observe_parent_fn=None,
                             board_index_fn=None, prefetched=None,
                             cache_path=None, cache_max_age=state_cache.DEFAULT_MAX_AGE,
@@ -1579,7 +1553,7 @@ def acquire_runner_snapshot(*, kind, owner=None, project=None, issue=None, paren
         "project": project,
         "issue": str(issue) if issue is not None else None,
         "parents": [str(parent) for parent in parents],
-        "exclude": sorted({int(value) for value in exclude}),
+        "exclude": scheduler.normalize_exclude(exclude),
         "stopped": sorted({int(value) for value in stopped}),
         "require_labels": [label for label in require_labels if label],
         "exclude_labels": [label for label in exclude_labels if label],
@@ -1587,15 +1561,38 @@ def acquire_runner_snapshot(*, kind, owner=None, project=None, issue=None, paren
     board_fields = {}
     blocker_cache = {}
     board_counts = None
+
+    def resolve_item_cwd(ref=None, repo=None):
+        """Return the checkout for one item, or ``(None, error)``."""
+        if not checkout_for:
+            return cwd, None
+        repo = repo or repo_from_github_url(ref)
+        if not repo:
+            return cwd, None
+        try:
+            return checkout_for(repo), None
+        except Exception as error:
+            return None, str(error)
+
     if kind == "issue":
-        state = cached(issue) or observe_issue_fn(issue, cli_fn=cli_fn, cwd=cwd)
-        issues.append(scheduler_issue_record(state, cli_fn=cli_fn, cwd=cwd,
-                                             blocker_cache=blocker_cache))
+        scope_cwd, scope_error = resolve_item_cwd(issue)
+        if scope_error:
+            errors.append({"part": str(issue), "error": scope_error})
+            complete = False
+        else:
+            state = cached(issue) or observe_issue_fn(issue, cli_fn=cli_fn, cwd=scope_cwd)
+            issues.append(scheduler_issue_record(state, cli_fn=cli_fn, cwd=scope_cwd,
+                                                 blocker_cache=blocker_cache))
     elif kind == "parent":
         board_fields = board_index_fn(owner, project, cli_fn=cli_fn) if owner and project else {}
         for parent_ref in parents:
+            scope_cwd, scope_error = resolve_item_cwd(parent_ref)
+            if scope_error:
+                errors.append({"part": f"parent {parent_ref}", "error": scope_error})
+                complete = False
+                continue
             try:
-                parent_data = observe_parent_fn(parent_ref, cwd=cwd)
+                parent_data = observe_parent_fn(parent_ref, cwd=scope_cwd)
             except Exception as error:
                 errors.append({"part": f"parent {parent_ref}", "error": str(error)})
                 complete = False
@@ -1603,15 +1600,16 @@ def acquire_runner_snapshot(*, kind, owner=None, project=None, issue=None, paren
             for child in parent_data.get("children") or []:
                 children.append(child)
                 ref = child.get("url") or child.get("number")
-                state = cached(ref) or observe_issue_fn(ref, cli_fn=cli_fn, cwd=cwd)
+                state = cached(ref) or observe_issue_fn(ref, cli_fn=cli_fn, cwd=scope_cwd)
                 state.setdefault("state", child.get("state"))
                 state.setdefault("title", child.get("title"))
                 fields = board_fields.get(child.get("number")) or {}
                 issues.append(scheduler_issue_record(state, board_fields=fields,
-                                                     cli_fn=cli_fn, cwd=cwd,
+                                                     cli_fn=cli_fn, cwd=scope_cwd,
                                                      blocker_cache=blocker_cache))
     else:
-        board = observe_board_fn(owner, project, cli_fn=cli_fn, cwd=cwd)
+        board = observe_board_fn(owner, project, cli_fn=cli_fn, cwd=cwd,
+                                 checkout_for=checkout_for)
         complete = bool(board.get("complete", True))
         errors.extend(board.get("errors") or [])
         counts = board.get("status_counts")
@@ -1624,26 +1622,36 @@ def acquire_runner_snapshot(*, kind, owner=None, project=None, issue=None, paren
             if not ref or ref in seen:
                 continue
             seen.add(ref)
+            item_path, item_error = resolve_item_cwd(ref, item.get("repo"))
+            if item_error:
+                errors.append({"part": str(ref), "error": item_error})
+                complete = False
+                continue
             fields = board_fields.get(item.get("number")) or {}
             if fields.get("status") is None:
                 fields = {**fields, "status": item.get("status")}
             observed = cached(ref) or item
             issues.append(scheduler_issue_record(observed, board_fields=fields,
-                                                 cli_fn=cli_fn, cwd=cwd,
+                                                 cli_fn=cli_fn, cwd=item_path,
                                                  blocker_cache=blocker_cache))
         for item in board.get("selection") or []:
             ref = item_identity(item)
             if not ref or ref in seen:
                 continue
             seen.add(ref)
+            item_path, item_error = resolve_item_cwd(ref, item.get("repo"))
+            if item_error:
+                errors.append({"part": str(ref), "error": item_error})
+                complete = False
+                continue
             ref = item.get("url") or item.get("issue") or item.get("number")
-            state = cached(ref) or observe_issue_fn(ref, cli_fn=cli_fn, cwd=cwd)
+            state = cached(ref) or observe_issue_fn(ref, cli_fn=cli_fn, cwd=item_path)
             fields = board_fields.get(item.get("number")) or {
                 key: item.get(key) for key in ("priority", "size")}
             if fields.get("status") is None:
                 fields = {**fields, "status": "Ready"}
             issues.append(scheduler_issue_record(state, board_fields=fields,
-                                                 cli_fn=cli_fn, cwd=cwd,
+                                                 cli_fn=cli_fn, cwd=item_path,
                                                  blocker_cache=blocker_cache))
     for record in issues:
         if not record["evidence_complete"]:
@@ -3781,7 +3789,7 @@ def refusal_reason_lines(refusals):
 def format_run_summary(records, park_failures, notes_dir, start_time, cwd=None, facts_refresh=None,
                        session_monitor=None, model_note=None, remote_workspace=False,
                        board_reconcile=None, stop_reason=None, queue_note=None,
-                       no_action_reasons=None):
+                       no_action_reasons=None, checkouts=None):
     """Render the run's deliveries, parked items, worktree state, and token totals."""
     lines = ["", "## Run summary", ""]
     if model_note:
@@ -3857,6 +3865,14 @@ def format_run_summary(records, park_failures, notes_dir, start_time, cwd=None, 
                     str(record.get("last_tool") or "-"),
                     "yes" if record.get("cap_hit") else "no",
                 ]) + " |")
+        lines.append("")
+    if checkouts:
+        lines += ["## Checkouts", "",
+                  "| Repository | Path | Source |",
+                  "| --- | --- | --- |"]
+        for entry in sorted(checkouts, key=lambda item: str(item.get("repo") or "").casefold()):
+            lines.append(f"| {entry.get('repo')} | `{entry.get('path')}` | "
+                         f"{entry.get('source') or 'unknown'} |")
         lines.append("")
     if facts_refresh:
         lines += ["## Project facts refresh", ""]
@@ -4305,12 +4321,21 @@ def run(args, raw_argv, exclude, parser):
         parser.error(str(error))
     resolved_cmd = descriptor.cmd
     print(f"[{time.strftime('%X')}] {descriptor.diagnostic()}", flush=True)
+    try:
+        checkout_config = load_config()
+        checkout_map = checkout_mod.build_checkout_map(
+            args.checkout_repo, os.environ, checkout_config)
+        checkout_root = checkout_mod.build_checkout_root(
+            args.checkout_root, os.environ, checkout_config)
+    except ValueError as error:
+        parser.error(str(error))
     if args.merge_train:
         from . import merge_train as merge_train_runner
         return merge_train_runner.run_from_queue_args(
             args, model=model, review_model=review_model,
             owner=owner, project=project, worker_cmd=resolved_cmd,
             worker_descriptor=json.dumps(descriptor.as_config()),
+            checkout_map=checkout_map, checkout_root=checkout_root,
         )
     options = {
         "model": model, "review_model": review_model,
@@ -4348,6 +4373,28 @@ def run(args, raw_argv, exclude, parser):
     )
     options["monitor"] = session_monitor
     options["monitor_interval"] = args.monitor_interval
+    base_options = options
+    controller_checkout = options["cwd"]
+    checkout_cache = {}
+
+    def resolve_checkout_for(repo):
+        """Resolve one issue repository once, and stop on a named failure."""
+        key = str(repo or "").strip().casefold()
+        if not key or "/" not in key:
+            raise RuntimeError("The issue repository is unknown; cannot choose a checkout.")
+        if key in checkout_cache:
+            return checkout_cache[key]["path"]
+        resolution = checkout_mod.resolve_checkout(
+            repo, checkouts=checkout_map, checkout_root=checkout_root,
+            controller=controller_checkout)
+        if resolution["errors"]:
+            error = resolution["errors"][0]
+            raise RuntimeError(f"Checkout for `{repo}` failed: {error.get('error')}")
+        checkout_cache[key] = resolution
+        print(f"[{time.strftime('%X')}] Checkout for {repo}: {resolution['path']} "
+              f"({resolution['source']})", flush=True)
+        return resolution["path"]
+
     risk_observer = None
     if args.observe_risk:
         risk_policy = load_risk_policy(args.risk_policy)
@@ -4463,15 +4510,21 @@ def run(args, raw_argv, exclude, parser):
     if parents:
         preflight_targets.extend(parents)
     if args.repo:
-        preflight_targets.append({"repo": args.repo})
-    repo_mismatch = checkout_repo_mismatch(checkout_repo, preflight_targets)
-    if repo_mismatch:
-        session_monitor.add("checkout_repo", "preflight", monitor_mod.STOP, monitor_mod.FAIL,
-                            repo_mismatch, {"checkout_repo": checkout_repo})
-        session_monitor.write(force=True)
-        print(session_monitor.status_line(), flush=True)
-        print(f"[{time.strftime('%X')}] {repo_mismatch}", flush=True)
-        return 1
+        preflight_targets.append(args.repo)
+    for ref in preflight_targets:
+        repo = ref.get("repo") if isinstance(ref, dict) else repo_from_github_url(ref)
+        if not repo:
+            continue
+        try:
+            resolve_checkout_for(repo)
+        except RuntimeError as error:
+            message = str(error)
+            session_monitor.add("checkout_repo", "preflight", monitor_mod.STOP,
+                                monitor_mod.FAIL, message, {"repo": repo})
+            session_monitor.write(force=True)
+            print(session_monitor.status_line(), flush=True)
+            print(f"[{time.strftime('%X')}] {message}", flush=True)
+            return 1
     stale_note = stale_facts_warning(facts_out)
     facts_refresh = None
     if stale_note:
@@ -4640,10 +4693,6 @@ def run(args, raw_argv, exclude, parser):
     # #513: the refusal reasons of the last complete observation, so the run
     # summary can state why each issue had no executable action.
     last_refusals = None
-    # #500: out-of-repo board items are skipped at selection; this set makes
-    # the skip notice and monitor entry appear once per item, not once per
-    # observation.
-    out_of_repo_announced = set()
     # #498: the last queue-scope board column counts, for the closing note;
     # and a flag that makes the observation after an idle-wait pickup fresh,
     # so a warm state cache cannot hide the promoted item.
@@ -4654,6 +4703,7 @@ def run(args, raw_argv, exclude, parser):
     # a chosen action starts a new stall episode.
     merge_retries = 0
     while True:
+        options = base_options
         if session_monitor.stopped:
             run_stop_reason = "monitor stop"
             break
@@ -4680,33 +4730,6 @@ def run(args, raw_argv, exclude, parser):
             kind, scope_args = "queue", {}
             parent_ref = None
             active_issue = None
-
-        def reject_out_of_repo(snapshot):
-            # #500: the board holds items from more than one repository. Only
-            # this checkout's own items may reach a session: drop the others
-            # at selection time, announce each skip once, and let the run
-            # continue with the remaining work.
-            kept, skipped = split_out_of_repo_items(snapshot.get("issues") or [],
-                                                     checkout_repo)
-            if not skipped:
-                return snapshot
-            snapshot["issues"] = kept
-            for record in skipped:
-                ref = issue_key(record) or "unknown item"
-                if ref in out_of_repo_announced:
-                    continue
-                out_of_repo_announced.add(ref)
-                repo = ((record.get("repo") if isinstance(record, dict) else None)
-                        or repo_from_github_url((record.get("url") or record.get("issue"))
-                                                if isinstance(record, dict) else record))
-                message = (f"skipped: out-of-repo item {ref}: item belongs to `{repo}`, "
-                           f"checkout is `{checkout_repo}`; not selected.")
-                print(f"[{time.strftime('%X')}] {message}", flush=True)
-                session_monitor.add("checkout_repo", "selection", monitor_mod.INFO,
-                                    monitor_mod.SKIP, message,
-                                    {"checkout_repo": checkout_repo,
-                                     "item_repo": repo, "issue": ref})
-            return snapshot
 
         def hold_issue(number):
             """Hold an issue and drop its stale fingerprint so it is re-recorded."""
@@ -4744,9 +4767,10 @@ def run(args, raw_argv, exclude, parser):
                 exclude=exclude, stopped=stopped_issues,
                 require_labels=require_labels, exclude_labels=exclude_labels,
                 auto_merge=args.auto_merge, correction_limit=CORRECTION_LIMIT,
-                cwd=options.get("cwd"), prefetched=prefetch,
+                cwd=options.get("cwd"), checkout_for=resolve_checkout_for,
+                prefetched=prefetch,
                 cache_path=args.state_cache if use_cache else None, **scope_args)
-            return reconcile_held(reject_out_of_repo(snapshot))
+            return reconcile_held(snapshot)
 
         def note_scope(state):
             remember_scope(state.get("issues") or [])
@@ -4805,16 +4829,6 @@ def run(args, raw_argv, exclude, parser):
 
         decision = scheduler.decide(snapshot)
         if not decision.get("complete"):
-            scope_mismatch = checkout_repo_mismatch(checkout_repo,
-                                                    snapshot.get("issues") or [])
-            if scope_mismatch:
-                session_monitor.add("checkout_repo", "selection", monitor_mod.STOP,
-                                    monitor_mod.FAIL, scope_mismatch,
-                                    {"checkout_repo": checkout_repo})
-                session_monitor.write(force=True)
-                print(session_monitor.status_line(), flush=True)
-                print(f"[{time.strftime('%X')}] {scope_mismatch}", flush=True)
-                return 1
             message = observation_error_message(decision)
             for attempt in range(1, OBSERVATION_RETRIES + 1):
                 print(f"[{time.strftime('%X')}] Observation incomplete: {message}; "
@@ -4945,14 +4959,30 @@ def run(args, raw_argv, exclude, parser):
         if issue_ref not in visited:
             visited.append(issue_ref)
 
-        item_mismatch = checkout_repo_mismatch(checkout_repo, [issue_record])
-        if item_mismatch:
-            session_monitor.add("checkout_repo", "selection", monitor_mod.STOP, monitor_mod.FAIL,
-                                item_mismatch, {"checkout_repo": checkout_repo})
+        repo = issue_record.get("repo") or repo_from_github_url(issue_ref)
+        try:
+            item_checkout = resolve_checkout_for(repo)
+        except RuntimeError as error:
+            message = str(error)
+            session_monitor.add("checkout_repo", "selection", monitor_mod.STOP,
+                                monitor_mod.FAIL, message,
+                                {"repo": repo, "issue": issue_ref})
             session_monitor.write(force=True)
             print(session_monitor.status_line(), flush=True)
-            print(f"[{time.strftime('%X')}] {item_mismatch}", flush=True)
+            print(f"[{time.strftime('%X')}] HALT: {message}", flush=True)
             return 1
+        same_repo = bool(checkout_repo and repo
+                         and str(repo).casefold() == str(checkout_repo).casefold())
+        item_options = {**base_options, "cwd": item_checkout,
+                        "checkout": item_checkout, "repo": repo}
+        item_facts_refresh = facts_refresh if (same_repo or not checkout_repo) else None
+        if not same_repo and checkout_repo:
+            # The controller's refreshed facts path and notes describe another
+            # repository. The item session reads its own worktree's project file.
+            item_options.pop("facts_path", None)
+        options = item_options
+        item_stale_note = stale_note if (same_repo or not checkout_repo) else None
+        item_generated_paths = generated_paths if (same_repo or not checkout_repo) else []
 
         state = action_state(issue_record)
         print(f"[{time.strftime('%X')}] Selected action: {issue_ref} {step}", flush=True)
@@ -5286,8 +5316,8 @@ def run(args, raw_argv, exclude, parser):
             parent_children=(snapshot.get("children") if kind == "parent" else None),
             max_turns=args.max_turns,
             selected_models=selected_models, local_providers=local_providers,
-            stale_note=stale_note, facts_refresh=facts_refresh,
-            generated_paths=generated_paths, remaining_minutes=remaining_minutes,
+            stale_note=item_stale_note, facts_refresh=item_facts_refresh,
+            generated_paths=item_generated_paths, remaining_minutes=remaining_minutes,
             correction_limit=CORRECTION_LIMIT,
             deadline_time=deadline_time, floor_minutes=args.floor,
             last_release=((recovery or {}).get("release") or {}).get("url"),
@@ -5369,6 +5399,7 @@ def run(args, raw_argv, exclude, parser):
         if args.once or direct_issue:
             break
 
+    options = base_options
     # Finalize one truthful result for every issue in the authorized scope.
     review_marked = set()
     for key, record in scope_issues.items():
@@ -5474,13 +5505,18 @@ def run(args, raw_argv, exclude, parser):
             queue_note = (f"Queue empty: {backlog} in Backlog. Promote an item "
                           f"with: \"$GHFLOW_CLI\" board set-status ISSUE_URL --owner {owner} "
                           f"--project {project} --status \"Ready\"")
+    checkout_rows = [
+        {"repo": value.get("repo"), "path": value.get("path"), "source": value.get("source")}
+        for value in checkout_cache.values() if value.get("path")
+    ]
     print(format_run_summary(delivery_records, park_failures, notes_dir, start_time,
                              options.get("cwd"), facts_refresh=facts_refresh,
                              session_monitor=session_monitor, model_note=model_note,
                              remote_workspace=worker_owns_workspace(options),
                              board_reconcile=reconcile, stop_reason=run_stop_reason,
                              queue_note=queue_note,
-                             no_action_reasons=refusal_reason_lines(last_refusals)),
+                             no_action_reasons=refusal_reason_lines(last_refusals),
+                             checkouts=checkout_rows),
           flush=True)
     notebook.finish(delivered, park_failures, stop_reason=run_stop_reason,
                     toil_report=toil_report,
