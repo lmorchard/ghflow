@@ -16,11 +16,15 @@ The optional run notebook and its best-effort checkpoints remain diagnostic.
 They are not a durable write.
 """
 
+import json
 import re
 import shutil
 import tempfile
+import time
 from pathlib import Path
 from urllib.parse import urlparse
+
+from ghflow_core.transport import transient_github_error
 
 
 START_HEADING = "## Action started"
@@ -362,34 +366,86 @@ def _post_comment(cli_fn, issue, text, cwd=None):
         shutil.rmtree(tmp, ignore_errors=True)
 
 
-def post_required(cli_fn, issue, text, operation, cwd=None):
-    """Post one required record and read it back.
+# A transient write failure is retried before the run halts. A GitHub secondary
+# rate limit or a 5xx says nothing about whether the record is writable, and a
+# halted run loses the rest of the night (2026-12-18 06:49Z: the continue
+# checkpoint write was refused and the controller halted after publishing a PR).
+GENERIC_RETRY_DELAYS = (10, 30, 60)
+# GitHub blocks mutative requests for a period that can reach half an hour,
+# so the rate-limit horizon is 45 minutes rather than 9.
+RATE_LIMIT_RETRY_DELAYS = (60, 120, 240, 480, 900, 900)
 
-    Returns ``(comment_url, error)``. Exit 0 confirms the CLI's own read-back.
-    An uncertain exit (2) is resolved by reading the existing comments and
-    looking for this exact body; the record is never posted twice.
+
+def _failure_detail(out):
+    """Return the transport's own failure text so a halt names its cause."""
+    if isinstance(out, dict):
+        errors = out.get("errors")
+        if isinstance(errors, list) and errors and isinstance(errors[0], dict):
+            return str(errors[0].get("error") or "")
+        for key in ("stderr", "error"):
+            if out.get(key):
+                return str(out[key])
+        return json.dumps(out, default=str)
+    return "" if out is None else str(out)
+
+
+def _post_once(cli_fn, issue, text, operation, cwd):
+    """One write attempt and its identity read-back.
+
+    Returns ``(url, error, detail, code)``. ``error`` is None on success.
     """
     try:
         out, code = _post_comment(cli_fn, issue, text, cwd=cwd)
     except Exception as error:
-        return None, f"{operation} write failed: {error}"
+        return None, f"{operation} write failed: {error}", str(error), None
     if code == 0:
         url = None
         if isinstance(out, dict):
             url = (out.get("comment") or {}).get("url") or out.get("comment_url")
             if not url and isinstance(out.get("comment"), str):
                 url = out.get("comment")
-        return url, None
+        return url, None, "", 0
+    detail = _failure_detail(out)
     records, read_error = read_records(cli_fn, issue, cwd=cwd)
     if read_error:
         return None, (f"{operation} write was uncertain (exit {code}) and its read-back "
-                      f"failed: {read_error}")
+                      f"failed: {read_error}"), detail, code
     target = _normalized(text)
     for record in records:
         if _normalized(record.get("body")) == target:
-            return record.get("url"), None
-    return None, (f"{operation} write failed (exit {code}); no matching comment was "
-                  "read back")
+            return record.get("url"), None, "", code
+    message = f"{operation} write failed (exit {code})"
+    if detail:
+        message += f": {detail}"
+    return None, message + "; no matching comment was read back", detail, code
+
+
+def post_required(cli_fn, issue, text, operation, cwd=None, sleep=time.sleep):
+    """Post one required record and read it back.
+
+    Returns ``(comment_url, error)``. Exit 0 confirms the CLI's own read-back.
+    An uncertain exit (2) is resolved by reading the existing comments and
+    looking for this exact body; the record is never posted twice.
+
+    A transient failure is retried with a backoff before the error is
+    returned: a rate limit or a 5xx is a delay, not an unwritable history.
+    """
+    delays = GENERIC_RETRY_DELAYS
+    attempt = 0
+    while True:
+        url, error, detail, _code = _post_once(cli_fn, issue, text, operation, cwd)
+        if error is None:
+            return url, None
+        if attempt >= len(delays) or not transient_github_error(detail or error):
+            return None, error
+        if "rate limit" in (detail or error).lower():
+            delays = RATE_LIMIT_RETRY_DELAYS
+        delay = delays[min(attempt, len(delays) - 1)]
+        print(f"[{time.strftime('%X')}] {operation} hit a transient GitHub error; "
+              f"retrying in {delay}s (attempt {attempt + 2}/{len(delays) + 1})...",
+              flush=True)
+        sleep(delay)
+        attempt += 1
 
 
 def _pr_url(value):

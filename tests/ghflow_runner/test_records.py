@@ -209,6 +209,73 @@ class PostRequiredTests(unittest.TestCase):
         self.assertIsNone(url)
         self.assertIn("outcome checkpoint", error)
 
+    def test_a_rate_limited_write_waits_and_is_posted_once_it_succeeds(self):
+        """A secondary rate limit refuses the write, then the same write works.
+
+        The 2026-12-17 overnight run halted after publishing a PR because this
+        checkpoint write was refused, and the run lost the rest of the night.
+        """
+        calls, sleeps = [], []
+        limited = {"errors": [{"part": "write",
+                               "error": "API rate limit already exceeded for user ID 1"}]}
+
+        def cli(*args, cwd=None):
+            calls.append(args)
+            if args[:2] == ("issue", "comment"):
+                if not sleeps:
+                    return limited, 2
+                return {"comment": {"url": START_URL}}, 0
+            return {"comments": []}, 0
+
+        url, error = runner_records.post_required(
+            cli, ISSUE, "## Action completed\n", "continue checkpoint",
+            sleep=sleeps.append)
+
+        self.assertIsNone(error)
+        self.assertEqual(url, START_URL)
+        self.assertEqual(sleeps, [60], "a rate limit waits a minute, not ten seconds")
+        self.assertEqual(len([call for call in calls if call[:2] == ("issue", "comment")]), 2)
+
+    def test_a_generic_transient_failure_retries_before_halting(self):
+        calls, sleeps = [], []
+        blip = {"errors": [{"part": "write", "error": "gh exited 1: 502 Bad Gateway"}]}
+
+        def cli(*args, cwd=None):
+            calls.append(args)
+            if args[:2] == ("issue", "comment"):
+                if not sleeps:
+                    return blip, 1
+                return {"comment": {"url": START_URL}}, 0
+            return {"comments": []}, 0
+
+        url, error = runner_records.post_required(
+            cli, ISSUE, "## Action started\n", "action start checkpoint",
+            sleep=sleeps.append)
+
+        self.assertIsNone(error)
+        self.assertEqual(url, START_URL)
+        self.assertEqual(sleeps, [10])
+
+    def test_a_persistent_rate_limit_names_its_cause(self):
+        sleeps = []
+        limited = {"errors": [{"part": "write",
+                               "error": "API rate limit already exceeded for user ID 1"}]}
+
+        def cli(*args, cwd=None):
+            if args[:2] == ("issue", "comment"):
+                return limited, 2
+            return {"comments": []}, 0
+
+        url, error = runner_records.post_required(
+            cli, ISSUE, "## Action completed\n", "continue checkpoint",
+            sleep=sleeps.append)
+
+        self.assertIsNone(url)
+        self.assertIn("rate limit", error)
+        self.assertIn("continue checkpoint", error)
+        self.assertEqual(sleeps, [60, 120, 240, 480, 900, 900],
+                         "retries cover a 45-minute block and then stop")
+
 
 class RecoveryTests(unittest.TestCase):
     def start(self, step="repair-conflict", head="abc"):

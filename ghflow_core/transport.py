@@ -23,6 +23,29 @@ class IdentityError(GhError):
     pass
 
 
+# A failure that names one of these says nothing about whether the operation is
+# allowed. GitHub returns them for a 5xx, a dropped connection, or its own
+# secondary rate limit, which clears in seconds.
+TRANSIENT_GITHUB_MARKERS = (
+    "rate limit", "abuse detection", "too many requests",
+    "502", "503", "504", "bad gateway", "service unavailable", "gateway timeout",
+    "connection reset", "connection refused", "timed out", "timeout",
+    "incomplete read", "eof occurred",
+)
+
+
+def transient_github_error(value):
+    """Return whether a failure text names a condition worth retrying.
+
+    A secondary rate limit is the case that matters for a long unattended run:
+    GitHub refuses writes while its per-minute window is saturated, and the
+    same write succeeds a minute later. Treating it as a permanent failure
+    loses the night.
+    """
+    text = value if isinstance(value, str) else json.dumps(value, default=str)
+    return any(marker in text.lower() for marker in TRANSIENT_GITHUB_MARKERS)
+
+
 def response_type(value, expected, label):
     """Check a consumed response value before attribute access or comparison."""
     valid = type(value) is expected if expected in (int, bool) else isinstance(value, expected)
