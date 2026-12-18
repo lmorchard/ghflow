@@ -379,6 +379,68 @@ class RunnerActionTests(unittest.TestCase):
         self.assertEqual(events, ["session", "publish", "session", "publish"])
         self.assertEqual(captured[1]["extra_text"], "RETRY")
 
+    def test_reasoning_loop_stall_retries_with_a_smaller_turn_budget(self):
+        # #578: a stalled session produced reasoning but no output, so its
+        # remaining work was lost. The retry runs with a smaller turn budget
+        # and a directive that names the stall and the previous actions, so
+        # the retry does not repeat completed work.
+        reason = ("Session stalled in reasoning loop (output=0, reasoning=32000, "
+                  "reason=length); session ses_stall")
+        captured = []
+        runs = [(False, reason), (True, "ses_ok")]
+
+        def session(step, issue, notes, options, log_hook=None, cli_fn=None):
+            captured.append(dict(options))
+            return runs.pop(0)
+
+        deps = self.deps(run_session=session,
+                         recent_session_actions=lambda log: ["edit: src/a.py"])
+        with tempfile.TemporaryDirectory() as tmp:
+            mon = monitor.Monitor(Path(tmp), write=False)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                result = self.run_step(deps, mon)
+
+        self.assertEqual(result.outcome, "continue", result.failure)
+        self.assertEqual(len(captured), 2)
+        self.assertLess(captured[1]["max_turns"], captured[0]["max_turns"],
+                        "the retry runs with a smaller turn budget")
+        directive = captured[1]["extra_text"]
+        self.assertIn("reasoning loop", directive)
+        self.assertIn("edit: src/a.py", directive)
+        self.assertIn("reasoning", out.getvalue().lower())
+
+    def test_reasoning_loop_stall_falls_back_to_the_review_model(self):
+        # #578: when the smaller-budget retry also stalls, the step falls back
+        # to the review model instead of parking and losing the work.
+        reason = ("Session stalled in reasoning loop (output=0, reasoning=32000, "
+                  "reason=length); session ses_stall")
+        captured = []
+        runs = [(False, reason), (False, reason), (True, "ses_ok")]
+
+        def session(step, issue, notes, options, log_hook=None, cli_fn=None):
+            captured.append(dict(options))
+            return runs.pop(0)
+
+        deps = self.deps(run_session=session)
+        with tempfile.TemporaryDirectory() as tmp:
+            mon = monitor.Monitor(Path(tmp), write=False)
+            result = self.run_step(deps, mon)
+
+        self.assertEqual(result.outcome, "continue", result.failure)
+        self.assertEqual(len(captured), 3)
+        self.assertEqual(captured[0]["model"], "lmstudio/test")
+        self.assertEqual(captured[2]["model"], "lmstudio/review",
+                         "a second stall falls back to the review model")
+        self.assertEqual(len(runs), 0)
+
+    def test_reasoning_loop_stall_detection_reads_the_session_result(self):
+        # #578: detection comes from the session result reason, not a log line.
+        self.assertTrue(runner_action.reasoning_loop_stall(
+            "Session stalled in reasoning loop (output=0, reasoning=32000, reason=length)"))
+        self.assertFalse(runner_action.reasoning_loop_stall("Session idle timeout"))
+        self.assertFalse(runner_action.reasoning_loop_stall(None))
+
     def test_publishing_step_success_without_publication_parks(self):
         # #493: "Session finished (success=True)" must imply a published change
         # or an explicit no-change record. A publishing step whose session

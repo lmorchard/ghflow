@@ -143,3 +143,24 @@ class PublishFailureDirectiveTests(unittest.TestCase):
             "Base directive.", "implement-issue produced no commit; PR head still abc1234")
         self.assertTrue(text.startswith("Base directive."))
         self.assertIn("without publishing a change", text)
+
+
+class ReasoningLoopDirectiveTests(unittest.TestCase):
+    """The retry directive for a session that stalled in a reasoning loop (#578)."""
+
+    def test_names_the_stall_and_the_smaller_budget(self):
+        text = runner_prompts.reasoning_loop_directive(None, max_turns=75)
+        self.assertIn("stalled in a reasoning loop", text)
+        self.assertIn("75 turns", text)
+        self.assertIn("Start by making the first edit", text)
+
+    def test_names_the_previous_actions_so_work_is_not_repeated(self):
+        text = runner_prompts.reasoning_loop_directive(
+            "", actions=["edit: src/a.py", "shell: make check"])
+        self.assertIn("must not repeat", text.lower())
+        self.assertIn("- edit: src/a.py", text)
+        self.assertIn("- shell: make check", text)
+
+    def test_keeps_an_existing_extra_text(self):
+        text = runner_prompts.reasoning_loop_directive("Base directive.", max_turns=75)
+        self.assertTrue(text.startswith("Base directive."))

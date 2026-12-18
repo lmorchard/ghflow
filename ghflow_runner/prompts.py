@@ -148,6 +148,29 @@ def publish_failure_directive(extra_text, reason, evidence=None):
     return (extra_text or "") + "\n".join(lines)
 
 
+def reasoning_loop_directive(extra_text, actions=None, max_turns=None, model=None):
+    """Append the retry directive for a session that stalled in a reasoning loop (#578).
+
+    The stalled session spent its reasoning budget without producing output, so
+    the runner stopped it. The retry runs with a smaller turn budget and must
+    make an edit before reasoning further. The directive names the previous
+    attempt's last actions so the retry does not repeat completed work.
+    """
+    lines = ["", "", "The previous attempt stalled in a reasoning loop: it "
+             "produced reasoning but no output, so the session was stopped."]
+    if max_turns:
+        lines.append(f"Keep reasoning short; this attempt has a smaller turn "
+                     f"budget of {max_turns} turns.")
+    lines.append("Start by making the first edit, and write output before "
+                 "reasoning further.")
+    if model:
+        lines.append(f"This attempt falls back to the `{model}` model.")
+    if actions:
+        lines.append("Its last actions, which you must not repeat:")
+        lines += [f"- {action}" for action in actions]
+    return (extra_text or "") + "\n".join(lines)
+
+
 def remote_implement_directive(issue_url, branch, base_branch=None, stack_base=None):
     """Build the worker directive when the worker owns its own workspace.
 
