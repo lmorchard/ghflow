@@ -264,7 +264,8 @@ def _dispatch(group, sub, rest, cwd, handlers):
 def _pr_create(rest, cwd):
     _, flags = _split_args(rest)
     return pr_create(flags["repo"], flags["head"], flags["base"], flags["title"],
-                     flags["body-file"], bool(flags.get("draft")), flags.get("expect-head"))
+                     flags["body-file"], bool(flags.get("draft")), flags.get("expect-head"),
+                     flags.get("issue"))
 
 
 def _pr_body(rest, cwd):

@@ -321,7 +321,7 @@ def _identity_login(identity):
     return login if isinstance(login, str) and login else None
 
 
-def pr_create(repo, head, base, title, body_file, draft=False, expect_head=None,
+def pr_create(repo, head, base, title, body_file, draft=False, expect_head=None, issue=None,
               gh=run_gh, gh_text=run_gh_text, confirm=confirm_write_identity):
     """Create a PR from a pushed branch and read its live state back.
 
@@ -329,6 +329,11 @@ def pr_create(repo, head, base, title, body_file, draft=False, expect_head=None,
     body or title is empty. The caller has already pushed the branch; the read-back
     checks the URL, draft state, head and base branches, title, body, and the
     expected head commit so a publication keeps its own evidence.
+
+    ``issue`` names the issue this PR delivers. When given, a body that declares
+    no closing reference gains ``Closes #N``, and a body that closes a different
+    issue refuses: a merged PR that closes nothing leaves its issue open, which
+    looked like work still waiting (#593, #608).
     """
     result = {"repo": repo, "head_branch": head, "base_branch": base, "draft": bool(draft),
               "writes": [], "errors": []}
@@ -340,6 +345,18 @@ def pr_create(repo, head, base, title, body_file, draft=False, expect_head=None,
     if not body.strip():
         result["errors"].append({"part": "body", "error": "The body file is empty."})
         return result, 1
+    if issue:
+        declared = closing_issue_numbers(body)
+        if declared and str(issue) not in declared:
+            result["errors"].append({"part": "linkage", "error": (
+                f"The body closes {', '.join('#' + n for n in sorted(declared))}, not #{issue}; "
+                "nothing was written. Fix the closing line, then create again.")})
+            return result, 3
+        if str(issue) not in declared:
+            body = body.rstrip("\n") + f"\n\nCloses #{issue}\n"
+            result["linkage"] = {"issue": str(issue), "action": "appended"}
+        else:
+            result["linkage"] = {"issue": str(issue), "action": "present"}
     if not title.strip():
         result["errors"].append({"part": "title", "error": "The title is empty."})
         return result, 1

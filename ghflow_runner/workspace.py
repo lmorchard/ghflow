@@ -413,9 +413,15 @@ def publish_committed(issue_url, title, worktree, repo, notes_dir, options, base
         print(f"[{time.strftime('%X')}] An open PR already references this issue: {url}; no duplicate created",
               flush=True)
         return {"outcome": "failed", "reason": f"an open PR already references this issue: {url}"}
-    out, code = cli("pr", "create", "--repo", repo, "--head", branch, "--base", base,
-                    "--title", title or branch, "--body-file", str(body_file), "--draft",
-                    "--expect-head", head, cwd=options.get("cwd"))
+    create_args = ["pr", "create", "--repo", repo, "--head", branch, "--base", base,
+                   "--title", title or branch, "--body-file", str(body_file), "--draft",
+                   "--expect-head", head]
+    if not (base_branch and stack):
+        # The generated body carries the closing line (#516). Passing the issue
+        # makes that structural: a body edited to close another issue refuses
+        # instead of publishing a PR that leaves its issue open (#593).
+        create_args += ["--issue", number]
+    out, code = cli(*create_args, cwd=options.get("cwd"))
     url = (out or {}).get("url") if isinstance(out, dict) else None
     if code == 0:
         if isinstance(out, dict):

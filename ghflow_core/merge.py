@@ -112,6 +112,23 @@ def pr_merge(repo, number, method, expect_head, *, open_pr_guard,
         return result, 2
     if not result["readback"]["merged"]:
         return result, 2
+    # A merged PR that closes no issue leaves the issue open, so the issue looks
+    # like work still waiting and the board never moves (#593, #608). Report it
+    # here, after the merge, where a person or the runner can act on it.
+    try:
+        linked = response_type(gh(["pr", "view", str(number), "--repo", repo,
+                                   "--json", "closingIssuesReferences"]), dict, "The PR response")
+        refs = linked.get("closingIssuesReferences")
+        if isinstance(refs, dict):
+            refs = refs.get("nodes") or []
+        numbers = [ref.get("number") for ref in (refs or []) if isinstance(ref, dict)]
+        result["closes_issues"] = numbers
+        if not numbers:
+            result["warnings"] = [{"part": "linkage", "error": (
+                "The PR closes no issue, so its issue stays open. Add a "
+                "`Closes #N` line to the PR body and close the issue by hand.")}]
+    except READ_ERRORS as error:
+        result.setdefault("warnings", []).append({"part": "linkage", "error": f"The linked issues could not be read: {error}"})
     return result, 2 if result["errors"] else 0
 
 

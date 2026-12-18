@@ -1001,6 +1001,18 @@ class PrWriteCommandTests(unittest.TestCase):
         self.assertEqual(result["merge_commit"], "f" * 40)
         self.assertIn("--squash", fake.writes[0])
         self.assertIn("--match-head-commit", fake.writes[0])
+        self.assertEqual(result["closes_issues"], [7])
+        self.assertNotIn("warnings", result)
+
+    def test_merge_warns_when_the_pr_closes_no_issue(self):
+        # #593 and #608 merged green and left their issues open; the merge must
+        # say so rather than reporting a clean finish.
+        fake = FakeReviewGitHub(closes=[])
+        result, status = self.merge(fake)
+        self.assertEqual(status, 0, result["errors"])
+        self.assertEqual(result["closes_issues"], [])
+        self.assertEqual(result["warnings"][0]["part"], "linkage")
+        self.assertIn("stays open", result["warnings"][0]["error"])
 
     def test_merge_refuses_a_moved_head_without_writes(self):
         fake = FakeReviewGitHub(head="b" * 40)
@@ -1200,9 +1212,9 @@ class PrCreateTests(unittest.TestCase):
         self.body = Path(tempfile.mkdtemp(prefix="ghflow-test-")) / "body.md"
         self.body.write_text(self.BODY, encoding="utf-8")
 
-    def create(self, fake, expect_head=None, confirm=lambda: None, title="Fix it"):
+    def create(self, fake, expect_head=None, confirm=lambda: None, title="Fix it", issue=None):
         return pr_create("o/r", "task", "main", title, self.body, draft=True, expect_head=expect_head,
-                         gh=fake.gh, gh_text=fake.gh_text, confirm=confirm)
+                         issue=issue, gh=fake.gh, gh_text=fake.gh_text, confirm=confirm)
 
     def test_creates_a_draft_and_reads_each_field_back(self):
         fake = FakePrCreateGitHub(head=HEAD)
@@ -1239,6 +1251,30 @@ class PrCreateTests(unittest.TestCase):
         self.assertEqual((status, result["errors"][0]["part"]), (1, "identity"))
 
 
+    def test_issue_adds_a_closing_line_the_body_lacks(self):
+        # A PR merged without a closing line leaves its issue open (#593, #608).
+        fake = FakePrCreateGitHub(head=HEAD)
+        result, status = self.create(fake, expect_head=HEAD, issue=593)
+        self.assertEqual(status, 0, result["errors"])
+        self.assertEqual(result["linkage"], {"issue": "593", "action": "appended"})
+        self.assertEqual(fake.body, self.BODY + "\nCloses #593\n")
+
+    def test_issue_leaves_an_existing_closing_line_alone(self):
+        self.body.write_text(self.BODY + "\nCloses #593\n", encoding="utf-8")
+        fake = FakePrCreateGitHub(head=HEAD)
+        result, status = self.create(fake, expect_head=HEAD, issue=593)
+        self.assertEqual(status, 0, result["errors"])
+        self.assertEqual(result["linkage"], {"issue": "593", "action": "present"})
+        self.assertEqual(fake.body.count("Closes #"), 1)
+
+    def test_issue_refuses_a_body_that_closes_another_issue(self):
+        self.body.write_text(self.BODY + "\nCloses #600\n", encoding="utf-8")
+        fake = FakePrCreateGitHub(head=HEAD)
+        result, status = self.create(fake, expect_head=HEAD, issue=593)
+        self.assertEqual(status, 3)
+        self.assertEqual((result["errors"][0]["part"], fake.writes), ("linkage", []))
+        self.assertIn("#593", result["errors"][0]["error"])
+
     def test_cli_passes_the_arguments_and_exit_status(self):
         captured = {}
 
@@ -1252,7 +1288,7 @@ class PrCreateTests(unittest.TestCase):
              contextlib.redirect_stdout(io.StringIO()):
             status = main(argv)
         self.assertEqual(status, 0)
-        self.assertEqual(captured["args"], ("o/r", "task", "main", "Fix it", str(self.body), True, HEAD))
+        self.assertEqual(captured["args"], ("o/r", "task", "main", "Fix it", str(self.body), True, HEAD, None))
 
 
 class PrListCommandTests(unittest.TestCase):
@@ -2631,9 +2667,10 @@ class FakeReviewGitHub:
     """A fake gh for the PR write commands: reads return fixtures, writes record."""
 
     def __init__(self, state="OPEN", is_draft=False, head="a" * 40, mergeable="MERGEABLE",
-                 reviews=None, comments=None, merged=None):
+                 reviews=None, comments=None, merged=None, closes=None):
         self.state, self.is_draft, self.head = state, is_draft, head
         self.mergeable, self.reviews, self.comments = mergeable, list(reviews or []), list(comments or [])
+        self.closes = [{"number": 7}] if closes is None else list(closes)
         self.merged = merged if merged is not None else {"state": "MERGED", "mergedAt": "2026-11-05T19:25:47Z",
                                                          "mergeCommit": {"oid": "f" * 40}}
         self.writes = []
@@ -2643,7 +2680,8 @@ class FakeReviewGitHub:
             keys = args[args.index("--json") + 1].split(",")
             fields = {"state": self.state, "isDraft": self.is_draft, "headRefOid": self.head,
                       "mergeable": self.mergeable, "mergedAt": self.merged["mergedAt"],
-                      "mergeCommit": self.merged["mergeCommit"]}
+                      "mergeCommit": self.merged["mergeCommit"],
+                      "closingIssuesReferences": self.closes}
             out = {key: fields[key] for key in keys if key in fields}
             if "reviews" in keys:
                 out["reviews"] = [{"author": {"login": r[0]}, "state": r[1], "body": r[2]} for r in self.reviews]
