@@ -105,6 +105,33 @@ def worktree_prune_merged(cwd=None, *, apply=False, git=facts.run_git, gh=run_gh
             record.update(result="would-remove")
             records.append(record)
             continue
+        # A session points the shared repository config at a hook wrapper inside
+        # its worktree. Removing that worktree leaves the checkout unable to run
+        # its pre-commit hook, and the failure names no cause (#608).
+        try:
+            # `--default` keeps an unset key from exiting 1, which would read
+            # as a failed probe rather than as "no override configured".
+            configured = (git(["config", "--get", "--default", "", "core.hooksPath"],
+                              primary) or "").strip()
+        except (GhError, OSError) as error:
+            record.update(result="skipped", reason=f"hooks path read failed: {error}")
+            skipped.append(record)
+            records.append(record)
+            continue
+        if configured:
+            hooks_path = Path(configured).expanduser()
+            if not hooks_path.is_absolute():
+                hooks_path = primary / hooks_path
+            try:
+                points_inside = hooks_path.resolve().is_relative_to(worktree.resolve())
+            except OSError:
+                points_inside = False
+            if points_inside:
+                record.update(result="skipped",
+                              reason="core.hooksPath points inside this worktree")
+                skipped.append(record)
+                records.append(record)
+                continue
         try:
             git(["worktree", "remove", str(worktree)], primary)
             git(["branch", "-D", branch], primary)

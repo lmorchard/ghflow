@@ -660,6 +660,109 @@ class SessionTrailerTests(_NoGitConfigEnvMixin, unittest.TestCase):
             self.assertNotIn("Ghflow-Session", plain)
 
 
+class SessionHooksPathRestoreTests(_NoGitConfigEnvMixin, unittest.TestCase):
+    """A session puts the shared repository's ``core.hooksPath`` back (#608).
+
+    The override is written with ``git config --local``, which in a linked
+    worktree writes the shared repository config. A finished session therefore
+    left the primary checkout running its own wrapper, and pruning the
+    wrapper's worktree made every later commit fail with no named cause.
+    """
+
+    def make_repo(self, tmp, name="repo"):
+        repo = Path(tmp) / name
+        repo.mkdir()
+        run = lambda *args: subprocess.run(["git", *args], cwd=repo, check=True,
+                                           capture_output=True, text=True)
+        run("init", "-q", "-b", "main")
+        run("config", "user.email", "t@example.com")
+        run("config", "user.name", "Test")
+        (repo / "file.txt").write_text("one\n", encoding="utf-8")
+        run("add", "file.txt")
+        run("commit", "-q", "-m", "one")
+        hooks = repo / ".git" / "hooks"
+        hooks.mkdir(exist_ok=True)
+        prepare = hooks / "prepare-commit-msg"
+        prepare.write_text("#!/bin/sh\necho 'Original: yes' >> \"$1\"\n", encoding="utf-8")
+        prepare.chmod(0o755)
+        return repo, run
+
+    def make_notes(self, tmp, stamp):
+        notes = Path(tmp) / "notes" / f"runner-{stamp}"
+        notes.mkdir(parents=True)
+        log = notes / f"session-implement-issue-{stamp}.log"
+        log.write_text("log\n", encoding="utf-8")
+        return notes, log
+
+    def read_hooks_path(self, repo):
+        """Read core.hooksPath, tolerating the unset case (git exits 1)."""
+        return subprocess.run(["git", "config", "--get", "core.hooksPath"], cwd=repo,
+                              capture_output=True, text=True).stdout.strip()
+
+    def test_restore_puts_the_configured_value_back(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, run = self.make_repo(tmp)
+            notes, log = self.make_notes(tmp, "20261218-101500")
+            restore = {}
+            runner_session.session_git_environment(notes, log, repo, restore=restore)
+            self.assertEqual(Path(self.read_hooks_path(repo)),
+                             (notes / "hooks").resolve())
+            self.assertEqual(restore, {"cwd": repo, "previous": ""})
+            self.assertIsNone(runner_session.restore_hooks_path(restore["cwd"],
+                                                                restore["previous"]))
+            self.assertEqual(self.read_hooks_path(repo), "")
+
+    def test_restore_returns_the_previous_value_not_the_resolved_origin(self):
+        """A repository configured at .githooks gets .githooks back, verbatim."""
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, run = self.make_repo(tmp)
+            run("config", "--local", "core.hooksPath", ".githooks")
+            notes, log = self.make_notes(tmp, "20261218-101501")
+            restore = {}
+            runner_session.session_git_environment(notes, log, repo, restore=restore)
+            self.assertEqual(restore["previous"], ".githooks")
+            runner_session.restore_hooks_path(restore["cwd"], restore["previous"])
+            self.assertEqual(run("config", "--get", "core.hooksPath").stdout.strip(),
+                             ".githooks")
+
+    def test_restore_reports_a_missing_working_directory(self):
+        self.assertEqual(runner_session.restore_hooks_path("/nonexistent/repo", ""),
+                         "no session working directory")
+
+    def test_a_stale_wrapper_resolves_to_the_repository_hooks(self):
+        """A run that starts with a dead session wrapper must not wrap it.
+
+        The stale directory records where it came from, so the new session
+        wraps the repository's own hooks instead of chaining a second link onto
+        a path that may already be gone.
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, run = self.make_repo(tmp)
+            stale = Path(tmp) / "notes" / "runner-20261217-141432" / "hooks"
+            stale.mkdir(parents=True)
+            (stale / runner_session.HOOKS_ORIGIN_MARKER).write_text(
+                str(repo / ".git" / "hooks"), encoding="utf-8")
+            run("config", "--local", "core.hooksPath", str(stale))
+            notes, log = self.make_notes(tmp, "20261218-101502")
+            env = runner_session.session_git_environment(notes, log, repo)
+            self.assertEqual(Path(env["GHFLOW_ORIGINAL_HOOKS_PATH"]).resolve(),
+                             (repo / ".git" / "hooks").resolve())
+            self.assertTrue((notes / "hooks" / "prepare-commit-msg").is_file())
+            self.assertFalse((notes / "hooks" / "pre-commit").exists(),
+                             "the stale wrapper's exec target must not be re-wrapped")
+
+    def test_a_stale_wrapper_that_recorded_nothing_falls_back_to_common_hooks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, run = self.make_repo(tmp)
+            stale = Path(tmp) / "notes" / "runner-20261217-141432" / "hooks"
+            stale.mkdir(parents=True)
+            (stale / runner_session.HOOKS_ORIGIN_MARKER).write_text("", encoding="utf-8")
+            run("config", "--local", "core.hooksPath", str(stale))
+            self.assertEqual(
+                Path(runner_session.original_hooks_path(repo)).resolve(),
+                (Path(tmp) / "repo" / ".git" / "hooks").resolve())
+
+
 class SessionHookInstallTests(_NoGitConfigEnvMixin, unittest.TestCase):
     """The trailer hook is installed in the worktree's git config, not the environment (#496).
 
@@ -787,8 +890,13 @@ class SessionHookInstallTests(_NoGitConfigEnvMixin, unittest.TestCase):
             env = captured.get("env") or {}
             self.assertEqual([key for key in env if key.startswith("GIT_CONFIG")], [])
             self.assertTrue(env.get("GHFLOW_SESSION"))
-            configured = run("config", "--local", "--get", "core.hooksPath").stdout.strip()
-            self.assertEqual(Path(configured).resolve(), (notes / "hooks").resolve())
+            # The override is gone once the session ends: it lives in the
+            # shared repository config, so leaving it behind points the
+            # checkout at a wrapper of a finished run (#608).
+            configured = subprocess.run(
+                ["git", "config", "--local", "--get", "core.hooksPath"], cwd=repo,
+                capture_output=True, text=True).stdout.strip()
+            self.assertEqual(configured, "")
 
 
 class PrimaryGitGuardTests(unittest.TestCase):
