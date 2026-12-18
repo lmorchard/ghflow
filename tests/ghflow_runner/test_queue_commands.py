@@ -323,6 +323,72 @@ class QueueStatusTests(unittest.TestCase):
             os.utime(path, (then, then))
         return path
 
+    def write_current(self, age=0.0, **overrides):
+        data = {"schema": "ghflow-current/1", "issue": "https://github.com/o/r/issues/1",
+                "action": "implement-issue", "session_id": "ses_live", "turn": 42,
+                "started_at": "2026-12-08T10:00:00+0000",
+                "updated_at": "2026-12-08T10:05:00+0000"}
+        data.update(overrides)
+        path = self.out / "current.json"
+        path.write_text(json.dumps(data), encoding="utf-8")
+        if age:
+            then = time.time() - age
+            os.utime(path, (then, then))
+        return path
+
+    def test_reports_a_live_session_with_its_issue_action_and_turn(self):
+        self.write_latest()
+        self.write_current(age=3)
+        proc = self.out / "proc"
+        (proc / "4242").mkdir(parents=True)
+        result, status = queue_status(self.out, tail=0, run=self.fake_run(), proc_root=proc)
+        self.assertEqual(status, 0)
+        self.assertEqual(result["activity"], "session active, turn 42")
+        self.assertEqual(result["current"]["issue"], "https://github.com/o/r/issues/1")
+        self.assertEqual(result["current"]["action"], "implement-issue")
+        self.assertEqual(result["current"]["session_id"], "ses_live")
+        self.assertLess(result["current_age_s"], 10)
+
+    def test_reports_no_session_when_the_record_is_stale_and_the_pid_is_dead(self):
+        self.write_latest(stop_time="2026-12-08T12:00:00+0000", exit_code=1)
+        self.write_current(age=600)
+        empty = self.out / "emptyproc"
+        empty.mkdir()
+        result, status = queue_status(self.out, tail=0, run=self.fake_run(), proc_root=empty)
+        self.assertEqual(status, 0)
+        self.assertEqual(result["activity"], "no session for 600s")
+        self.assertEqual(result["state"], "exited")
+
+    def test_reports_no_session_when_a_live_run_is_stale(self):
+        self.write_latest()
+        self.write_current(age=600)
+        proc = self.out / "proc"
+        (proc / "4242").mkdir(parents=True)
+        result, status = queue_status(self.out, tail=0, run=self.fake_run(), proc_root=proc)
+        self.assertEqual(status, 0)
+        self.assertTrue(result["running"])
+        self.assertEqual(result["activity"], "no session for 600s")
+
+    def test_a_malformed_current_record_is_not_an_error(self):
+        self.write_latest()
+        (self.out / "current.json").write_text("{not json", encoding="utf-8")
+        empty = self.out / "emptyproc"
+        empty.mkdir()
+        result, status = queue_status(self.out, tail=0, run=self.fake_run(), proc_root=empty)
+        self.assertEqual(status, 0)
+        self.assertIsNone(result["activity"])
+        self.assertIsNone(result["current"])
+        self.assertIsNone(result["current_age_s"])
+
+    def test_a_missing_current_record_reports_no_activity(self):
+        self.write_latest()
+        empty = self.out / "emptyproc"
+        empty.mkdir()
+        result, status = queue_status(self.out, tail=0, run=self.fake_run(), proc_root=empty)
+        self.assertEqual(status, 0)
+        self.assertIsNone(result["activity"])
+        self.assertIsNone(result["current"])
+
     def test_reports_a_running_process_and_a_bounded_tail(self):
         self.write_latest()
         proc = self.out / "proc"

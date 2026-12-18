@@ -359,6 +359,45 @@ def _heartbeat_state(out_path, now):
     return (data if isinstance(data, dict) else None), age
 
 
+CURRENT_NAME = "current.json"
+
+
+def _current_state(out_path, now):
+    """Return the live-session record and its file age, or (None, None).
+
+    A missing or malformed record is not an error. An old or interrupted run
+    directory must still report, so the reader returns no session instead of
+    failing (#574).
+    """
+    path = Path(out_path) / CURRENT_NAME
+    try:
+        age = max(0.0, now - path.stat().st_mtime)
+    except OSError:
+        return None, None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, ValueError):
+        return None, None
+    if not isinstance(data, dict):
+        return None, None
+    return data, age
+
+
+def _activity(current, age, running, stale_after):
+    """State the session plainly: active with its turn, or quiet for its age.
+
+    The record is a live session only while the run process is alive and the
+    record is fresh. Otherwise the session is quiet, and the age is the
+    seconds since its last turn (#574).
+    """
+    if current is None or age is None:
+        return None
+    turn = current.get("turn")
+    if running and age <= stale_after:
+        return f"session active, turn {turn}" if isinstance(turn, int) else "session active"
+    return f"no session for {int(age)}s"
+
+
 def _write_json_atomic(path, data):
     tmp = path.with_name(path.name + ".tmp")
     tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
@@ -418,6 +457,7 @@ def queue_status(out, tail=50, owner=None, project=None, select_fn=None,
     exit_code = data.get("exit_code")
     log_path = data.get("log_path")
     heartbeat, heartbeat_age = _heartbeat_state(out_path, now)
+    current, current_age = _current_state(out_path, now)
     result.update({
         "pid": pid, "running": running, "state": "running" if running else "exited",
         "start_time": data.get("start_time"), "stop_time": data.get("stop_time"),
@@ -429,6 +469,9 @@ def queue_status(out, tail=50, owner=None, project=None, select_fn=None,
         "heartbeat_age_s": round(heartbeat_age, 1) if heartbeat_age is not None else None,
         "heartbeat_stale": (heartbeat_age is not None
                             and heartbeat_age > stale_after),
+        "current": current,
+        "current_age_s": round(current_age, 1) if current_age is not None else None,
+        "activity": _activity(current, current_age, running, stale_after),
         "tail": tail_lines(log_path, tail) if isinstance(log_path, str) and log_path else [],
     })
     if not running:
@@ -461,7 +504,7 @@ def add_arguments(commands):
                              help="pull --ff-only the clean target and skill checkouts")
     q_preflight.add_argument("--write-aborted", action="store_true",
                              help="write aborted-YYYY-MM-DD.json on the first failed precondition")
-    q_status = queue_commands.add_parser("status", help="Report a detached run's liveness, log tail, and optional board counts.")
+    q_status = queue_commands.add_parser("status", help="Report a detached run's liveness, live session, log tail, and optional board counts.")
     q_status.add_argument("--out", required=True, help="state directory holding latest.json")
     q_status.add_argument("--tail", type=int, default=50, help="log lines to return (default 50)")
     q_status.add_argument("--owner", help="project owner login to join queue counts")
