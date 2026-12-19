@@ -2927,7 +2927,8 @@ class OneActionDispatchTests(unittest.TestCase):
     def test_a_waiting_only_scope_stops_with_no_action(self):
         waiting = self.snapshot([self.issue(1, status="In review",
                                             pr=self.pr(11, ci="pending"))])
-        ret, output, steps, merged, _ = self.run_main([waiting])
+        ret, output, steps, merged, _ = self.run_main(
+            [waiting], extra_args=["--ci-wait-minutes", "0"])
         self.assertEqual(ret, 0)
         self.assertEqual(steps, [])
         self.assertEqual(merged, [])
@@ -2963,7 +2964,8 @@ class OneActionDispatchTests(unittest.TestCase):
                                  self.issue(2, labels=["triage:needs-attention"])])
         created = {}
         with self.capture_monitor(created):
-            ret, output, steps, merged, _ = self.run_main([waiting])
+            ret, output, steps, merged, _ = self.run_main(
+                [waiting], extra_args=["--ci-wait-minutes", "0"])
         self.assertEqual(ret, 0)
         self.assertEqual(steps, [])
         self.assertIn("No executable action for this complete observation.", output)
@@ -2983,7 +2985,8 @@ class OneActionDispatchTests(unittest.TestCase):
         # reasons, so a reader of the summary does not need the log.
         waiting = self.snapshot([self.issue(1, status="In review",
                                             pr=self.pr(11, ci="pending"))])
-        ret, output, steps, merged, _ = self.run_main([waiting])
+        ret, output, steps, merged, _ = self.run_main(
+            [waiting], extra_args=["--ci-wait-minutes", "0"])
         self.assertEqual(ret, 0)
         self.assertIn("## No-action reasons", output)
         self.assertIn("- https://github.com/o/r/issues/1 wait-ci: "
@@ -3041,6 +3044,63 @@ class OneActionDispatchTests(unittest.TestCase):
         self.assertIn("poll 2, no executable action (Ready 0, Backlog 82)", output)
         self.assertIn("next poll in", output)
 
+    def test_pending_ci_waits_and_merges_when_checks_go_green(self):
+        # #539: a ready, reviewed merge:auto PR with pending CI is the only
+        # blocker. The run polls instead of stopping "scope exhausted", then
+        # merges when a later observation reads green.
+        pending = self.snapshot([self.issue(1, status="In review", labels=["merge:auto"],
+                                            pr=self.pr(11, ci="pending"))],
+                                board_counts={"Ready": 0, "Backlog": 0})
+        green = self.snapshot([self.issue(1, status="In review", labels=["merge:auto"],
+                                          pr=self.pr(11, ci="green"))])
+        sleeps = []
+        with patch("ghflow_runner.loop.time.sleep", side_effect=sleeps.append):
+            ret, output, steps, merged, calls = self.run_main(
+                [pending, pending, green, green, self.snapshot([])])
+        self.assertEqual(ret, 0)
+        self.assertEqual(steps, [])
+        self.assertEqual(merged, [("https://github.com/o/r/pull/11", "head11", "o/r")],
+                         "the wait ends at the first snapshot that reads green")
+        self.assertIn("Waiting up to 20m for pending CI", output)
+        self.assertIn("pending CI on https://github.com/o/r/pull/11", output)
+        self.assertIn("found work", output)
+        self.assertEqual(sleeps, [60, 60], "one poll per interval, no busy loop")
+
+    def test_pending_ci_that_never_resolves_stops_at_the_cap(self):
+        # #539: a check that never completes must not hold the whole run. The
+        # wait is capped, and the stop names the cap rather than the deadline.
+        pending = self.snapshot([self.issue(1, status="In review", labels=["merge:auto"],
+                                            pr=self.pr(11, ci="pending"))])
+        clock = [100000.0]
+
+        def fake_sleep(seconds):
+            clock[0] += seconds
+
+        with patch("ghflow_runner.loop.time.sleep", side_effect=fake_sleep), \
+             patch("ghflow_runner.loop.time.time", side_effect=lambda: clock[0]):
+            ret, output, steps, merged, calls = self.run_main(
+                [pending] * 3, extra_args=["--ci-wait-minutes", "2"])
+        self.assertEqual(steps, [])
+        self.assertEqual(merged, [])
+        self.assertIn("pending CI on https://github.com/o/r/pull/11", output)
+        self.assertIn("Stopped: ci wait cap", output)
+        self.assertNotIn("Stopped: deadline", output)
+
+    def test_ci_wait_skipped_when_budget_cannot_cover_a_poll_and_merge(self):
+        # #539: below one poll plus the resolved item's merge, exit as before.
+        pending = self.snapshot([self.issue(1, status="In review", labels=["merge:auto"],
+                                            pr=self.pr(11, ci="pending"))],
+                                board_counts={"Ready": 0, "Backlog": 0})
+        sleeps = []
+        with patch("ghflow_runner.loop.CI_WAIT_MINIMUM_BUDGET_SECONDS", 10 ** 9), \
+             patch("ghflow_runner.loop.time.sleep",
+                   side_effect=lambda seconds: sleeps.append(seconds)):
+            ret, output, steps, merged, calls = self.run_main([pending])
+        self.assertEqual(sleeps, [], "no poll starts without budget for one poll plus a merge")
+        self.assertEqual(steps, [])
+        self.assertNotIn("Waiting up to", output)
+        self.assertIn("Stopped: scope exhausted", output)
+
     def test_scope_exhausted_names_the_backlog_count(self):
         empty = self.snapshot([], board_counts={"Ready": 0, "Backlog": 82})
         ret, output, steps, merged, _ = self.run_main([empty])
@@ -3073,6 +3133,18 @@ class OneActionDispatchTests(unittest.TestCase):
                                   "--review-model", "lmstudio/review",
                                   "--wait-for-ready"])
         self.assertTrue(args.wait_for_ready)
+
+    def test_ci_wait_minutes_flag_defaults_and_parses(self):
+        # #539: the CI wait cap defaults to 20 minutes, and 0 disables it.
+        parser = runner_cli.build_parser()
+        args = parser.parse_args(["--model", "lmstudio/test",
+                                  "--review-model", "lmstudio/review"])
+        self.assertEqual(args.ci_wait_minutes, run_queue.DEFAULT_CI_WAIT_MINUTES)
+        self.assertEqual(args.ci_wait_minutes, 20)
+        args = parser.parse_args(["--model", "lmstudio/test",
+                                  "--review-model", "lmstudio/review",
+                                  "--ci-wait-minutes", "0"])
+        self.assertEqual(args.ci_wait_minutes, 0)
 
     def test_review_turn_budget_flag_defaults_none_and_parses(self):
         # #512: the review turn budget stays configurable per run.
@@ -3199,6 +3271,40 @@ class WaitForReadyTests(unittest.TestCase):
                          "scope exhausted (nothing Ready, 82 in Backlog)")
         self.assertEqual(run_queue.scope_exhausted_reason({"Ready": 2, "Backlog": 5}),
                          "scope exhausted (2 Ready, 5 in Backlog, none executable)")
+
+    def test_ci_wait_names_the_pending_pull_request(self):
+        # #539: the CI poll line names the PR, not the board columns.
+        waiting = self.issue(1)
+        waiting["pr"] = {"url": "https://github.com/o/r/pull/1", "number": 1,
+                         "head": "h1", "is_draft": False, "mergeable": "MERGEABLE",
+                         "ci": "pending"}
+        snap = self.snapshot([waiting], board_counts={"Ready": 0, "Backlog": 0})
+        sleeps = []
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            outcome = run_queue.wait_for_ready(
+                lambda: snap, deadline_time=1240.0, interval=60, reason="ci",
+                sleep=lambda seconds: sleeps.append(seconds),
+                now=lambda: 1000 + len(sleeps) * 60)
+        self.assertEqual(outcome, "deadline")
+        text = out.getvalue()
+        self.assertIn("pending CI on https://github.com/o/r/pull/1", text)
+        self.assertNotIn("no executable action", text)
+
+    def test_ci_wait_ends_at_the_cap_not_the_deadline(self):
+        # #539: the cap returns its own stop reason, so a never-green check
+        # ends the run before the run deadline.
+        empty = self.snapshot([], board_counts={"Ready": 0, "Backlog": 82})
+        clock = [1000.0]
+
+        def sleep(seconds):
+            clock[0] += seconds
+
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            outcome = run_queue.wait_for_ready(
+                lambda: empty, deadline_time=100000.0, interval=60, timeout=120,
+                sleep=sleep, now=lambda: clock[0])
+        self.assertEqual(outcome, "ci wait cap")
+        self.assertIn("poll 1", out.getvalue())
 
 
 class RiskObservationTests(unittest.TestCase):
