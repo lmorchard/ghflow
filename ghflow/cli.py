@@ -32,7 +32,7 @@ prints plain text and exits 1 when the checkout itself could not be read.
 import argparse
 
 from ghflow.commands import (audit, board, budget, build, discussion, facts, gate, handoff, identity, issue,
-                             park, pr, queue, review, session, tags, triage, worktree)
+                             park, pr, queue, quota, review, session, tags, triage, worktree)
 from ghflow.commands import exec as exec_command
 from ghflow.commands import state_cache as state_cache_command
 
@@ -54,6 +54,7 @@ def build_parser():
     queue.add_arguments(commands)
     triage.add_arguments(commands)
     budget.add_arguments(commands)
+    quota.add_arguments(commands)
     facts.add_arguments(commands)
     state_cache_command.add_arguments(commands)
     handoff.add_preamble_arguments(commands)
@@ -84,6 +85,7 @@ HANDLERS = {
     "queue": queue.run,
     "triage": triage.run,
     "budget": budget.run,
+    "quota": quota.run,
     "facts": facts.run,
     "state-cache": state_cache_command.run_state_cache,
     "preamble": handoff.run_preamble,
