@@ -6,12 +6,14 @@ token environment. Callers pass its runners as dependencies; the defaults bind
 at definition time, so an omitted dependency uses the real transport.
 """
 
+import fcntl
 import json
 import os
 import re
 import shlex
 import stat
 import subprocess
+import time
 from pathlib import Path
 
 
@@ -71,8 +73,71 @@ def response_integer(value, label):
     return value
 
 
+PACE_ENV = "GHFLOW_WRITE_INTERVAL_MS"
+PACE_DEFAULT_MS = 500
+PACE_STATE_ENV = "GHFLOW_PACE_STATE"
+
+# Writes that count against GitHub's request-rate limit. Reads do not pace: they
+# spend points, which are plentiful, while writes trip the per-minute limit that
+# refuses everything for a while.
+WRITE_ARG_PREFIXES = (
+    ("issue", "comment"), ("issue", "create"), ("issue", "edit"), ("issue", "close"),
+    ("pr", "comment"), ("pr", "create"), ("pr", "edit"), ("pr", "merge"), ("pr", "ready"),
+    ("pr", "review"), ("project", "item-add"), ("project", "item-edit"), ("release", "create"),
+    ("label", "create"), ("label", "edit"),
+)
+
+
+def is_write(args):
+    """Return whether a gh argument list mutates GitHub."""
+    pair = tuple(args[:2])
+    if pair in WRITE_ARG_PREFIXES:
+        return True
+    if args[:1] == ["api"]:
+        text = " ".join(args)
+        return "mutation" in text or "-X" in args or "--method" in args or "-f" in args and "query=query" not in text
+    return False
+
+
+def pace_write(args, interval_ms=None, state_path=None, clock=time.monotonic, sleep=time.sleep):
+    """Delay a write so that ghflow's own writes stay under the request-rate limit.
+
+    Each ``ghflow`` call is a separate process, so the gate is a small file read and
+    written under an exclusive lock: the first write is immediate and each later one
+    waits out the remainder of the interval. Returns the seconds waited.
+    """
+    if not is_write(args):
+        return 0.0
+    interval = int(os.environ.get(PACE_ENV, PACE_DEFAULT_MS)) if interval_ms is None else int(interval_ms)
+    if interval <= 0:
+        return 0.0
+    path = Path(state_path or os.environ.get(PACE_STATE_ENV, "~/.local/state/ghflow/write-pace")).expanduser()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    waited = 0.0
+    with path.open("a+", encoding="utf-8") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        try:
+            handle.seek(0)
+            text = handle.read().strip()
+            try:
+                last = float(text) if text else 0.0
+            except ValueError:
+                last = 0.0
+            gap = interval / 1000.0 - (clock() - last)
+            if last and gap > 0:
+                sleep(gap)
+                waited = gap
+            handle.seek(0)
+            handle.truncate()
+            handle.write(f"{clock():.6f}")
+        finally:
+            fcntl.flock(handle, fcntl.LOCK_UN)
+    return waited
+
+
 def run_gh(args):
     """Run gh under the configured agent identity and return parsed JSON output."""
+    pace_write(args)
     identity = resolve_identity()
     env = identity_env(identity)
     if args[:2] in (["project", "item-add"], ["project", "item-edit"]):
@@ -89,6 +154,7 @@ def run_gh_text(args):
     Commands such as ``gh pr edit`` and ``gh pr ready`` print text, not JSON.
     The caller confirms the write identity first and reads the result back.
     """
+    pace_write(args)
     identity = resolve_identity()
     env = identity_env(identity)
     result = subprocess.run(["gh", *args], capture_output=True, text=True, env=env)
