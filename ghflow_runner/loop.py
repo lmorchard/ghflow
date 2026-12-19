@@ -98,6 +98,16 @@ DEFAULT_CI_WAIT_MINUTES = 20
 # merge train gives up to 120s of mergeability wait (ghflow_core/merge.py).
 # Below this, the run exits as it did before the wait existed.
 CI_WAIT_MINIMUM_BUDGET_SECONDS = DEFAULT_IDLE_POLL_SECONDS + 120
+# #629: the completion-ratio guard. A run that keeps selecting fresh
+# implementation while completions stop turns a broken completion path into a
+# pile of unreviewed drafts. When the open draft count reaches this threshold
+# and no merge or review has run within this window, the runner stops selecting
+# implement-issue, names the drafts, and keeps selecting any completion step
+# the oracle offers; when no completion step appears within a further window,
+# the run stops instead of running to the deadline. A non-positive threshold
+# disables the guard. Module constants so tests can patch or pass them.
+DEFAULT_DRAFT_GUARD_THRESHOLD = 4
+DEFAULT_DRAFT_GUARD_MINUTES = 30
 # A local model can take minutes to start a long-context request. In the
 # 2026-11-23 run one issue survived a 629s silence while two others died at
 # 900s and were parked (#245). Local-model steps therefore get a longer idle
@@ -3868,6 +3878,57 @@ def scope_exhausted_reason(counts):
     return f"scope exhausted ({ready} Ready, {backlog} in Backlog, none executable)"
 
 
+def open_drafts(issues):
+    """Return the open draft PR rows already present in one queue snapshot (#629).
+
+    A draft is a linked pull request whose ``state`` is still open and whose
+    ``is_draft`` (or ``draft``) flag is set. The rows come from the issue
+    records in the snapshot, so the guard costs no new read.
+    """
+    drafts = []
+    for issue in issues or []:
+        pr = issue.get("pr") or {}
+        if not isinstance(pr, dict) or not pr.get("url"):
+            continue
+        if str(pr.get("state") or "OPEN").upper() in ("MERGED", "CLOSED"):
+            continue
+        if not (pr.get("is_draft") or pr.get("draft")):
+            continue
+        drafts.append({
+            "issue": issue.get("url") or f"{issue.get('repo')}#{issue.get('number')}",
+            "number": issue.get("number"),
+            "pr": pr.get("url"),
+        })
+    return drafts
+
+
+def completion_guard_engaged(drafts, now, last_completion, threshold, window_seconds):
+    """Whether the completion path is stalled enough to stop fresh work (#629).
+
+    True when the open draft count reaches ``threshold`` and no completion
+    (merge, review, or submission) has run within ``window_seconds``. A
+    non-positive threshold disables the guard.
+    """
+    if threshold <= 0 or len(drafts) < threshold:
+        return False
+    return now - last_completion >= window_seconds
+
+
+def completion_guard_alert(count, oldest, gap_minutes, threshold):
+    """Name the draft count and the oldest draft for the log and the monitor."""
+    ref = oldest.get("issue") if oldest else "unknown"
+    pr = oldest.get("pr") if oldest else None
+    where = f"{ref} ({pr})" if pr else str(ref)
+    return (f"completion path stalled: {count} open drafts (threshold {threshold}), "
+            f"no merge or review in {gap_minutes}m; oldest draft {where}.")
+
+
+def completion_guard_stop(count, waited_minutes):
+    """Name why the run stops when no completion step appears either (#629)."""
+    return (f"completion stalled: {count} open drafts and no merge or review "
+            f"step for {waited_minutes}m")
+
+
 def run(args, raw_argv, exclude, parser):
     """Observe, decide, act once, and observe again until the run ends."""
     parents = args.parents or []
@@ -4295,6 +4356,15 @@ def run(args, raw_argv, exclude, parser):
     # so a warm state cache cannot hide the promoted item.
     last_queue_counts = None
     fresh_observation = False
+    # #629: the completion-ratio guard. ``last_completion_time`` advances when
+    # a completion step (merge, review, or submission) runs; ``draft_seen``
+    # orders the drafts by first sight so the alert can name the oldest; and
+    # ``draft_guard_since`` latches when the guard first engages, so the run
+    # waits a further window for a completion step before it stops.
+    last_completion_time = start_time
+    draft_guard_since = None
+    draft_seen = {}
+    draft_seq = 0
     # #518: consecutive boundaries whose only executable action is a merge
     # refused for transient mergeable UNKNOWN. Bounded by MERGE_RETRY_LIMIT;
     # a chosen action starts a new stall episode.
@@ -4385,6 +4455,23 @@ def run(args, raw_argv, exclude, parser):
                                       exclude_labels=exclude_labels)
             session_monitor.write(force=True)
             print(session_monitor.status_line(), flush=True)
+
+        def track_drafts(drafts):
+            """Keep first-sight order and return the draft the run saw first."""
+            nonlocal draft_seq
+            current = {}
+            for draft in drafts:
+                ref = draft["issue"]
+                seq = draft_seen.get(ref)
+                if seq is None:
+                    draft_seq += 1
+                    seq = draft_seq
+                current[ref] = seq
+            draft_seen.clear()
+            draft_seen.update(current)
+            if not drafts:
+                return None
+            return min(drafts, key=lambda draft: draft_seen.get(draft["issue"], 0))
 
         print(f"[{time.strftime('%X')}] Observing {kind} scope"
               + (f" {parent_ref}" if parent_ref else "") + "...", flush=True)
@@ -4524,6 +4611,54 @@ def run(args, raw_argv, exclude, parser):
                   f"{MERGE_RETRY_DELAY_SECONDS}s "
                   f"({merge_retries}/{MERGE_RETRY_LIMIT}).", flush=True)
             time.sleep(MERGE_RETRY_DELAY_SECONDS)
+            fresh_observation = True
+            continue
+        # #629: completion-ratio guard. Count the open drafts already in this
+        # observation. When they reach the threshold and no completion has run
+        # within the window, stop selecting fresh implementation, name the
+        # drafts, and keep selecting any completion step the oracle offers. If
+        # no completion step appears within a further window, stop the run
+        # rather than running to the deadline with drafts piling up.
+        guard_now = time.time()
+        drafts = open_drafts(snapshot.get("issues") or [])
+        oldest = track_drafts(drafts)
+        chosen_step = chosen.get("step") if chosen else None
+        # The guard watches an unattended queue, not a bounded one-item drive:
+        # like the CI wait, `--once` and `--issue` run their item and exit.
+        guard_scope = kind in ("queue", "parent") and not args.once and not direct_issue
+        guard_engaged = guard_scope and completion_guard_engaged(
+            drafts, guard_now, last_completion_time,
+            args.draft_guard_threshold, args.draft_guard_minutes * 60)
+        if chosen_step in scheduler.COMPLETION_STEPS or not guard_engaged:
+            draft_guard_since = None
+        elif chosen_step == "implement-issue":
+            if draft_guard_since is None:
+                draft_guard_since = guard_now
+                message = completion_guard_alert(
+                    len(drafts), oldest,
+                    int((guard_now - last_completion_time) // 60),
+                    args.draft_guard_threshold)
+                print(f"[{time.strftime('%X')}] {message}", flush=True)
+                session_monitor.add(
+                    "completion_guard", "boundary", monitor_mod.ALERT,
+                    monitor_mod.FAIL, message,
+                    {"drafts": len(drafts),
+                     "threshold": args.draft_guard_threshold,
+                     "oldest": (oldest or {}).get("issue"),
+                     "oldest_pr": (oldest or {}).get("pr"),
+                     "minutes": args.draft_guard_minutes})
+                session_monitor.write(force=True)
+                print(session_monitor.status_line(), flush=True)
+            waited = guard_now - draft_guard_since
+            if waited >= args.draft_guard_minutes * 60:
+                run_stop_reason = completion_guard_stop(
+                    len(drafts), args.draft_guard_minutes)
+                print(f"[{time.strftime('%X')}] {run_stop_reason}. Stopping.", flush=True)
+                break
+            print(f"[{time.strftime('%X')}] Completion guard holding fresh work: "
+                  f"waiting {DEFAULT_IDLE_POLL_SECONDS}s for a merge or review step.",
+                  flush=True)
+            time.sleep(DEFAULT_IDLE_POLL_SECONDS)
             fresh_observation = True
             continue
         if observer is not None:
@@ -4890,6 +5025,9 @@ def run(args, raw_argv, exclude, parser):
                 mres = {"merged": False, "reason": "no identified PR head or repository"}
             if mres.get("merged"):
                 merge_commit = mres.get("merge_commit")
+                # #629: a merge is a completion, so it resets the guard.
+                last_completion_time = time.time()
+                draft_guard_since = None
                 record_result(issue_ref, pr=pr_url, endpoint="merged",
                               merge_commit=merge_commit)
                 merged_state = dict(state)
@@ -5000,6 +5138,11 @@ def run(args, raw_argv, exclude, parser):
             print(f"[{time.strftime('%X')}] HALT: {action.failure}", flush=True)
             return 1
         if action.outcome == "continue":
+            if step in scheduler.COMPLETION_STEPS:
+                # #629: a review or submission that ran advances the
+                # completion path, so it resets the guard.
+                last_completion_time = time.time()
+                draft_guard_since = None
             if action.worker_ok:
                 unreachable_streak = 0
                 unreachable_issues = []
@@ -5007,6 +5150,9 @@ def run(args, raw_argv, exclude, parser):
                                   cwd=options.get("cwd"))
             continue
         if action.outcome == "ready":
+            if step in scheduler.COMPLETION_STEPS:
+                last_completion_time = time.time()
+                draft_guard_since = None
             clear_agent_error(state["issue"], state.get("labels"), cli_fn=run_cli,
                               cwd=options.get("cwd"))
             record_result(issue_ref, pr=action.pr_url or (state.get("pr") or {}).get("url"),
