@@ -10,9 +10,12 @@ record and routes it:
 - ``premise-wrong``: apply a factual correction, or park for a product decision.
 - ``decision-missing``: park with the exact question.
 - ``approach-invalid``: record the replacement plan and return the issue to Ready.
-- ``externally-blocked``: add native blocked-by edges and park, unless the issue
-  already published a draft; a published issue keeps its review path and the
-  discovery becomes a note on the issue.
+- ``externally-blocked``: add native blocked-by edges and park.
+
+Every reason that would otherwise park keeps the review path when the action
+already published a draft (#596, #626): the issue stays Ready and the next
+selection reviews the draft. The reason and its question are recorded on the
+issue and the pull request, so a person can still answer them.
 
 A park written for blocked-by edges releases itself once every blocker closes
 (``release_cleared_parks``), so one stale edge cannot hold an issue for weeks.
@@ -515,6 +518,37 @@ def _comment_text(proposal):
     return "\n".join(lines) + "\n"
 
 
+def _reason_question(proposal):
+    """The question a person must answer, when the reason records one."""
+    reason = proposal["reason"]
+    if reason == "premise-wrong":
+        correction = proposal.get("correction") or {}
+        return correction.get("question") or ""
+    if reason == "decision-missing":
+        return proposal.get("question") or ""
+    return (proposal.get("question") or "").strip()
+
+
+def _review_note(proposal):
+    """A short note for a published draft that a replan would otherwise park.
+
+    A park removes the review path and strands the draft (#626), so the note
+    names the reason and any question on the pull request a person will read.
+    """
+    lines = [f"## Replan: `{proposal['reason']}`", "",
+             "This issue already published a draft, so the replan keeps the pull "
+             "request on its review path instead of parking the issue. The reason "
+             "and any open question are below and on the issue comment.", "",
+             proposal["summary"]]
+    question = _reason_question(proposal)
+    if question:
+        lines += ["", f"Question for a person: {question}"]
+    correction = proposal.get("correction") or {}
+    if proposal["reason"] == "premise-wrong" and not correction.get("product_change"):
+        lines += ["", "### Correction draft", "", correction.get("draft") or ""]
+    return "\n".join(lines) + "\n"
+
+
 def apply_replan(issue_url, proposal, *, cli_fn, cwd=None, owner=None, project=None,
                  seed=None, published_pr=None):
     """Apply a normalized replan proposal by reason."""
@@ -535,9 +569,11 @@ def apply_other_replan(issue_url, proposal, *, cli_fn, cwd=None, owner=None, pro
     action so the run summary can distinguish a replan from a failure.
 
     ``published_pr`` is the open pull request for this issue, when the runner
-    already published one. A published issue keeps its review path: the replan
-    records the discovery but neither parks the issue nor adds blocked-by edges,
-    because an edge would make the published draft unselectable (#2668).
+    already published one. A published issue keeps its review path for every
+    reason that would otherwise park (#596, #626): the replan records the
+    discovery and a note on the pull request, but neither parks the issue nor
+    adds blocked-by edges, because an edge would make the published draft
+    unselectable (#2668).
     """
     repo, number = _repo_number(issue_url)
     result = {"issue": issue_url, "reason": proposal["reason"],
@@ -556,25 +592,49 @@ def apply_other_replan(issue_url, proposal, *, cli_fn, cwd=None, owner=None, pro
     remove = [AGENT_ERROR_LABEL]
     add = []
     target_status = "Backlog"
+
+    def keep_review_path(next_action):
+        """A published draft keeps its review path; the replan records the reason."""
+        result["endpoint"] = "review-pending"
+        result["published_pr"] = published_pr
+        result["next_action"] = next_action
+
     if reason == "premise-wrong":
         correction = proposal["correction"]
         if correction["product_change"] or not correction.get("body"):
-            result["endpoint"] = "parked"
-            result["next_action"] = ("Answer the correction question, then release the issue."
-                                     if correction["product_change"]
-                                     else "Review the factual correction draft, then release the issue.")
-            remove += [READY_LABEL, PARKED_LABEL]
-            add = [ATTENTION_LABEL]
+            if published_pr:
+                keep_review_path(
+                    "Review the published draft and answer the recorded question; "
+                    "a published issue is not parked.")
+                target_status = None
+            else:
+                result["endpoint"] = "parked"
+                result["next_action"] = ("Answer the correction question, then release the issue."
+                                         if correction["product_change"]
+                                         else "Review the factual correction draft, then release the issue.")
+                remove += [READY_LABEL, PARKED_LABEL]
+                add = [ATTENTION_LABEL]
+        elif published_pr:
+            keep_review_path(
+                "Review the published draft with the corrected issue body; "
+                "a published issue is not parked.")
+            target_status = None
         else:
             result["next_action"] = "Retry implementation with the corrected issue body."
             remove += [ATTENTION_LABEL, PARKED_LABEL]
             add = [READY_LABEL]
             target_status = "Ready"
     elif reason == "decision-missing":
-        result["endpoint"] = "parked"
-        result["next_action"] = "Answer the question in the comment, then release the issue."
-        remove += [READY_LABEL, PARKED_LABEL]
-        add = [ATTENTION_LABEL]
+        if published_pr:
+            keep_review_path(
+                "Review the published draft and answer the recorded question; "
+                "a published issue is not parked.")
+            target_status = None
+        else:
+            result["endpoint"] = "parked"
+            result["next_action"] = "Answer the question in the comment, then release the issue."
+            remove += [READY_LABEL, PARKED_LABEL]
+            add = [ATTENTION_LABEL]
     elif reason == "approach-invalid":
         result["next_action"] = "Retry implementation with the replacement plan."
         remove += [ATTENTION_LABEL, PARKED_LABEL]
@@ -582,11 +642,9 @@ def apply_other_replan(issue_url, proposal, *, cli_fn, cwd=None, owner=None, pro
         target_status = "Ready"
     elif reason == "externally-blocked":
         if published_pr:
-            result["endpoint"] = "review-pending"
-            result["next_action"] = (
+            keep_review_path(
                 "Review the published draft; the discovered blocker is recorded "
                 "but does not park an issue that already published.")
-            result["published_pr"] = published_pr
             target_status = None
         else:
             result["endpoint"] = "parked"
@@ -603,6 +661,16 @@ def apply_other_replan(issue_url, proposal, *, cli_fn, cwd=None, owner=None, pro
         result["comment"] = comment_url
     except ProposalError as error:
         result["errors"].append({"part": "comment", "error": str(error)})
+    if published_pr and result.get("endpoint") == "review-pending":
+        try:
+            pr_repo, pr_number = _repo_number(published_pr)
+            note_url = _comment(cli_fn, pr_repo, pr_number, _review_note(proposal), cwd)
+            result["writes"].append(f"pr comment: {note_url}")
+            result["pr_comment"] = note_url
+        except ProposalError as error:
+            # The note is best-effort: a failed note must not park the issue and
+            # strand the draft, which is the #626 bug. Record it for a person.
+            result.setdefault("warnings", []).append({"part": "pr comment", "error": str(error)})
     if reason == "premise-wrong" and not proposal["correction"]["product_change"] \
             and proposal["correction"].get("body"):
         try:

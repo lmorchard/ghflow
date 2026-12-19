@@ -262,6 +262,43 @@ class ReplanActionTests(unittest.TestCase):
         self.assertEqual(result.replan["endpoint"], "parked")
         self.assertEqual(sessions, ["implement-issue"])
 
+    def test_a_published_action_passes_its_pr_to_every_replan_reason(self):
+        """A published action hands its pull request to the replan, so no reason
+        parks the issue and strands the draft (#626)."""
+        fields_for = {
+            "too-large": {},
+            "premise-wrong": {"correction": {"product_change": True,
+                                             "draft": "The premise changed.",
+                                             "question": "Which behavior wins?"}},
+            "decision-missing": {"question": "Which tab wins on reload?"},
+            "approach-invalid": {"plan": "Move the host first.",
+                                 "verification": ["make check"]},
+            "externally-blocked": {"blocked_by": ["https://github.com/o/r/issues/12"]},
+        }
+        endpoints = {"too-large": "decomposed", "approach-invalid": "replanned"}
+        for reason, fields in fields_for.items():
+            with self.subTest(reason=reason), tempfile.TemporaryDirectory() as tmp:
+                captured = {}
+
+                def session(step, issue, notes, options, log_hook=None, cli_fn=None):
+                    if step == "implement-issue":
+                        write_proposal(notes, reason=reason, **fields)
+                    return True, "ses_1"
+
+                def fake_apply(*args, **kwargs):
+                    captured.update(kwargs)
+                    return {"reason": reason, "endpoint": endpoints.get(reason, "review-pending"),
+                            "next_action": "Keep the review path.", "errors": []}
+
+                deps = self.deps(run_session=session)
+                with patch.object(runner_action.replan_core, "apply_replan",
+                                  side_effect=fake_apply):
+                    result = self.run_step(deps, tmp, published={"url": PR, "is_draft": True})
+
+                self.assertEqual(result.outcome, "replan", reason)
+                self.assertNotEqual(result.replan["endpoint"], "parked", reason)
+                self.assertEqual(captured.get("published_pr"), PR, reason)
+
     def test_turn_limit_dispatches_decomposition_and_does_not_retry_implement(self):
         sessions, captured = [], []
 

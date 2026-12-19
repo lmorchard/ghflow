@@ -54,6 +54,7 @@ class FakeCli:
         self.created = []
         self.child_bodies = {}
         self.comments = []
+        self.comment_targets = []
         self.bodies = []
         self.parked_nodes = []
 
@@ -76,6 +77,7 @@ class FakeCli:
             if words[:2] == ["issue", "comment"]:
                 path = Path(words[words.index("--body-file") + 1])
                 self.comments.append(path.read_text(encoding="utf-8"))
+                self.comment_targets.append((words[2], words[words.index("--repo") + 1]))
                 return {"raw": f"https://github.com/o/r/issues/{self.issue_number}#issuecomment-1"}, 0
             if words[:2] == ["issue", "edit"]:
                 if "--body-file" in words:
@@ -387,6 +389,131 @@ class ExternallyBlockedAfterPublishTests(unittest.TestCase):
         result = replan.apply_replan(ISSUE, self.blocked(), cli_fn=cli, owner="o", project=6)
         self.assertEqual(result["endpoint"], "parked")
         self.assertIn("triage:parked", result["labels"])
+
+
+class PublishedReplanKeepsReviewPathTests(unittest.TestCase):
+    """Every reason that would park keeps a published draft on its review path.
+
+    A park removes the review path and strands the draft (#626). Each case
+    asserts the issue stays Ready with no park label, and that a person can still
+    answer the reason's question from the pull request.
+    """
+
+    PR_TARGET = ("20", "o/r")
+
+    def apply(self, data, *, published_pr=PR):
+        cli = FakeCli(parent_labels=[{"name": "triage:ready"}, {"name": "merge:auto"}])
+        result = replan.apply_replan(
+            ISSUE, replan.parse_proposal(data), cli_fn=cli, owner="o", project=6,
+            published_pr=published_pr)
+        return cli, result
+
+    def common(self, **overrides):
+        data = {"summary": "The plan was invalidated.", "discovery": DISCOVERY}
+        data.update(overrides)
+        return data
+
+    def assert_review_path(self, cli, result):
+        names = [label["name"] for label in cli.parent_labels]
+        self.assertNotIn("triage:parked", names)
+        self.assertNotIn("triage:needs-attention", names)
+        self.assertIn("triage:ready", names)
+        self.assertIn("merge:auto", names)
+
+    def pr_note(self, cli):
+        return next((text for text, target in zip(cli.comments, cli.comment_targets)
+                     if target == self.PR_TARGET), "")
+
+    def test_product_premise_keeps_the_published_draft_on_the_review_path(self):
+        data = self.common(reason="premise-wrong",
+                           correction={"product_change": True, "draft": "A product change.",
+                                       "question": "Should the sidebar keep state?"})
+        cli, result = self.apply(data)
+        self.assertEqual(result["endpoint"], "review-pending")
+        self.assertEqual(result["published_pr"], PR)
+        self.assertEqual(result["errors"], [])
+        self.assertEqual(cli.bodies, [])
+        self.assert_review_path(cli, result)
+        self.assertNotIn("status", result)
+        note = self.pr_note(cli)
+        self.assertIn("premise-wrong", note)
+        self.assertIn("Should the sidebar keep state?", note)
+
+    def test_factual_premise_keeps_the_published_draft_on_the_review_path(self):
+        """A factual correction still edits the body; a person can read the draft
+        from the pull request. There is no question for a factual correction, so
+        the note carries the correction draft instead."""
+        data = self.common(reason="premise-wrong",
+                           correction={"product_change": False, "draft": "The path moved.",
+                                       "body": "Corrected body.", "title": "Corrected title"})
+        cli, result = self.apply(data)
+        self.assertEqual(result["endpoint"], "review-pending")
+        self.assertEqual(result["published_pr"], PR)
+        self.assertEqual(result["errors"], [])
+        self.assertEqual(cli.bodies, ["Corrected body."])
+        self.assert_review_path(cli, result)
+        self.assertNotIn("status", result)
+        note = self.pr_note(cli)
+        self.assertIn("premise-wrong", note)
+        self.assertIn("The path moved.", note)
+
+    def test_decision_missing_keeps_the_published_draft_on_the_review_path(self):
+        data = self.common(reason="decision-missing", question="Which tab wins on reload?")
+        cli, result = self.apply(data)
+        self.assertEqual(result["endpoint"], "review-pending")
+        self.assertEqual(result["published_pr"], PR)
+        self.assertEqual(result["errors"], [])
+        self.assert_review_path(cli, result)
+        self.assertNotIn("status", result)
+        note = self.pr_note(cli)
+        self.assertIn("decision-missing", note)
+        self.assertIn("Which tab wins on reload?", note)
+
+    def test_approach_invalid_keeps_the_published_draft_on_the_review_path(self):
+        data = self.common(reason="approach-invalid", plan="Move the host first.",
+                           verification=["make check-js"])
+        cli, result = self.apply(data)
+        self.assertEqual(result["endpoint"], "replanned")
+        self.assert_review_path(cli, result)
+
+    def test_externally_blocked_keeps_the_published_draft_on_the_review_path(self):
+        data = self.common(reason="externally-blocked",
+                           blocked_by=["https://github.com/o/r/issues/12"])
+        cli, result = self.apply(data)
+        self.assertEqual(result["endpoint"], "review-pending")
+        self.assertEqual(result["published_pr"], PR)
+        self.assert_review_path(cli, result)
+        self.assertNotIn("status", result)
+        self.assertFalse(any(call[0] == "exec" and "api" in call for call in cli.calls))
+
+    def test_a_failed_pr_note_does_not_park_the_draft(self):
+        """The note is best-effort: a refused note must not reproduce #626."""
+        class NoPrComment(FakeCli):
+            def __call__(self, *args, cwd=None):
+                if args[2:5] == ("gh", "issue", "comment") and args[5] == "20":
+                    raise replan.ProposalError("comment refused")
+                return super().__call__(*args, cwd=cwd)
+
+        cli = NoPrComment(parent_labels=[{"name": "triage:ready"}, {"name": "merge:auto"}])
+        result = replan.apply_replan(
+            ISSUE, replan.parse_proposal(self.common(reason="decision-missing",
+                                                     question="Which tab wins?")),
+            cli_fn=cli, owner="o", project=6, published_pr=PR)
+        self.assertEqual(result["endpoint"], "review-pending")
+        self.assertEqual(result["errors"], [])
+        self.assertTrue(result["warnings"])
+        self.assert_review_path(cli, result)
+
+    def test_published_decomposition_closes_the_draft_checkpoint(self):
+        cli = FakeCli(draft=True)
+        result = replan.apply_replan(
+            ISSUE, replan.parse_proposal(proposal()), cli_fn=cli, owner="o", project=6,
+            seed={"pr": PR, "draft": True, "branch": "issue-10", "head": "abc1234"},
+            published_pr=PR)
+        self.assertEqual(len(result["children"]), 2)
+        self.assertTrue(any(call[0] == "exec" and call[3:5] == ("pr", "close")
+                            for call in cli.calls))
+        self.assertIn(f"closed draft checkpoint: {PR}", result["writes"])
 
 
 class ClearedParkReleaseTests(unittest.TestCase):
