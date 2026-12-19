@@ -196,6 +196,14 @@ class BoardSetStatusTests(unittest.TestCase):
         self.assertEqual(len(board.sleeps), 3)
         self.assertEqual(status, 2)
 
+    def test_stale_issue_readback_uses_the_project_item(self):
+        # The issue-side projectItems page can stay null after a write while the
+        # project item already holds the target status (live #593).
+        board = FakeBoard("Backlog", stale_issue_readback=True)
+        result, status = set_status(board, "Ready")
+        self.assertEqual((result["after"], result.get("readback_source"), status), ("Ready", "item", 0))
+        self.assertTrue(result["readback_matches"])
+
     def test_lagging_readback_is_retried(self):
         board = FakeBoard("Backlog", lag=2)
         result, status = set_status(board, "Ready")

@@ -40,6 +40,16 @@ query($owner: String!, $name: String!, $number: Int!, $page: String) {
 READBACK_ATTEMPTS = 4
 READBACK_DELAY_SECONDS = 2
 
+ITEM_STATUS_QUERY = """
+query($item_id: ID!, $field: String!) {
+  node(id: $item_id) {
+    ... on ProjectV2Item {
+      fieldValueByName(name: $field) { ... on ProjectV2ItemFieldSingleSelectValue { name } }
+    }
+  }
+}
+"""
+
 
 def board_set_status(repo, number, owner, project, status, allow_backward=False, gh=run_gh, sleep=time.sleep):
     """Move one issue to a status on one board, refusing backward moves and stale transitions, and read the result back."""
@@ -220,17 +230,46 @@ def board_set_status(repo, number, owner, project, status, allow_backward=False,
         result["errors"].append({"part": "write", "error": str(error)})
         fact("status", "uncertain")
 
+    def read_item_status():
+        """Read the status from the project item itself, not the issue's cached memberships."""
+        data = response_type(gh(["api", "graphql", "-f", f"query={ITEM_STATUS_QUERY}",
+                                 "-f", f"item_id={item_id}", "-f", "field=Status"]),
+                             dict, "The project item response")
+        if data.get("errors"):
+            raise ValueError(f"The project item read has GraphQL errors: {data['errors']}")
+        node = response_type(data.get("data"), dict, "The project item data").get("node")
+        if node is None:
+            return None
+        value = response_type(node, dict, "The project item").get("fieldValueByName")
+        if value is None:
+            return None
+        return response_string(response_type(value, dict, "The project item status").get("name"),
+                               "The project item status name", nullable=True)
+
     for attempt in range(1, READBACK_ATTEMPTS + 1):
         if attempt > 1:
             sleep(READBACK_DELAY_SECONDS)
         result["readback_attempts"] = attempt
         try:
-            _, item, incomplete = read_item()
-            result["after"] = item[1] if item else None
+            result["after"] = read_item_status()
+            result["readback_source"] = "item"
         except (GhError, json.JSONDecodeError, TypeError, KeyError, ValueError) as error:
-            result["errors"].append({"part": "readback", "error": str(error)})
+            result.setdefault("readback_item_errors", []).append(str(error))
             result["after"] = None
-            break
+        if result["after"] is None:
+            # The issue-side projectItems read is eventually consistent with a
+            # write. Use it only as a fallback when the direct item read is
+            # unavailable, so a stale issue-side page cannot hide a write that
+            # GitHub already accepted.
+            try:
+                _, item, incomplete = read_item()
+                result["after"] = item[1] if item else None
+                result["readback_source"] = "issue"
+            except (GhError, json.JSONDecodeError, TypeError, KeyError, ValueError) as error:
+                result["errors"].append({"part": "readback", "error": str(error)})
+                result["after"] = None
+        else:
+            incomplete = False
         if incomplete:
             result["readback_incomplete"] = True
             break

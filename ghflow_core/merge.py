@@ -357,7 +357,7 @@ def carry_reviewed_head(observed, expected_head=None, *, cwd=None, run=None):
     summary = observed.get("review_summary") or {}
     if summary.get("changes_requested"):
         return None, "A current-head review requests changes."
-    reviewed = None
+    candidates = []
     for verdict in reversed(observed.get("review_verdicts") or []):
         if not isinstance(verdict, dict):
             continue
@@ -366,13 +366,17 @@ def carry_reviewed_head(observed, expected_head=None, *, cwd=None, run=None):
             continue
         if verdict.get("verdict") != "clean" and verdict_is_blocking(verdict):
             continue
-        if expected_head and not (reviewed_head.startswith(expected_head)
-                                  or expected_head.startswith(reviewed_head)):
-            continue
-        reviewed = reviewed_head
-        break
-    if not reviewed:
+        if reviewed_head not in candidates:
+            candidates.append(reviewed_head)
+    if not candidates:
         return None, "No clean, non-blocking verdict covers a reviewed head that the current head contains."
+    # Prefer a verdict at the expected head. Otherwise try every clean verdict:
+    # an earlier train run or a manual update-branch can leave the current head
+    # descended from an older reviewed head, and Git must prove that case.
+    if expected_head:
+        preferred = [head for head in candidates
+                     if head.startswith(expected_head) or expected_head.startswith(head)]
+        candidates = preferred + [head for head in candidates if head not in preferred]
     base = observed.get("base")
     if not isinstance(base, str) or not base.strip():
         return None, "The PR base branch could not be read, so a base-only update cannot be proven."
@@ -390,38 +394,46 @@ def carry_reviewed_head(observed, expected_head=None, *, cwd=None, run=None):
             raise GhError(detail or f"git {' '.join(args)} exited {returncode}")
         return proc
 
-    try:
-        git("rev-parse", "--git-dir")
-        for sha in (reviewed, head):
-            present = getattr(git("cat-file", "-e", f"{sha}^{{commit}}", check=False),
-                              "returncode", 1) == 0
-            if not present:
-                git("fetch", "origin", sha)
-        git("fetch", "origin", base)
-        base_tip = git("rev-parse", "FETCH_HEAD").stdout.strip()
-        if not base_tip:
-            raise GhError("the fetched base tip is empty")
-        ancestry = git("merge-base", "--is-ancestor", reviewed, head, check=False)
-        if getattr(ancestry, "returncode", 1) == 1:
-            return None, f"The reviewed head {reviewed} is not an ancestor of the current head {head}."
-        if getattr(ancestry, "returncode", 1) != 0:
-            raise GhError("git merge-base could not compare the two heads")
-        extra = git("rev-list", "--no-merges", f"{reviewed}..{head}", "--not", base_tip).stdout.split()
-        if extra:
-            return None, (f"The current head {head} contains {len(extra)} commit(s) beyond the reviewed "
-                          f"head {reviewed} that the base {base} does not contain.")
-        clean = git("merge-tree", "--write-tree", reviewed, base_tip, check=False)
-        if getattr(clean, "returncode", 1) != 0:
-            return None, (f"Git could not compute a clean merge of the reviewed head {reviewed} "
-                          f"with the base {base}; the update is not proven base-only.")
-        merged_tree = (clean.stdout.splitlines() or [""])[0].strip()
-        current_tree = git("rev-parse", f"{head}^{{tree}}").stdout.strip()
-        if not merged_tree or merged_tree != current_tree:
-            return None, (f"The current head {head} is not the clean merge of the reviewed head "
-                          f"{reviewed} with the base {base}; the update changed content.")
-    except (GhError, OSError, ValueError) as error:
-        return None, f"The update could not be proven base-only with local Git: {error}"
-    return reviewed, None
+    last_reason = None
+    for reviewed in candidates:
+        try:
+            git("rev-parse", "--git-dir")
+            for sha in (reviewed, head):
+                present = getattr(git("cat-file", "-e", f"{sha}^{{commit}}", check=False),
+                                  "returncode", 1) == 0
+                if not present:
+                    git("fetch", "origin", sha)
+            git("fetch", "origin", base)
+            base_tip = git("rev-parse", "FETCH_HEAD").stdout.strip()
+            if not base_tip:
+                raise GhError("the fetched base tip is empty")
+            ancestry = git("merge-base", "--is-ancestor", reviewed, head, check=False)
+            if getattr(ancestry, "returncode", 1) == 1:
+                last_reason = f"The reviewed head {reviewed} is not an ancestor of the current head {head}."
+                continue
+            if getattr(ancestry, "returncode", 1) != 0:
+                raise GhError("git merge-base could not compare the two heads")
+            extra = git("rev-list", "--no-merges", f"{reviewed}..{head}", "--not", base_tip).stdout.split()
+            if extra:
+                last_reason = (f"The current head {head} contains {len(extra)} commit(s) beyond the "
+                               f"reviewed head {reviewed} that the base {base} does not contain.")
+                continue
+            clean = git("merge-tree", "--write-tree", reviewed, base_tip, check=False)
+            if getattr(clean, "returncode", 1) != 0:
+                last_reason = (f"Git could not compute a clean merge of the reviewed head {reviewed} "
+                               f"with the base {base}; the update is not proven base-only.")
+                continue
+            merged_tree = (clean.stdout.splitlines() or [""])[0].strip()
+            current_tree = git("rev-parse", f"{head}^{{tree}}").stdout.strip()
+            if not merged_tree or merged_tree != current_tree:
+                last_reason = (f"The current head {head} is not the clean merge of the reviewed head "
+                               f"{reviewed} with the base {base}; the update changed content.")
+                continue
+        except (GhError, OSError, ValueError) as error:
+            last_reason = f"The update could not be proven base-only with local Git: {error}"
+            continue
+        return reviewed, None
+    return None, last_reason or "The update could not be proven base-only."
 
 
 def merge_hold_reason(repo, number, gh=run_gh):
@@ -650,6 +662,18 @@ def pr_merge_train(repo, items, method, authorization, owner=None, project=None,
             current == item["head"] or (len(item["head"]) >= 7 and current.startswith(item["head"])))
         if exact:
             reason = merge_block_reason(check, item["head"])
+            # An earlier train run or a manual update-branch can leave the
+            # expected head equal to the current head while the only clean
+            # verdict covers an older, ancestor head. Try the same Git-proven
+            # carry before refusing the review.
+            if reason and reason.startswith("No approved review"):
+                reviewed_head, carry_reason = carry_reviewed_head(
+                    observed, item["head"], cwd=cwd, run=git_run)
+                if reviewed_head:
+                    record.update({"reviewed_head": reviewed_head, "carried": True})
+                    reason = merge_block_reason(check, current, review_head=reviewed_head)
+                elif not carry_reason.startswith("No clean, non-blocking verdict covers"):
+                    reason = carry_reason
         else:
             reviewed_head, carry_reason = carry_reviewed_head(
                 observed, item["head"], cwd=cwd, run=git_run)

@@ -800,6 +800,15 @@ class CarryForwardTests(unittest.TestCase):
         self.assertEqual(carried, reviewed)
         self.assertIsNone(reason)
 
+    def test_carries_when_expected_head_is_already_the_current_head(self):
+        # A previous train run or update-branch can move the head before the
+        # retry, so the expected head no longer prefixes the reviewed head.
+        reviewed, current = self.scenario("carries")
+        carried, reason = merge_core.carry_reviewed_head(
+            self.observed(current, reviewed), current, cwd=self.repo)
+        self.assertEqual(carried, reviewed)
+        self.assertIsNone(reason)
+
     def test_refuses_a_content_commit_between_the_heads(self):
         reviewed, current = self.scenario("content")
         carried, reason = merge_core.carry_reviewed_head(
@@ -833,6 +842,34 @@ class CarryForwardTests(unittest.TestCase):
             self.observed(current, reviewed), reviewed, cwd=self.repo)
         self.assertIsNone(carried)
         self.assertIn("could not be proven", reason)
+
+    def test_train_carries_when_the_item_head_is_already_updated(self):
+        reviewed, current = self.scenario("carries")
+        observed = self.observed(current, reviewed)
+        observed.update({"state": "OPEN", "is_draft": False, "mergeable": "MERGEABLE",
+                         "ci": "green", "base_behind_by": 0})
+        merged_heads = []
+
+        def merge_fn(repo, number, method, head, **kwargs):
+            merged_heads.append(head)
+            return {"merge_commit": "cafe", "merged_at": "now"}, 0
+
+        result, status = merge_core.pr_merge_train(
+            "o/r", [{"pr": "10", "head": current}], "squash", "User authorized",
+            open_pr_guard=lambda *args, **kwargs: None,
+            parse_pr=lambda ref, repo: (repo, 10),
+            parse_issue=lambda ref, repo: (repo, 1),
+            board_write=lambda *args, **kwargs: {},
+            gh=lambda argv: {"closingIssuesReferences": []},
+            gh_text=lambda argv: "", confirm=lambda *args, **kwargs: None,
+            state=lambda *args, **kwargs: (observed, 0),
+            merge_fn=merge_fn, cwd=self.repo)
+        self.assertEqual(status, 0)
+        record = result["items"][0]
+        self.assertTrue(record["carried"])
+        self.assertEqual(record["reviewed_head"], reviewed)
+        self.assertEqual(record["head"], current)
+        self.assertEqual(merged_heads, [current])
 
     def test_train_carries_the_verdict_and_records_the_reviewed_head(self):
         reviewed, current = self.scenario("carries")
