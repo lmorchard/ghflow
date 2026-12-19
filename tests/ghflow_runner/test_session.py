@@ -1220,6 +1220,40 @@ class TokenSummaryTests(unittest.TestCase):
         self.assertIn("0.25", summary)
         self.assertIn("| no |", summary)
 
+    def test_run_summary_counts_conflict_repairs_per_issue_and_total(self):
+        # #551: the run summary must count repair-conflict sessions so the churn
+        # a fast base and a lagging branch cause stays visible.
+        running = monitor.Monitor(".", write=False)
+        for session_id in ("ses_1", "ses_2"):
+            running.session_end(
+                "repair-conflict", True, "", session_id, None,
+                observation=monitor.session_observation(
+                    step="repair-conflict",
+                    issue="https://github.com/o/r/issues/7", session=session_id,
+                    total_turns=40, mutating_calls=10, non_mutating_calls=30,
+                    last_mutation_turn=20, last_tool="read", cap_hit=False,
+                    max_turns=150, context_tokens=1000, tokens={"input": 10}))
+        summary = run_queue.format_run_summary([], [], Path("."), 0,
+                                               session_monitor=running)
+        self.assertIn("## Conflict repairs", summary)
+        self.assertIn("| https://github.com/o/r/issues/7 | 2 |", summary)
+        self.assertIn("| **Total** | **2** |", summary)
+
+    def test_run_summary_reports_zero_conflict_repairs_when_none_ran(self):
+        running = monitor.Monitor(".", write=False)
+        running.session_end(
+            "implement-issue", True, "", "ses_1", None,
+            observation=monitor.session_observation(
+                step="implement-issue",
+                issue="https://github.com/o/r/issues/7", session="ses_1",
+                total_turns=40, mutating_calls=10, non_mutating_calls=30,
+                last_mutation_turn=20, last_tool="read", cap_hit=False,
+                max_turns=150, context_tokens=1000, tokens={"input": 10}))
+        summary = run_queue.format_run_summary([], [], Path("."), 0,
+                                               session_monitor=running)
+        self.assertNotIn("## Conflict repairs", summary)
+        self.assertIn("Conflict repairs: 0.", summary)
+
     def test_session_token_totals_sums_multi_turn_step_finish(self):
         parsed = {"turns": [
             {"tokens": {"input": 100, "cache_read": 900, "cache_write": 20,

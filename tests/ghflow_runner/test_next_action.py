@@ -396,20 +396,35 @@ class MergeAdviceTests(unittest.TestCase):
         result = decide([self.done_issue(is_draft=True)], auto_merge=True)
         self.assertNotEqual((result["chosen"] or {}).get("step"), "merge")
 
-    def test_base_behind_dispatches_a_sync_repair(self):
-        # #523: a finished PR whose branch predates the base tip is repairable.
-        # Refusing the merge and starting new work strands it; the runner must
-        # merge the base into the branch first.
+    def test_base_behind_dispatches_a_merge_not_a_sync_repair(self):
+        # #551: a finished PR whose branch predates the base tip is not a
+        # conflict. The merge train updates the branch onto the base itself and
+        # carries the reviewed head's verdict, so the merge step resolves it
+        # with no repair session and no second review. #523 dispatched
+        # repair-conflict here, which spent both.
         result = decide([self.done_issue(base_behind_by=1)], auto_merge=True)
-        self.assertEqual(result["chosen"]["step"], "repair-conflict")
+        self.assertEqual(result["chosen"]["step"], "merge")
 
     def test_base_behind_with_other_blocks_still_refuses_merge(self):
-        # Only a behind-base PR that is otherwise mergeable is repairable.
-        # A behind head that also lacks review evidence is not.
+        # Only a behind-base PR that is otherwise mergeable is synced by the
+        # merge step. A behind head that also lacks review evidence is not.
         pr = make_pr(ci="green", base_behind_by=1,
                      review_summary={"state": "stale"}, reviews=approved_review())
         result = decide([make_issue(1, labels=["merge:auto"], pr=pr)], auto_merge=True)
+        self.assertNotEqual((result["chosen"] or {}).get("step"), "merge")
         self.assertNotEqual((result["chosen"] or {}).get("step"), "repair-conflict")
+
+    def test_base_behind_does_not_override_a_hold(self):
+        # #551: the base-lag merge path must not become a way around merge:hold,
+        # a missing opt-in label, or the run's merge policy. Only the base-lag
+        # refusal itself selects merge.
+        held = decide([self.done_issue(labels=("merge:auto", "merge:hold"),
+                                       base_behind_by=1)], auto_merge=True)
+        self.assertIsNone(held["chosen"])
+        self.assertTrue(any("merge:hold" in reason for reason in reasons(held)))
+        unlabeled = decide([self.done_issue(labels=(), base_behind_by=1)], auto_merge=True)
+        self.assertIsNone(unlabeled["chosen"])
+        self.assertTrue(any("no merge:auto" in reason for reason in reasons(unlabeled)))
 
     def test_unknown_mergeability_refuses_merge(self):
         result = decide([self.done_issue(mergeable="UNKNOWN")], auto_merge=True)

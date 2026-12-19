@@ -728,12 +728,17 @@ def decide(snapshot):
             reason = _merge_refusal(issue, policy)
             if reason:
                 pr = issue.get("pr") or {}
-                # #523: a head behind the base is not a human block. Sync the
-                # branch (repair-conflict merges the base into it) instead of
-                # refusing the merge and stranding a finished PR while the run
-                # starts new work.
-                if _merge.merge_sync_needed(pr, pr.get("head")):
-                    step = "repair-conflict"
+                # #551: a head behind the base is not a conflict. The merge
+                # train updates the branch onto the base and carries the
+                # reviewed head's verdict, so the merge step resolves a base
+                # drift with no repair session and no second review. #523
+                # dispatched repair-conflict here, which spent both. Only the
+                # base-lag refusal itself takes this path: the reason guard
+                # keeps a hold, a missing opt-in label, the run's merge policy,
+                # or stale review evidence refusing, and merge_sync_needed
+                # still requires base lag to be the sole block.
+                if "behind the base" in reason and _merge.merge_sync_needed(pr, pr.get("head")):
+                    step = "merge"
                 else:
                     refusal = _refusal(issue, "merge", f"DONE, but merge is refused: {reason}")
                     if _merge_refusal_is_transient(issue, policy):
