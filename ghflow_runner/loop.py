@@ -72,6 +72,14 @@ MERGE_RETRY_DELAY_SECONDS = 20
 # runner polls the board on this interval instead of exiting. The deadline and
 # a monitor stop bound the wait. A module constant so tests can patch it.
 DEFAULT_IDLE_POLL_SECONDS = 60
+# #545: an observation re-reads the whole board and every Ready issue, which in
+# the 2026-12-15 overnight run cost 94.6 minutes across 69 boundaries. A warm
+# state cache lets a boundary reuse the previous snapshot instead, but only to
+# narrow selection: the chosen issue is re-read before its action is dispatched
+# (see ``refresh_chosen_issue``). The runner's freshness bound is longer than
+# the CLI default (``state_cache.DEFAULT_MAX_AGE``) because it must span the gap
+# between two actions, not one request. A module constant so tests can patch it.
+DEFAULT_RUNNER_CACHE_MAX_AGE = 600.0
 # A local model can take minutes to start a long-context request. In the
 # 2026-11-23 run one issue survived a 629s silence while two others died at
 # 900s and were parked (#245). Local-model steps therefore get a longer idle
@@ -1499,6 +1507,50 @@ def scheduler_issue_record(state, board_fields=None, cli_fn=run_cli, cwd=None, b
     }
 
 
+def refresh_chosen_issue(snapshot, decision, *, observe_issue_fn=None, cli_fn=run_cli,
+                         cwd=None, checkout_for=None):
+    """Re-read the chosen issue and rebuild the decision from its live facts (#545).
+
+    A warm state cache narrows selection only. Before the chosen action is
+    dispatched, the issue the decision chose is re-read, and the decision is
+    rebuilt from that live record while every other issue keeps its cached
+    facts. A merge, a publish, or any other write therefore never runs on a
+    stale snapshot.
+
+    Returns ``(snapshot, decision, None)`` when the live read keeps the chosen
+    issue as the best executable choice, and ``(snapshot, decision, reason)``
+    otherwise. A refusal reason means the cached choice is stale: the caller
+    must re-observe in full instead of dispatching. An incomplete live read is
+    itself a refusal, so an incomplete read still dispatches nothing.
+    """
+    chosen = decision.get("chosen") or {}
+    repo = chosen.get("repo")
+    number = chosen.get("number")
+    match = lambda record: record.get("repo") == repo and record.get("number") == number
+    record = next((item for item in snapshot.get("issues") or [] if match(item)), None)
+    item_cwd = cwd
+    if checkout_for and repo:
+        try:
+            item_cwd = checkout_for(repo)
+        except Exception as error:
+            return snapshot, decision, f"the checkout for {repo} is unavailable: {error}"
+    ref = chosen.get("url") or f"{repo}#{number}"
+    live = (observe_issue_fn or observe_issue)(ref, cli_fn=cli_fn, cwd=item_cwd)
+    fields = {key: (record or {}).get(key) for key in ("status", "priority", "size")}
+    fresh = scheduler_issue_record(live, board_fields=fields, cli_fn=cli_fn, cwd=item_cwd)
+    if not fresh.get("evidence_complete"):
+        return snapshot, decision, f"the live read of {ref} is incomplete"
+    updated = {**snapshot, "issues": [fresh if match(item) else item
+                                      for item in snapshot.get("issues") or []]}
+    refreshed = scheduler.decide(updated)
+    if not refreshed.get("complete"):
+        return updated, refreshed, "the refreshed observation is incomplete"
+    live_chosen = refreshed.get("chosen") or {}
+    if (live_chosen.get("repo"), live_chosen.get("number")) != (repo, number):
+        return updated, refreshed, "the live read no longer makes this issue the best choice"
+    return updated, refreshed, None
+
+
 def acquire_runner_snapshot(*, kind, owner=None, project=None, issue=None, parents=(),
                             exclude=(), stopped=(), require_labels=(), exclude_labels=(),
                             auto_merge=False, waive_merge_auto=False,
@@ -1507,7 +1559,7 @@ def acquire_runner_snapshot(*, kind, owner=None, project=None, issue=None, paren
                             observe_board_fn=None, observe_parent_fn=None,
                             board_index_fn=None, prefetched=None,
                             cache_path=None, cache_max_age=state_cache.DEFAULT_MAX_AGE,
-                            now=None):
+                            now=None, cache_status=None):
     """Acquire one fresh, normalized snapshot for the authorized scope.
 
     This is the runner's read-only acquisition edge over the same observation
@@ -1522,6 +1574,8 @@ def acquire_runner_snapshot(*, kind, owner=None, project=None, issue=None, paren
     snapshot is written back atomically. A cache write failure is ignored: the
     cache must never fail a run.
     """
+    if cache_status is not None:
+        cache_status["hit"] = False
     if cache_path and not prefetched:
         warm = state_cache.load(cache_path, now=now, max_age=cache_max_age)
         if warm is not None and state_cache.matches_scope(
@@ -1531,6 +1585,8 @@ def acquire_runner_snapshot(*, kind, owner=None, project=None, issue=None, paren
                 exclude_labels=exclude_labels, auto_merge=auto_merge,
                 waive_merge_auto=waive_merge_auto,
                 correction_limit=correction_limit):
+            if cache_status is not None:
+                cache_status["hit"] = True
             return warm
     cli_fn = cli_fn or run_cli
     observe_issue_fn = observe_issue_fn or observe_issue
@@ -3855,6 +3911,11 @@ def run(args, raw_argv, exclude, parser):
 
     run_out = os.environ.get(DETACH_ENV)
     heartbeat_path = Path(run_out) / "heartbeat.json" if run_out else None
+    # #545: a detached overnight run defaults the state cache on, so a boundary
+    # reuses a recent snapshot instead of re-reading the whole board. An
+    # explicit --state-cache still wins, and a foreground run stays opt-in.
+    state_cache_file = (Path(args.state_cache) if args.state_cache
+                        else (Path(run_out) / "state-cache.json" if run_out else None))
     session_monitor = monitor_mod.Monitor(
         notes_dir,
         heartbeat_path=heartbeat_path,
@@ -4148,6 +4209,10 @@ def run(args, raw_argv, exclude, parser):
     # so a warm state cache cannot hide the promoted item.
     last_queue_counts = None
     fresh_observation = False
+    # #545: whether the boundary's observation came from the warm state cache.
+    # A cache hit narrows selection only; the chosen issue is re-read before
+    # dispatch (see refresh_chosen_issue).
+    cached_observation = False
     # #518: consecutive boundaries whose only executable action is a merge
     # refused for transient mergeable UNKNOWN. Bounded by MERGE_RETRY_LIMIT;
     # a chosen action starts a new stall episode.
@@ -4208,10 +4273,11 @@ def run(args, raw_argv, exclude, parser):
             return updated
 
         def observe_scope(prefetch, use_cache=None):
-            nonlocal fresh_observation
+            nonlocal fresh_observation, cached_observation
             if use_cache is None:
                 use_cache = not fresh_observation
             fresh_observation = False
+            cache_status = {}
             snapshot = acquire_runner_snapshot(
                 kind=kind, owner=owner, project=project,
                 exclude=exclude, stopped=stopped_issues,
@@ -4221,7 +4287,15 @@ def run(args, raw_argv, exclude, parser):
                 correction_limit=CORRECTION_LIMIT,
                 cwd=options.get("cwd"), checkout_for=resolve_checkout_for,
                 prefetched=prefetch,
-                cache_path=args.state_cache if use_cache else None, **scope_args)
+                cache_path=(str(state_cache_file) if (use_cache and state_cache_file) else None),
+                cache_max_age=args.state_cache_max_age,
+                cache_status=cache_status, **scope_args)
+            cached_observation = bool(cache_status.get("hit"))
+            # #545: state each observation's cache outcome, so an overnight run's
+            # log shows the saved reads.
+            if state_cache_file:
+                print(f"[{time.strftime('%X')}] State cache {kind} scope: "
+                      f"{'hit' if cached_observation else 'miss'}.", flush=True)
             return reconcile_held(snapshot)
 
         def note_scope(state):
@@ -4312,6 +4386,21 @@ def run(args, raw_argv, exclude, parser):
                 session_monitor.write(force=True)
                 run_stop_reason = run_stop_reason or "observation failed"
                 break
+        # #545: a warm state cache narrows selection only. Before any action is
+        # dispatched from a cached observation, re-read the chosen issue and
+        # rebuild the decision, so a merge, a publish, or any other write never
+        # runs on stale facts. A stale choice is not dispatched: the next
+        # boundary re-observes in full.
+        if cached_observation and decision.get("chosen"):
+            snapshot, decision, stale = refresh_chosen_issue(
+                snapshot, decision, cli_fn=run_cli, cwd=options.get("cwd"),
+                checkout_for=resolve_checkout_for)
+            final_snapshot = snapshot
+            if stale:
+                print(f"[{time.strftime('%X')}] Cached choice is stale ({stale}); "
+                      "re-observing fresh.", flush=True)
+                fresh_observation = True
+                continue
         # #513: keep the last complete observation's refusals so the run
         # summary can state why each issue had no executable action.
         last_refusals = decision.get("refusals") or []

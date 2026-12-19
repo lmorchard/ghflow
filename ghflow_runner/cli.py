@@ -59,6 +59,12 @@ def build_parser():
                              "(e.g. 1294,lmorchard/ghflow#593)")
     parser.add_argument("--state-cache", metavar="FILE",
                         help="read and refresh a warmed ProjectState cache; a miss does a full observation")
+    parser.add_argument("--state-cache-max-age", type=float,
+                        default=loop.DEFAULT_RUNNER_CACHE_MAX_AGE, metavar="SECONDS",
+                        help="seconds a --state-cache snapshot may be reused before a full "
+                             f"observation (default {loop.DEFAULT_RUNNER_CACHE_MAX_AGE:g}); a "
+                             "cache hit narrows selection only, so the chosen issue is still "
+                             "re-read before its action is dispatched")
     parser.add_argument("--require-label", action="append", default=[],
                         help="only select children carrying this label; repeat for several labels")
     parser.add_argument("--exclude-label", action="append", default=[],
