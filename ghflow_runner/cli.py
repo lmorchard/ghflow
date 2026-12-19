@@ -23,7 +23,7 @@ from . import orphan as orphan_view
 from . import watch as watch_view
 from ghflow_core.transport import parse_issue
 from .loop import (DEFAULT_FLOOR_MINUTES, DEFAULT_LOCAL_STEP_IDLE_TIMEOUT, LOCAL_MODEL_PROVIDERS_ENV,
-                   setting)
+                   DEFAULT_CI_WAIT_MINUTES, setting)
 from .providers import worker
 
 
@@ -81,6 +81,14 @@ def build_parser():
                              "every 60 seconds for promoted Ready work instead of exiting "
                              "scope-exhausted; one log line per poll, and the deadline "
                              "bounds the wait")
+    parser.add_argument("--ci-wait-minutes", type=int, default=DEFAULT_CI_WAIT_MINUTES,
+                        dest="ci_wait_minutes", metavar="MINUTES",
+                        help="when a complete observation has no executable action and "
+                             "pending CI is the only blocker, poll at the idle interval "
+                             f"for up to this many minutes (default {DEFAULT_CI_WAIT_MINUTES}) "
+                             "instead of exiting; the run deadline and this cap bound the "
+                             "wait, one log line names the pending pull request per poll, "
+                             "and 0 exits immediately")
     parser.add_argument("--reconsider-held", action="store_true", dest="reconsider_held",
                         help="reconsider each issue this run held, once, when an operator "
                              "clears the cause mid-run; the run logs that an operator asked, "
