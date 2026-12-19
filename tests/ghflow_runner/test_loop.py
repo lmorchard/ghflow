@@ -2908,6 +2908,8 @@ class OneActionDispatchTests(unittest.TestCase):
                          "one alert for the persistent failure, not one per retry")
         self.assertEqual(names.count("selection"), 0,
                          "an incomplete observation records no selection")
+        self.assertEqual(names.count("rate_limit"), 0,
+                         "a genuine read failure is not treated as a rate limit (#624)")
 
     def test_observation_retries_are_bounded_by_the_configured_count(self):
         broken = self.snapshot([], complete=False,
@@ -2923,6 +2925,98 @@ class OneActionDispatchTests(unittest.TestCase):
         self.assertIn("retry 1/2", output)
         self.assertIn("retry 2/2", output)
         self.assertNotIn("retry 3/2", output)
+
+    def rate_limited(self):
+        return self.snapshot([], complete=False,
+                             errors=[{"part": "board",
+                                      "error": "gh: API rate limit already exceeded "
+                                               "for user ID 314806297."}])
+
+    def test_rate_limit_predicate_matches_refusals_only(self):
+        # #624: only a refusal takes the long wait; a 5xx or a timeout does not.
+        refuse = run_queue.observation_rate_limited
+        self.assertTrue(refuse({"errors": [
+            {"part": "board",
+             "error": "gh: API rate limit already exceeded for user ID 1."}]}))
+        self.assertTrue(refuse({"errors": [
+            {"part": "project", "error": "unknown owner type"}]}))
+        self.assertTrue(refuse({"errors": [
+            {"part": "board", "error": "HTTP 429: too many requests"}]}))
+        self.assertFalse(refuse({"errors": [
+            {"part": "board", "error": "502 Bad Gateway"}]}))
+        self.assertFalse(refuse({"errors": [
+            {"part": "board", "error": "timeout"}]}))
+        self.assertFalse(refuse({"errors": [
+            {"part": "repo", "error": "unknown owner type"}]}),
+            "unknown owner type off the project-owner read is not a rate limit")
+
+    def test_a_rate_limited_observation_waits_and_recovers(self):
+        # #624: a secondary (abuse) rate limit outlasts the 90-second read
+        # retry. The run waits it out and dispatches instead of stopping.
+        refusals = [self.rate_limited() for _ in range(6)]
+        recovered = self.snapshot([self.issue(1)])
+        created = {}
+        clock = [1000.0]
+
+        def sleep(seconds):
+            clock[0] += seconds
+
+        with self.capture_monitor(created), \
+             patch("ghflow_runner.loop.time.sleep", side_effect=sleep), \
+             patch("ghflow_runner.loop.time.time", side_effect=lambda: clock[0]):
+            ret, output, steps, _, calls = self.run_main(
+                refusals + [recovered, self.snapshot([])])
+        self.assertEqual(ret, 0)
+        self.assertEqual([step for _, step in steps], ["implement-issue"])
+        self.assertGreater(len(calls), 4,
+                           "the wait reads more than the old four-attempt path")
+        self.assertNotIn("Stopped: observation failed", output)
+        self.assertIn("Observation recovered after waiting out the rate limit",
+                      output)
+        names = [check["name"] for check in created["monitor"].checks]
+        self.assertEqual(names.count("rate_limit"), 1,
+                         "exactly one alert per rate-limit episode")
+        alert = next(check for check in created["monitor"].checks
+                     if check["name"] == "rate_limit")
+        self.assertEqual(alert["evidence"]["horizon_minutes"],
+                         run_queue.OBSERVATION_RATE_LIMIT_MINUTES)
+        self.assertIn("elapsed_minutes", alert["evidence"])
+
+    def test_a_rate_limit_that_outlasts_the_horizon_stops_the_run(self):
+        # #624: the wait is bounded; a refusal that never clears still fails.
+        refusals = [self.rate_limited() for _ in range(6)]
+        created = {}
+        clock = [1000.0]
+
+        def sleep(seconds):
+            clock[0] += seconds
+
+        with self.capture_monitor(created), \
+             patch("ghflow_runner.loop.time.sleep", side_effect=sleep), \
+             patch("ghflow_runner.loop.time.time", side_effect=lambda: clock[0]):
+            ret, output, steps, _, _ = self.run_main(
+                refusals, extra_args=["--observation-rate-limit-minutes", "1"])
+        self.assertEqual(ret, 1)
+        self.assertEqual(steps, [])
+        self.assertIn("Stopped: observation failed", output)
+        self.assertIn("waiting out the rate limit (horizon)", output)
+        names = [check["name"] for check in created["monitor"].checks]
+        self.assertEqual(names.count("scheduler_acquisition"), 1,
+                         "one alert when the rate-limit wait gives up")
+        self.assertEqual(names.count("rate_limit"), 1)
+
+    def test_observation_rate_limit_minutes_flag_defaults_and_parses(self):
+        # #624: the wait budget defaults to 45 minutes and is configurable.
+        parser = runner_cli.build_parser()
+        args = parser.parse_args(["--model", "lmstudio/test",
+                                  "--review-model", "lmstudio/review"])
+        self.assertEqual(args.observation_rate_limit_minutes,
+                         run_queue.OBSERVATION_RATE_LIMIT_MINUTES)
+        self.assertEqual(args.observation_rate_limit_minutes, 45)
+        args = parser.parse_args(["--model", "lmstudio/test",
+                                  "--review-model", "lmstudio/review",
+                                  "--observation-rate-limit-minutes", "5"])
+        self.assertEqual(args.observation_rate_limit_minutes, 5)
 
     def test_a_waiting_only_scope_stops_with_no_action(self):
         waiting = self.snapshot([self.issue(1, status="In review",

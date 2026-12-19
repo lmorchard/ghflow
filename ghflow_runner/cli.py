@@ -23,7 +23,7 @@ from . import orphan as orphan_view
 from . import watch as watch_view
 from ghflow_core.transport import parse_issue
 from .loop import (DEFAULT_FLOOR_MINUTES, DEFAULT_LOCAL_STEP_IDLE_TIMEOUT, LOCAL_MODEL_PROVIDERS_ENV,
-                   DEFAULT_CI_WAIT_MINUTES, setting)
+                   DEFAULT_CI_WAIT_MINUTES, OBSERVATION_RATE_LIMIT_MINUTES, setting)
 from .providers import worker
 
 
@@ -89,6 +89,14 @@ def build_parser():
                              "instead of exiting; the run deadline and this cap bound the "
                              "wait, one log line names the pending pull request per poll, "
                              "and 0 exits immediately")
+    parser.add_argument("--observation-rate-limit-minutes", type=int,
+                        default=OBSERVATION_RATE_LIMIT_MINUTES,
+                        dest="observation_rate_limit_minutes", metavar="MINUTES",
+                        help="when a board observation is refused by a GitHub "
+                             "rate limit, retry with exponential backoff for up to "
+                             f"this many minutes (default {OBSERVATION_RATE_LIMIT_MINUTES}) "
+                             "instead of ending the run after the short read retry; "
+                             "a 5xx or a timeout still exhausts the short retry")
     parser.add_argument("--reconsider-held", action="store_true", dest="reconsider_held",
                         help="reconsider each issue this run held, once, when an operator "
                              "clears the cause mid-run; the run logs that an operator asked, "

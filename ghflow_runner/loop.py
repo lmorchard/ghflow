@@ -60,6 +60,19 @@ DEFAULT_MAX_TURNS = 150
 # module constants so tests can patch the count and a zero delay.
 OBSERVATION_RETRIES = 3
 OBSERVATION_RETRY_DELAY_SECONDS = 30
+# #624: a GitHub secondary (abuse) rate limit lasts longer than the 90-second
+# read retry above. A refusal during observation is waited out within a
+# wall-clock horizon instead of ending a run that still has budget, with an
+# exponential backoff from 30 s capped at 900 s. The horizon matches the
+# checkpoint-write horizon #595 chose (45 minutes). The short read retry above
+# still covers a 5xx or a timeout, which the issue keeps on the fast path.
+OBSERVATION_RATE_LIMIT_MINUTES = 45
+OBSERVATION_RATE_LIMIT_DELAYS = (30, 60, 120, 240, 480, 900)
+# The refusal texts GitHub returns for a secondary rate limit. `unknown owner
+# type` is how a project-owner read reports the same refusal, so it counts only
+# when the failing part names the board or project read. A 5xx or a timeout is
+# deliberately absent: it stays on the three-retry path.
+OBSERVATION_RATE_LIMIT_MARKERS = ("rate limit", "abuse detection", "too many requests")
 # #518: GitHub computes mergeability asynchronously, so a merge can be
 # refused only because it reads mergeable UNKNOWN. The merge train waits
 # that state out once selected (#261); at the boundary the runner re-observes
@@ -3675,6 +3688,76 @@ def observation_error_message(decision):
         for error in decision.get("errors") or []) or "the observation is incomplete"
 
 
+def observation_rate_limited(decision):
+    """Return whether an incomplete observation was refused by a rate limit (#624).
+
+    GitHub reports a secondary (abuse) limit as ``API rate limit already
+    exceeded`` or ``too many requests``; a project-owner read can surface the
+    same refusal as ``unknown owner type``. A 5xx or a timeout is deliberately
+    not matched, so a malformed page still ends the run quickly instead of
+    waiting out the horizon.
+    """
+    for error in decision.get("errors") or []:
+        if not isinstance(error, dict):
+            continue
+        text = str(error.get("error") or "").lower()
+        part = str(error.get("part") or "").lower()
+        if any(marker in text for marker in OBSERVATION_RATE_LIMIT_MARKERS):
+            return True
+        if "unknown owner type" in text and ("board" in part or "project" in part):
+            return True
+    return False
+
+
+def wait_out_rate_limit(observe, *, horizon_minutes, snapshot, decision,
+                        monitor=None, sleep=None, now=None, delays=None):
+    """Wait out a GitHub rate-limit refusal during observation (#624).
+
+    ``observe`` performs one fresh observation and returns its snapshot; the
+    helper re-decides it. The wait ends when an observation is complete, when
+    the wall-clock horizon passes, or when the monitor stops. It returns
+    ``(snapshot, decision, outcome)``: the last observation and its decision,
+    and ``"recovered"``, ``"horizon"``, or ``"monitor stop"``. Each attempt
+    logs its attempt count, delay, elapsed and remaining minutes; the first
+    attempt emits one ``rate_limit`` alert so a waiting run looks different
+    from a working one. ``sleep``, ``now``, and ``delays`` are injectable so a
+    test drives the wait without real time.
+    """
+    if sleep is None:
+        sleep = time.sleep
+    if now is None:
+        now = time.time
+    if delays is None:
+        delays = OBSERVATION_RATE_LIMIT_DELAYS
+    start = now()
+    stop_time = start + horizon_minutes * 60
+    attempt = 0
+    while True:
+        if monitor is not None and monitor.stopped:
+            return snapshot, decision, "monitor stop"
+        if now() >= stop_time:
+            return snapshot, decision, "horizon"
+        delay = delays[min(attempt, len(delays) - 1)]
+        attempt += 1
+        elapsed = max(now() - start, 0.0)
+        remaining = max((stop_time - now()) / 60.0, 0.0)
+        message = (f"Observation refused by a rate limit; retry {attempt} in "
+                   f"{delay}s (waited {elapsed / 60:.1f}m, {remaining:.1f}m of "
+                   f"{horizon_minutes}m horizon left).")
+        print(f"[{time.strftime('%X')}] {message}", flush=True)
+        if attempt == 1 and monitor is not None:
+            monitor.add("rate_limit", "boundary", monitor_mod.ALERT,
+                        monitor_mod.FAIL, message,
+                        {"elapsed_minutes": round(elapsed / 60, 1),
+                         "horizon_minutes": horizon_minutes})
+            monitor.write(force=True)
+        sleep(delay)
+        snapshot = observe()
+        decision = scheduler.decide(snapshot)
+        if decision.get("complete"):
+            return snapshot, decision, "recovered"
+
+
 def pending_ci_refs(snapshot, decision):
     """Name the ready PRs whose checks the scheduler is waiting on (#539).
 
@@ -4344,7 +4427,40 @@ def run(args, raw_argv, exclude, parser):
             last_queue_counts = snapshot.get("board_counts")
 
         decision = scheduler.decide(snapshot)
-        if not decision.get("complete"):
+        if not decision.get("complete") and observation_rate_limited(decision):
+            # #624: a secondary (abuse) rate limit outlasts the 3 x 30 s read
+            # retry. Wait it out within the horizon instead of ending a run
+            # that still has budget.
+            message = observation_error_message(decision)
+            print(f"[{time.strftime('%X')}] Observation refused by a rate limit: "
+                  f"{message}", flush=True)
+            snapshot, decision, outcome = wait_out_rate_limit(
+                lambda: observe_scope({}),
+                horizon_minutes=args.observation_rate_limit_minutes,
+                snapshot=snapshot, decision=decision,
+                monitor=session_monitor)
+            final_snapshot = snapshot
+            note_scope(snapshot)
+            if decision.get("complete"):
+                print(f"[{time.strftime('%X')}] Observation recovered after waiting "
+                      f"out the rate limit.", flush=True)
+            else:
+                message = observation_error_message(decision)
+                print(f"[{time.strftime('%X')}] Observation failed after waiting "
+                      f"out the rate limit ({outcome}): {message}", flush=True)
+                session_monitor.add(
+                    "scheduler_acquisition", "boundary", monitor_mod.ALERT,
+                    monitor_mod.FAIL,
+                    f"Observation failed after waiting out the rate limit "
+                    f"({outcome}): {message}",
+                    {"errors": decision.get("errors"), "outcome": outcome,
+                     "horizon_minutes": args.observation_rate_limit_minutes})
+                session_monitor.write(force=True)
+                run_stop_reason = run_stop_reason or (
+                    "monitor stop" if outcome == "monitor stop"
+                    else "observation failed")
+                break
+        elif not decision.get("complete"):
             message = observation_error_message(decision)
             for attempt in range(1, OBSERVATION_RETRIES + 1):
                 print(f"[{time.strftime('%X')}] Observation incomplete: {message}; "
