@@ -88,7 +88,9 @@ def build_parser():
     parser.add_argument("--conflict-repair", action="store_true", dest="conflict_repair",
                         help="this run is a merge-train conflict repair: waive the "
                              "triage:needs-attention veto, since that label was applied by the "
-                             "train's own park for the conflict being repaired")
+                             "train's own park for the conflict being repaired; also let the "
+                             "train's authorization merge the repaired PR without merge:auto "
+                             "(merge:hold and every other merge check still apply)")
     parser.add_argument("--allow-concurrent", action="store_true", help="bypass active session check")
     parser.add_argument("--skill-dir", default=str(Path(__file__).resolve().parent.parent), help="path to ghflow skill root")
     parser.add_argument("--worker-skill-dir", default=None,

@@ -68,7 +68,8 @@ def make_issue(number=1, repo="o/r", status="Ready", priority="P1", size="S",
 
 def make_snapshot(issues, complete=True, errors=None, auto_merge=False, kind="queue",
                   exclude=None, require_labels=None, exclude_labels=None,
-                  correction_limit=2, captured_at="2026-01-01T00:00:00+00:00"):
+                  waive_merge_auto=False, correction_limit=2,
+                  captured_at="2026-01-01T00:00:00+00:00"):
     return {
         "schema_version": 1,
         "captured_at": captured_at,
@@ -77,7 +78,9 @@ def make_snapshot(issues, complete=True, errors=None, auto_merge=False, kind="qu
                   "exclude": list(exclude or []),
                   "require_labels": list(require_labels or []),
                   "exclude_labels": list(exclude_labels or [])},
-        "policy": {"auto_merge": auto_merge, "correction_limit": correction_limit},
+        "policy": {"auto_merge": auto_merge,
+                   "waive_merge_auto": waive_merge_auto,
+                   "correction_limit": correction_limit},
         "sources": {},
         "complete": complete,
         "errors": list(errors or []),
@@ -352,6 +355,23 @@ class MergeAdviceTests(unittest.TestCase):
         result = decide([self.done_issue(labels=())], auto_merge=True)
         self.assertIsNone(result["chosen"])
         self.assertTrue(any("no merge:auto" in reason for reason in reasons(result)))
+
+    def test_repair_authorization_merges_without_auto_label(self):
+        result = decide([self.done_issue(labels=())], auto_merge=True,
+                        waive_merge_auto=True)
+        self.assertEqual(result["chosen"]["step"], "merge")
+
+    def test_repair_authorization_keeps_the_hold_veto(self):
+        result = decide([self.done_issue(labels=("merge:hold",))], auto_merge=True,
+                        waive_merge_auto=True)
+        self.assertIsNone(result["chosen"])
+        self.assertTrue(any("merge:hold" in reason for reason in reasons(result)))
+
+    def test_repair_authorization_still_needs_the_merge_policy(self):
+        result = decide([self.done_issue(labels=())], auto_merge=False,
+                        waive_merge_auto=True)
+        self.assertIsNone(result["chosen"])
+        self.assertTrue(any("--auto-merge is off" in reason for reason in reasons(result)))
 
     def test_hold_label_refuses_merge(self):
         result = decide([self.done_issue(labels=("merge:auto", "merge:hold"))], auto_merge=True)

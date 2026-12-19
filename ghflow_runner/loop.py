@@ -1098,8 +1098,14 @@ def transient_merge_failure(out, code):
 
 
 def auto_merge_pr(pr_url, head, repo, owner=None, project=None, authorization=None,
-                  cli_fn=run_cli, cwd=None, attempts=3, sleep=time.sleep):
-    """Merge one merge:auto PR via ghflow pr merge-train --require-auto-label.
+                  cli_fn=run_cli, cwd=None, attempts=3, sleep=time.sleep,
+                  require_auto_label=True):
+    """Merge one merge:auto PR via ghflow pr merge-train.
+
+    ``require_auto_label`` is true for an eager burndown. A conflict repair
+    inherits the train's authorization and passes False, so the repaired PR
+    merges without a label the train never required; ``merge:hold`` and every
+    other merge check still apply inside the train.
 
     A transient transport failure is retried before it is reported, and an
     exhausted retry returns ``transient`` so the caller defers instead of
@@ -1107,8 +1113,10 @@ def auto_merge_pr(pr_url, head, repo, owner=None, project=None, authorization=No
     """
     auth = (authorization or "").strip() or "User authorized eager merge via --auto-merge"
     cmd = ["pr", "merge-train", "--repo", repo, "--method", "squash",
-           "--authorization", auth, "--require-auto-label",
-           "--item", f"{pr_url}={head}"]
+           "--authorization", auth]
+    if require_auto_label:
+        cmd += ["--require-auto-label"]
+    cmd += ["--item", f"{pr_url}={head}"]
     if owner and project is not None:
         cmd += ["--owner", str(owner), "--project", str(project)]
     out, code = None, 0
@@ -1493,7 +1501,8 @@ def scheduler_issue_record(state, board_fields=None, cli_fn=run_cli, cwd=None, b
 
 def acquire_runner_snapshot(*, kind, owner=None, project=None, issue=None, parents=(),
                             exclude=(), stopped=(), require_labels=(), exclude_labels=(),
-                            auto_merge=False, correction_limit=CORRECTION_LIMIT,
+                            auto_merge=False, waive_merge_auto=False,
+                            correction_limit=CORRECTION_LIMIT,
                             cwd=None, checkout_for=None, cli_fn=None, observe_issue_fn=None,
                             observe_board_fn=None, observe_parent_fn=None,
                             board_index_fn=None, prefetched=None,
@@ -1520,6 +1529,7 @@ def acquire_runner_snapshot(*, kind, owner=None, project=None, issue=None, paren
                 parents=parents, exclude=exclude, stopped=stopped,
                 require_labels=require_labels,
                 exclude_labels=exclude_labels, auto_merge=auto_merge,
+                waive_merge_auto=waive_merge_auto,
                 correction_limit=correction_limit):
             return warm
     cli_fn = cli_fn or run_cli
@@ -1664,6 +1674,7 @@ def acquire_runner_snapshot(*, kind, owner=None, project=None, issue=None, paren
         "captured_at": None,
         "scope": scope,
         "policy": {"auto_merge": bool(auto_merge),
+                   "waive_merge_auto": bool(waive_merge_auto),
                    "correction_limit": int(correction_limit)},
         "sources": {"project": {"owner": owner, "number": project,
                                 "pages": None, "complete": complete}},
@@ -4205,7 +4216,9 @@ def run(args, raw_argv, exclude, parser):
                 kind=kind, owner=owner, project=project,
                 exclude=exclude, stopped=stopped_issues,
                 require_labels=require_labels, exclude_labels=exclude_labels,
-                auto_merge=args.auto_merge, correction_limit=CORRECTION_LIMIT,
+                auto_merge=args.auto_merge,
+                waive_merge_auto=bool(args.conflict_repair),
+                correction_limit=CORRECTION_LIMIT,
                 cwd=options.get("cwd"), checkout_for=resolve_checkout_for,
                 prefetched=prefetch,
                 cache_path=args.state_cache if use_cache else None, **scope_args)
@@ -4665,7 +4678,8 @@ def run(args, raw_argv, exclude, parser):
                 mres = auto_merge_pr(
                     pr_url, merge_head, repo, owner=owner, project=project,
                     authorization=args.authorization, cli_fn=run_cli,
-                    cwd=options.get("cwd"))
+                    cwd=options.get("cwd"),
+                    require_auto_label=not args.conflict_repair)
             else:
                 mres = {"merged": False, "reason": "no identified PR head or repository"}
             if mres.get("merged"):

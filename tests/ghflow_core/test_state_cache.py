@@ -179,6 +179,17 @@ class CacheRecordTests(unittest.TestCase):
             snapshot, kind="issue", owner="lmorchard", project=12, issue="o/r#1"))
         self.assertFalse(state_cache.matches_scope(
             snapshot, kind="queue", owner="lmorchard", project=12, auto_merge=True))
+        self.assertFalse(state_cache.matches_scope(
+            snapshot, kind="queue", owner="lmorchard", project=12,
+            waive_merge_auto=True))
+        waived = {**snapshot,
+                  "policy": {**snapshot["policy"], "waive_merge_auto": True}}
+        self.assertTrue(state_cache.matches_scope(
+            waived, kind="queue", owner="lmorchard", project=12,
+            waive_merge_auto=True))
+        self.assertFalse(state_cache.matches_scope(
+            waived, kind="queue", owner="lmorchard", project=12,
+            waive_merge_auto=False))
 
 
 class EventTests(unittest.TestCase):

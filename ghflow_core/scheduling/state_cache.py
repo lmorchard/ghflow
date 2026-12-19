@@ -226,7 +226,7 @@ def _project_number(value):
 
 def matches_scope(snapshot, *, kind, owner=None, project=None, issue=None, parents=(),
                   exclude=(), stopped=(), require_labels=(), exclude_labels=(),
-                  auto_merge=False,
+                  auto_merge=False, waive_merge_auto=False,
                   correction_limit=scheduler.CORRECTION_LIMIT):
     """Return whether a cached snapshot was acquired for exactly this scope."""
     if not isinstance(snapshot, dict):
@@ -256,6 +256,7 @@ def matches_scope(snapshot, *, kind, owner=None, project=None, issue=None, paren
         and list(scope.get("exclude_labels") or [])
         == [label for label in exclude_labels if label]
         and bool(policy.get("auto_merge")) == bool(auto_merge)
+        and bool(policy.get("waive_merge_auto")) == bool(waive_merge_auto)
         and actual_limit == int(correction_limit)
     )
 

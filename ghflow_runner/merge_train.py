@@ -37,7 +37,7 @@ def build_repair_command(args, issue_url):
     if floor is None:
         floor = 15
     cmd = [sys.executable, str(RUNNER), "--issue", issue_url, "--once",
-           "--conflict-repair",
+           "--conflict-repair", "--auto-merge",
            "--model", args.model, "--review-model", args.review_model,
            "--hours", str(args.hours), "--floor", str(floor),
            "--step-idle-timeout", str(args.step_idle_timeout),
@@ -48,6 +48,8 @@ def build_repair_command(args, issue_url):
         cmd += ["--owner", str(args.owner)]
     if args.project is not None:
         cmd += ["--project", str(args.project)]
+    if getattr(args, "authorization", None):
+        cmd += ["--authorization", str(args.authorization)]
     if getattr(args, "worker_cmd", None):
         cmd += ["--worker-cmd", args.worker_cmd]
     if getattr(args, "worker_descriptor", None):
