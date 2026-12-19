@@ -110,8 +110,8 @@ class OracleTests(unittest.TestCase):
         self.assertEqual(scheduler.next_step({"labels": [], "pr": draft_approved,
                                               "reviews": draft_approved["reviews"],
                                               "review_summary": draft_approved["review_summary"]}), "submit-pr")
-        conflicting = make_pr(mergeable="CONFLICTING")
-        self.assertEqual(scheduler.next_step({"labels": [], "pr": conflicting}), "repair-conflict")
+        conflicting = make_pr(mergeable="CONFLICTING", ci="none")
+        self.assertEqual(scheduler.next_step({"labels": [], "pr": conflicting, "ci": "none"}), "repair-conflict")
         failing = make_pr(ci="failing")
         self.assertEqual(scheduler.next_step({"labels": [], "pr": failing, "ci": "failing"}), "address-pr-review")
         pending = make_pr(ci="pending")

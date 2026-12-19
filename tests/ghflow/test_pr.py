@@ -59,6 +59,24 @@ class CiTests(unittest.TestCase):
         self.assertEqual(result["ci"], "missing")
         self.assertIn({"name": "typecheck", "state": "missing", "required": True}, result["checks"])
 
+    def test_conflicting_pr_reports_none_ci_with_the_conflict_reason(self):
+        result, status = pr_state(
+            "o/r", 7,
+            **fake(pr(mergeable="CONFLICTING", mergeStateStatus="DIRTY"), rules_data=rules("test", "typecheck")))
+        self.assertEqual(status, 0)
+        self.assertEqual(result["mergeable"], "CONFLICTING")
+        self.assertEqual(result["merge_state_status"], "DIRTY")
+        self.assertEqual(result["ci"], "none")
+        self.assertEqual(result["ci_reason"], "no workflows run while the PR conflicts")
+        self.assertIn({"name": "typecheck", "state": "missing", "required": True}, result["checks"])
+
+    def test_mergeable_pr_with_a_missing_required_check_stays_missing(self):
+        result, _ = pr_state("o/r", 7, **fake(pr(mergeStateStatus="BLOCKED"), rules_data=rules("test", "typecheck")))
+        self.assertEqual(result["mergeable"], "MERGEABLE")
+        self.assertEqual(result["merge_state_status"], "BLOCKED")
+        self.assertEqual(result["ci"], "missing")
+        self.assertIsNone(result["ci_reason"])
+
     def test_skipped_optional_check_stays_green(self):
         rollup = [
             {"__typename": "CheckRun", "name": "test", "status": "COMPLETED", "conclusion": "SUCCESS"},
@@ -682,6 +700,7 @@ class StructuredResponseTests(unittest.TestCase):
          def gh(args):
              if "pr" in args:
                 return {"number": 7, "url": "u", "state": "open", "isDraft": False, "mergeable": "MERGEABLE",
+                        "mergeStateStatus": "CLEAN",
                         "headRefOid": "abc", "headRefName": "b", "baseRefName": "main",
                         "reviewRequests": [None], "statusCheckRollup": None}
              return []
@@ -709,7 +728,7 @@ class ResponseValueTests(unittest.TestCase):
         self.assertNotIn("head", result)
 
     def test_invalid_required_pr_scalars_are_structured_errors(self):
-        for field in ("number", "url", "state", "isDraft", "mergeable", "headRefOid", "headRefName", "baseRefName"):
+        for field in ("number", "url", "state", "isDraft", "mergeable", "mergeStateStatus", "headRefOid", "headRefName", "baseRefName"):
             for value in (None, [], {}, 123 if field != "number" else True):
                 with self.subTest(field=field, value=value):
                     result, status = pr_state("o/r", 7, **fake(pr(**{field: value})))
@@ -2546,6 +2565,35 @@ class MergeTrainTests(unittest.TestCase):
         self.assertIn("update-branch onto the new base", text)
         self.assertIn("waiting for checks", text)
         self.assertIn("checks green", text)
+
+    def test_stops_the_ci_wait_when_the_updated_head_conflicts(self):
+        lines = []
+        slept = []
+        updates = self._state(self.HEAD_A, base=1)
+        conflict = {**self._state(self.HEAD_B), "mergeable": "CONFLICTING", "ci": "none"}
+        states = {1: iter([updates, conflict])}
+
+        def fake_state(repo, number, **kwargs):
+            return next(states[number]), 0
+
+        def fake_gh(args, **kwargs):
+            if args[:2] == ["pr", "view"]:
+                return {"closingIssuesReferences": []}
+            if args[:3] == ["api", "-X", "PUT"]:
+                return {}
+            raise AssertionError(args)
+
+        result, status = pr_merge_train(
+            "o/r", [{"pr": "1", "head": self.HEAD_A}], "squash", "authorized",
+            state=fake_state, merge_fn=lambda *a, **k: self.fail("must not merge"),
+            gh=fake_gh, sleep=slept.append, now=lambda: 0, progress=lines.append,
+            **MERGE_DEPS,
+        )
+
+        self.assertEqual(status, 3)
+        self.assertEqual(slept, [], "a conflicted head must not sleep to the timeout")
+        self.assertTrue(any("conflicts with its base" in line for line in lines))
+        self.assertIn("conflicts with its base", result["items"][0]["reason"])
 
     def test_reports_a_refusal_line_naming_the_reason(self):
         lines = []

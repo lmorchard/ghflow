@@ -1154,6 +1154,23 @@ class QueueSummaryTests(unittest.TestCase):
         self.assertEqual((result["rows"][0]["ci"], result["rows"][0]["review"]), (None, None))
         self.assertIn("| none |  | none | none | none | In review |", result["table"])
 
+    def test_conflicting_delivery_reports_mergeable_and_none_ci(self):
+        issues = {"1": summary_issue(prs=[{"url": "pr/10", "number": 10, "state": "OPEN",
+                                          "isDraft": False, "headRefOid": HEAD}])}
+        deliveries = {10: {"pr": pr(number=10, url="pr/10", mergeable="CONFLICTING",
+                                   mergeStateStatus="DIRTY")}}
+        gh, gh_paginated = summary_gh(issues, deliveries)
+        result, status = queue_summary([("o/r", 1)], "o", 6, gh=gh, gh_paginated=gh_paginated)
+        self.assertEqual(status, 0)
+        row = result["rows"][0]
+        self.assertEqual(row["mergeable"], "CONFLICTING")
+        self.assertEqual(row["merge_state_status"], "DIRTY")
+        self.assertEqual(row["ci"], "none")
+        self.assertEqual(row["ci_reason"], "no workflows run while the PR conflicts")
+        self.assertIn("| conflicts with base |", result["table"])
+        self.assertNotIn("pending", result["table"])
+        self.assertNotIn("missing", result["table"])
+
     def test_current_head_verdict_is_shown_with_its_model(self):
         issues = {"1": summary_issue(prs=[{"url": "pr/10", "number": 10, "state": "OPEN",
                                           "isDraft": False, "headRefOid": HEAD}])}
