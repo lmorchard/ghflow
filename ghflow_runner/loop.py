@@ -3378,6 +3378,23 @@ def format_run_summary(records, park_failures, notes_dir, start_time, cwd=None,
                     str(record.get("last_tool") or "-"),
                     "yes" if record.get("cap_hit") else "no",
                 ]) + " |")
+        # #551: count repair-conflict sessions per issue and in total. A base
+        # drift used to dispatch a repair and a fresh review; the count keeps
+        # that churn visible in the run summary.
+        repair_counts = {}
+        for record in snapshot.get("sessions") or []:
+            if record.get("step") != "repair-conflict":
+                continue
+            issue = record.get("issue") or "unknown"
+            repair_counts[issue] = repair_counts.get(issue, 0) + 1
+        if repair_counts:
+            lines += ["", "## Conflict repairs", "",
+                      "| Issue | Repair sessions |", "| --- | --- |"]
+            for issue in sorted(repair_counts):
+                lines.append(f"| {issue} | {repair_counts[issue]} |")
+            lines.append(f"| **Total** | **{sum(repair_counts.values())}** |")
+        else:
+            lines += ["", "Conflict repairs: 0."]
         lines.append("")
     if checkouts:
         lines += ["## Checkouts", "",
