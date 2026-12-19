@@ -37,6 +37,7 @@ def add_arguments(commands):
     create.add_argument("--body-file", required=True, metavar="FILE", help="UTF-8 file with the PR description")
     create.add_argument("--draft", action="store_true", help="create the PR as a draft")
     create.add_argument("--expect-head", metavar="SHA", help="refuse to report success unless the PR head is this commit")
+    create.add_argument("--issue", help="issue number this PR closes; a body without a closing line gains one, and a body closing another issue refuses")
     ready = pr_commands.add_parser("ready", help="Refresh the description, mark a draft ready, move its issue In review, and read each back.")
     ready.add_argument("pr", help="PR URL, or PR number with --repo")
     ready.add_argument("--repo", help="OWNER/NAME when giving a PR number")
@@ -143,7 +144,7 @@ def run_verify(args, parser):
 def run(args, parser):
     if args.pr_command == "create":
         result, status = pr_create(args.repo, args.head, args.base, args.title, args.body_file,
-                                   args.draft, args.expect_head)
+                                   args.draft, args.expect_head, args.issue)
     elif args.pr_command == "body":
         repo, number = parse_pr(args.pr, args.repo)
         try:

@@ -2142,504 +2142,6 @@ def stale_facts_warning(facts):
             f"Workers branch from origin and may read an outdated file.")
 
 
-FACTS_REFRESH_BRANCH_PREFIX = "facts-refresh-"
-FACTS_REFRESH_TITLE = "chore(ghflow): refresh project facts"
-FACTS_REFRESH_COMMIT = "chore(ghflow): refresh project facts source hashes"
-# #525: GitHub updates a PR head asynchronously, so the read immediately after a
-# successful push can still report the old head. Bounded retries distinguish a
-# lagging read from a push that genuinely did not land.
-FACTS_READBACK_RETRIES = 3
-FACTS_READBACK_DELAY_SECONDS = 2
-# Only the required-PR / required-check refusal is a protected default branch.
-# A non-fast-forward rejection is a refresh race: fetch and retry. A bare GH013,
-# a network failure, or an auth failure is not repairable here (ghflow#362).
-PROTECTED_BRANCH_REFUSAL_MARKERS = (
-    "changes must be made through a pull request",
-    "required status check",
-)
-
-
-def push_refusal_text(output):
-    """Return the text of a failed push for the protected-branch check."""
-    if isinstance(output, dict):
-        parts = [output.get("stderr"), output.get("error"), output.get("raw")]
-        return " ".join(str(part) for part in parts if part)
-    return str(output or "")
-
-
-def is_protected_branch_refusal(output):
-    """Return True only for the required-PR / required-check refusal text."""
-    text = push_refusal_text(output).lower()
-    return any(marker in text for marker in PROTECTED_BRANCH_REFUSAL_MARKERS)
-
-
-NON_FAST_FORWARD_MARKERS = (
-    "non-fast-forward",
-    "fetch first",
-    "failed to push some refs",
-    "[rejected]",
-)
-
-
-def is_non_fast_forward_refusal(output):
-    """Return True for a push rejected because the remote branch moved."""
-    text = push_refusal_text(output).lower()
-    return (any(marker in text for marker in NON_FAST_FORWARD_MARKERS)
-            and not is_protected_branch_refusal(output))
-
-
-def refresh_facts_base(worktree_path, default_branch, cli_fn=run_cli):
-    """Fetch origin and rebase the facts refresh worktree onto it."""
-    fetched, code = cli_fn("exec", "--", "git", "fetch", "origin", cwd=worktree_path)
-    if code != 0:
-        return f"fetch failed: {fetched}"
-    rebased, code = cli_fn("exec", "--", "git", "rebase", f"origin/{default_branch}",
-                           cwd=worktree_path)
-    if code != 0:
-        cli_fn("exec", "--", "git", "rebase", "--abort", cwd=worktree_path)
-        return f"rebase failed: {rebased}"
-    return None
-
-
-def retry_facts_push(worktree_path, default_branch, cli_fn=run_cli):
-    """Rebase onto the moved origin, refresh again, and retry one push."""
-    base_error = refresh_facts_base(worktree_path, default_branch, cli_fn=cli_fn)
-    if base_error:
-        return None, base_error
-    refreshed, code = cli_fn("facts", "refresh", "--path", worktree_path, cwd=worktree_path)
-    if code != 0:
-        return None, f"the refresh failed after rebase: {refreshed}"
-    if isinstance(refreshed, dict) and refreshed.get("changed"):
-        staged, code = cli_fn("exec", "--", "git", "add", "--", ".ghflow/project.md",
-                              cwd=worktree_path)
-        if code != 0:
-            return None, f"staging after rebase failed: {staged}"
-        amended, code = cli_fn("exec", "--", "git", "commit", "--amend", "--no-edit",
-                               cwd=worktree_path)
-        if code != 0:
-            return None, f"amending after rebase failed: {amended}"
-    pushed, code = cli_fn("exec", "--", "git", "push", "origin",
-                          f"HEAD:{default_branch}", cwd=worktree_path)
-    if code != 0:
-        return None, f"the retry push failed: {pushed}"
-    head = git_output(["rev-parse", "HEAD"], cwd=worktree_path)
-    return {"head": head, "push": pushed}, None
-
-
-def read_facts_at_ref(ref, cwd):
-    """Return .ghflow/project.md committed at ``ref``, or None when unreadable."""
-    return git_output(["show", f"{ref}:.ghflow/project.md"], cwd=cwd)
-
-
-def list_refresh_prs(repo, default_branch, cwd, cli_fn=run_cli):
-    """Return open facts-refresh PRs targeting the default branch, or an error.
-
-    A failed read is an error instead of an empty list: creating a PR on an
-    unread list would duplicate an existing refresh (ghflow#362).
-    """
-    if not repo:
-        return None, "the subject repository is unknown"
-    out, code = cli_fn("exec", "--", "gh", "pr", "list", "--repo", repo, "--state", "open",
-                       "--json", "number,url,headRefName,baseRefName,headRefOid",
-                       "--limit", "100", cwd=cwd)
-    if code != 0 or not isinstance(out, list):
-        return None, f"the open refresh PR list could not be read (exit {code}): {out}"
-    return [pr for pr in out
-            if isinstance(pr, dict)
-            and str(pr.get("headRefName") or "").startswith(FACTS_REFRESH_BRANCH_PREFIX)
-            and pr.get("baseRefName") == default_branch], None
-
-
-def refresh_pr_files(pr, default_branch, cwd):
-    """Return the files an open refresh PR changes, or None when unreadable."""
-    branch = pr.get("headRefName")
-    changed = git_output(["diff", "--name-only", f"origin/{default_branch}...origin/{branch}"],
-                         cwd=cwd)
-    if changed is None:
-        return None
-    return sorted(line.strip() for line in changed.splitlines() if line.strip())
-
-
-def read_refresh_pr(url, cwd, cli_fn=run_cli):
-    """Read back a refresh PR's live URL, state, head, and base."""
-    out, code = cli_fn("exec", "--", "gh", "pr", "view", url, "--json",
-                       "url,state,headRefOid,baseRefName", cwd=cwd)
-    if code != 0 or not isinstance(out, dict):
-        return None
-    return out
-
-
-def await_refresh_head(url, head, cwd, cli_fn=run_cli, retries=FACTS_READBACK_RETRIES,
-                       delay=FACTS_READBACK_DELAY_SECONDS, sleep=time.sleep):
-    """Read the refresh PR until its head matches the pushed head, or retries run out.
-
-    Returns ``(view, attempts)``. ``attempts`` above 1 means the read lagged the
-    push, which is normal and is logged by the caller rather than treated as a
-    failed push (#525).
-    """
-    view = None
-    for attempt in range(1, max(1, int(retries)) + 1):
-        view = read_refresh_pr(url, cwd, cli_fn=cli_fn)
-        if view is not None and view.get("headRefOid") == head:
-            return view, attempt
-        if attempt < retries:
-            sleep(delay)
-    return view, max(1, int(retries))
-
-
-def commit_facts_refresh(path, cli_fn=run_cli):
-    """Stage and commit .ghflow/project.md in a refresh worktree."""
-    staged, code = cli_fn("exec", "--", "git", "-C", path, "add", "--", ".ghflow/project.md",
-                          cwd=path)
-    if code != 0:
-        return None, f"The refresh could not stage .ghflow/project.md: {staged}"
-    committed, code = cli_fn("exec", "--", "git", "-C", path, "commit", "-m", FACTS_REFRESH_COMMIT,
-                             cwd=path)
-    if code != 0:
-        return None, f"The refresh could not commit .ghflow/project.md: {committed}"
-    head = git_output(["rev-parse", "HEAD"], cwd=path)
-    if not head:
-        return None, "The refresh commit head could not be read."
-    return head, None
-
-
-def create_refresh_pr(repo, default_branch, worktree, notes_dir, cli_fn=run_cli):
-    """Push the refresh branch and open the one ready PR for a protected branch."""
-    path, branch = worktree["path"], worktree["branch"]
-    pushed, code = cli_fn("exec", "--", "git", "-C", path, "push", "-u", "origin", branch,
-                          cwd=path)
-    if code != 0:
-        return None, f"the refresh branch could not be pushed: {pushed}"
-    head = git_output(["rev-parse", "HEAD"], cwd=path)
-    if not head:
-        return None, "the refresh branch head could not be read"
-    body_file = Path(notes_dir) / f"{branch}.md"
-    body_file.parent.mkdir(parents=True, exist_ok=True)
-    body_file.write_text("\n".join([
-        f"Deterministic project-facts refresh for `{repo}`.",
-        "",
-        f"The default branch `{default_branch}` refused a direct push because it requires a "
-        "pull request and/or status checks. This is the protected-branch fallback: the branch "
-        "changes only `.ghflow/project.md`, and origin remains stale until this PR merges.",
-        "",
-        "Merge this PR after the repository's checks pass.",
-        "",
-    ]), encoding="utf-8")
-    out, code = cli_fn("pr", "create", "--repo", repo, "--head", branch, "--base", default_branch,
-                       "--title", FACTS_REFRESH_TITLE, "--body-file", str(body_file),
-                       "--expect-head", head, cwd=path)
-    if code != 0:
-        return None, f"the refresh PR could not be created: {out}"
-    url = (out or {}).get("url") if isinstance(out, dict) else None
-    published_head = (out or {}).get("head") if isinstance(out, dict) else None
-    if not url or not published_head:
-        return None, "the refresh PR creation returned no confirmed URL and head"
-    if published_head != head:
-        return None, (f"the published refresh PR head {str(published_head)[:8]} does not match "
-                      f"the pushed head {head[:8]}")
-    return {"pr": url, "head": head, "branch": branch, "base": default_branch,
-            "mode": "pr-created", "duplicates": []}, None
-
-
-def update_refresh_pr(pr, default_branch, worktree, local, cli_fn=run_cli):
-    """Integrate the default branch into one eligible refresh PR branch and push it.
-
-    The merge is a normal fast-forward of the PR branch. A conflict or an unsafe
-    branch is an error: the caller reports it instead of creating a duplicate PR.
-    """
-    branch = pr.get("headRefName")
-    update_path = Path(worktree["path"]).parent / f"{branch}-update-{time.strftime('%Y%m%d-%H%M%S')}"
-    out, code = cli_fn("exec", "--", "git", "-C", worktree["path"], "worktree", "add", "--detach",
-                       str(update_path), f"origin/{branch}", cwd=worktree["path"])
-    if code != 0:
-        return None, f"the refresh PR branch `{branch}` could not be checked out: {out}"
-    merged, code = cli_fn("exec", "--", "git", "-C", str(update_path), "merge", "--no-edit",
-                          f"origin/{default_branch}", cwd=str(update_path))
-    if code != 0:
-        conflicts = git_output(["diff", "--name-only", "--diff-filter=U"],
-                               cwd=str(update_path)) or ""
-        names = ", ".join(conflicts.split())
-        if names:
-            return None, f"the refresh PR branch `{branch}` conflicts with `{default_branch}`: {names}"
-        return None, (f"the refresh PR branch `{branch}` could not integrate `{default_branch}`: "
-                      f"{push_refusal_text(merged) or merged}")
-    changed = git_output(["diff", "--name-only", f"origin/{default_branch}"],
-                         cwd=str(update_path))
-    files = sorted(line.strip() for line in (changed or "").splitlines() if line.strip())
-    if files != [".ghflow/project.md"]:
-        return None, (f"the refresh PR branch `{branch}` changes "
-                      f"{', '.join(files) or 'no files'} beyond .ghflow/project.md; "
-                      "not updating it")
-    out, code = cli_fn("facts", "refresh", "--path", str(update_path), cwd=str(update_path))
-    if code != 0:
-        return None, f"the refresh PR branch `{branch}` could not be refreshed (exit {code}): {out}"
-    verified, code = cli_fn("facts", cwd=str(update_path))
-    local_facts = ((verified or {}).get("project_facts") or {}) if isinstance(verified, dict) else {}
-    if code != 0 or not local_facts.get("present") or local_facts.get("stale_sources"):
-        return None, f"the updated refresh PR branch `{branch}` still reports stale or missing sources"
-    changed = git_output(["diff", "--name-only"], cwd=str(update_path))
-    files = sorted(line.strip() for line in (changed or "").splitlines() if line.strip())
-    if files and files != [".ghflow/project.md"]:
-        return None, (f"the updated refresh PR branch `{branch}` changes "
-                      f"{', '.join(files)} beyond .ghflow/project.md; not updating it")
-    content = read_facts_at_ref("HEAD", str(update_path))
-    if files == [".ghflow/project.md"]:
-        head, error = commit_facts_refresh(str(update_path), cli_fn=cli_fn)
-        if error:
-            return None, error
-    elif content == local:
-        head = pr.get("headRefOid")
-        if not head:
-            return None, f"the refresh PR head for `{branch}` could not be read"
-        view = read_refresh_pr(pr.get("url"), str(update_path), cli_fn=cli_fn)
-        if not view or view.get("headRefOid") != head or view.get("baseRefName") != default_branch:
-            return None, f"the reused refresh PR `{pr.get('url')}` does not match its head and base"
-        return {"pr": pr.get("url"), "head": head, "branch": branch, "base": default_branch,
-                "mode": "pr-reused"}, None
-    else:
-        return None, (f"the integrated refresh PR branch `{branch}` does not match the verified "
-                      "refresh copy")
-    pushed, code = cli_fn("exec", "--", "git", "-C", str(update_path), "push", "origin",
-                          f"HEAD:refs/heads/{branch}", cwd=str(update_path))
-    if code != 0:
-        return None, f"the updated refresh PR branch `{branch}` could not be pushed: {pushed}"
-    if read_facts_at_ref("HEAD", str(update_path)) != local:
-        return None, f"the updated refresh PR branch `{branch}` does not match the verified refresh copy"
-    view, attempts = await_refresh_head(pr.get("url"), head, str(update_path), cli_fn=cli_fn)
-    if not view:
-        return None, f"the updated refresh PR `{pr.get('url')}` could not be read back"
-    if view.get("headRefOid") != head:
-        return None, (f"the updated refresh PR head {str(view.get('headRefOid'))[:8]} does not "
-                      f"match the pushed head {head[:8]} after {attempts} read-back attempt(s)")
-    if view.get("baseRefName") != default_branch:
-        return None, f"the updated refresh PR base is not `{default_branch}`"
-    mode = "pr-updated" if attempts == 1 else f"pr-updated (read-back retried {attempts - 1})"
-    return {"pr": pr.get("url"), "head": head, "branch": branch, "base": default_branch,
-            "mode": mode}, None
-
-
-def publish_facts_refresh_pr(repo, default_branch, worktree, notes_dir, cli_fn=run_cli):
-    """Publish the verified refresh through one ready PR after protection refuses a push.
-
-    It reuses an eligible `facts-refresh-` PR whose committed copy matches, updates
-    that same branch when the sources moved, or creates one ready PR. An unreadable
-    list or copy, a conflict, or an unsafe branch is an error and never a reason to
-    create a duplicate (ghflow#362).
-    """
-    worktree_path = worktree["path"]
-    candidates, error = list_refresh_prs(repo, default_branch, worktree_path, cli_fn=cli_fn)
-    if error:
-        return None, error
-    local = read_facts_at_ref("HEAD", worktree_path)
-    if local is None:
-        return None, "the refreshed copy could not be read from the refresh branch"
-    eligible = []
-    unsafe = []
-    for pr in sorted(candidates, key=lambda item: item.get("number") or 0):
-        branch = pr.get("headRefName")
-        fetched, code = cli_fn("exec", "--", "git", "-C", worktree_path, "fetch", "origin",
-                               default_branch, branch, cwd=worktree_path)
-        if code != 0:
-            return None, (f"the refresh PR branch `{branch}` could not be fetched "
-                          f"(exit {code}): {fetched}")
-        files = refresh_pr_files(pr, default_branch, worktree_path)
-        if files is None:
-            return None, f"the files in the refresh PR branch `{branch}` could not be read"
-        content = read_facts_at_ref(f"origin/{branch}", worktree_path)
-        if content is None:
-            return None, (f"the committed facts file in the refresh PR branch `{branch}` "
-                          "could not be read")
-        if files != [".ghflow/project.md"]:
-            unsafe.append(pr)
-            continue
-        eligible.append((pr, content))
-    if not eligible:
-        if unsafe:
-            urls = ", ".join(str(pr.get("url")) for pr in unsafe)
-            return None, ("open refresh PRs exist but none changes only .ghflow/project.md "
-                          f"({urls}); not creating a replacement")
-        return create_refresh_pr(repo, default_branch, worktree, notes_dir, cli_fn=cli_fn)
-    for pr, content in eligible:
-        if content == local:
-            head = pr.get("headRefOid")
-            if not head:
-                return None, f"the reused refresh PR `{pr.get('url')}` head could not be read"
-            view = read_refresh_pr(pr.get("url"), worktree_path, cli_fn=cli_fn)
-            if (not view or view.get("headRefOid") != head
-                    or view.get("baseRefName") != default_branch):
-                return None, (f"the reused refresh PR `{pr.get('url')}` does not match its "
-                              "recorded head and base")
-            duplicates = ([other.get("url") for other, _ in eligible if other is not pr]
-                          + [other.get("url") for other in unsafe])
-            return {"pr": pr.get("url"), "head": head, "branch": pr.get("headRefName"),
-                    "base": default_branch, "mode": "pr-reused",
-                    "duplicates": duplicates}, None
-    selected = eligible[0][0]
-    updated, error = update_refresh_pr(selected, default_branch, worktree, local, cli_fn=cli_fn)
-    if error:
-        return None, error
-    updated["duplicates"] = ([other.get("url") for other, _ in eligible if other is not selected]
-                             + [other.get("url") for other in unsafe])
-    return updated, None
-
-
-def prepare_facts_worktree(repo_root, default_branch, cli_fn=run_cli):
-    """Create the refresh branch and worktree the runner hands to the facts session."""
-    stamp = time.strftime("%Y%m%d-%H%M%S")
-    branch = f"facts-refresh-{stamp}"
-    path = Path(repo_root) / ".claude" / "worktrees" / branch
-    fetched, fetch_code = cli_fn("exec", "--", "git", "fetch", "origin", cwd=repo_root)
-    if fetch_code != 0:
-        print(f"[{time.strftime('%X')}] Facts refresh fetch warning: {fetched}", flush=True)
-    out, code = cli_fn("exec", "--", "git", "worktree", "add", "-b", branch, str(path),
-                       f"origin/{default_branch}", cwd=repo_root)
-    if code != 0:
-        print(f"[{time.strftime('%X')}] Facts refresh worktree failed (exit {code}): {out}", flush=True)
-        return None
-    print(f"[{time.strftime('%X')}] Facts refresh worktree at {path} on branch {branch}", flush=True)
-    return {"branch": branch, "path": str(path)}
-
-
-def dispatch_facts_refresh(facts_out, options, notes_dir, cli_fn=run_cli, session_fn=None):
-    """Refresh origin's stale project facts before the first issue.
-
-    Returns the refresh record and the refreshed file path. The record is
-    always present when origin reports stale sources, so a failed dispatch
-    stays visible in the run summary. The caller points later handoffs at the
-    returned path only when the refresh is verified.
-    """
-    origin = (((facts_out or {}).get("project_facts") or {}).get("origin") or {})
-    if origin.get("present") is False:
-        # Writing the first facts file is a separate task the user requests.
-        return None, None
-    stale = origin.get("stale_sources") or []
-    if not stale:
-        return None, None
-    stale_names = [source.get("path", "?") if isinstance(source, dict) else str(source)
-                   for source in stale]
-    repository = (facts_out or {}).get("repository") or {}
-    checkout = (facts_out or {}).get("checkout") or {}
-    root = checkout.get("primary_root") or checkout.get("root") or options.get("cwd")
-    repo = repository.get("remote")
-    default_branch = repository.get("default_branch") or "main"
-    record = {"status": "failed", "stale_sources": stale_names, "remaining_stale_sources": [],
-              "reason": None, "pr": None, "branch": None, "path": None, "head": None,
-              # The refresh runs deterministic code, not a model session, so it
-              # selects no model. The empty value records that fact; it is not an
-              # unresolved default that a run model may replace (ghflow#244).
-              "model": None}
-    if not root:
-        record["reason"] = "The subject checkout is unknown."
-        return record, None
-
-    worktree = prepare_facts_worktree(root, default_branch, cli_fn=cli_fn)
-    if not worktree:
-        record["reason"] = "The runner could not create the refresh worktree."
-        return record, None
-    record.update(branch=worktree["branch"], path=worktree["path"])
-    base_error = refresh_facts_base(worktree["path"], default_branch, cli_fn=cli_fn)
-    if base_error:
-        record["reason"] = f"The refresh base could not be updated: {base_error}"
-        return record, None
-
-    # The refresh rewrites frontmatter hashes only; the body prose is unchanged.
-    # That is a deterministic edit, so it runs as code instead of a model session
-    # and lands on the default branch instead of opening a PR. Opening one PR per
-    # run was a self-sustaining loop: nothing merged them, so the staleness never
-    # cleared and the next run repeated the work (ghflow#301).
-    out, code = cli_fn("facts", "refresh", "--path", worktree["path"], cwd=worktree["path"])
-    if code != 0:
-        record["reason"] = f"The facts refresh failed (exit {code}): {out}"
-        return record, None
-    refreshed = Path(worktree["path"]) / ".ghflow" / "project.md"
-    if not refreshed.is_file():
-        record["reason"] = "The refresh wrote no .ghflow/project.md."
-        return record, None
-    record["copy"] = str(refreshed)
-    if isinstance(out, dict) and not out.get("changed"):
-        record.update(status="current", remaining_stale_sources=[])
-        print(f"[{time.strftime('%X')}] Project facts already current; nothing to write.", flush=True)
-        return record, str(refreshed)
-
-    # The refresh rewrites the working tree and does not commit. Compare the
-    # working tree with origin, not `origin/...HEAD`, which sees commits only
-    # and therefore never shows this edit (ghflow#326).
-    changed = git_output(["diff", "--name-only", f"origin/{default_branch}"],
-                         cwd=worktree["path"])
-    files = sorted(line.strip() for line in (changed or "").splitlines() if line.strip())
-    if isinstance(out, dict) and out.get("changed") and not files:
-        # The refresh claims an edit, but the tree equals origin: treat a genuine
-        # empty diff as the no-op it is instead of a failed refresh.
-        record.update(status="current", remaining_stale_sources=[],
-                      reason=("The refresh reported a change but left no diff against "
-                              f"origin/{default_branch}; treated as a no-op."))
-        print(f"[{time.strftime('%X')}] Project facts refresh was a no-op against "
-              f"origin/{default_branch}; nothing to write.", flush=True)
-        return record, str(refreshed)
-    if files != [".ghflow/project.md"]:
-        record["reason"] = ("The refresh branch changes "
-                            f"{', '.join(files) or 'no files'}; only .ghflow/project.md is allowed.")
-        return record, None
-    verified, code = cli_fn("facts", cwd=worktree["path"])
-    local = ((verified or {}).get("project_facts") or {}) if isinstance(verified, dict) else {}
-    remaining = local.get("stale_sources") or []
-    record["remaining_stale_sources"] = [source.get("path", "?") if isinstance(source, dict) else str(source)
-                                        for source in remaining]
-    if code != 0 or not local.get("present") or remaining:
-        record["reason"] = "The refreshed copy still reports stale or missing sources."
-        return record, None
-
-    commit_msg = FACTS_REFRESH_COMMIT
-    staged, code = cli_fn("exec", "--", "git", "-C", worktree["path"], "add", "--", ".ghflow/project.md",
-                          cwd=worktree["path"])
-    if code != 0:
-        record["reason"] = f"The refresh could not stage .ghflow/project.md: {staged}"
-        return record, None
-    committed, code = cli_fn("exec", "--", "git", "-C", worktree["path"], "commit", "-m", commit_msg,
-                             cwd=worktree["path"])
-    if code != 0:
-        record["reason"] = f"The refresh could not commit .ghflow/project.md: {committed}"
-        return record, None
-    head = git_output(["rev-parse", "HEAD"], cwd=worktree["path"])
-    pushed, code = cli_fn("exec", "--", "git", "-C", worktree["path"], "push", "origin",
-                          f"HEAD:{default_branch}", cwd=worktree["path"])
-    if code == 0:
-        record.update(status="refreshed", head=head, mode="direct")
-        print(f"[{time.strftime('%X')}] Project facts refreshed and pushed to {default_branch} at {head[:8]}.",
-              flush=True)
-        return record, str(refreshed)
-    if is_non_fast_forward_refusal(pushed):
-        retried, error = retry_facts_push(worktree["path"], default_branch, cli_fn=cli_fn)
-        if retried:
-            record.update(status="refreshed", head=retried["head"], mode="direct",
-                          recovery="rebase-retry")
-            print(f"[{time.strftime('%X')}] Facts refresh push raced origin; rebased and retried "
-                  f"at {(retried['head'] or 'unknown')[:8]}.", flush=True)
-            return record, str(refreshed)
-        record["reason"] = (f"The refresh push raced origin/{default_branch} and the rebase retry "
-                            f"failed: {error}")
-        return record, None
-    if not is_protected_branch_refusal(pushed):
-        record["reason"] = f"The refresh could not push to {default_branch}: {pushed}"
-        return record, None
-    record["protection_reason"] = push_refusal_text(pushed).strip()
-    published, error = publish_facts_refresh_pr(repo, default_branch, worktree, notes_dir,
-                                                cli_fn=cli_fn)
-    if not published:
-        record["reason"] = (f"The refresh could not push to {default_branch}: {pushed}. "
-                            f"The refresh PR fallback also failed: {error}.")
-        return record, None
-    record.update(status="pending", head=published.get("head"), branch=published.get("branch"),
-                  pr=published.get("pr"), base=published.get("base"),
-                  mode=published.get("mode"),
-                  duplicates=published.get("duplicates") or [])
-    print(f"[{time.strftime('%X')}] Project facts refresh is pending PR {record['pr']} at "
-          f"{(record['head'] or 'unknown')[:8]} on {record['branch']}; origin remains stale "
-          f"until it merges. Merge it after the repository's checks pass. Handoffs use "
-          f"{record['copy']}.", flush=True)
-    return record, str(refreshed)
-
-
 def restore_generated_paths(wt_path, paths):
     """Restore tracked files that a gate regenerated in a worktree.
 
@@ -3786,7 +3288,7 @@ def refusal_reason_lines(refusals):
     return lines
 
 
-def format_run_summary(records, park_failures, notes_dir, start_time, cwd=None, facts_refresh=None,
+def format_run_summary(records, park_failures, notes_dir, start_time, cwd=None,
                        session_monitor=None, model_note=None, remote_workspace=False,
                        board_reconcile=None, stop_reason=None, queue_note=None,
                        no_action_reasons=None, checkouts=None):
@@ -3873,30 +3375,6 @@ def format_run_summary(records, park_failures, notes_dir, start_time, cwd=None, 
         for entry in sorted(checkouts, key=lambda item: str(item.get("repo") or "").casefold()):
             lines.append(f"| {entry.get('repo')} | `{entry.get('path')}` | "
                          f"{entry.get('source') or 'unknown'} |")
-        lines.append("")
-    if facts_refresh:
-        lines += ["## Project facts refresh", ""]
-        copy = facts_refresh.get("copy") or facts_refresh.get("path")
-        if facts_refresh.get("status") == "refreshed":
-            lines.append(f"- Refreshed: pushed to `{facts_refresh.get('branch') or 'the default branch'}` "
-                         f"at `{(facts_refresh.get('head') or 'unknown')[:8]}`; handoffs used "
-                         f"`{copy}`.")
-        elif facts_refresh.get("status") == "current":
-            lines.append(f"- Already current: nothing to write; handoffs used `{copy}`.")
-        elif facts_refresh.get("status") == "pending":
-            lines.append(f"- Pending PR: {facts_refresh.get('pr')} at "
-                         f"`{(facts_refresh.get('head') or 'unknown')[:8]}` on "
-                         f"`{facts_refresh.get('branch') or 'unknown'}` targeting "
-                         f"`{facts_refresh.get('base') or 'the default branch'}`. Origin remains "
-                         f"stale until this PR merges; merge it after the repository's checks "
-                         f"pass. Handoffs used `{copy}`.")
-            duplicates = facts_refresh.get("duplicates") or []
-            if duplicates:
-                lines.append(f"- Other open refresh PRs left untouched: {', '.join(duplicates)}.")
-        else:
-            stale = ", ".join(facts_refresh.get("stale_sources") or []) or "none reported"
-            lines.append(f"- Failed: {facts_refresh.get('reason')} Stale sources: {stale}.")
-        lines.append("- Model: none. The refresh runs deterministic code, not a model session.")
         lines.append("")
     if records:
         lines += ["| Issue | PR | Endpoint | Models (impl / review) | Worktree dirty |",
@@ -4526,56 +4004,17 @@ def run(args, raw_argv, exclude, parser):
             print(f"[{time.strftime('%X')}] {message}", flush=True)
             return 1
     stale_note = stale_facts_warning(facts_out)
-    facts_refresh = None
     if stale_note:
-        print(f"[{time.strftime('%X')}] Refreshing project facts before the first issue "
-              "(deterministic code, no model session)...", flush=True)
-        facts_refresh, refreshed_facts_path = dispatch_facts_refresh(facts_out, options, notes_dir, cli_fn=run_cli)
-        refresh_status = facts_refresh.get("status")
-        if refresh_status in ("refreshed", "current"):
-            options["facts_path"] = refreshed_facts_path
-            stale_note = None
-            if refresh_status == "refreshed":
-                print(f"[{time.strftime('%X')}] Project facts refreshed at {refreshed_facts_path}, "
-                      f"pushed to the default branch; handoffs point at that copy.", flush=True)
-            else:
-                print(f"[{time.strftime('%X')}] Project facts already current at {refreshed_facts_path}; "
-                      "handoffs point at that copy.", flush=True)
-        elif refresh_status == "pending":
-            # The copy is current, but origin is not: the refresh PR still needs
-            # its merge, so the stale-source warning stays visible (ghflow#362).
-            options["facts_path"] = refreshed_facts_path
-            print(f"[{time.strftime('%X')}] Project facts refresh is pending PR "
-                  f"{facts_refresh.get('pr')} at {(facts_refresh.get('head') or 'unknown')[:8]}; "
-                  f"origin remains stale until it merges. Merge it after the repository's checks "
-                  f"pass. Handoffs point at {refreshed_facts_path}.", flush=True)
-        else:
-            print(f"[{time.strftime('%X')}] Project facts refresh failed: {facts_refresh.get('reason')} "
-                  "Continuing with the stale-source note.", flush=True)
-            if args.require_facts_refresh:
-                print(f"[{time.strftime('%X')}] Stopping: --require-facts-refresh and the refresh failed.", flush=True)
-                return 1
-        if refresh_status in ("refreshed", "current"):
-            session_monitor.add("facts_refresh", "preflight", monitor_mod.ALERT, monitor_mod.PASS,
-                                f"Project facts {refresh_status} from origin "
-                                f"({(facts_refresh.get('head') or 'no change')[:8]}).",
-                                {"head": facts_refresh.get("head"), "path": facts_refresh.get("copy")})
-        elif refresh_status == "pending":
-            session_monitor.add("facts_refresh", "preflight", monitor_mod.ALERT, monitor_mod.PASS,
-                                f"Project facts pending PR {facts_refresh.get('pr')} at "
-                                f"{(facts_refresh.get('head') or 'unknown')[:8]}; merge it to "
-                                "refresh origin.",
-                                {"pr": facts_refresh.get("pr"), "head": facts_refresh.get("head"),
-                                 "branch": facts_refresh.get("branch"),
-                                 "base": facts_refresh.get("base"),
-                                 "path": facts_refresh.get("copy")})
-        else:
-            session_monitor.add("facts_refresh", "preflight", monitor_mod.ALERT, monitor_mod.FAIL,
-                                f"Project facts refresh failed: {facts_refresh.get('reason')}",
-                                {"pr": facts_refresh.get("pr"),
-                                 "stale_sources": facts_refresh.get("stale_sources")})
+        print(f"[{time.strftime('%X')}] Warning: {stale_note}", flush=True)
+        session_monitor.add("facts_drift", "preflight", monitor_mod.ALERT, monitor_mod.FAIL, stale_note,
+                            {"stale_sources": (((facts_out or {}).get("project_facts") or {}).get("origin") or {}).get("stale_sources")})
         session_monitor.write(force=True)
         print(session_monitor.status_line(), flush=True)
+        if args.require_facts_refresh:
+            print(f"[{time.strftime('%X')}] Stopping: --require-facts-refresh and the project facts "
+                  "name stale sources. Update the prose and bump `since:` in "
+                  ".ghflow/project.md, then launch again.", flush=True)
+            return 1
     generated_paths = (((facts_out or {}).get("project_facts") or {}).get("worktree") or {}).get("generated") or []
     notebook = narrative.RunNotebook(cli_fn=run_cli, cwd=options.get("cwd"),
                                      category=args.narrative_category,
@@ -4975,10 +4414,9 @@ def run(args, raw_argv, exclude, parser):
                          and str(repo).casefold() == str(checkout_repo).casefold())
         item_options = {**base_options, "cwd": item_checkout,
                         "checkout": item_checkout, "repo": repo}
-        item_facts_refresh = facts_refresh if (same_repo or not checkout_repo) else None
         if not same_repo and checkout_repo:
-            # The controller's refreshed facts path and notes describe another
-            # repository. The item session reads its own worktree's project file.
+            # The controller's facts notes describe another repository. The item
+            # session reads its own worktree's project file.
             item_options.pop("facts_path", None)
         options = item_options
         item_stale_note = stale_note if (same_repo or not checkout_repo) else None
@@ -5316,7 +4754,7 @@ def run(args, raw_argv, exclude, parser):
             parent_children=(snapshot.get("children") if kind == "parent" else None),
             max_turns=args.max_turns,
             selected_models=selected_models, local_providers=local_providers,
-            stale_note=item_stale_note, facts_refresh=item_facts_refresh,
+            stale_note=item_stale_note,
             generated_paths=item_generated_paths, remaining_minutes=remaining_minutes,
             correction_limit=CORRECTION_LIMIT,
             deadline_time=deadline_time, floor_minutes=args.floor,
@@ -5510,7 +4948,7 @@ def run(args, raw_argv, exclude, parser):
         for value in checkout_cache.values() if value.get("path")
     ]
     print(format_run_summary(delivery_records, park_failures, notes_dir, start_time,
-                             options.get("cwd"), facts_refresh=facts_refresh,
+                             options.get("cwd"),
                              session_monitor=session_monitor, model_note=model_note,
                              remote_workspace=worker_owns_workspace(options),
                              board_reconcile=reconcile, stop_reason=run_stop_reason,
