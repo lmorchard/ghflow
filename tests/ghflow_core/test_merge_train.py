@@ -82,6 +82,9 @@ class MergeTrainCoordinatorTests(unittest.TestCase):
         # The repair must waive the needs-attention veto: the issue it is repairing
         # carries the label the train's own park applied for this very conflict.
         self.assertIn("--conflict-repair", cmd)
+        # The repair merges under the train's authorization, not an issue label.
+        self.assertIn("--auto-merge", cmd)
+        self.assertEqual(cmd[cmd.index("--authorization") + 1], "User authorized")
 
     def test_repair_command_forwards_the_group_checkout_flags(self):
         cmd = runner_merge_train.build_repair_command(

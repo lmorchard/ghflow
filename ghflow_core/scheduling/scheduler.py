@@ -426,6 +426,9 @@ def validate_snapshot(snapshot):
     auto_merge = policy.get("auto_merge", False)
     if not isinstance(auto_merge, bool):
         raise SnapshotError("policy.auto_merge must be a boolean.")
+    waive_merge_auto = policy.get("waive_merge_auto", False)
+    if not isinstance(waive_merge_auto, bool):
+        raise SnapshotError("policy.waive_merge_auto must be a boolean.")
     correction_limit = _int_field(policy.get("correction_limit", CORRECTION_LIMIT),
                                   "policy.correction_limit")
     complete = snapshot.get("complete")
@@ -443,7 +446,9 @@ def validate_snapshot(snapshot):
         "schema_version": SCHEMA_VERSION,
         "captured_at": snapshot.get("captured_at"),
         "scope": dict(scope),
-        "policy": {"auto_merge": auto_merge, "correction_limit": correction_limit},
+        "policy": {"auto_merge": auto_merge,
+                   "waive_merge_auto": waive_merge_auto,
+                   "correction_limit": correction_limit},
         "sources": snapshot.get("sources") or {},
         "complete": complete,
         "errors": list(errors),
@@ -541,7 +546,7 @@ def _merge_refusal(issue, policy):
     """Return why the issue's DONE state is not an executable merge, or None."""
     if "merge:hold" in issue["labels"]:
         return "merge:hold vetoes merge"
-    if not auto_merge_eligible(issue):
+    if not auto_merge_eligible(issue) and not policy.get("waive_merge_auto"):
         return "no merge:auto opt-in label"
     if not policy["auto_merge"]:
         return "the run policy does not authorize merge (--auto-merge is off)"
@@ -566,7 +571,7 @@ def _merge_refusal_is_transient(issue, policy):
     """
     if "merge:hold" in issue["labels"]:
         return False
-    if not auto_merge_eligible(issue):
+    if not auto_merge_eligible(issue) and not policy.get("waive_merge_auto"):
         return False
     if not policy["auto_merge"]:
         return False

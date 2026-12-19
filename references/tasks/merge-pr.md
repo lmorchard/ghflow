@@ -86,6 +86,9 @@ only the board's open `In review` PRs and refuses the run when that discovery
 fails. It stops after the runner's `CORRECTION_LIMIT` repair attempts and parks
 each unsettled issue with `triage:needs-attention`; `--no-repair-conflicts`
 merges the clean PRs and reports the conflicts without repairing them.
+The repair sub-run inherits the train's authorization and may merge the
+repaired PR without `merge:auto`, matching the train's own opt-in; `merge:hold`
+still vetoes, and every head, CI, review, base, and state check remains.
 
 A board that spans repositories is discovered as one group per repository. The
 runner trains the groups sequentially, each under that repository's single-flight
