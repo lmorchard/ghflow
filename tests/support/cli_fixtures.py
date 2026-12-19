@@ -386,7 +386,7 @@ class FakeBoard:
                  advance=0, advance_to=None, member_page=1, incomplete_read=False,
                  missing_page_info=False, has_next_page_null=False,
                  missing_end_cursor=False, recheck_json_error=False,
-                 readback_incomplete=False,
+                 readback_incomplete=False, stale_issue_readback=False,
                  uncertain=False, fail_edits=0):
         self.status = status
         self.advance = advance
@@ -402,6 +402,7 @@ class FakeBoard:
         self.missing_end_cursor = missing_end_cursor
         self.recheck_json_error = recheck_json_error
         self.readback_incomplete = readback_incomplete
+        self.stale_issue_readback = stale_issue_readback
         self.uncertain = uncertain
         self.fail_edits_remaining = fail_edits
         self.pending = None
@@ -412,6 +413,20 @@ class FakeBoard:
     def __call__(self, args):
         if args[:2] == ["project", "view"]:
             return {"id": "P1"}
+        # The direct project item read is the readback source. Report the value
+        # the write set, even while the issue-side projectItems page is stale.
+        if args[:2] == ["api", "graphql"] and any("node(id" in str(a) for a in args):
+            if self.writes and "readback" in self.fail:
+                raise GhError("HTTP 502")
+            if self.writes and self.readback_incomplete:
+                return {"data": {"node": None}}
+            if self.pending is not None:
+                if self.lag:
+                    self.lag -= 1
+                else:
+                    self.status, self.pending = self.pending, None
+            value = self.status
+            return {"data": {"node": {"fieldValueByName": {"name": value} if value else None}}}
         if args[:2] == ["project", "field-list"]:
             options = [{"id": f"opt-{i}", "name": name} for i, name in enumerate(BOARD_OPTIONS)]
             return {"fields": [{"id": "F0", "name": "Title"}, {"id": "F1", "name": "Status", "options": options}]}
@@ -440,6 +455,13 @@ class FakeBoard:
             raise GhError("HTTP 502")
         if "read" in self.fail:
             raise GhError("HTTP 502")
+        if self.writes and self.stale_issue_readback:
+            self.member_reads += 1
+            return {"data": {"repository": {"issue": {
+                "url": "https://github.com/o/r/issues/5",
+                "projectItems": {"nodes": [{"id": "ITEM", "project": {"id": "P1"},
+                                            "fieldValueByName": None}],
+                                 "pageInfo": {"hasNextPage": False, "endCursor": None}}}}}}
         if self.pending is not None:
             if self.lag:
                 self.lag -= 1
