@@ -68,19 +68,119 @@ class ProposalError(ValueError):
     """A proposal that cannot be applied without guessing."""
 
 
-def proposal_path(notes_dir):
-    return Path(notes_dir) / PROPOSAL_NAME
+def action_identity(number, branch=None):
+    """Return the token that scopes a proposal to one action.
+
+    The runner uses one notes directory for a whole run, so a fixed
+    ``replan.json`` stays readable by every later action and the first proposal
+    contaminates the rest of the night (#625). The issue number and the branch
+    together name the action that wrote the proposal, so they name its file.
+    """
+    token = f"{number}-{branch}" if branch else str(number)
+    token = re.sub(r"[^A-Za-z0-9._-]+", "-", token).strip("-.")
+    return token or "action"
 
 
-def load_proposal(notes_dir):
-    path = proposal_path(notes_dir)
+def proposal_path(notes_dir, identity=None):
+    """Return this action's proposal file.
+
+    Without an identity the path is the run-wide ``replan.json``; an action
+    identity gives a file only that action reads or writes.
+    """
+    name = f"replan-{identity}.json" if identity else PROPOSAL_NAME
+    return Path(notes_dir) / name
+
+
+def candidate_proposals(notes_dir, identity=None):
+    """Return the proposal files this action may read, most specific first.
+
+    A runner-dispatched replan session writes the scoped file, so it comes
+    first. An implementation session writes the shared ``replan.json`` named by
+    its handoff prompt, so that path stays readable for this action to consume
+    (#625). An unscoped call sees only the shared file.
+    """
+    notes = Path(notes_dir)
+    names = []
+    if identity:
+        names.append(f"replan-{identity}.json")
+    names.append(PROPOSAL_NAME)
+    paths, seen = [], set()
+    for name in names:
+        if name not in seen:
+            seen.add(name)
+            paths.append(notes / name)
+    return paths
+
+
+def _fresh_stat(path, started_at):
+    """Return the stat of a proposal this action may apply, else None.
+
+    A file that predates the action belongs to an earlier action or a killed
+    run, which the scoped name alone cannot catch when the action is retried
+    (#625).
+    """
+    try:
+        stat = path.stat()
+    except OSError:
+        return None
+    if not path.is_file():
+        return None
+    if started_at is not None and stat.st_mtime < started_at:
+        return None
+    return stat
+
+
+def find_proposal(notes_dir, identity=None, started_at=None):
+    """Return the fresh proposal this action may apply, else None.
+
+    The runner reads this before it routes an implementation to the replan
+    endpoint, so a stale file left by an earlier action never parks a later
+    issue (#625).
+    """
+    for path in candidate_proposals(notes_dir, identity):
+        if _fresh_stat(path, started_at) is not None:
+            return path
+    return None
+
+
+def load_proposal(notes_dir, identity=None, started_at=None):
+    """Read and validate the proposal for one action.
+
+    ``identity`` scopes the search to this action's file. ``started_at``, when
+    given, rejects a file older than the action instead of applying it.
+    """
+    path = find_proposal(notes_dir, identity, started_at)
+    if path is None:
+        stale = next((candidate for candidate in candidate_proposals(notes_dir, identity)
+                      if candidate.is_file()), None)
+        if stale is not None:
+            raise ProposalError(
+                f"{stale.name} in {Path(notes_dir)} predates the action; it belongs "
+                "to an earlier action or a killed run")
+        raise ProposalError(f"no {PROPOSAL_NAME} in {Path(notes_dir)}")
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        raise ProposalError(f"no {PROPOSAL_NAME} in {Path(notes_dir)}") from None
     except (OSError, json.JSONDecodeError) as error:
         raise ProposalError(f"cannot read {path}: {error}") from None
     return parse_proposal(data)
+
+
+def consume_proposal(notes_dir, identity=None):
+    """Delete this action's proposal files after the action has read one.
+
+    A proposal that stays readable routes a later action to a decision made for
+    a different issue (#625). Return how many files were removed.
+    """
+    removed = 0
+    for path in candidate_proposals(notes_dir, identity):
+        try:
+            path.unlink()
+            removed += 1
+        except FileNotFoundError:
+            continue
+        except OSError:
+            continue
+    return removed
 
 
 def replan_depth(body):

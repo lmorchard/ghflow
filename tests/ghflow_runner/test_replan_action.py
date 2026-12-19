@@ -1,6 +1,7 @@
 """Action wiring for the replan outcome (#541)."""
 
 import json
+import os
 import tempfile
 import time
 import unittest
@@ -8,13 +9,22 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from ghflow_core import replan
 from ghflow_runner import actions as runner_action
 from ghflow_runner import monitor
 from ghflow_runner import prompts as runner_prompts
 
 
 ISSUE = "https://github.com/o/r/issues/1"
+ISSUE_TWO = "https://github.com/o/r/issues/2"
 PR = "https://github.com/o/r/pull/5"
+# The action identity the runner derives for ISSUE's implement-issue action:
+# issue number 1 on branch "issue-1-big".
+IDENTITY = replan.action_identity(1, "issue-1-big")
+
+
+def proposal_file(notes_dir, identity=IDENTITY):
+    return replan.proposal_path(notes_dir, identity)
 
 
 def write_proposal(notes_dir, **overrides):
@@ -40,7 +50,7 @@ def write_proposal(notes_dir, **overrides):
         ],
     }
     data.update(overrides)
-    path = Path(notes_dir) / "replan.json"
+    path = proposal_file(notes_dir)
     path.write_text(json.dumps(data), encoding="utf-8")
     return path
 
@@ -166,6 +176,60 @@ class ReplanActionTests(unittest.TestCase):
         self.assertTrue((result.replan or {}).get("children"))
         self.assertEqual(sessions, ["implement-issue"])
 
+    def test_the_applied_proposal_is_consumed(self):
+        """A read proposal is deleted so no later reader can apply it (#625)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            def session(step, issue, notes, options, log_hook=None, cli_fn=None):
+                if step == "implement-issue":
+                    write_proposal(notes)
+                return True, "ses_1"
+
+            deps = self.deps(run_session=session)
+            with patch.object(runner_action.replan_core, "apply_replan",
+                              return_value=self.applied()):
+                result = self.run_step(deps, tmp)
+
+            self.assertEqual(result.outcome, "replan")
+            self.assertFalse(proposal_file(tmp).exists())
+
+    def test_a_stale_shared_proposal_is_not_reused_by_a_later_action(self):
+        """A proposal left in the run notes by an earlier action, or by a killed
+        run, must not route a later issue to the replan endpoint (#625)."""
+        applied = []
+        sessions = []
+        with tempfile.TemporaryDirectory() as tmp:
+            # An earlier action wrote the shared proposal path and was killed
+            # before it consumed the file.
+            stale = Path(tmp) / "replan.json"
+            stale.write_text(json.dumps({
+                "reason": "premise-wrong",
+                "summary": "The premise for a different issue is wrong.",
+                "correction": {"product_change": True,
+                               "draft": "The fix belongs in another repository.",
+                               "question": "Where should it land?"},
+                "discovery": {
+                    "assumption": "The fix lands here.",
+                    "observation": "The code names another repository.",
+                    "why_plan_fails": "The plan edits a retired path.",
+                    "remaining_work": "Decide the repository.",
+                },
+            }), encoding="utf-8")
+            os.utime(stale, (time.time() - 600, time.time() - 600))
+
+            def session(step, issue, notes, options, log_hook=None, cli_fn=None):
+                sessions.append(issue)
+                return True, "ses_2"
+
+            deps = self.deps(run_session=session)
+            with patch.object(runner_action.replan_core, "apply_replan",
+                              side_effect=lambda *a, **k: applied.append(a) or self.applied()):
+                result = self.run_step(deps, tmp,
+                                       state=self.state(number=2, issue=ISSUE_TWO))
+
+        self.assertEqual(applied, [])
+        self.assertEqual(sessions, [ISSUE_TWO])
+        self.assertEqual(result.outcome, "continue")
+
     def test_decision_missing_proposal_is_a_replan_not_a_retry(self):
         sessions = []
         applied = {"reason": "decision-missing", "endpoint": "parked",
@@ -175,7 +239,7 @@ class ReplanActionTests(unittest.TestCase):
             def session(step, issue, notes, options, log_hook=None, cli_fn=None):
                 sessions.append(step)
                 if step == "implement-issue":
-                    (Path(notes) / "replan.json").write_text(json.dumps({
+                    proposal_file(notes).write_text(json.dumps({
                         "reason": "decision-missing",
                         "summary": "The tab choice was never settled.",
                         "question": "Which tab wins on reload?",
@@ -221,7 +285,8 @@ class ReplanActionTests(unittest.TestCase):
         decompose_options = captured[1][1]
         self.assertEqual(decompose_options["model"], "lmstudio/review")
         self.assertLessEqual(decompose_options["max_turns"], 40)
-        self.assertIn("replan.json", decompose_options["extra_text"])
+        self.assertIn(proposal_file("").name, decompose_options["extra_text"])
+        self.assertIn(IDENTITY, decompose_options["extra_text"])
         self.assertNotIn("implement-issue", sessions[1:])
 
     def test_invalid_proposal_parks_for_a_person_not_agent_error(self):
@@ -232,7 +297,7 @@ class ReplanActionTests(unittest.TestCase):
                 sessions.append(step)
                 if step == "implement-issue":
                     return False, "Session exceeded turn limit"
-                (Path(notes) / "replan.json").write_text("{}", encoding="utf-8")
+                proposal_file(notes).write_text("{}", encoding="utf-8")
                 return True, "ses_decompose"
 
             deps = self.deps(run_session=session)

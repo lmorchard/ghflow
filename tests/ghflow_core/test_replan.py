@@ -1,7 +1,9 @@
 """Replan proposal validation and decomposition application (#541)."""
 
 import json
+import os
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -203,6 +205,62 @@ class ApplyDecompositionTests(unittest.TestCase):
             path.write_text(json.dumps(proposal()), encoding="utf-8")
             parsed = replan.load_proposal(tmp)
         self.assertEqual(len(parsed["children"]), 2)
+
+    def test_action_identity_scopes_the_file_to_issue_and_branch(self):
+        first = replan.action_identity(10, "issue-10-a")
+        second = replan.action_identity(11, "issue-11-a")
+        self.assertNotEqual(first, second)
+        self.assertNotEqual(replan.proposal_path("/notes", first),
+                            replan.proposal_path("/notes", second))
+        self.assertEqual(replan.proposal_path("/notes", first).name,
+                         f"replan-{first}.json")
+        self.assertEqual(replan.proposal_path("/notes", first).parent,
+                         Path("/notes"))
+
+    def test_scoped_proposal_is_read_and_consumed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = replan.proposal_path(tmp, "10-issue-10")
+            path.write_text(json.dumps(proposal()), encoding="utf-8")
+            parsed = replan.load_proposal(tmp, "10-issue-10")
+            self.assertEqual(len(parsed["children"]), 2)
+            self.assertEqual(replan.consume_proposal(tmp, "10-issue-10"), 1)
+            self.assertFalse(path.exists())
+            with self.assertRaises(replan.ProposalError):
+                replan.load_proposal(tmp, "10-issue-10")
+
+    def test_a_shared_proposal_is_read_and_consumed_without_an_identity(self):
+        """An implementation session writes the run-wide file; consuming it
+        keeps the next action from reading it (#625)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "replan.json"
+            path.write_text(json.dumps(proposal()), encoding="utf-8")
+            replan.load_proposal(tmp)
+            self.assertEqual(replan.consume_proposal(tmp), 1)
+            self.assertFalse(path.exists())
+
+    def test_a_proposal_older_than_the_action_is_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = replan.proposal_path(tmp, "10-issue-10")
+            path.write_text(json.dumps(proposal()), encoding="utf-8")
+            old = time.time() - 600
+            os.utime(path, (old, old))
+            started_at = time.time()
+            self.assertIsNone(replan.find_proposal(tmp, "10-issue-10",
+                                                   started_at=started_at))
+            with self.assertRaisesRegex(replan.ProposalError, "predates the action"):
+                replan.load_proposal(tmp, "10-issue-10", started_at=started_at)
+
+    def test_a_stale_shared_file_does_not_hide_a_fresh_scoped_proposal(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            shared = Path(tmp) / "replan.json"
+            shared.write_text(json.dumps(proposal()), encoding="utf-8")
+            old = time.time() - 600
+            os.utime(shared, (old, old))
+            started_at = time.time() - 1
+            scoped = replan.proposal_path(tmp, "10-issue-10")
+            scoped.write_text(json.dumps(proposal()), encoding="utf-8")
+            path = replan.find_proposal(tmp, "10-issue-10", started_at=started_at)
+            self.assertEqual(path, scoped)
 
 
 class OtherReplanTests(unittest.TestCase):
