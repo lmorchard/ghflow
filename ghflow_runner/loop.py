@@ -72,6 +72,19 @@ MERGE_RETRY_DELAY_SECONDS = 20
 # runner polls the board on this interval instead of exiting. The deadline and
 # a monitor stop bound the wait. A module constant so tests can patch it.
 DEFAULT_IDLE_POLL_SECONDS = 60
+# #539: a ready PR whose checks are pending is the only blocker of a run that
+# has no executable action. Waiting out CI is not a model action, but it is
+# schedulable within the remaining budget, so the runner polls at the idle
+# interval instead of exiting. The cap keeps a check that never resolves from
+# holding the whole run: the wait ends at the earlier of the run deadline and
+# this cap. `--ci-wait-minutes 0` disables the wait. Module constants so tests
+# can patch them.
+DEFAULT_CI_WAIT_MINUTES = 20
+# A CI wait is worth starting only when the remaining budget covers one poll
+# interval plus the cheap step the resolved item would need: a merge, which the
+# merge train gives up to 120s of mergeability wait (ghflow_core/merge.py).
+# Below this, the run exits as it did before the wait existed.
+CI_WAIT_MINIMUM_BUDGET_SECONDS = DEFAULT_IDLE_POLL_SECONDS + 120
 # A local model can take minutes to start a long-context request. In the
 # 2026-11-23 run one issue survived a 629s silence while two others died at
 # 900s and were parked (#245). Local-model steps therefore get a longer idle
@@ -3662,14 +3675,37 @@ def observation_error_message(decision):
         for error in decision.get("errors") or []) or "the observation is incomplete"
 
 
-def wait_for_ready(observe, *, deadline_time, monitor=None, interval=None,
-                   sleep=None, now=None):
-    """Poll the board while the queue is empty and budget remains (#498).
+def pending_ci_refs(snapshot, decision):
+    """Name the ready PRs whose checks the scheduler is waiting on (#539).
 
-    ``observe`` performs one fresh queue observation and returns its snapshot.
-    The wait ends at the first complete observation that yields an executable
-    action ("work"), when the deadline passes ("deadline"), or when the monitor
-    stops ("monitor stop"). Each poll logs one line and refreshes the monitor
+    A ``wait-ci`` refusal names the issue; the CI belongs to its pull request,
+    so the poll line reports the PR URL when the snapshot holds it.
+    """
+    refs = []
+    for refusal in decision.get("refusals") or []:
+        if refusal.get("step") != "wait-ci":
+            continue
+        issue = next((record for record in snapshot.get("issues") or []
+                      if record.get("number") == refusal.get("number")
+                      and record.get("repo") == refusal.get("repo")), None)
+        pr = (issue or {}).get("pr") or {}
+        refs.append(pr.get("url") or refusal.get("url")
+                    or f"{refusal.get('repo')}#{refusal.get('number')}")
+    return refs
+
+
+def wait_for_ready(observe, *, deadline_time, monitor=None, interval=None,
+                   sleep=None, now=None, timeout=None, reason="ready"):
+    """Poll while the queue is idle and budget remains (#498, #539).
+
+    ``observe`` performs one fresh observation and returns its snapshot. The
+    wait ends at the first complete observation that yields an executable
+    action ("work"), when the stop time passes, or when the monitor stops
+    ("monitor stop"). The stop time is the run deadline, or ``deadline_time``
+    capped by ``timeout`` seconds from entry; an expiry at the cap returns
+    "ci wait cap" and one at the deadline returns "deadline". ``reason``
+    selects the poll line: "ready" names the board columns, and "ci" names the
+    pending pull requests. Each poll logs one line and refreshes the monitor
     and heartbeat files. ``interval``, ``sleep``, and ``now`` are injectable so
     tests drive the wait without real time; when omitted they resolve to the
     module's values at call time.
@@ -3680,17 +3716,24 @@ def wait_for_ready(observe, *, deadline_time, monitor=None, interval=None,
         sleep = time.sleep
     if now is None:
         now = time.time
+    stop_time = deadline_time
+    cap_binding = False
+    if timeout is not None:
+        cap_time = now() + timeout
+        if cap_time <= deadline_time:
+            stop_time = cap_time
+            cap_binding = True
     poll = 0
     while True:
         if monitor is not None and monitor.stopped:
             return "monitor stop"
-        if now() >= deadline_time:
-            return "deadline"
+        if now() >= stop_time:
+            return "ci wait cap" if cap_binding else "deadline"
         sleep(interval)
         if monitor is not None and monitor.stopped:
             return "monitor stop"
-        if now() >= deadline_time:
-            return "deadline"
+        if now() >= stop_time:
+            return "ci wait cap" if cap_binding else "deadline"
         poll += 1
         snapshot = observe()
         decision = scheduler.decide(snapshot)
@@ -3702,17 +3745,21 @@ def wait_for_ready(observe, *, deadline_time, monitor=None, interval=None,
             return "work"
         if monitor is not None:
             monitor.write(force=True)
-        counts = snapshot.get("board_counts")
-        detail = ""
-        if isinstance(counts, dict) and counts:
-            detail = (f" (Ready {counts.get('Ready') or 0}, "
-                      f"Backlog {counts.get('Backlog') or 0})")
-        elif not decision.get("complete"):
-            detail = " (board read incomplete)"
-        remaining = max((deadline_time - now()) / 60, 0.0)
-        print(f"[{time.strftime('%X')}] Idle wait: poll {poll}, no executable "
-              f"action{detail}; {remaining:.1f}m of budget left; next poll in "
-              f"{interval}s.", flush=True)
+        remaining = max((stop_time - now()) / 60, 0.0)
+        if reason == "ci":
+            refs = pending_ci_refs(snapshot, decision)
+            detail = f"pending CI on {', '.join(refs) if refs else 'an unnamed ready PR'}"
+        else:
+            counts = snapshot.get("board_counts")
+            detail = ""
+            if isinstance(counts, dict) and counts:
+                detail = (f" (Ready {counts.get('Ready') or 0}, "
+                          f"Backlog {counts.get('Backlog') or 0})")
+            elif not decision.get("complete"):
+                detail = " (board read incomplete)"
+            detail = f"no executable action{detail}"
+        print(f"[{time.strftime('%X')}] Idle wait: poll {poll}, {detail}; "
+              f"{remaining:.1f}m of budget left; next poll in {interval}s.", flush=True)
 
 
 def scope_exhausted_reason(counts):
@@ -4397,6 +4444,32 @@ def run(args, raw_argv, exclude, parser):
                       "moving to the next parent.", flush=True)
                 parent_index += 1
                 continue
+            # #539: pending CI is not an executable model action, but it is
+            # schedulable. When a complete observation has no executable action
+            # and at least one ready PR waits on its checks, poll at the idle
+            # interval instead of exiting. The wait is bounded by the run
+            # deadline and by --ci-wait-minutes, and it starts only when the
+            # remaining budget covers one poll plus the merge the resolved item
+            # would need. `--once` and `--issue` keep exiting after their item.
+            ci_wait_seconds = args.ci_wait_minutes * 60
+            pending_ci = [refusal for refusal in refusals
+                          if refusal.get("step") == "wait-ci"]
+            budget_left = deadline_time - time.time()
+            if (pending_ci and ci_wait_seconds > 0
+                    and kind in ("queue", "parent")
+                    and not args.once and not direct_issue
+                    and budget_left >= CI_WAIT_MINIMUM_BUDGET_SECONDS):
+                print(f"[{time.strftime('%X')}] Waiting up to {args.ci_wait_minutes}m for "
+                      f"pending CI on {len(pending_ci)} item(s) (#539).", flush=True)
+                outcome = wait_for_ready(lambda: observe_scope({}, use_cache=False),
+                                         deadline_time=deadline_time,
+                                         monitor=session_monitor,
+                                         timeout=ci_wait_seconds, reason="ci")
+                if outcome == "work":
+                    fresh_observation = True
+                    continue
+                run_stop_reason = run_stop_reason or outcome
+                break
             if kind == "queue" and args.wait_for_ready:
                 # The queue is empty but budget remains: poll the board for
                 # promoted work instead of exiting (#498). Polls read fresh,
