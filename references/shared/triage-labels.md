@@ -101,3 +101,11 @@ An exhausted-action stop, such as a successful action that changed nothing, a co
 ```
 
 Then replace `triage:needs-attention` with `triage:ready` through the existing resumption path. A restart, elapsed time, a changed head, or an incidental label removal does not release the stop. A release permits another bounded repair cycle when it authorizes one; it does not waive review, CI, merge, or scope requirements. Ordinary failure and time parks keep their existing resumption behavior and do not need a release record.
+
+The runner owns the label swap (#540): when a selection boundary observes an issue that carries `triage:needs-attention` and a valid `## Release` record, it removes `triage:needs-attention`, adds `triage:ready`, reads the labels back, and records the release's author and time in the run log. The record and the label no longer disagree, so the person does not edit a label by hand. A record that does not name the stopped action and the authorization is not a release and changes nothing.
+
+When no valid release record exists, the run's no-action message names the release and the exact command that swaps the label without a release record:
+
+```sh
+ghflow exec -- gh issue edit ISSUE_URL --remove-label triage:needs-attention --add-label triage:ready
+```
