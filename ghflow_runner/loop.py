@@ -3005,6 +3005,20 @@ def release_released_attention(snapshot, cli_fn=run_cli, cwd=None):
     return entries, released
 
 
+def format_park_line(issue_url, step, kind, reason, pr_url=None):
+    """Render the one park line that the log and the final report share (#627).
+
+    A park is a stop, so it prints one greppable line: the issue, the step that
+    ended, the park kind and reason, and the PR when one exists. The reason is
+    collapsed to a single line so a log tail stays readable.
+    """
+    summary = " ".join(str(reason or "").split())
+    line = f"Parked {issue_url} after {step} ({kind}): {summary}"
+    if pr_url:
+        line += f" PR {pr_url}"
+    return line
+
+
 def park_issue(issue_url, pr_url, kind, text_or_reason, notes_dir, cli_fn=run_cli, cwd=None):
     """Park an issue with ghflow park, naming the PR only when one exists."""
     if kind == "time":
@@ -3590,6 +3604,10 @@ def format_run_summary(records, park_failures, notes_dir, start_time, cwd=None,
                          f"{endpoint} | {format_models(record.get('models'))} | {dirty} |")
     else:
         lines.append("No items reached an endpoint.")
+    parked_lines = [record["park_line"] for record in records if record.get("park_line")]
+    if parked_lines:
+        lines += ["", "## Parks", ""]
+        lines += parked_lines
     replans = [record for record in records if record.get("replan")]
     if replans:
         by_reason = {}
@@ -4405,6 +4423,7 @@ def run(args, raw_argv, exclude, parser):
                    hours=args.hours, notes_dir=notes_dir)
 
     last_park = {"out": None}
+    park_lines = {}
 
     def record_park(issue_url, pr_url, text, kind="blocker"):
         """Park an issue and keep a failed park visible in the run result."""
@@ -4413,6 +4432,12 @@ def run(args, raw_argv, exclude, parser):
         if code != 0:
             park_failures.append({"issue": issue_url, "reason": text, "output": out})
         else:
+            # #627: a park is a stop, so print one line at the moment it
+            # happens. The line is kept for the run summary, so the log tail
+            # and the final report show the same string.
+            line = f"[{time.strftime('%X')}] " + format_park_line(issue_url, step, kind, text, pr_url)
+            park_lines[issue_url] = line
+            print(line, flush=True)
             # #575: take the card out of In progress on every park. A parked
             # issue that keeps a selectable label (a time park or a retryable
             # agent-error) returns to Ready so the next run selects it; an
@@ -4449,6 +4474,10 @@ def run(args, raw_argv, exclude, parser):
             record["merge_commit"] = merge_commit
         if replan is not None:
             record["replan"] = replan
+        if issue in park_lines:
+            # #627: carry the exact string the log printed, so the final report
+            # repeats it instead of re-deriving a second form.
+            record["park_line"] = park_lines[issue]
         return record
 
     def remember_scope(records):
