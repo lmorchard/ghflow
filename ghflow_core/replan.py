@@ -10,9 +10,12 @@ record and routes it:
 - ``premise-wrong``: apply a factual correction, or park for a product decision.
 - ``decision-missing``: park with the exact question.
 - ``approach-invalid``: record the replacement plan and return the issue to Ready.
-- ``externally-blocked``: add native blocked-by edges and park, unless the issue
-  already published a draft; a published issue keeps its review path and the
-  discovery becomes a note on the issue.
+- ``externally-blocked``: add native blocked-by edges and park.
+
+Every reason that would otherwise park keeps the review path when the action
+already published a draft (#596, #626): the issue stays Ready and the next
+selection reviews the draft. The reason and its question are recorded on the
+issue and the pull request, so a person can still answer them.
 
 A park written for blocked-by edges releases itself once every blocker closes
 (``release_cleared_parks``), so one stale edge cannot hold an issue for weeks.
@@ -68,19 +71,119 @@ class ProposalError(ValueError):
     """A proposal that cannot be applied without guessing."""
 
 
-def proposal_path(notes_dir):
-    return Path(notes_dir) / PROPOSAL_NAME
+def action_identity(number, branch=None):
+    """Return the token that scopes a proposal to one action.
+
+    The runner uses one notes directory for a whole run, so a fixed
+    ``replan.json`` stays readable by every later action and the first proposal
+    contaminates the rest of the night (#625). The issue number and the branch
+    together name the action that wrote the proposal, so they name its file.
+    """
+    token = f"{number}-{branch}" if branch else str(number)
+    token = re.sub(r"[^A-Za-z0-9._-]+", "-", token).strip("-.")
+    return token or "action"
 
 
-def load_proposal(notes_dir):
-    path = proposal_path(notes_dir)
+def proposal_path(notes_dir, identity=None):
+    """Return this action's proposal file.
+
+    Without an identity the path is the run-wide ``replan.json``; an action
+    identity gives a file only that action reads or writes.
+    """
+    name = f"replan-{identity}.json" if identity else PROPOSAL_NAME
+    return Path(notes_dir) / name
+
+
+def candidate_proposals(notes_dir, identity=None):
+    """Return the proposal files this action may read, most specific first.
+
+    A runner-dispatched replan session writes the scoped file, so it comes
+    first. An implementation session writes the shared ``replan.json`` named by
+    its handoff prompt, so that path stays readable for this action to consume
+    (#625). An unscoped call sees only the shared file.
+    """
+    notes = Path(notes_dir)
+    names = []
+    if identity:
+        names.append(f"replan-{identity}.json")
+    names.append(PROPOSAL_NAME)
+    paths, seen = [], set()
+    for name in names:
+        if name not in seen:
+            seen.add(name)
+            paths.append(notes / name)
+    return paths
+
+
+def _fresh_stat(path, started_at):
+    """Return the stat of a proposal this action may apply, else None.
+
+    A file that predates the action belongs to an earlier action or a killed
+    run, which the scoped name alone cannot catch when the action is retried
+    (#625).
+    """
+    try:
+        stat = path.stat()
+    except OSError:
+        return None
+    if not path.is_file():
+        return None
+    if started_at is not None and stat.st_mtime < started_at:
+        return None
+    return stat
+
+
+def find_proposal(notes_dir, identity=None, started_at=None):
+    """Return the fresh proposal this action may apply, else None.
+
+    The runner reads this before it routes an implementation to the replan
+    endpoint, so a stale file left by an earlier action never parks a later
+    issue (#625).
+    """
+    for path in candidate_proposals(notes_dir, identity):
+        if _fresh_stat(path, started_at) is not None:
+            return path
+    return None
+
+
+def load_proposal(notes_dir, identity=None, started_at=None):
+    """Read and validate the proposal for one action.
+
+    ``identity`` scopes the search to this action's file. ``started_at``, when
+    given, rejects a file older than the action instead of applying it.
+    """
+    path = find_proposal(notes_dir, identity, started_at)
+    if path is None:
+        stale = next((candidate for candidate in candidate_proposals(notes_dir, identity)
+                      if candidate.is_file()), None)
+        if stale is not None:
+            raise ProposalError(
+                f"{stale.name} in {Path(notes_dir)} predates the action; it belongs "
+                "to an earlier action or a killed run")
+        raise ProposalError(f"no {PROPOSAL_NAME} in {Path(notes_dir)}")
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        raise ProposalError(f"no {PROPOSAL_NAME} in {Path(notes_dir)}") from None
     except (OSError, json.JSONDecodeError) as error:
         raise ProposalError(f"cannot read {path}: {error}") from None
     return parse_proposal(data)
+
+
+def consume_proposal(notes_dir, identity=None):
+    """Delete this action's proposal files after the action has read one.
+
+    A proposal that stays readable routes a later action to a decision made for
+    a different issue (#625). Return how many files were removed.
+    """
+    removed = 0
+    for path in candidate_proposals(notes_dir, identity):
+        try:
+            path.unlink()
+            removed += 1
+        except FileNotFoundError:
+            continue
+        except OSError:
+            continue
+    return removed
 
 
 def replan_depth(body):
@@ -415,6 +518,37 @@ def _comment_text(proposal):
     return "\n".join(lines) + "\n"
 
 
+def _reason_question(proposal):
+    """The question a person must answer, when the reason records one."""
+    reason = proposal["reason"]
+    if reason == "premise-wrong":
+        correction = proposal.get("correction") or {}
+        return correction.get("question") or ""
+    if reason == "decision-missing":
+        return proposal.get("question") or ""
+    return (proposal.get("question") or "").strip()
+
+
+def _review_note(proposal):
+    """A short note for a published draft that a replan would otherwise park.
+
+    A park removes the review path and strands the draft (#626), so the note
+    names the reason and any question on the pull request a person will read.
+    """
+    lines = [f"## Replan: `{proposal['reason']}`", "",
+             "This issue already published a draft, so the replan keeps the pull "
+             "request on its review path instead of parking the issue. The reason "
+             "and any open question are below and on the issue comment.", "",
+             proposal["summary"]]
+    question = _reason_question(proposal)
+    if question:
+        lines += ["", f"Question for a person: {question}"]
+    correction = proposal.get("correction") or {}
+    if proposal["reason"] == "premise-wrong" and not correction.get("product_change"):
+        lines += ["", "### Correction draft", "", correction.get("draft") or ""]
+    return "\n".join(lines) + "\n"
+
+
 def apply_replan(issue_url, proposal, *, cli_fn, cwd=None, owner=None, project=None,
                  seed=None, published_pr=None):
     """Apply a normalized replan proposal by reason."""
@@ -435,9 +569,11 @@ def apply_other_replan(issue_url, proposal, *, cli_fn, cwd=None, owner=None, pro
     action so the run summary can distinguish a replan from a failure.
 
     ``published_pr`` is the open pull request for this issue, when the runner
-    already published one. A published issue keeps its review path: the replan
-    records the discovery but neither parks the issue nor adds blocked-by edges,
-    because an edge would make the published draft unselectable (#2668).
+    already published one. A published issue keeps its review path for every
+    reason that would otherwise park (#596, #626): the replan records the
+    discovery and a note on the pull request, but neither parks the issue nor
+    adds blocked-by edges, because an edge would make the published draft
+    unselectable (#2668).
     """
     repo, number = _repo_number(issue_url)
     result = {"issue": issue_url, "reason": proposal["reason"],
@@ -456,25 +592,49 @@ def apply_other_replan(issue_url, proposal, *, cli_fn, cwd=None, owner=None, pro
     remove = [AGENT_ERROR_LABEL]
     add = []
     target_status = "Backlog"
+
+    def keep_review_path(next_action):
+        """A published draft keeps its review path; the replan records the reason."""
+        result["endpoint"] = "review-pending"
+        result["published_pr"] = published_pr
+        result["next_action"] = next_action
+
     if reason == "premise-wrong":
         correction = proposal["correction"]
         if correction["product_change"] or not correction.get("body"):
-            result["endpoint"] = "parked"
-            result["next_action"] = ("Answer the correction question, then release the issue."
-                                     if correction["product_change"]
-                                     else "Review the factual correction draft, then release the issue.")
-            remove += [READY_LABEL, PARKED_LABEL]
-            add = [ATTENTION_LABEL]
+            if published_pr:
+                keep_review_path(
+                    "Review the published draft and answer the recorded question; "
+                    "a published issue is not parked.")
+                target_status = None
+            else:
+                result["endpoint"] = "parked"
+                result["next_action"] = ("Answer the correction question, then release the issue."
+                                         if correction["product_change"]
+                                         else "Review the factual correction draft, then release the issue.")
+                remove += [READY_LABEL, PARKED_LABEL]
+                add = [ATTENTION_LABEL]
+        elif published_pr:
+            keep_review_path(
+                "Review the published draft with the corrected issue body; "
+                "a published issue is not parked.")
+            target_status = None
         else:
             result["next_action"] = "Retry implementation with the corrected issue body."
             remove += [ATTENTION_LABEL, PARKED_LABEL]
             add = [READY_LABEL]
             target_status = "Ready"
     elif reason == "decision-missing":
-        result["endpoint"] = "parked"
-        result["next_action"] = "Answer the question in the comment, then release the issue."
-        remove += [READY_LABEL, PARKED_LABEL]
-        add = [ATTENTION_LABEL]
+        if published_pr:
+            keep_review_path(
+                "Review the published draft and answer the recorded question; "
+                "a published issue is not parked.")
+            target_status = None
+        else:
+            result["endpoint"] = "parked"
+            result["next_action"] = "Answer the question in the comment, then release the issue."
+            remove += [READY_LABEL, PARKED_LABEL]
+            add = [ATTENTION_LABEL]
     elif reason == "approach-invalid":
         result["next_action"] = "Retry implementation with the replacement plan."
         remove += [ATTENTION_LABEL, PARKED_LABEL]
@@ -482,11 +642,9 @@ def apply_other_replan(issue_url, proposal, *, cli_fn, cwd=None, owner=None, pro
         target_status = "Ready"
     elif reason == "externally-blocked":
         if published_pr:
-            result["endpoint"] = "review-pending"
-            result["next_action"] = (
+            keep_review_path(
                 "Review the published draft; the discovered blocker is recorded "
                 "but does not park an issue that already published.")
-            result["published_pr"] = published_pr
             target_status = None
         else:
             result["endpoint"] = "parked"
@@ -503,6 +661,16 @@ def apply_other_replan(issue_url, proposal, *, cli_fn, cwd=None, owner=None, pro
         result["comment"] = comment_url
     except ProposalError as error:
         result["errors"].append({"part": "comment", "error": str(error)})
+    if published_pr and result.get("endpoint") == "review-pending":
+        try:
+            pr_repo, pr_number = _repo_number(published_pr)
+            note_url = _comment(cli_fn, pr_repo, pr_number, _review_note(proposal), cwd)
+            result["writes"].append(f"pr comment: {note_url}")
+            result["pr_comment"] = note_url
+        except ProposalError as error:
+            # The note is best-effort: a failed note must not park the issue and
+            # strand the draft, which is the #626 bug. Record it for a person.
+            result.setdefault("warnings", []).append({"part": "pr comment", "error": str(error)})
     if reason == "premise-wrong" and not proposal["correction"]["product_change"] \
             and proposal["correction"].get("body"):
         try:

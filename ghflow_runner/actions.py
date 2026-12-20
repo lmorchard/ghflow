@@ -698,6 +698,10 @@ def run_action(state, step, *, issue_ref, options, deps, monitor, notebook, owne
     submission, notebook records, and the pending monitor entry.
     """
     issue = state["issue"]
+    # The wall-clock start of this action. A replan proposal older than this
+    # belongs to an earlier action or a killed run and must not be applied
+    # (#625).
+    started_at = time.time()
     worktree = None
     pending = {}
     base_pr = deps.find_base_pr(issue_ref, parent_children, cli_fn=deps.run_cli,
@@ -725,6 +729,11 @@ def run_action(state, step, *, issue_ref, options, deps, monitor, notebook, owne
     action_branch = ((state.get("pr") or {}).get("head_branch")
                      or (deps.issue_branch_name(issue, state.get("title"))
                          if step in runner_records.PUBLISHING_STEPS else None))
+    # The proposal this action may write and read is scoped to the issue and
+    # branch, so one notes directory can serve a whole run without one action's
+    # proposal reaching the next (#625).
+    proposal_identity = replan_core.action_identity(state.get("number") or issue,
+                                                    action_branch)
     action_base = worktree_base or (state.get("pr") or {}).get("base")
     initial_pr = state.get("pr") or {}
     # The inherited publication names the head an earlier action pushed; it
@@ -848,7 +857,7 @@ def run_action(state, step, *, issue_ref, options, deps, monitor, notebook, owne
             local_providers, deps)
         if worktree and worktree.get("path"):
             replan_options["session_cwd"] = worktree["path"]
-        proposal_file = replan_core.proposal_path(notes_dir)
+        proposal_file = replan_core.proposal_path(notes_dir, proposal_identity)
         replan_options["extra_text"] = (
             f"The implementation stopped because {discovery}. Diagnose why the plan did "
             "not survive contact with the code and write exactly one replan proposal. Do not "
@@ -912,7 +921,8 @@ def run_action(state, step, *, issue_ref, options, deps, monitor, notebook, owne
                     publication="not attempted: remote workspace")
             run_replan_session(discovery)
         try:
-            proposal = replan_core.load_proposal(notes_dir)
+            proposal = replan_core.load_proposal(notes_dir, proposal_identity,
+                                                 started_at=started_at)
         except replan_core.ProposalError as error:
             return finish_park(
                 f"Replan proposal is unusable: {error}",
@@ -920,6 +930,9 @@ def run_action(state, step, *, issue_ref, options, deps, monitor, notebook, owne
                 next_action=("Decide the next step by hand, or re-run the replan with a "
                              "discovery record and a supported reason."),
                 publication="not attempted: invalid replan proposal")
+        # Consume the proposal now that it has been read, so no later action in
+        # the run can apply this action's decision to a different issue (#625).
+        replan_core.consume_proposal(notes_dir, proposal_identity)
         seed_info = dict(state.get("pr") or {})
         if published and published.get("url"):
             seed_info.update(published)
@@ -1490,7 +1503,9 @@ def run_action(state, step, *, issue_ref, options, deps, monitor, notebook, owne
                            publication=f"unknown: {reason}")
     if step == "implement-issue":
         has_proposal = (notes_dir is not None
-                        and replan_core.proposal_path(notes_dir).is_file())
+                        and replan_core.find_proposal(
+                            notes_dir, proposal_identity, started_at=started_at)
+                        is not None)
         if has_proposal:
             return finish_replan(discovery="the implementation wrote a replan proposal")
         if not success and is_replan_candidate(info):

@@ -3094,6 +3094,89 @@ class OneActionDispatchTests(unittest.TestCase):
         self.assertEqual([step for _, step in steps], ["implement-issue"])
         self.assertNotIn("## No-action reasons", output)
 
+    def test_completion_guard_stops_fresh_work_when_drafts_pile_up(self):
+        # #629: four open drafts and no completion in the guard window. The
+        # only executable action the oracle offers is fresh implementation, so
+        # the run stops with a named reason instead of adding another draft.
+        # A window of 0 makes the guard engage on the first boundary, so the
+        # whole stop fits in one test.
+        drafts = [self.issue(number, status="In review",
+                             labels=["triage:needs-attention"],
+                             pr=self.pr(10 + number, draft=True))
+                  for number in (1, 2, 3, 4)]
+        created = {}
+        with self.capture_monitor(created):
+            ret, output, steps, merged, _ = self.run_main(
+                [self.snapshot(drafts + [self.issue(9)])],
+                extra_args=["--draft-guard-minutes", "0"])
+        self.assertEqual(ret, 0)
+        self.assertEqual(steps, [],
+                         "fresh implementation is refused while the completion path is stalled")
+        self.assertEqual(merged, [])
+        # The alert is one printed line, so it lands in the run log that
+        # `queue status --tail` reads, and one monitor check carries the count.
+        self.assertIn("completion path stalled: 4 open drafts", output)
+        self.assertIn("oldest draft https://github.com/o/r/issues/1 "
+                      "(https://github.com/o/r/pull/11)", output)
+        self.assertIn("Stopped: completion stalled", output)
+        checks = [check for check in created["monitor"].checks
+                  if check["name"] == "completion_guard"]
+        self.assertEqual(len(checks), 1, "one alert when the guard engages")
+        self.assertEqual(checks[0]["evidence"]["drafts"], 4)
+
+    def test_completion_guard_continues_when_a_completion_step_is_offered(self):
+        # #629: the same draft count with a review step available is a working
+        # completion path. The guard lets the completion step run instead of
+        # stopping the run.
+        drafts = [self.issue(number, status="In review",
+                             labels=["triage:needs-attention"],
+                             pr=self.pr(10 + number, draft=True))
+                  for number in (1, 2, 3)]
+        reviewable = self.issue(4, status="In review",
+                                pr=self.pr(14, draft=True, verdict=None))
+        ret, output, steps, merged, _ = self.run_main(
+            [self.snapshot(drafts + [reviewable, self.issue(9)]), self.snapshot([])],
+            extra_args=["--draft-guard-minutes", "0"])
+        self.assertEqual(ret, 0)
+        self.assertEqual([step for _, step in steps], ["review-changes"])
+        self.assertEqual(merged, [])
+        self.assertNotIn("completion stalled", output)
+
+    def test_draft_guard_flags_default_and_parse(self):
+        # #629: the guard starts at four drafts and a window flag tunes it.
+        parser = runner_cli.build_parser()
+        args = parser.parse_args(["--model", "lmstudio/test",
+                                  "--review-model", "lmstudio/review"])
+        self.assertEqual(args.draft_guard_threshold, run_queue.DEFAULT_DRAFT_GUARD_THRESHOLD)
+        self.assertEqual(args.draft_guard_threshold, 4)
+        self.assertEqual(args.draft_guard_minutes, run_queue.DEFAULT_DRAFT_GUARD_MINUTES)
+        args = parser.parse_args(["--model", "lmstudio/test",
+                                  "--review-model", "lmstudio/review",
+                                  "--draft-guard-threshold", "0",
+                                  "--draft-guard-minutes", "5"])
+        self.assertEqual(args.draft_guard_threshold, 0)
+        self.assertEqual(args.draft_guard_minutes, 5)
+
+    def test_completion_guard_helpers_count_open_drafts_and_windows(self):
+        # #629: only open draft PRs count, and the guard needs both the
+        # threshold and the quiet window to be met.
+        ready = self.issue(1, status="In review", pr=self.pr(11))
+        draft = self.issue(2, status="In review", pr=self.pr(12, draft=True))
+        merged = self.issue(3, status="In review", pr=self.pr(13, draft=True))
+        merged["pr"]["state"] = "MERGED"
+        drafts = run_queue.open_drafts([ready, draft, merged])
+        self.assertEqual([row["number"] for row in drafts], [2])
+        self.assertEqual(drafts[0]["pr"], "https://github.com/o/r/pull/12")
+        self.assertTrue(run_queue.completion_guard_engaged([draft], 1000.0, 0.0, 1, 60))
+        self.assertFalse(run_queue.completion_guard_engaged([draft], 1000.0, 0.0, 2, 60))
+        self.assertFalse(run_queue.completion_guard_engaged([draft], 1000.0, 950.0, 1, 60))
+        self.assertFalse(run_queue.completion_guard_engaged([draft], 1000.0, 0.0, 0, 60))
+        alert = run_queue.completion_guard_alert(2, drafts[0], 30, 4)
+        self.assertIn("2 open drafts", alert)
+        self.assertIn("https://github.com/o/r/pull/12", alert)
+        self.assertIn("completion stalled: 2 open drafts",
+                      run_queue.completion_guard_stop(2, 30))
+
     def test_wait_for_ready_picks_up_an_item_promoted_later(self):
         created = {}
         sleeps = []
