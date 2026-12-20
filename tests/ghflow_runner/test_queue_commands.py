@@ -1,5 +1,7 @@
 """Controller queue command tests: preflight and detached-run status."""
 
+import contextlib
+import io
 import json
 import os
 import shutil
@@ -12,6 +14,7 @@ from datetime import datetime
 from pathlib import Path
 from unittest.mock import patch
 
+from ghflow_runner import queue_commands
 from ghflow_runner.queue_commands import queue_preflight, queue_status
 
 
@@ -555,6 +558,47 @@ class QueueStatusTests(unittest.TestCase):
         self.assertEqual(result["queue"]["ready"], 2)
         self.assertEqual(result["queue"]["status_counts"], {"Ready": 2})
 
+    def test_reports_parked_review_entries_with_all_fields(self):
+        self.write_latest()
+        (self.out / "review-queue.json").write_text(json.dumps({
+            "schema": "ghflow-review-queue/1",
+            "parked": [{"issue": "https://github.com/o/r/issues/1",
+                        "pr_url": "https://github.com/o/r/pull/11",
+                        "head": "head11",
+                        "parked_at": "2026-12-20T03:44:24Z",
+                        "mode": "supervised"}]}), encoding="utf-8")
+        empty = self.out / "emptyproc"
+        empty.mkdir()
+        result, status = queue_status(self.out, tail=0, run=self.fake_run(), proc_root=empty)
+        self.assertEqual(status, 0)
+        review_queue = result["review_queue"]
+        self.assertEqual(review_queue["path"], str(self.out / "review-queue.json"))
+        self.assertEqual(len(review_queue["parked"]), 1)
+        entry = review_queue["parked"][0]
+        self.assertEqual(entry["issue"], "https://github.com/o/r/issues/1")
+        self.assertEqual(entry["pr_url"], "https://github.com/o/r/pull/11")
+        self.assertEqual(entry["head"], "head11")
+        self.assertEqual(entry["parked_at"], "2026-12-20T03:44:24Z")
+
+    def test_a_missing_review_queue_is_an_empty_list_and_exit_zero(self):
+        self.write_latest()
+        empty = self.out / "emptyproc"
+        empty.mkdir()
+        result, status = queue_status(self.out, tail=0, run=self.fake_run(), proc_root=empty)
+        self.assertEqual(status, 0)
+        self.assertEqual(result["review_queue"]["parked"], [])
+
+    def test_a_malformed_review_queue_is_reported_and_exits_two(self):
+        self.write_latest()
+        (self.out / "review-queue.json").write_text("{not json", encoding="utf-8")
+        empty = self.out / "emptyproc"
+        empty.mkdir()
+        result, status = queue_status(self.out, tail=0, run=self.fake_run(), proc_root=empty)
+        self.assertEqual(status, 2)
+        self.assertEqual(result["review_queue"]["parked"], [])
+        self.assertTrue(any(error.get("part") == "review_queue"
+                            for error in result["errors"]))
+
     def test_missing_latest_json_is_an_error(self):
         result, status = queue_status(self.out, tail=1, run=self.fake_run())
         self.assertEqual(status, 1)
@@ -565,6 +609,92 @@ class QueueStatusTests(unittest.TestCase):
         def run(args, **kwargs):
             return subprocess.CompletedProcess(args, 1, "", "")
         return run
+
+
+class QueueNextRunModeTests(unittest.TestCase):
+    """#594: ``queue next --run-mode`` reports the mode and withholds merge advice."""
+
+    def merge_ready_snapshot(self):
+        pr = {"number": 11, "url": "https://github.com/o/r/pull/11", "state": "OPEN",
+              "is_draft": False, "head": "head11", "head_branch": "issue-11-fix",
+              "base": "main", "mergeable": "MERGEABLE", "ci": "green", "base_behind_by": 0,
+              "reviews": [], "review_summary": {"state": "none"},
+              "review_verdicts": [{"head": "head11", "verdict": "clean"}],
+              "pending_review_requests": [], "unresolved_threads": False}
+        issue = {"repo": "o/r", "number": 1, "url": "https://github.com/o/r/issues/1",
+                 "title": "issue 1", "body": "", "state": "OPEN",
+                 "labels": ["merge:auto"], "status": "In review", "priority": "P1",
+                 "size": "S", "pr": pr, "blocked_by": [], "blocking": [],
+                 "evidence_complete": True, "errors": []}
+        return {"schema_version": 1, "captured_at": None,
+                "scope": {"kind": "queue", "owner": "o", "project": 12, "exclude": [],
+                          "require_labels": [], "exclude_labels": [], "issue": None,
+                          "parents": []},
+                "policy": {"auto_merge": True, "correction_limit": 2},
+                "sources": {"project": {"owner": "o", "number": 12, "pages": 1,
+                                        "complete": True}},
+                "complete": True, "errors": [], "issues": [issue]}
+
+    def run_next(self, argv):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            status = queue_commands.main(["next"] + list(argv))
+        return json.loads(out.getvalue()), status
+
+    def test_next_emits_the_resolved_run_mode(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "snapshot.json"
+            path.write_text(json.dumps(self.merge_ready_snapshot()), encoding="utf-8")
+            result, status = self.run_next(["--state", str(path), "--auto-merge",
+                                            "--run-mode", "supervised", "--json"])
+        self.assertEqual(status, 0)
+        self.assertEqual(result["run_mode"], "supervised")
+
+    def test_next_resolves_the_mode_from_the_environment(self):
+        seen = {}
+
+        def fake_run_next(**kwargs):
+            seen.update(kwargs)
+            return {"snapshot": {}, "decision": {"complete": True, "chosen": None}}, 3
+
+        with patch("ghflow_runner.queue_commands.next_action.run_next",
+                   side_effect=fake_run_next), \
+             patch.dict(os.environ, {"GHFLOW_RUN_MODE": "supervised"}, clear=False):
+            result, _status = self.run_next(["--owner", "o", "--project", "12",
+                                             "--auto-merge", "--json"])
+        self.assertEqual(result["run_mode"], "supervised")
+        self.assertFalse(seen["auto_merge"])
+
+    def test_supervised_withholds_merge_advice_from_the_acquired_snapshot(self):
+        seen = {}
+
+        def fake_run_next(**kwargs):
+            seen.update(kwargs)
+            return {"snapshot": {}, "decision": {"complete": True, "chosen": None}}, 3
+
+        with patch("ghflow_runner.queue_commands.next_action.run_next",
+                   side_effect=fake_run_next):
+            result, status = self.run_next(["--owner", "o", "--project", "12",
+                                            "--auto-merge", "--run-mode", "supervised",
+                                            "--json"])
+        self.assertEqual(status, 3)
+        self.assertFalse(seen["auto_merge"],
+                         "supervised mode must not authorize merge advice")
+        self.assertEqual(result["run_mode"], "supervised")
+
+    def test_auto_keeps_the_auto_merge_advice_flag(self):
+        seen = {}
+
+        def fake_run_next(**kwargs):
+            seen.update(kwargs)
+            return {"snapshot": {}, "decision": {"complete": True, "chosen": None}}, 3
+
+        with patch("ghflow_runner.queue_commands.next_action.run_next",
+                   side_effect=fake_run_next):
+            _result, _status = self.run_next(["--owner", "o", "--project", "12",
+                                              "--auto-merge", "--run-mode", "auto",
+                                              "--json"])
+        self.assertTrue(seen["auto_merge"])
 
 
 if __name__ == "__main__":
