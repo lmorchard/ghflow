@@ -509,6 +509,14 @@ def wait_for_train_checks(repo, number, *, state=observe.pr_state, gh=run_gh, gh
     while True:
         observed, _status = state(repo, number, gh=gh, gh_paginated=gh_paginated, identity=identity)
         if isinstance(observed, dict):
+            if observed.get("mergeable") == "CONFLICTING":
+                # No merge commit exists to test, so GitHub starts no
+                # ``pull_request`` workflow. Waiting can never end; stop now
+                # with the conflict named so the caller repairs the branch.
+                reason = "The PR conflicts with its base; no checks can run until it is repaired."
+                if progress is not None:
+                    progress(f"{progress_line() if progress_line else ''}conflicts with its base.")
+                return False, reason, observed
             if observed.get("ci") == "failed":
                 reason = "The required checks failed after the branch update."
                 if progress is not None:
