@@ -32,6 +32,15 @@ from . import orphan as orphan_mod
 from .providers import worker
 from .workspace import git_output, restore_primary_checkout, worker_owns_workspace
 
+# Environment variables that name the controller's own run state. A worker
+# session must not inherit them: the controller exports its state directory
+# (GHFLOW_QUEUE_RUN_DIR, the runner's DETACH_ENV) and may export its lock path
+# (GHFLOW_RUNNER_LOCK). A test run or nested command inside the session would
+# otherwise read or write the live controller's state cache and lock (#631
+# review). The names are literals here because this module must not import the
+# script entrypoint (see the module docstring).
+CONTROLLER_ENV_KEYS = ("GHFLOW_QUEUE_RUN_DIR", "GHFLOW_RUNNER_LOCK")
+
 DEFAULT_SESSION_TIMEOUT = 5400
 DEFAULT_STEP_IDLE_TIMEOUT = 900
 # Context thresholds are measured by step_context_tokens(), which sums uncached
@@ -794,6 +803,10 @@ def run_session(step, issue_url, notes_dir, options, cli_fn=None, log_hook=None,
         cmd = ["caffeinate", "-i", *cmd]
 
     env = dict(os.environ)
+    # A worker session runs on its own state; keep the controller's run
+    # directory and lock out of it (see CONTROLLER_ENV_KEYS).
+    for key in CONTROLLER_ENV_KEYS:
+        env.pop(key, None)
     if descriptor is not None:
         env.update(descriptor.env)
     else:

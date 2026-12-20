@@ -1556,6 +1556,20 @@ class GenericWorkerSessionTests(unittest.TestCase):
                 self.assertEqual(result, (True, "ses_generic"))
                 self.assertIn(needle, output)
 
+    def test_the_controller_run_state_is_not_inherited(self):
+        """#631: a session must not see the controller's run directory or lock."""
+        descriptor = self._generic()
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch.dict(os.environ, {"GHFLOW_QUEUE_RUN_DIR": "/controller/state",
+                                     "GHFLOW_RUNNER_LOCK": "/controller/runner.lock"}):
+            _result, captured, _calls, _output = self._run(descriptor, tmp)
+        env = captured["env"]
+        self.assertNotIn("GHFLOW_QUEUE_RUN_DIR", env)
+        self.assertNotIn("GHFLOW_RUNNER_LOCK", env)
+        # The session keeps the variables it does own.
+        self.assertIn("GHFLOW_SESSION", env)
+
+
 
 class DescriptorChecksTests(unittest.TestCase):
     def setUp(self):

@@ -3593,6 +3593,24 @@ def strip_detach_args(argv):
     return cleaned
 
 
+def state_cache_default_args(argv, out_dir):
+    """Return the --state-cache arguments a detached run needs when none were given (#545).
+
+    A detached overnight run defaults the state cache on, so a boundary reuses a
+    recent snapshot instead of re-reading the whole board. The detached run's
+    state directory is known here, so the path is named on the child command
+    itself. The run must not infer it from ``GHFLOW_QUEUE_RUN_DIR`` in its
+    environment: the controller exports that variable, and any in-process
+    caller -- a test run, a worker session -- would then read and write the live
+    controller's ``state-cache.json`` (#631 review). A caller-supplied
+    ``--state-cache``, in either form, wins.
+    """
+    for token in argv:
+        if token == "--state-cache" or token.startswith("--state-cache="):
+            return []
+    return ["--state-cache", str(Path(out_dir) / "state-cache.json")]
+
+
 def launch_detached(argv, out, log_path=None, *, model, review_model, hours, floor_minutes,
                     allow_remote_models, auto_merge, controller_checkout,
                     ready_depth_at_launch, popen=subprocess.Popen, run=subprocess.run):
@@ -3631,7 +3649,9 @@ def launch_detached(argv, out, log_path=None, *, model, review_model, hours, flo
     checkout_root = Path(__file__).resolve().parent.parent
     env["PYTHONPATH"] = os.pathsep.join(
         part for part in (str(checkout_root), env.get("PYTHONPATH")) if part)
-    command = [sys.executable, "-m", "ghflow_runner", *strip_detach_args(list(argv))]
+    command = [sys.executable, "-m", "ghflow_runner",
+               *strip_detach_args(list(argv)),
+               *state_cache_default_args(list(argv), out_dir)]
     try:
         with handle:
             process = popen(command, stdin=subprocess.DEVNULL, stdout=handle,
@@ -3911,11 +3931,12 @@ def run(args, raw_argv, exclude, parser):
 
     run_out = os.environ.get(DETACH_ENV)
     heartbeat_path = Path(run_out) / "heartbeat.json" if run_out else None
-    # #545: a detached overnight run defaults the state cache on, so a boundary
-    # reuses a recent snapshot instead of re-reading the whole board. An
-    # explicit --state-cache still wins, and a foreground run stays opt-in.
-    state_cache_file = (Path(args.state_cache) if args.state_cache
-                        else (Path(run_out) / "state-cache.json" if run_out else None))
+    # #545: the state cache stays opt-in. A detached run gets its path from
+    # ``launch_detached`` (see ``state_cache_default_args``), never from
+    # ``GHFLOW_QUEUE_RUN_DIR``: the controller exports that variable to child
+    # processes, so inferring the cache here would point in-process tests and
+    # worker sessions at the live controller's state directory (#631 review).
+    state_cache_file = Path(args.state_cache) if args.state_cache else None
     session_monitor = monitor_mod.Monitor(
         notes_dir,
         heartbeat_path=heartbeat_path,
