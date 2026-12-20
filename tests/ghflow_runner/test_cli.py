@@ -420,6 +420,48 @@ class DetachLaunchTests(unittest.TestCase):
         self.assertEqual(latest["exit_code"], 0)
         self.assertTrue(latest["stop_time"])
 
+    def test_a_detached_run_defaults_the_state_cache_in_its_state_directory(self):
+        result, status = self.launch()
+        self.assertEqual(status, 0)
+        self.assertTrue(result["started"])
+        self.assertIn("--state-cache", self.command)
+        self.assertEqual(self.command[self.command.index("--state-cache") + 1],
+                         str(self.out / "state-cache.json"))
+
+    def test_an_explicit_state_cache_is_not_replaced(self):
+        argv = ["--project", "o/12", "--detach", "--out", str(self.out),
+                "--state-cache", "/custom/cache.json"]
+        self.launch(argv=argv)
+        self.assertEqual(self.command.count("--state-cache"), 1)
+        self.assertEqual(self.command[self.command.index("--state-cache") + 1], "/custom/cache.json")
+
+    def test_an_explicit_state_cache_equals_form_is_not_replaced(self):
+        argv = ["--project", "o/12", "--detach", "--out", str(self.out),
+                "--state-cache=/custom/cache.json"]
+        self.launch(argv=argv)
+        self.assertNotIn("--state-cache", self.command)
+        self.assertIn("--state-cache=/custom/cache.json", self.command)
+
+
+class StateCacheArgumentTests(unittest.TestCase):
+    """#545: the state cache stays opt-in and its age bound is a flag."""
+
+    def parse(self, extra=()):
+        return runner_cli.build_parser().parse_args(
+            ["--model", "lmstudio/test", "--review-model", "lmstudio/review", *extra])
+
+    def test_the_state_cache_is_absent_by_default(self):
+        self.assertIsNone(self.parse().state_cache)
+
+    def test_max_age_defaults_to_the_runner_constant(self):
+        self.assertEqual(self.parse().state_cache_max_age,
+                         run_queue.DEFAULT_RUNNER_CACHE_MAX_AGE)
+
+    def test_max_age_parses_seconds(self):
+        self.assertEqual(self.parse(["--state-cache-max-age", "42"]).state_cache_max_age,
+                         42.0)
+
+
 
 class FloorDecisionTests(unittest.TestCase):
     """The time floor stops long sessions but not cheap finishing steps."""

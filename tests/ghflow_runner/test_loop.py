@@ -4710,5 +4710,97 @@ class ClearAgentErrorTests(unittest.TestCase):
         self.assertEqual(len(calls), 1)
 
 
+class StateCacheDispatchTests(unittest.TestCase):
+    """#545/#631: the loop gets its state cache path from the flag, not the environment."""
+
+    HEAD = "a" * 40
+
+    def done_pr(self):
+        reviews = [{"author": "reviewer", "state": "APPROVED", "commit": self.HEAD,
+                    "covers_head": True, "submitted_at": "2026-01-01T00:00:00Z"}]
+        return {"number": 1, "url": "https://github.com/o/r/pull/1", "state": "OPEN",
+                "is_draft": False, "head": self.HEAD, "head_branch": "feat/1",
+                "base": "main", "mergeable": "MERGEABLE", "ci": "green",
+                "base_behind_by": 0, "reviews": reviews,
+                "review_summary": {"state": "approved"}, "review_verdicts": [],
+                "pending_review_requests": [], "unresolved_threads": False}
+
+    def done_snapshot(self):
+        issue = {"repo": "o/r", "number": 1, "url": "https://github.com/o/r/issues/1",
+                 "title": "issue 1", "body": "", "state": "OPEN", "labels": [],
+                 "status": "Ready", "priority": "P1", "size": "S", "pr": self.done_pr(),
+                 "blocked_by": [], "blocking": [], "evidence_complete": True, "errors": []}
+        return {"schema_version": 1, "captured_at": "2026-01-01T00:00:00+00:00",
+                "scope": {"kind": "queue", "owner": "o", "project": 12, "issue": None,
+                          "parents": [], "exclude": [], "require_labels": [],
+                          "exclude_labels": []},
+                "policy": {"auto_merge": False, "waive_merge_auto": False,
+                           "correction_limit": 2},
+                "sources": {}, "complete": True, "errors": [], "issues": [issue]}
+
+    def run_once(self, extra, run_dir=None):
+        """Run the loop once and return the kwargs of each snapshot acquisition."""
+        seen = []
+
+        def fake_acquire(**kwargs):
+            seen.append(kwargs)
+            return self.done_snapshot()
+
+        def fake_observe(issue_ref, cli_fn=None, cwd=None):
+            return {"issue": issue_ref, "number": 1, "repo": "o/r", "labels": [],
+                    "pr": self.done_pr()}
+
+        # The controller's own environment may carry GHFLOW_QUEUE_RUN_DIR. Control
+        # it here so each case states exactly what the loop sees.
+        saved = os.environ.pop(run_queue.DETACH_ENV, None)
+        env = {run_queue.DETACH_ENV: run_dir} if run_dir else {}
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                notes_dir = Path(tmp)
+                board = {"in_flight": [], "parked": [],
+                         "selection": [{"number": 1,
+                                        "issue": "https://github.com/o/r/issues/1"}]}
+                with patch("ghflow_runner.loop.discover_project", return_value=("o", 12)), \
+                     patch("ghflow_runner.loop.check_active_runs"), \
+                     patch("ghflow_runner.loop.observe_board", return_value=board), \
+                     patch("ghflow_runner.loop.observe_issue", side_effect=fake_observe), \
+                     patch("ghflow_runner.loop.acquire_runner_snapshot",
+                           side_effect=fake_acquire), \
+                     patch("ghflow_runner.loop.run_cli", return_value=({}, 0)), \
+                     patch.dict(os.environ, env, clear=False), \
+                     contextlib.redirect_stdout(io.StringIO()):
+                    runner_cli.main(["--model", "lmstudio/test",
+                                     "--review-model", "lmstudio/review",
+                                     "--allow-remote-models", "--once", "--no-notebook",
+                                     "--no-deterministic-pr", "--notes-dir", str(notes_dir),
+                                     *extra])
+        finally:
+            if saved is not None:
+                os.environ[run_queue.DETACH_ENV] = saved
+        return seen
+
+    def test_an_explicit_state_cache_and_max_age_reach_the_snapshot(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = str(Path(tmp) / "cache.json")
+            seen = self.run_once(["--state-cache", cache, "--state-cache-max-age", "42"])
+        self.assertTrue(seen)
+        self.assertEqual(seen[-1]["cache_path"], cache)
+        self.assertEqual(seen[-1]["cache_max_age"], 42.0)
+
+    def test_the_ambient_queue_run_directory_does_not_activate_the_cache(self):
+        with tempfile.TemporaryDirectory() as run_dir:
+            seen = self.run_once([], run_dir=run_dir)
+            self.assertFalse((Path(run_dir) / "state-cache.json").exists())
+        self.assertTrue(seen)
+        self.assertTrue(all(entry["cache_path"] is None for entry in seen))
+
+    def test_a_foreground_run_without_the_flag_never_caches(self):
+        seen = self.run_once([])
+        self.assertTrue(seen)
+        self.assertTrue(all(entry["cache_path"] is None for entry in seen))
+        # The age bound keeps its default even when caching is off.
+        self.assertEqual(seen[-1]["cache_max_age"], run_queue.DEFAULT_RUNNER_CACHE_MAX_AGE)
+
+
 if __name__ == "__main__":
     unittest.main()
