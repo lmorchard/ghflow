@@ -330,6 +330,10 @@ TRIAGE_ASSESSMENT_HEADING = re.compile(r"^#{1,6}\s*Triage assessment\s*$", re.IG
 TRIAGE_DEFINITION_HEADING = re.compile(r"^#{1,6}\s*Triage definition\s*$", re.IGNORECASE | re.MULTILINE)
 TRIAGE_MODEL_LINE = re.compile(r"^model=(\S+)\s*$", re.MULTILINE)
 TRIAGE_PROMPT_LINE = re.compile(r"^prompt=(.+?)\s*$", re.MULTILINE)
+# ``inputs=`` records what a pass read before it classified: the body, the
+# comment thread, and whether a spec-or-decision comment was found (#555). It is
+# prose on one line, so the value runs to the end of the line.
+TRIAGE_INPUTS_LINE = re.compile(r"^inputs=(.+?)\s*$", re.MULTILINE)
 TRIAGE_ATTEMPT_LABEL = re.compile(r"^triage:attempt-(\d+)$")
 
 # Ordered refinement states. `none` means no triage label at all.
@@ -387,9 +391,41 @@ def triage_comment_fields(body):
     """Extract the visible metadata lines from a triage comment body."""
     model = TRIAGE_MODEL_LINE.search(body or "")
     prompt = TRIAGE_PROMPT_LINE.search(body or "")
+    inputs = TRIAGE_INPUTS_LINE.search(body or "")
     return {
         "model": model.group(1) if model else None,
         "prompt_version": prompt.group(1) if prompt else None,
+        "inputs": inputs.group(1) if inputs else None,
+    }
+
+
+def triage_thread(comments):
+    """Summarise the comment thread a pass must read before it classifies.
+
+    The thread is an explicit input (#555): a design spec, a decision, or a plan
+    recorded in a comment supersedes a body that predates it, and a pass that
+    never fetched the comments reads the spec as an open question. This reports
+    the cheap facts that make the thread visible before any assessment runs: how
+    many comments the status query returned and which of them is newest.
+
+    Assessment comments are not input — they are the pass's own output. Counting
+    them would make a threadless issue look like it carried discussion and would
+    hide a spec that was never read, so they are excluded. The newest comment is
+    taken from the position GitHub returns (oldest first), matching
+    ``triage_park``.
+    """
+    nodes = [comment for comment in comments or [] if isinstance(comment, dict)]
+    thread = [comment for comment in nodes
+              if not TRIAGE_ASSESSMENT_HEADING.search(comment.get("body") or "")]
+    newest = thread[-1] if thread else None
+    return {
+        "total": len(nodes),
+        "non_assessment": len(thread),
+        "newest": {
+            "url": newest.get("url"),
+            "author": (newest.get("author") or {}).get("login"),
+            "created_at": newest.get("createdAt"),
+        } if newest else None,
     }
 
 
@@ -604,7 +640,7 @@ QUALIFIED_COMMIT = re.compile(r"\b[\w.-]+/[\w.-]+@([0-9a-f]{7,40})\b")
 # A prompt version such as ``ghflow-sweep-triage-2026-12-16-f6ec406`` carries a
 # seven-hex stamp that is a commit in another repository, so the line must come
 # off before any citation regex runs (#557).
-METADATA_LINE = re.compile(r"^[ \t]*(?:model|prompt)=.*$", re.IGNORECASE | re.MULTILINE)
+METADATA_LINE = re.compile(r"^[ \t]*(?:model|prompt|inputs)=.*$", re.IGNORECASE | re.MULTILINE)
 # Evidence lives under the assessment's ``**Evidence:**`` heading, which the
 # template mandates. Prose is not citation-checked
 # (references/shared/triage-state.md), so extraction is scoped to that section
@@ -821,10 +857,12 @@ def triage_status(repo, number, verify_evidence=False, gh=run_gh, git=None):
                 "created_at": assessment.get("createdAt"),
                 "author": (assessment.get("author") or {}).get("login"),
                 "stale": triage_assessment_stale(assessment, updated_at, comments),
+                "inputs_recorded": bool(TRIAGE_INPUTS_LINE.search(assessment.get("body") or "")),
                 **triage_comment_fields(assessment.get("body")),
             } if assessment else None),
             definition=({"url": definition.get("url"),
                          "created_at": definition.get("createdAt")} if definition else None),
+            comments=triage_thread(comments),
             blockers=blockers,
             children=children,
         )
