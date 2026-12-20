@@ -601,6 +601,85 @@ class TriageStatusTests(unittest.TestCase):
         result, _ = triage_status("o/r", 7, gh=gh)
         self.assertEqual(result["attempts"], 2)
 
+    def test_the_comment_thread_is_reported_with_a_count_and_the_newest(self):
+        """A pass must see whether the thread holds anything before it classifies.
+
+        decafclaw#2585 carried its whole spec in two comments while the body
+        asked for a design exercise. The status now reports the thread cheaply,
+        so a pass reads it rather than guessing whether there is anything to read.
+        """
+        gh = FakeTriageStatusGh(triage_status_issue(
+            comments=[triage_comment("An earlier placeholder.", author="someone",
+                                     created_at="2026-11-30T00:00:00Z", url="c/0"),
+                      triage_comment("Spec: one trigger, a two-detent sheet.", author="lmorchard",
+                                     created_at="2026-12-01T00:00:00Z", url="c/1")]))
+        result, _ = triage_status("o/r", 7, gh=gh)
+        self.assertEqual(result["comments"]["total"], 2)
+        self.assertEqual(result["comments"]["non_assessment"], 2)
+        self.assertEqual(result["comments"]["newest"]["author"], "lmorchard")
+        self.assertEqual(result["comments"]["newest"]["created_at"], "2026-12-01T00:00:00Z")
+        self.assertEqual(result["comments"]["newest"]["url"], "c/1")
+
+    def test_an_assessment_comment_is_not_counted_as_thread_input(self):
+        """Only non-assessment comments are the thread a pass must read.
+
+        Counting the pass's own assessment as input would make a threadless issue
+        look like it carried discussion, and would hide a spec that was never read.
+        """
+        gh = FakeTriageStatusGh(triage_status_issue(
+            comments=[triage_comment("Spec in a comment.", author="lmorchard", url="c/1"),
+                      triage_comment("## Triage assessment\n\nmodel=m/x\n"
+                                     "inputs=body comments=1 spec=yes\n\nFindings.", url="c/2")]))
+        result, _ = triage_status("o/r", 7, gh=gh)
+        self.assertEqual(result["comments"]["total"], 2)
+        self.assertEqual(result["comments"]["non_assessment"], 1)
+        self.assertEqual(result["comments"]["newest"]["author"], "lmorchard")
+
+    def test_an_issue_with_no_comments_reports_an_empty_thread(self):
+        gh = FakeTriageStatusGh(triage_status_issue())
+        result, _ = triage_status("o/r", 7, gh=gh)
+        self.assertEqual(result["comments"], {"total": 0, "non_assessment": 0, "newest": None})
+
+    def test_the_2585_shape_reports_the_spec_comment_so_ready_is_reachable(self):
+        """Regression: the body asks for a design exercise; the spec is in a comment.
+
+        On decafclaw#2585 three passes asked a question the comments had already
+        settled. The thread is now an explicit input, so the deterministic status
+        surfaces the spec comment before any classification runs: a pass that
+        reads it can classify ready and cite the comment instead of re-asking.
+        """
+        gh = FakeTriageStatusGh(triage_status_issue(
+            comments=[triage_comment(
+                "Design spec: single trigger, two-detent sheet, #wiki-main bar, 100% canvas.",
+                author="lmorchard", created_at="2026-12-02T00:00:00Z", url="c/1")]))
+        result, status = triage_status("o/r", 7, gh=gh)
+        self.assertEqual(status, 0)
+        self.assertEqual(result["comments"]["non_assessment"], 1)
+        self.assertEqual(result["comments"]["newest"]["url"], "c/1")
+        self.assertTrue(result["next_step"]["eligible"])
+
+    def test_an_assessment_records_what_it_read_in_an_inputs_line(self):
+        body = ("## Triage assessment\n\nmodel=m/x\nprompt=p-1\n"
+                "inputs=body comments=2 spec=yes\n\nFindings.")
+        gh = FakeTriageStatusGh(triage_status_issue(
+            labels=("triage:needs-attention",), comments=[triage_comment(body)]))
+        result, _ = triage_status("o/r", 7, gh=gh)
+        self.assertEqual(result["assessment"]["inputs"], "body comments=2 spec=yes")
+        self.assertTrue(result["assessment"]["inputs_recorded"])
+
+    def test_an_assessment_without_an_inputs_line_is_reported_incomplete(self):
+        """The same way a missing ``model=`` makes an assessment unreadable.
+
+        Without the line a later reader cannot tell a thin assessment from one
+        that read the thread and found nothing.
+        """
+        body = "## Triage assessment\n\nmodel=m/x\n\nFindings."
+        gh = FakeTriageStatusGh(triage_status_issue(
+            labels=("triage:needs-attention",), comments=[triage_comment(body)]))
+        result, _ = triage_status("o/r", 7, gh=gh)
+        self.assertIsNone(result["assessment"]["inputs"])
+        self.assertFalse(result["assessment"]["inputs_recorded"])
+
     def test_failing_evidence_makes_the_issue_ineligible(self):
         body = ("## Triage assessment\n\nmodel=m/x\n\n"
                 "The behavior lives in `src/r/does_not_exist.py` at deadbee.")
@@ -892,6 +971,17 @@ class TriageCitationExtractionTests(unittest.TestCase):
                 "The retry loop is at `ghflow_core/replan.py`.")
         keys = [(item["kind"], item["citation"]) for item in triage_citations(body)]
         self.assertEqual(keys, [("path", "ghflow_core/replan.py")])
+
+    def test_the_inputs_line_is_metadata_not_a_citation(self):
+        """``inputs=`` records what was read; its tokens are not evidence (#555).
+
+        The line repeats the count and a spec flag, and a pass may name the files
+        it consulted there. Those are provenance, not claims about the code.
+        """
+        body = ("model=m/x\ninputs=body comments=2 spec=no `ghflow_core/replan.py`\n\n"
+                "A finding with nothing else to resolve.\n")
+        keys = [(item["kind"], item["citation"]) for item in triage_citations(body)]
+        self.assertEqual(keys, [])
 
     def test_only_the_evidence_section_is_scanned_for_citations(self):
         body = ("### Triage assessment\n\nmodel=m/x\n\n"

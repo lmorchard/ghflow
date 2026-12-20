@@ -32,12 +32,21 @@ pass that nothing guarantees will come.
 | stage | bucket + whether the assessment and definition comments exist |
 | assessment | newest comment carrying the assessment heading |
 | `assessment.stale` | a later comment or a later `updatedAt` |
+| comments | the thread: total, non-assessment count, and the newest non-assessment comment |
 | blockers | native blocked-by edges, split open and cleared |
 | children | sub-issue rollup: total, open, closed, `all_closed` |
 | `label_stale` | a label that no longer matches the relationships |
 | `next_step` | whether an autonomous pass can act, and why not |
 
 Start every task on an issue with this command. Do not infer any of these from labels alone: **the relationship is the fact and the label is a claim.** A `triage:ready` issue with an open blocker is not ready, and `next_step` says so.
+
+## The comment thread is an input
+
+The issue body is not the whole issue. Before you classify, read the comments: they carry design specs, decisions, and implementation plans that the body predates. `triage status` reports the `comments` field — the total, the non-assessment count, and the newest non-assessment comment — so you can see whether there is a thread to read before you start.
+
+**A comment supersedes the body it updates.** When a comment records a spec, a decision, or a plan, that comment is the specification. Where it contradicts or answers an earlier body, the comment wins, and the assessment says so: cite the comment rather than re-asking what it settled. A question the thread has already answered is not an open question, and a `triage:needs-attention` exit is invalid when a later comment records the decision.
+
+This is not the distrust rule. Older comments and the body are claims about the code until you check them against current code. A comment that records a product decision is a different thing: it is the decision itself, and no amount of reading the code changes it.
 
 ## The assessment comment
 
@@ -48,6 +57,7 @@ One comment per assessment. Rewrite by posting a new one; the newest wins and th
 
 model=<model-id>
 prompt=<prompt-version>
+inputs=body, comments=<n>, spec=<yes|no>
 
 **Classification:** <one of the classes below>
 
@@ -59,7 +69,7 @@ prompt=<prompt-version>
 - test `tests/test_thing.py::test_name` — <what it asserts>
 ```
 
-The `model=` and `prompt=` lines are required. They are how a later reader tells a frontier assessment from a small-model one without guessing, and how a prompt revision gets its effect measured later.
+The `model=`, `prompt=`, and `inputs=` lines are required. `model=` is how a later reader tells a frontier assessment from a small-model one without guessing, and `prompt=` is how a prompt revision gets its effect measured later. `inputs=` records what the pass read before it classified: the body, the number of comments it read, and whether a comment carried a spec or a decision. It makes the thread an auditable input rather than something a pass may or may not have fetched. An assessment without `inputs=` is incomplete, the same way one without `model=` is, and a later reader cannot tell a thin assessment from one that read the thread and found nothing.
 
 The heading is plain markdown. Never an HTML comment marker: a state nobody can see in the rendered view is a state nobody can audit.
 
@@ -188,7 +198,7 @@ The closure comment names the class, the evidence, and states that a human may r
 
 ## Evidence
 
-Cite only what you verified. Per [Evidence](evidence.md), treat the issue body, older comments, and your own recollection as claims until checked against current code.
+Cite only what you verified. Per [Evidence](evidence.md), treat the issue body and older comments as claims about the code until checked against current code. This trust rule is about facts the code can settle. A comment that records a product decision — a spec, a choice of shape, an implementation plan — is not a claim to check against the code: it is the decision, and the body it updates yields to it (see [The comment thread is an input](#the-comment-thread-is-an-input)).
 
 A citation must be **mechanically resolvable**, because `triage status --verify-evidence` checks it:
 
@@ -213,7 +223,7 @@ An assessment with **no** citations is not verified either. "Nothing false" is n
 
 Prose findings are not citation-checked and are not expected to be. Prose claims are where a wrong conclusion hides that no regex can catch.
 
-Verification reads citations from the `**Evidence:**` section, which the assessment template mandates, and reads the whole body only when that heading is absent, for older comments. The required `model=` and `prompt=` lines are metadata and come off first. A token the extractor skips, such as a run-directory stamp, a mid-segment path suffix, or an `owner/repo#N` reference, is reported under `ignored`, so a sweep can see that it was ignored rather than silently passed.
+Verification reads citations from the `**Evidence:**` section, which the assessment template mandates, and reads the whole body only when that heading is absent, for older comments. The required `model=`, `prompt=`, and `inputs=` lines are metadata and come off first. A token the extractor skips, such as a run-directory stamp, a mid-segment path suffix, or an `owner/repo#N` reference, is reported under `ignored`, so a sweep can see that it was ignored rather than silently passed.
 
 ## The needs-attention round trip
 
