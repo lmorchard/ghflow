@@ -580,6 +580,9 @@ class DurableActionRecordTests(unittest.TestCase):
             verification_lines=lambda *a, **k: [],
             is_verdict_blocking=lambda verdict: False,
             resolve_step_idle_timeout=lambda model, base, local, providers: base,
+            resolve_context_warn=lambda model, override=None: {
+                "warn_tokens": override if override is not None else 200000,
+                "window": None, "fraction": None},
             issue_turn_limit=lambda explicit=None: explicit or 150,
             unload_local_models=lambda *a, **k: {"status": "skipped"},
             prepare_session_model=lambda *a, **k: {"status": "prepared", "reason": "prepared"},

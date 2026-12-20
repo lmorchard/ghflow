@@ -148,7 +148,7 @@ def build_parser():
     parser.add_argument("--context-warn-tokens", type=int, default=None,
                         help="warn when a step reaches this input and cached-prompt token "
                              "count; an explicit value is absolute and wins. When unset the "
-                             "runner warns at 60% of the session model's declared context "
+                             "runner warns at 60%% of the session model's declared context "
                              "window, or "
                              f"{runner_session.DEFAULT_CONTEXT_WARN_TOKENS} tokens when the "
                              "window is unknown")
