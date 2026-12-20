@@ -23,7 +23,8 @@ from . import orphan as orphan_view
 from . import watch as watch_view
 from ghflow_core.transport import parse_issue
 from .loop import (DEFAULT_FLOOR_MINUTES, DEFAULT_LOCAL_STEP_IDLE_TIMEOUT, LOCAL_MODEL_PROVIDERS_ENV,
-                   setting)
+                   DEFAULT_CI_WAIT_MINUTES, DEFAULT_DRAFT_GUARD_MINUTES,
+                   DEFAULT_DRAFT_GUARD_THRESHOLD, OBSERVATION_RATE_LIMIT_MINUTES, setting)
 from .providers import worker
 
 
@@ -87,6 +88,37 @@ def build_parser():
                              "every 60 seconds for promoted Ready work instead of exiting "
                              "scope-exhausted; one log line per poll, and the deadline "
                              "bounds the wait")
+    parser.add_argument("--ci-wait-minutes", type=int, default=DEFAULT_CI_WAIT_MINUTES,
+                        dest="ci_wait_minutes", metavar="MINUTES",
+                        help="when a complete observation has no executable action and "
+                             "pending CI is the only blocker, poll at the idle interval "
+                             f"for up to this many minutes (default {DEFAULT_CI_WAIT_MINUTES}) "
+                             "instead of exiting; the run deadline and this cap bound the "
+                             "wait, one log line names the pending pull request per poll, "
+                             "and 0 exits immediately")
+    parser.add_argument("--observation-rate-limit-minutes", type=int,
+                        default=OBSERVATION_RATE_LIMIT_MINUTES,
+                        dest="observation_rate_limit_minutes", metavar="MINUTES",
+                        help="when a board observation is refused by a GitHub "
+                             "rate limit, retry with exponential backoff for up to "
+                             f"this many minutes (default {OBSERVATION_RATE_LIMIT_MINUTES}) "
+                             "instead of ending the run after the short read retry; "
+                             "a 5xx or a timeout still exhausts the short retry")
+    parser.add_argument("--draft-guard-threshold", type=int,
+                        default=DEFAULT_DRAFT_GUARD_THRESHOLD,
+                        dest="draft_guard_threshold", metavar="COUNT",
+                        help="stop selecting implement-issue when this many open "
+                             "draft pull requests exist and no merge or review has "
+                             f"run within --draft-guard-minutes (default "
+                             f"{DEFAULT_DRAFT_GUARD_THRESHOLD}); the guard still selects "
+                             "any completion step the oracle offers, and 0 disables it")
+    parser.add_argument("--draft-guard-minutes", type=int,
+                        default=DEFAULT_DRAFT_GUARD_MINUTES,
+                        dest="draft_guard_minutes", metavar="MINUTES",
+                        help="the window with no merge or review before the "
+                             "completion-ratio guard engages, and the further window "
+                             "it waits for a completion step before stopping "
+                             f"(default {DEFAULT_DRAFT_GUARD_MINUTES})")
     parser.add_argument("--reconsider-held", action="store_true", dest="reconsider_held",
                         help="reconsider each issue this run held, once, when an operator "
                              "clears the cause mid-run; the run logs that an operator asked, "

@@ -60,6 +60,19 @@ DEFAULT_MAX_TURNS = 150
 # module constants so tests can patch the count and a zero delay.
 OBSERVATION_RETRIES = 3
 OBSERVATION_RETRY_DELAY_SECONDS = 30
+# #624: a GitHub secondary (abuse) rate limit lasts longer than the 90-second
+# read retry above. A refusal during observation is waited out within a
+# wall-clock horizon instead of ending a run that still has budget, with an
+# exponential backoff from 30 s capped at 900 s. The horizon matches the
+# checkpoint-write horizon #595 chose (45 minutes). The short read retry above
+# still covers a 5xx or a timeout, which the issue keeps on the fast path.
+OBSERVATION_RATE_LIMIT_MINUTES = 45
+OBSERVATION_RATE_LIMIT_DELAYS = (30, 60, 120, 240, 480, 900)
+# The refusal texts GitHub returns for a secondary rate limit. `unknown owner
+# type` is how a project-owner read reports the same refusal, so it counts only
+# when the failing part names the board or project read. A 5xx or a timeout is
+# deliberately absent: it stays on the three-retry path.
+OBSERVATION_RATE_LIMIT_MARKERS = ("rate limit", "abuse detection", "too many requests")
 # #518: GitHub computes mergeability asynchronously, so a merge can be
 # refused only because it reads mergeable UNKNOWN. The merge train waits
 # that state out once selected (#261); at the boundary the runner re-observes
@@ -80,6 +93,29 @@ DEFAULT_IDLE_POLL_SECONDS = 60
 # the CLI default (``state_cache.DEFAULT_MAX_AGE``) because it must span the gap
 # between two actions, not one request. A module constant so tests can patch it.
 DEFAULT_RUNNER_CACHE_MAX_AGE = 600.0
+# #539: a ready PR whose checks are pending is the only blocker of a run that
+# has no executable action. Waiting out CI is not a model action, but it is
+# schedulable within the remaining budget, so the runner polls at the idle
+# interval instead of exiting. The cap keeps a check that never resolves from
+# holding the whole run: the wait ends at the earlier of the run deadline and
+# this cap. `--ci-wait-minutes 0` disables the wait. Module constants so tests
+# can patch them.
+DEFAULT_CI_WAIT_MINUTES = 20
+# A CI wait is worth starting only when the remaining budget covers one poll
+# interval plus the cheap step the resolved item would need: a merge, which the
+# merge train gives up to 120s of mergeability wait (ghflow_core/merge.py).
+# Below this, the run exits as it did before the wait existed.
+CI_WAIT_MINIMUM_BUDGET_SECONDS = DEFAULT_IDLE_POLL_SECONDS + 120
+# #629: the completion-ratio guard. A run that keeps selecting fresh
+# implementation while completions stop turns a broken completion path into a
+# pile of unreviewed drafts. When the open draft count reaches this threshold
+# and no merge or review has run within this window, the runner stops selecting
+# implement-issue, names the drafts, and keeps selecting any completion step
+# the oracle offers; when no completion step appears within a further window,
+# the run stops instead of running to the deadline. A non-positive threshold
+# disables the guard. Module constants so tests can patch or pass them.
+DEFAULT_DRAFT_GUARD_THRESHOLD = 4
+DEFAULT_DRAFT_GUARD_MINUTES = 30
 # A local model can take minutes to start a long-context request. In the
 # 2026-11-23 run one issue survived a 629s silence while two others died at
 # 900s and were parked (#245). Local-model steps therefore get a longer idle
@@ -3434,6 +3470,23 @@ def format_run_summary(records, park_failures, notes_dir, start_time, cwd=None,
                     str(record.get("last_tool") or "-"),
                     "yes" if record.get("cap_hit") else "no",
                 ]) + " |")
+        # #551: count repair-conflict sessions per issue and in total. A base
+        # drift used to dispatch a repair and a fresh review; the count keeps
+        # that churn visible in the run summary.
+        repair_counts = {}
+        for record in snapshot.get("sessions") or []:
+            if record.get("step") != "repair-conflict":
+                continue
+            issue = record.get("issue") or "unknown"
+            repair_counts[issue] = repair_counts.get(issue, 0) + 1
+        if repair_counts:
+            lines += ["", "## Conflict repairs", "",
+                      "| Issue | Repair sessions |", "| --- | --- |"]
+            for issue in sorted(repair_counts):
+                lines.append(f"| {issue} | {repair_counts[issue]} |")
+            lines.append(f"| **Total** | **{sum(repair_counts.values())}** |")
+        else:
+            lines += ["", "Conflict repairs: 0."]
         lines.append("")
     if checkouts:
         lines += ["## Checkouts", "",
@@ -3721,14 +3774,107 @@ def observation_error_message(decision):
         for error in decision.get("errors") or []) or "the observation is incomplete"
 
 
-def wait_for_ready(observe, *, deadline_time, monitor=None, interval=None,
-                   sleep=None, now=None):
-    """Poll the board while the queue is empty and budget remains (#498).
+def observation_rate_limited(decision):
+    """Return whether an incomplete observation was refused by a rate limit (#624).
 
-    ``observe`` performs one fresh queue observation and returns its snapshot.
-    The wait ends at the first complete observation that yields an executable
-    action ("work"), when the deadline passes ("deadline"), or when the monitor
-    stops ("monitor stop"). Each poll logs one line and refreshes the monitor
+    GitHub reports a secondary (abuse) limit as ``API rate limit already
+    exceeded`` or ``too many requests``; a project-owner read can surface the
+    same refusal as ``unknown owner type``. A 5xx or a timeout is deliberately
+    not matched, so a malformed page still ends the run quickly instead of
+    waiting out the horizon.
+    """
+    for error in decision.get("errors") or []:
+        if not isinstance(error, dict):
+            continue
+        text = str(error.get("error") or "").lower()
+        part = str(error.get("part") or "").lower()
+        if any(marker in text for marker in OBSERVATION_RATE_LIMIT_MARKERS):
+            return True
+        if "unknown owner type" in text and ("board" in part or "project" in part):
+            return True
+    return False
+
+
+def wait_out_rate_limit(observe, *, horizon_minutes, snapshot, decision,
+                        monitor=None, sleep=None, now=None, delays=None):
+    """Wait out a GitHub rate-limit refusal during observation (#624).
+
+    ``observe`` performs one fresh observation and returns its snapshot; the
+    helper re-decides it. The wait ends when an observation is complete, when
+    the wall-clock horizon passes, or when the monitor stops. It returns
+    ``(snapshot, decision, outcome)``: the last observation and its decision,
+    and ``"recovered"``, ``"horizon"``, or ``"monitor stop"``. Each attempt
+    logs its attempt count, delay, elapsed and remaining minutes; the first
+    attempt emits one ``rate_limit`` alert so a waiting run looks different
+    from a working one. ``sleep``, ``now``, and ``delays`` are injectable so a
+    test drives the wait without real time.
+    """
+    if sleep is None:
+        sleep = time.sleep
+    if now is None:
+        now = time.time
+    if delays is None:
+        delays = OBSERVATION_RATE_LIMIT_DELAYS
+    start = now()
+    stop_time = start + horizon_minutes * 60
+    attempt = 0
+    while True:
+        if monitor is not None and monitor.stopped:
+            return snapshot, decision, "monitor stop"
+        if now() >= stop_time:
+            return snapshot, decision, "horizon"
+        delay = delays[min(attempt, len(delays) - 1)]
+        attempt += 1
+        elapsed = max(now() - start, 0.0)
+        remaining = max((stop_time - now()) / 60.0, 0.0)
+        message = (f"Observation refused by a rate limit; retry {attempt} in "
+                   f"{delay}s (waited {elapsed / 60:.1f}m, {remaining:.1f}m of "
+                   f"{horizon_minutes}m horizon left).")
+        print(f"[{time.strftime('%X')}] {message}", flush=True)
+        if attempt == 1 and monitor is not None:
+            monitor.add("rate_limit", "boundary", monitor_mod.ALERT,
+                        monitor_mod.FAIL, message,
+                        {"elapsed_minutes": round(elapsed / 60, 1),
+                         "horizon_minutes": horizon_minutes})
+            monitor.write(force=True)
+        sleep(delay)
+        snapshot = observe()
+        decision = scheduler.decide(snapshot)
+        if decision.get("complete"):
+            return snapshot, decision, "recovered"
+
+
+def pending_ci_refs(snapshot, decision):
+    """Name the ready PRs whose checks the scheduler is waiting on (#539).
+
+    A ``wait-ci`` refusal names the issue; the CI belongs to its pull request,
+    so the poll line reports the PR URL when the snapshot holds it.
+    """
+    refs = []
+    for refusal in decision.get("refusals") or []:
+        if refusal.get("step") != "wait-ci":
+            continue
+        issue = next((record for record in snapshot.get("issues") or []
+                      if record.get("number") == refusal.get("number")
+                      and record.get("repo") == refusal.get("repo")), None)
+        pr = (issue or {}).get("pr") or {}
+        refs.append(pr.get("url") or refusal.get("url")
+                    or f"{refusal.get('repo')}#{refusal.get('number')}")
+    return refs
+
+
+def wait_for_ready(observe, *, deadline_time, monitor=None, interval=None,
+                   sleep=None, now=None, timeout=None, reason="ready"):
+    """Poll while the queue is idle and budget remains (#498, #539).
+
+    ``observe`` performs one fresh observation and returns its snapshot. The
+    wait ends at the first complete observation that yields an executable
+    action ("work"), when the stop time passes, or when the monitor stops
+    ("monitor stop"). The stop time is the run deadline, or ``deadline_time``
+    capped by ``timeout`` seconds from entry; an expiry at the cap returns
+    "ci wait cap" and one at the deadline returns "deadline". ``reason``
+    selects the poll line: "ready" names the board columns, and "ci" names the
+    pending pull requests. Each poll logs one line and refreshes the monitor
     and heartbeat files. ``interval``, ``sleep``, and ``now`` are injectable so
     tests drive the wait without real time; when omitted they resolve to the
     module's values at call time.
@@ -3739,17 +3885,24 @@ def wait_for_ready(observe, *, deadline_time, monitor=None, interval=None,
         sleep = time.sleep
     if now is None:
         now = time.time
+    stop_time = deadline_time
+    cap_binding = False
+    if timeout is not None:
+        cap_time = now() + timeout
+        if cap_time <= deadline_time:
+            stop_time = cap_time
+            cap_binding = True
     poll = 0
     while True:
         if monitor is not None and monitor.stopped:
             return "monitor stop"
-        if now() >= deadline_time:
-            return "deadline"
+        if now() >= stop_time:
+            return "ci wait cap" if cap_binding else "deadline"
         sleep(interval)
         if monitor is not None and monitor.stopped:
             return "monitor stop"
-        if now() >= deadline_time:
-            return "deadline"
+        if now() >= stop_time:
+            return "ci wait cap" if cap_binding else "deadline"
         poll += 1
         snapshot = observe()
         decision = scheduler.decide(snapshot)
@@ -3761,17 +3914,21 @@ def wait_for_ready(observe, *, deadline_time, monitor=None, interval=None,
             return "work"
         if monitor is not None:
             monitor.write(force=True)
-        counts = snapshot.get("board_counts")
-        detail = ""
-        if isinstance(counts, dict) and counts:
-            detail = (f" (Ready {counts.get('Ready') or 0}, "
-                      f"Backlog {counts.get('Backlog') or 0})")
-        elif not decision.get("complete"):
-            detail = " (board read incomplete)"
-        remaining = max((deadline_time - now()) / 60, 0.0)
-        print(f"[{time.strftime('%X')}] Idle wait: poll {poll}, no executable "
-              f"action{detail}; {remaining:.1f}m of budget left; next poll in "
-              f"{interval}s.", flush=True)
+        remaining = max((stop_time - now()) / 60, 0.0)
+        if reason == "ci":
+            refs = pending_ci_refs(snapshot, decision)
+            detail = f"pending CI on {', '.join(refs) if refs else 'an unnamed ready PR'}"
+        else:
+            counts = snapshot.get("board_counts")
+            detail = ""
+            if isinstance(counts, dict) and counts:
+                detail = (f" (Ready {counts.get('Ready') or 0}, "
+                          f"Backlog {counts.get('Backlog') or 0})")
+            elif not decision.get("complete"):
+                detail = " (board read incomplete)"
+            detail = f"no executable action{detail}"
+        print(f"[{time.strftime('%X')}] Idle wait: poll {poll}, {detail}; "
+              f"{remaining:.1f}m of budget left; next poll in {interval}s.", flush=True)
 
 
 def scope_exhausted_reason(counts):
@@ -3795,6 +3952,57 @@ def scope_exhausted_reason(counts):
     if ready == 0:
         return f"scope exhausted (nothing Ready, {backlog} in Backlog)"
     return f"scope exhausted ({ready} Ready, {backlog} in Backlog, none executable)"
+
+
+def open_drafts(issues):
+    """Return the open draft PR rows already present in one queue snapshot (#629).
+
+    A draft is a linked pull request whose ``state`` is still open and whose
+    ``is_draft`` (or ``draft``) flag is set. The rows come from the issue
+    records in the snapshot, so the guard costs no new read.
+    """
+    drafts = []
+    for issue in issues or []:
+        pr = issue.get("pr") or {}
+        if not isinstance(pr, dict) or not pr.get("url"):
+            continue
+        if str(pr.get("state") or "OPEN").upper() in ("MERGED", "CLOSED"):
+            continue
+        if not (pr.get("is_draft") or pr.get("draft")):
+            continue
+        drafts.append({
+            "issue": issue.get("url") or f"{issue.get('repo')}#{issue.get('number')}",
+            "number": issue.get("number"),
+            "pr": pr.get("url"),
+        })
+    return drafts
+
+
+def completion_guard_engaged(drafts, now, last_completion, threshold, window_seconds):
+    """Whether the completion path is stalled enough to stop fresh work (#629).
+
+    True when the open draft count reaches ``threshold`` and no completion
+    (merge, review, or submission) has run within ``window_seconds``. A
+    non-positive threshold disables the guard.
+    """
+    if threshold <= 0 or len(drafts) < threshold:
+        return False
+    return now - last_completion >= window_seconds
+
+
+def completion_guard_alert(count, oldest, gap_minutes, threshold):
+    """Name the draft count and the oldest draft for the log and the monitor."""
+    ref = oldest.get("issue") if oldest else "unknown"
+    pr = oldest.get("pr") if oldest else None
+    where = f"{ref} ({pr})" if pr else str(ref)
+    return (f"completion path stalled: {count} open drafts (threshold {threshold}), "
+            f"no merge or review in {gap_minutes}m; oldest draft {where}.")
+
+
+def completion_guard_stop(count, waited_minutes):
+    """Name why the run stops when no completion step appears either (#629)."""
+    return (f"completion stalled: {count} open drafts and no merge or review "
+            f"step for {waited_minutes}m")
 
 
 def run(args, raw_argv, exclude, parser):
@@ -4234,6 +4442,15 @@ def run(args, raw_argv, exclude, parser):
     # A cache hit narrows selection only; the chosen issue is re-read before
     # dispatch (see refresh_chosen_issue).
     cached_observation = False
+    # #629: the completion-ratio guard. ``last_completion_time`` advances when
+    # a completion step (merge, review, or submission) runs; ``draft_seen``
+    # orders the drafts by first sight so the alert can name the oldest; and
+    # ``draft_guard_since`` latches when the guard first engages, so the run
+    # waits a further window for a completion step before it stops.
+    last_completion_time = start_time
+    draft_guard_since = None
+    draft_seen = {}
+    draft_seq = 0
     # #518: consecutive boundaries whose only executable action is a merge
     # refused for transient mergeable UNKNOWN. Bounded by MERGE_RETRY_LIMIT;
     # a chosen action starts a new stall episode.
@@ -4334,6 +4551,23 @@ def run(args, raw_argv, exclude, parser):
             session_monitor.write(force=True)
             print(session_monitor.status_line(), flush=True)
 
+        def track_drafts(drafts):
+            """Keep first-sight order and return the draft the run saw first."""
+            nonlocal draft_seq
+            current = {}
+            for draft in drafts:
+                ref = draft["issue"]
+                seq = draft_seen.get(ref)
+                if seq is None:
+                    draft_seq += 1
+                    seq = draft_seq
+                current[ref] = seq
+            draft_seen.clear()
+            draft_seen.update(current)
+            if not drafts:
+                return None
+            return min(drafts, key=lambda draft: draft_seen.get(draft["issue"], 0))
+
         print(f"[{time.strftime('%X')}] Observing {kind} scope"
               + (f" {parent_ref}" if parent_ref else "") + "...", flush=True)
         snapshot = observe_scope(prefetched)
@@ -4375,7 +4609,40 @@ def run(args, raw_argv, exclude, parser):
             last_queue_counts = snapshot.get("board_counts")
 
         decision = scheduler.decide(snapshot)
-        if not decision.get("complete"):
+        if not decision.get("complete") and observation_rate_limited(decision):
+            # #624: a secondary (abuse) rate limit outlasts the 3 x 30 s read
+            # retry. Wait it out within the horizon instead of ending a run
+            # that still has budget.
+            message = observation_error_message(decision)
+            print(f"[{time.strftime('%X')}] Observation refused by a rate limit: "
+                  f"{message}", flush=True)
+            snapshot, decision, outcome = wait_out_rate_limit(
+                lambda: observe_scope({}),
+                horizon_minutes=args.observation_rate_limit_minutes,
+                snapshot=snapshot, decision=decision,
+                monitor=session_monitor)
+            final_snapshot = snapshot
+            note_scope(snapshot)
+            if decision.get("complete"):
+                print(f"[{time.strftime('%X')}] Observation recovered after waiting "
+                      f"out the rate limit.", flush=True)
+            else:
+                message = observation_error_message(decision)
+                print(f"[{time.strftime('%X')}] Observation failed after waiting "
+                      f"out the rate limit ({outcome}): {message}", flush=True)
+                session_monitor.add(
+                    "scheduler_acquisition", "boundary", monitor_mod.ALERT,
+                    monitor_mod.FAIL,
+                    f"Observation failed after waiting out the rate limit "
+                    f"({outcome}): {message}",
+                    {"errors": decision.get("errors"), "outcome": outcome,
+                     "horizon_minutes": args.observation_rate_limit_minutes})
+                session_monitor.write(force=True)
+                run_stop_reason = run_stop_reason or (
+                    "monitor stop" if outcome == "monitor stop"
+                    else "observation failed")
+                break
+        elif not decision.get("complete"):
             message = observation_error_message(decision)
             for attempt in range(1, OBSERVATION_RETRIES + 1):
                 print(f"[{time.strftime('%X')}] Observation incomplete: {message}; "
@@ -4456,6 +4723,54 @@ def run(args, raw_argv, exclude, parser):
             time.sleep(MERGE_RETRY_DELAY_SECONDS)
             fresh_observation = True
             continue
+        # #629: completion-ratio guard. Count the open drafts already in this
+        # observation. When they reach the threshold and no completion has run
+        # within the window, stop selecting fresh implementation, name the
+        # drafts, and keep selecting any completion step the oracle offers. If
+        # no completion step appears within a further window, stop the run
+        # rather than running to the deadline with drafts piling up.
+        guard_now = time.time()
+        drafts = open_drafts(snapshot.get("issues") or [])
+        oldest = track_drafts(drafts)
+        chosen_step = chosen.get("step") if chosen else None
+        # The guard watches an unattended queue, not a bounded one-item drive:
+        # like the CI wait, `--once` and `--issue` run their item and exit.
+        guard_scope = kind in ("queue", "parent") and not args.once and not direct_issue
+        guard_engaged = guard_scope and completion_guard_engaged(
+            drafts, guard_now, last_completion_time,
+            args.draft_guard_threshold, args.draft_guard_minutes * 60)
+        if chosen_step in scheduler.COMPLETION_STEPS or not guard_engaged:
+            draft_guard_since = None
+        elif chosen_step == "implement-issue":
+            if draft_guard_since is None:
+                draft_guard_since = guard_now
+                message = completion_guard_alert(
+                    len(drafts), oldest,
+                    int((guard_now - last_completion_time) // 60),
+                    args.draft_guard_threshold)
+                print(f"[{time.strftime('%X')}] {message}", flush=True)
+                session_monitor.add(
+                    "completion_guard", "boundary", monitor_mod.ALERT,
+                    monitor_mod.FAIL, message,
+                    {"drafts": len(drafts),
+                     "threshold": args.draft_guard_threshold,
+                     "oldest": (oldest or {}).get("issue"),
+                     "oldest_pr": (oldest or {}).get("pr"),
+                     "minutes": args.draft_guard_minutes})
+                session_monitor.write(force=True)
+                print(session_monitor.status_line(), flush=True)
+            waited = guard_now - draft_guard_since
+            if waited >= args.draft_guard_minutes * 60:
+                run_stop_reason = completion_guard_stop(
+                    len(drafts), args.draft_guard_minutes)
+                print(f"[{time.strftime('%X')}] {run_stop_reason}. Stopping.", flush=True)
+                break
+            print(f"[{time.strftime('%X')}] Completion guard holding fresh work: "
+                  f"waiting {DEFAULT_IDLE_POLL_SECONDS}s for a merge or review step.",
+                  flush=True)
+            time.sleep(DEFAULT_IDLE_POLL_SECONDS)
+            fresh_observation = True
+            continue
         if observer is not None:
             if chosen:
                 legacy = {"outcome": "selected", "issue": chosen.get("url"),
@@ -4490,6 +4805,32 @@ def run(args, raw_argv, exclude, parser):
                       "moving to the next parent.", flush=True)
                 parent_index += 1
                 continue
+            # #539: pending CI is not an executable model action, but it is
+            # schedulable. When a complete observation has no executable action
+            # and at least one ready PR waits on its checks, poll at the idle
+            # interval instead of exiting. The wait is bounded by the run
+            # deadline and by --ci-wait-minutes, and it starts only when the
+            # remaining budget covers one poll plus the merge the resolved item
+            # would need. `--once` and `--issue` keep exiting after their item.
+            ci_wait_seconds = args.ci_wait_minutes * 60
+            pending_ci = [refusal for refusal in refusals
+                          if refusal.get("step") == "wait-ci"]
+            budget_left = deadline_time - time.time()
+            if (pending_ci and ci_wait_seconds > 0
+                    and kind in ("queue", "parent")
+                    and not args.once and not direct_issue
+                    and budget_left >= CI_WAIT_MINIMUM_BUDGET_SECONDS):
+                print(f"[{time.strftime('%X')}] Waiting up to {args.ci_wait_minutes}m for "
+                      f"pending CI on {len(pending_ci)} item(s) (#539).", flush=True)
+                outcome = wait_for_ready(lambda: observe_scope({}, use_cache=False),
+                                         deadline_time=deadline_time,
+                                         monitor=session_monitor,
+                                         timeout=ci_wait_seconds, reason="ci")
+                if outcome == "work":
+                    fresh_observation = True
+                    continue
+                run_stop_reason = run_stop_reason or outcome
+                break
             if kind == "queue" and args.wait_for_ready:
                 # The queue is empty but budget remains: poll the board for
                 # promoted work instead of exiting (#498). Polls read fresh,
@@ -4794,6 +5135,9 @@ def run(args, raw_argv, exclude, parser):
                 mres = {"merged": False, "reason": "no identified PR head or repository"}
             if mres.get("merged"):
                 merge_commit = mres.get("merge_commit")
+                # #629: a merge is a completion, so it resets the guard.
+                last_completion_time = time.time()
+                draft_guard_since = None
                 record_result(issue_ref, pr=pr_url, endpoint="merged",
                               merge_commit=merge_commit)
                 merged_state = dict(state)
@@ -4904,6 +5248,11 @@ def run(args, raw_argv, exclude, parser):
             print(f"[{time.strftime('%X')}] HALT: {action.failure}", flush=True)
             return 1
         if action.outcome == "continue":
+            if step in scheduler.COMPLETION_STEPS:
+                # #629: a review or submission that ran advances the
+                # completion path, so it resets the guard.
+                last_completion_time = time.time()
+                draft_guard_since = None
             if action.worker_ok:
                 unreachable_streak = 0
                 unreachable_issues = []
@@ -4911,6 +5260,9 @@ def run(args, raw_argv, exclude, parser):
                                   cwd=options.get("cwd"))
             continue
         if action.outcome == "ready":
+            if step in scheduler.COMPLETION_STEPS:
+                last_completion_time = time.time()
+                draft_guard_since = None
             clear_agent_error(state["issue"], state.get("labels"), cli_fn=run_cli,
                               cwd=options.get("cwd"))
             record_result(issue_ref, pr=action.pr_url or (state.get("pr") or {}).get("url"),

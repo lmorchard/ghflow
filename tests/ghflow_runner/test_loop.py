@@ -2908,6 +2908,8 @@ class OneActionDispatchTests(unittest.TestCase):
                          "one alert for the persistent failure, not one per retry")
         self.assertEqual(names.count("selection"), 0,
                          "an incomplete observation records no selection")
+        self.assertEqual(names.count("rate_limit"), 0,
+                         "a genuine read failure is not treated as a rate limit (#624)")
 
     def test_observation_retries_are_bounded_by_the_configured_count(self):
         broken = self.snapshot([], complete=False,
@@ -2924,10 +2926,103 @@ class OneActionDispatchTests(unittest.TestCase):
         self.assertIn("retry 2/2", output)
         self.assertNotIn("retry 3/2", output)
 
+    def rate_limited(self):
+        return self.snapshot([], complete=False,
+                             errors=[{"part": "board",
+                                      "error": "gh: API rate limit already exceeded "
+                                               "for user ID 314806297."}])
+
+    def test_rate_limit_predicate_matches_refusals_only(self):
+        # #624: only a refusal takes the long wait; a 5xx or a timeout does not.
+        refuse = run_queue.observation_rate_limited
+        self.assertTrue(refuse({"errors": [
+            {"part": "board",
+             "error": "gh: API rate limit already exceeded for user ID 1."}]}))
+        self.assertTrue(refuse({"errors": [
+            {"part": "project", "error": "unknown owner type"}]}))
+        self.assertTrue(refuse({"errors": [
+            {"part": "board", "error": "HTTP 429: too many requests"}]}))
+        self.assertFalse(refuse({"errors": [
+            {"part": "board", "error": "502 Bad Gateway"}]}))
+        self.assertFalse(refuse({"errors": [
+            {"part": "board", "error": "timeout"}]}))
+        self.assertFalse(refuse({"errors": [
+            {"part": "repo", "error": "unknown owner type"}]}),
+            "unknown owner type off the project-owner read is not a rate limit")
+
+    def test_a_rate_limited_observation_waits_and_recovers(self):
+        # #624: a secondary (abuse) rate limit outlasts the 90-second read
+        # retry. The run waits it out and dispatches instead of stopping.
+        refusals = [self.rate_limited() for _ in range(6)]
+        recovered = self.snapshot([self.issue(1)])
+        created = {}
+        clock = [1000.0]
+
+        def sleep(seconds):
+            clock[0] += seconds
+
+        with self.capture_monitor(created), \
+             patch("ghflow_runner.loop.time.sleep", side_effect=sleep), \
+             patch("ghflow_runner.loop.time.time", side_effect=lambda: clock[0]):
+            ret, output, steps, _, calls = self.run_main(
+                refusals + [recovered, self.snapshot([])])
+        self.assertEqual(ret, 0)
+        self.assertEqual([step for _, step in steps], ["implement-issue"])
+        self.assertGreater(len(calls), 4,
+                           "the wait reads more than the old four-attempt path")
+        self.assertNotIn("Stopped: observation failed", output)
+        self.assertIn("Observation recovered after waiting out the rate limit",
+                      output)
+        names = [check["name"] for check in created["monitor"].checks]
+        self.assertEqual(names.count("rate_limit"), 1,
+                         "exactly one alert per rate-limit episode")
+        alert = next(check for check in created["monitor"].checks
+                     if check["name"] == "rate_limit")
+        self.assertEqual(alert["evidence"]["horizon_minutes"],
+                         run_queue.OBSERVATION_RATE_LIMIT_MINUTES)
+        self.assertIn("elapsed_minutes", alert["evidence"])
+
+    def test_a_rate_limit_that_outlasts_the_horizon_stops_the_run(self):
+        # #624: the wait is bounded; a refusal that never clears still fails.
+        refusals = [self.rate_limited() for _ in range(6)]
+        created = {}
+        clock = [1000.0]
+
+        def sleep(seconds):
+            clock[0] += seconds
+
+        with self.capture_monitor(created), \
+             patch("ghflow_runner.loop.time.sleep", side_effect=sleep), \
+             patch("ghflow_runner.loop.time.time", side_effect=lambda: clock[0]):
+            ret, output, steps, _, _ = self.run_main(
+                refusals, extra_args=["--observation-rate-limit-minutes", "1"])
+        self.assertEqual(ret, 1)
+        self.assertEqual(steps, [])
+        self.assertIn("Stopped: observation failed", output)
+        self.assertIn("waiting out the rate limit (horizon)", output)
+        names = [check["name"] for check in created["monitor"].checks]
+        self.assertEqual(names.count("scheduler_acquisition"), 1,
+                         "one alert when the rate-limit wait gives up")
+        self.assertEqual(names.count("rate_limit"), 1)
+
+    def test_observation_rate_limit_minutes_flag_defaults_and_parses(self):
+        # #624: the wait budget defaults to 45 minutes and is configurable.
+        parser = runner_cli.build_parser()
+        args = parser.parse_args(["--model", "lmstudio/test",
+                                  "--review-model", "lmstudio/review"])
+        self.assertEqual(args.observation_rate_limit_minutes,
+                         run_queue.OBSERVATION_RATE_LIMIT_MINUTES)
+        self.assertEqual(args.observation_rate_limit_minutes, 45)
+        args = parser.parse_args(["--model", "lmstudio/test",
+                                  "--review-model", "lmstudio/review",
+                                  "--observation-rate-limit-minutes", "5"])
+        self.assertEqual(args.observation_rate_limit_minutes, 5)
+
     def test_a_waiting_only_scope_stops_with_no_action(self):
         waiting = self.snapshot([self.issue(1, status="In review",
                                             pr=self.pr(11, ci="pending"))])
-        ret, output, steps, merged, _ = self.run_main([waiting])
+        ret, output, steps, merged, _ = self.run_main(
+            [waiting], extra_args=["--ci-wait-minutes", "0"])
         self.assertEqual(ret, 0)
         self.assertEqual(steps, [])
         self.assertEqual(merged, [])
@@ -2963,7 +3058,8 @@ class OneActionDispatchTests(unittest.TestCase):
                                  self.issue(2, labels=["triage:needs-attention"])])
         created = {}
         with self.capture_monitor(created):
-            ret, output, steps, merged, _ = self.run_main([waiting])
+            ret, output, steps, merged, _ = self.run_main(
+                [waiting], extra_args=["--ci-wait-minutes", "0"])
         self.assertEqual(ret, 0)
         self.assertEqual(steps, [])
         self.assertIn("No executable action for this complete observation.", output)
@@ -2983,7 +3079,8 @@ class OneActionDispatchTests(unittest.TestCase):
         # reasons, so a reader of the summary does not need the log.
         waiting = self.snapshot([self.issue(1, status="In review",
                                             pr=self.pr(11, ci="pending"))])
-        ret, output, steps, merged, _ = self.run_main([waiting])
+        ret, output, steps, merged, _ = self.run_main(
+            [waiting], extra_args=["--ci-wait-minutes", "0"])
         self.assertEqual(ret, 0)
         self.assertIn("## No-action reasons", output)
         self.assertIn("- https://github.com/o/r/issues/1 wait-ci: "
@@ -2996,6 +3093,89 @@ class OneActionDispatchTests(unittest.TestCase):
             [self.snapshot([self.issue(1)]), self.snapshot([])])
         self.assertEqual([step for _, step in steps], ["implement-issue"])
         self.assertNotIn("## No-action reasons", output)
+
+    def test_completion_guard_stops_fresh_work_when_drafts_pile_up(self):
+        # #629: four open drafts and no completion in the guard window. The
+        # only executable action the oracle offers is fresh implementation, so
+        # the run stops with a named reason instead of adding another draft.
+        # A window of 0 makes the guard engage on the first boundary, so the
+        # whole stop fits in one test.
+        drafts = [self.issue(number, status="In review",
+                             labels=["triage:needs-attention"],
+                             pr=self.pr(10 + number, draft=True))
+                  for number in (1, 2, 3, 4)]
+        created = {}
+        with self.capture_monitor(created):
+            ret, output, steps, merged, _ = self.run_main(
+                [self.snapshot(drafts + [self.issue(9)])],
+                extra_args=["--draft-guard-minutes", "0"])
+        self.assertEqual(ret, 0)
+        self.assertEqual(steps, [],
+                         "fresh implementation is refused while the completion path is stalled")
+        self.assertEqual(merged, [])
+        # The alert is one printed line, so it lands in the run log that
+        # `queue status --tail` reads, and one monitor check carries the count.
+        self.assertIn("completion path stalled: 4 open drafts", output)
+        self.assertIn("oldest draft https://github.com/o/r/issues/1 "
+                      "(https://github.com/o/r/pull/11)", output)
+        self.assertIn("Stopped: completion stalled", output)
+        checks = [check for check in created["monitor"].checks
+                  if check["name"] == "completion_guard"]
+        self.assertEqual(len(checks), 1, "one alert when the guard engages")
+        self.assertEqual(checks[0]["evidence"]["drafts"], 4)
+
+    def test_completion_guard_continues_when_a_completion_step_is_offered(self):
+        # #629: the same draft count with a review step available is a working
+        # completion path. The guard lets the completion step run instead of
+        # stopping the run.
+        drafts = [self.issue(number, status="In review",
+                             labels=["triage:needs-attention"],
+                             pr=self.pr(10 + number, draft=True))
+                  for number in (1, 2, 3)]
+        reviewable = self.issue(4, status="In review",
+                                pr=self.pr(14, draft=True, verdict=None))
+        ret, output, steps, merged, _ = self.run_main(
+            [self.snapshot(drafts + [reviewable, self.issue(9)]), self.snapshot([])],
+            extra_args=["--draft-guard-minutes", "0"])
+        self.assertEqual(ret, 0)
+        self.assertEqual([step for _, step in steps], ["review-changes"])
+        self.assertEqual(merged, [])
+        self.assertNotIn("completion stalled", output)
+
+    def test_draft_guard_flags_default_and_parse(self):
+        # #629: the guard starts at four drafts and a window flag tunes it.
+        parser = runner_cli.build_parser()
+        args = parser.parse_args(["--model", "lmstudio/test",
+                                  "--review-model", "lmstudio/review"])
+        self.assertEqual(args.draft_guard_threshold, run_queue.DEFAULT_DRAFT_GUARD_THRESHOLD)
+        self.assertEqual(args.draft_guard_threshold, 4)
+        self.assertEqual(args.draft_guard_minutes, run_queue.DEFAULT_DRAFT_GUARD_MINUTES)
+        args = parser.parse_args(["--model", "lmstudio/test",
+                                  "--review-model", "lmstudio/review",
+                                  "--draft-guard-threshold", "0",
+                                  "--draft-guard-minutes", "5"])
+        self.assertEqual(args.draft_guard_threshold, 0)
+        self.assertEqual(args.draft_guard_minutes, 5)
+
+    def test_completion_guard_helpers_count_open_drafts_and_windows(self):
+        # #629: only open draft PRs count, and the guard needs both the
+        # threshold and the quiet window to be met.
+        ready = self.issue(1, status="In review", pr=self.pr(11))
+        draft = self.issue(2, status="In review", pr=self.pr(12, draft=True))
+        merged = self.issue(3, status="In review", pr=self.pr(13, draft=True))
+        merged["pr"]["state"] = "MERGED"
+        drafts = run_queue.open_drafts([ready, draft, merged])
+        self.assertEqual([row["number"] for row in drafts], [2])
+        self.assertEqual(drafts[0]["pr"], "https://github.com/o/r/pull/12")
+        self.assertTrue(run_queue.completion_guard_engaged([draft], 1000.0, 0.0, 1, 60))
+        self.assertFalse(run_queue.completion_guard_engaged([draft], 1000.0, 0.0, 2, 60))
+        self.assertFalse(run_queue.completion_guard_engaged([draft], 1000.0, 950.0, 1, 60))
+        self.assertFalse(run_queue.completion_guard_engaged([draft], 1000.0, 0.0, 0, 60))
+        alert = run_queue.completion_guard_alert(2, drafts[0], 30, 4)
+        self.assertIn("2 open drafts", alert)
+        self.assertIn("https://github.com/o/r/pull/12", alert)
+        self.assertIn("completion stalled: 2 open drafts",
+                      run_queue.completion_guard_stop(2, 30))
 
     def test_wait_for_ready_picks_up_an_item_promoted_later(self):
         created = {}
@@ -3041,6 +3221,63 @@ class OneActionDispatchTests(unittest.TestCase):
         self.assertIn("poll 2, no executable action (Ready 0, Backlog 82)", output)
         self.assertIn("next poll in", output)
 
+    def test_pending_ci_waits_and_merges_when_checks_go_green(self):
+        # #539: a ready, reviewed merge:auto PR with pending CI is the only
+        # blocker. The run polls instead of stopping "scope exhausted", then
+        # merges when a later observation reads green.
+        pending = self.snapshot([self.issue(1, status="In review", labels=["merge:auto"],
+                                            pr=self.pr(11, ci="pending"))],
+                                board_counts={"Ready": 0, "Backlog": 0})
+        green = self.snapshot([self.issue(1, status="In review", labels=["merge:auto"],
+                                          pr=self.pr(11, ci="green"))])
+        sleeps = []
+        with patch("ghflow_runner.loop.time.sleep", side_effect=sleeps.append):
+            ret, output, steps, merged, calls = self.run_main(
+                [pending, pending, green, green, self.snapshot([])])
+        self.assertEqual(ret, 0)
+        self.assertEqual(steps, [])
+        self.assertEqual(merged, [("https://github.com/o/r/pull/11", "head11", "o/r")],
+                         "the wait ends at the first snapshot that reads green")
+        self.assertIn("Waiting up to 20m for pending CI", output)
+        self.assertIn("pending CI on https://github.com/o/r/pull/11", output)
+        self.assertIn("found work", output)
+        self.assertEqual(sleeps, [60, 60], "one poll per interval, no busy loop")
+
+    def test_pending_ci_that_never_resolves_stops_at_the_cap(self):
+        # #539: a check that never completes must not hold the whole run. The
+        # wait is capped, and the stop names the cap rather than the deadline.
+        pending = self.snapshot([self.issue(1, status="In review", labels=["merge:auto"],
+                                            pr=self.pr(11, ci="pending"))])
+        clock = [100000.0]
+
+        def fake_sleep(seconds):
+            clock[0] += seconds
+
+        with patch("ghflow_runner.loop.time.sleep", side_effect=fake_sleep), \
+             patch("ghflow_runner.loop.time.time", side_effect=lambda: clock[0]):
+            ret, output, steps, merged, calls = self.run_main(
+                [pending] * 3, extra_args=["--ci-wait-minutes", "2"])
+        self.assertEqual(steps, [])
+        self.assertEqual(merged, [])
+        self.assertIn("pending CI on https://github.com/o/r/pull/11", output)
+        self.assertIn("Stopped: ci wait cap", output)
+        self.assertNotIn("Stopped: deadline", output)
+
+    def test_ci_wait_skipped_when_budget_cannot_cover_a_poll_and_merge(self):
+        # #539: below one poll plus the resolved item's merge, exit as before.
+        pending = self.snapshot([self.issue(1, status="In review", labels=["merge:auto"],
+                                            pr=self.pr(11, ci="pending"))],
+                                board_counts={"Ready": 0, "Backlog": 0})
+        sleeps = []
+        with patch("ghflow_runner.loop.CI_WAIT_MINIMUM_BUDGET_SECONDS", 10 ** 9), \
+             patch("ghflow_runner.loop.time.sleep",
+                   side_effect=lambda seconds: sleeps.append(seconds)):
+            ret, output, steps, merged, calls = self.run_main([pending])
+        self.assertEqual(sleeps, [], "no poll starts without budget for one poll plus a merge")
+        self.assertEqual(steps, [])
+        self.assertNotIn("Waiting up to", output)
+        self.assertIn("Stopped: scope exhausted", output)
+
     def test_scope_exhausted_names_the_backlog_count(self):
         empty = self.snapshot([], board_counts={"Ready": 0, "Backlog": 82})
         ret, output, steps, merged, _ = self.run_main([empty])
@@ -3073,6 +3310,18 @@ class OneActionDispatchTests(unittest.TestCase):
                                   "--review-model", "lmstudio/review",
                                   "--wait-for-ready"])
         self.assertTrue(args.wait_for_ready)
+
+    def test_ci_wait_minutes_flag_defaults_and_parses(self):
+        # #539: the CI wait cap defaults to 20 minutes, and 0 disables it.
+        parser = runner_cli.build_parser()
+        args = parser.parse_args(["--model", "lmstudio/test",
+                                  "--review-model", "lmstudio/review"])
+        self.assertEqual(args.ci_wait_minutes, run_queue.DEFAULT_CI_WAIT_MINUTES)
+        self.assertEqual(args.ci_wait_minutes, 20)
+        args = parser.parse_args(["--model", "lmstudio/test",
+                                  "--review-model", "lmstudio/review",
+                                  "--ci-wait-minutes", "0"])
+        self.assertEqual(args.ci_wait_minutes, 0)
 
     def test_review_turn_budget_flag_defaults_none_and_parses(self):
         # #512: the review turn budget stays configurable per run.
@@ -3199,6 +3448,40 @@ class WaitForReadyTests(unittest.TestCase):
                          "scope exhausted (nothing Ready, 82 in Backlog)")
         self.assertEqual(run_queue.scope_exhausted_reason({"Ready": 2, "Backlog": 5}),
                          "scope exhausted (2 Ready, 5 in Backlog, none executable)")
+
+    def test_ci_wait_names_the_pending_pull_request(self):
+        # #539: the CI poll line names the PR, not the board columns.
+        waiting = self.issue(1)
+        waiting["pr"] = {"url": "https://github.com/o/r/pull/1", "number": 1,
+                         "head": "h1", "is_draft": False, "mergeable": "MERGEABLE",
+                         "ci": "pending"}
+        snap = self.snapshot([waiting], board_counts={"Ready": 0, "Backlog": 0})
+        sleeps = []
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            outcome = run_queue.wait_for_ready(
+                lambda: snap, deadline_time=1240.0, interval=60, reason="ci",
+                sleep=lambda seconds: sleeps.append(seconds),
+                now=lambda: 1000 + len(sleeps) * 60)
+        self.assertEqual(outcome, "deadline")
+        text = out.getvalue()
+        self.assertIn("pending CI on https://github.com/o/r/pull/1", text)
+        self.assertNotIn("no executable action", text)
+
+    def test_ci_wait_ends_at_the_cap_not_the_deadline(self):
+        # #539: the cap returns its own stop reason, so a never-green check
+        # ends the run before the run deadline.
+        empty = self.snapshot([], board_counts={"Ready": 0, "Backlog": 82})
+        clock = [1000.0]
+
+        def sleep(seconds):
+            clock[0] += seconds
+
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            outcome = run_queue.wait_for_ready(
+                lambda: empty, deadline_time=100000.0, interval=60, timeout=120,
+                sleep=sleep, now=lambda: clock[0])
+        self.assertEqual(outcome, "ci wait cap")
+        self.assertIn("poll 1", out.getvalue())
 
 
 class RiskObservationTests(unittest.TestCase):
