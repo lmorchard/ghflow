@@ -74,6 +74,8 @@ The answer settles direction. Now finish the issue in this session:
 
 There is no fourth outcome. An issue that leaves the session still unspecified is a session that did not finish.
 
+When the issue is a runner delivery stopped for a person, the release is two facts that must agree: the `## Release` record that authorizes resumption, and the `triage:needs-attention` label that gates selection. The runner performs the label swap itself when it observes a valid record, so posting the record is enough ([Action records and releases](../shared/triage-labels.md#action-records-and-releases)). Do not leave a released issue under the label and expect the next run to select it; a label without a record, or a record the runner could not read, still refuses selection, and the run's no-action message names the command that swaps the label.
+
 **If the evidence fails to verify**, do not apply `triage:ready` and do not go back to `needs-attention`. Remove the label and leave the issue `untriaged`, with a comment naming each citation that did not resolve. That is a retry, not a question for the user, and the next autonomous pass will pick it up.
 
 If the answer opens genuinely new technical work that could not have been foreseen, that is a new issue — file it `untriaged` and close this one out. Do not chain the session.

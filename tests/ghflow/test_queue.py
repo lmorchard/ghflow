@@ -3,6 +3,7 @@
 import contextlib
 import io
 import json
+import hashlib
 import os
 import shlex
 import shutil
@@ -35,7 +36,7 @@ from ghflow_core.park import park_delivery
 from ghflow_core.pr import pr_body, pr_comment, pr_create, pr_ready, pr_review_post
 from ghflow_core.review import review_inspect, review_verdict
 from ghflow_core.scheduling import triage
-from ghflow_core.scheduling.triage import (triage_bucket, triage_citation_scan, triage_citations,
+from ghflow_core.scheduling.triage import (triage_brief, triage_bucket, triage_citation_scan, triage_citations,
                                            triage_edit_edge, triage_list, triage_open_children,
                                            triage_status, triage_verify_citations)
 from ghflow_core.pr import parse_pr
@@ -393,6 +394,40 @@ class FakeTriageStatusGh:
         raise AssertionError(f"unexpected call {args}")
 
 
+class FakeBriefGh:
+    """Serve the triage brief issue query and the derived status query for one issue."""
+
+    def __init__(self, issue=None, status_issue=None, error=None):
+        self.issue = issue if issue is not None else brief_issue()
+        self.status_issue = status_issue if status_issue is not None else triage_status_issue()
+        self.error = error
+        self.calls = []
+
+    def __call__(self, args):
+        self.calls.append(args)
+        if self.error:
+            raise GhError(self.error)
+        query = next((str(a) for a in args if str(a).startswith("query=")), "")
+        if "last: 50" in query:
+            return {"data": {"repository": {"issue": self.status_issue}}}
+        return {"data": {"repository": {"issue": self.issue}}}
+
+
+class FakeBriefComments:
+    """Return the issue comments, or raise as a failed page read."""
+
+    def __init__(self, comments=None, error=None):
+        self.comments = comments or []
+        self.error = error
+        self.calls = []
+
+    def __call__(self, path):
+        self.calls.append(path)
+        if self.error:
+            raise GhError(self.error)
+        return list(self.comments)
+
+
 class FakeEdgeGh:
     """Serve the issue-id lookup, the blocked-by mutation, and the status re-read."""
 
@@ -601,6 +636,85 @@ class TriageStatusTests(unittest.TestCase):
         result, _ = triage_status("o/r", 7, gh=gh)
         self.assertEqual(result["attempts"], 2)
 
+    def test_the_comment_thread_is_reported_with_a_count_and_the_newest(self):
+        """A pass must see whether the thread holds anything before it classifies.
+
+        decafclaw#2585 carried its whole spec in two comments while the body
+        asked for a design exercise. The status now reports the thread cheaply,
+        so a pass reads it rather than guessing whether there is anything to read.
+        """
+        gh = FakeTriageStatusGh(triage_status_issue(
+            comments=[triage_comment("An earlier placeholder.", author="someone",
+                                     created_at="2026-11-30T00:00:00Z", url="c/0"),
+                      triage_comment("Spec: one trigger, a two-detent sheet.", author="lmorchard",
+                                     created_at="2026-12-01T00:00:00Z", url="c/1")]))
+        result, _ = triage_status("o/r", 7, gh=gh)
+        self.assertEqual(result["comments"]["total"], 2)
+        self.assertEqual(result["comments"]["non_assessment"], 2)
+        self.assertEqual(result["comments"]["newest"]["author"], "lmorchard")
+        self.assertEqual(result["comments"]["newest"]["created_at"], "2026-12-01T00:00:00Z")
+        self.assertEqual(result["comments"]["newest"]["url"], "c/1")
+
+    def test_an_assessment_comment_is_not_counted_as_thread_input(self):
+        """Only non-assessment comments are the thread a pass must read.
+
+        Counting the pass's own assessment as input would make a threadless issue
+        look like it carried discussion, and would hide a spec that was never read.
+        """
+        gh = FakeTriageStatusGh(triage_status_issue(
+            comments=[triage_comment("Spec in a comment.", author="lmorchard", url="c/1"),
+                      triage_comment("## Triage assessment\n\nmodel=m/x\n"
+                                     "inputs=body comments=1 spec=yes\n\nFindings.", url="c/2")]))
+        result, _ = triage_status("o/r", 7, gh=gh)
+        self.assertEqual(result["comments"]["total"], 2)
+        self.assertEqual(result["comments"]["non_assessment"], 1)
+        self.assertEqual(result["comments"]["newest"]["author"], "lmorchard")
+
+    def test_an_issue_with_no_comments_reports_an_empty_thread(self):
+        gh = FakeTriageStatusGh(triage_status_issue())
+        result, _ = triage_status("o/r", 7, gh=gh)
+        self.assertEqual(result["comments"], {"total": 0, "non_assessment": 0, "newest": None})
+
+    def test_the_2585_shape_reports_the_spec_comment_so_ready_is_reachable(self):
+        """Regression: the body asks for a design exercise; the spec is in a comment.
+
+        On decafclaw#2585 three passes asked a question the comments had already
+        settled. The thread is now an explicit input, so the deterministic status
+        surfaces the spec comment before any classification runs: a pass that
+        reads it can classify ready and cite the comment instead of re-asking.
+        """
+        gh = FakeTriageStatusGh(triage_status_issue(
+            comments=[triage_comment(
+                "Design spec: single trigger, two-detent sheet, #wiki-main bar, 100% canvas.",
+                author="lmorchard", created_at="2026-12-02T00:00:00Z", url="c/1")]))
+        result, status = triage_status("o/r", 7, gh=gh)
+        self.assertEqual(status, 0)
+        self.assertEqual(result["comments"]["non_assessment"], 1)
+        self.assertEqual(result["comments"]["newest"]["url"], "c/1")
+        self.assertTrue(result["next_step"]["eligible"])
+
+    def test_an_assessment_records_what_it_read_in_an_inputs_line(self):
+        body = ("## Triage assessment\n\nmodel=m/x\nprompt=p-1\n"
+                "inputs=body comments=2 spec=yes\n\nFindings.")
+        gh = FakeTriageStatusGh(triage_status_issue(
+            labels=("triage:needs-attention",), comments=[triage_comment(body)]))
+        result, _ = triage_status("o/r", 7, gh=gh)
+        self.assertEqual(result["assessment"]["inputs"], "body comments=2 spec=yes")
+        self.assertTrue(result["assessment"]["inputs_recorded"])
+
+    def test_an_assessment_without_an_inputs_line_is_reported_incomplete(self):
+        """The same way a missing ``model=`` makes an assessment unreadable.
+
+        Without the line a later reader cannot tell a thin assessment from one
+        that read the thread and found nothing.
+        """
+        body = "## Triage assessment\n\nmodel=m/x\n\nFindings."
+        gh = FakeTriageStatusGh(triage_status_issue(
+            labels=("triage:needs-attention",), comments=[triage_comment(body)]))
+        result, _ = triage_status("o/r", 7, gh=gh)
+        self.assertIsNone(result["assessment"]["inputs"])
+        self.assertFalse(result["assessment"]["inputs_recorded"])
+
     def test_failing_evidence_makes_the_issue_ineligible(self):
         body = ("## Triage assessment\n\nmodel=m/x\n\n"
                 "The behavior lives in `src/r/does_not_exist.py` at deadbee.")
@@ -723,6 +837,108 @@ class TriageStatusTests(unittest.TestCase):
             self.assertNotIn("edit", call[:2], f"no edit: {call}")
             self.assertNotIn("close", call[:2], f"no close: {call}")
             self.assertNotIn("delete", call[:2], f"no delete: {call}")
+
+
+class TriageBriefTests(unittest.TestCase):
+    """The deterministic issue+comments bundle (#556)."""
+
+    def brief(self, tmp, comments, issue=None, status_issue=None, gh_error=None, comment_error=None, name="brief.md"):
+        gh = FakeBriefGh(issue=issue, status_issue=status_issue, error=gh_error)
+        paginated = FakeBriefComments(comments=comments, error=comment_error)
+
+        def facts_reader():
+            return {"checkout": {"head": "a" * 40},
+                    "repository": {"default_branch": "main", "origin_default_head": "b" * 40},
+                    "project_facts": {"path": ".ghflow/project.md", "present": True}}, 0
+
+        out = Path(tmp) / name
+        result, status = triage_brief("o/r", 7, out, gh=gh, gh_paginated=paginated, facts_reader=facts_reader)
+        return result, status, out
+
+    def test_writes_the_body_and_every_comment_in_creation_order(self):
+        tmp = Path(tempfile.mkdtemp())
+        comments = [brief_comment("First note.", author="alice", created_at="2026-11-02T00:00:00Z",
+                                  url="https://github.com/o/r/issues/7#issuecomment-1", cid=1),
+                    brief_comment("Second note.", author="bob", created_at="2026-11-03T00:00:00Z",
+                                  url="https://github.com/o/r/issues/7#issuecomment-2", cid=2)]
+        result, status, out = self.brief(tmp, comments)
+        self.assertEqual(status, 0, result["errors"])
+        text = out.read_text()
+        self.assertLess(text.index("First note."), text.index("Second note."))
+        for value in ("alice", "bob", "https://github.com/o/r/issues/7#issuecomment-1",
+                      "https://github.com/o/r/issues/7#issuecomment-2",
+                      "The problem as the author first wrote it."):
+            self.assertIn(value, text)
+        # The sidecar carries the same comment data as the Markdown.
+        sidecar = json.loads((tmp / "brief.json").read_text())
+        self.assertEqual([c["body"] for c in sidecar["comments"]], ["First note.", "Second note."])
+        self.assertEqual([c["author"] for c in sidecar["comments"]], ["alice", "bob"])
+        self.assertEqual([c["url"] for c in sidecar["comments"]],
+                         ["https://github.com/o/r/issues/7#issuecomment-1",
+                          "https://github.com/o/r/issues/7#issuecomment-2"])
+
+    def test_the_spec_in_a_comment_reaches_the_bundle(self):
+        """decafclaw#2585 carried its whole spec in a comment while the body asked for a design exercise."""
+        tmp = Path(tempfile.mkdtemp())
+        spec = "Spec: one trigger, a two-detent sheet. Read this comment, not the body."
+        url = "https://github.com/o/r/issues/7#issuecomment-2585"
+        result, status, out = self.brief(tmp, [brief_comment(spec, author="lmorchard", url=url, cid=2585)])
+        self.assertEqual(status, 0, result["errors"])
+        text = out.read_text()
+        self.assertIn(spec, text)
+        self.assertIn(url, text)
+
+    def test_an_assessment_comment_is_marked_as_prior_agent_output(self):
+        """The bundle must not present its own prior output as reporter intent."""
+        tmp = Path(tempfile.mkdtemp())
+        comments = [brief_comment("Spec in a comment.", author="lmorchard", url=".../issues/7#issuecomment-1", cid=1),
+                    brief_comment("## Triage assessment\n\nmodel=m/x\n\nVerdict.", author="MokaGnome",
+                                  url=".../issues/7#issuecomment-2", cid=2)]
+        result, status, out = self.brief(tmp, comments)
+        self.assertEqual(status, 0, result["errors"])
+        sidecar = json.loads((tmp / "brief.json").read_text())
+        self.assertFalse(sidecar["comments"][0]["assessment"])
+        self.assertTrue(sidecar["comments"][1]["assessment"])
+        self.assertIn("not reporter intent", out.read_text())
+
+    def test_a_failed_page_read_writes_no_bundle_and_names_the_part(self):
+        tmp = Path(tempfile.mkdtemp())
+        result, status, out = self.brief(tmp, [], comment_error="the comments page failed")
+        self.assertEqual(status, 2)
+        self.assertEqual(result["errors"][0]["part"], "comments")
+        self.assertIn("the comments page failed", result["errors"][0]["error"])
+        self.assertFalse(out.exists())
+        self.assertFalse((tmp / "brief.json").exists())
+
+    def test_two_runs_over_an_unchanged_issue_are_byte_identical(self):
+        tmp = Path(tempfile.mkdtemp())
+        comments = [brief_comment("A note.", created_at="2026-11-02T00:00:00Z")]
+        result, status, out = self.brief(tmp, comments)
+        self.assertEqual(status, 0, result["errors"])
+        first_markdown = out.read_bytes()
+        first_sidecar = (tmp / "brief.json").read_bytes()
+        result, status, _ = self.brief(tmp, comments)
+        self.assertEqual(status, 0, result["errors"])
+        self.assertEqual(out.read_bytes(), first_markdown)
+        self.assertEqual((tmp / "brief.json").read_bytes(), first_sidecar)
+        self.assertEqual(result["sha256"], hashlib.sha256(first_markdown).hexdigest())
+
+    def test_the_bundle_carries_the_board_fields_and_the_base_revision(self):
+        tmp = Path(tempfile.mkdtemp())
+        issue = brief_issue(projectItems={"nodes": [{"project": {"number": 12, "owner": {"login": "o"}},
+                                                     "status": {"name": "Ready"}, "priority": {"name": "P1"},
+                                                     "size": {"name": "XS"}}]},
+                            blockedBy={"nodes": [{"number": 11, "state": "OPEN", "url": "u/11", "title": "Blocker"}]},
+                            subIssues={"totalCount": 2, "nodes": [{"number": 8, "state": "OPEN", "url": "u/8", "title": "c"},
+                                                                  {"number": 9, "state": "CLOSED", "url": "u/9", "title": "c"}]})
+        result, status, out = self.brief(tmp, [], issue=issue)
+        self.assertEqual(status, 0, result["errors"])
+        text = out.read_text()
+        self.assertIn("o/12: Status=Ready Priority=P1 Size=XS", text)
+        self.assertIn("origin/main at " + "b" * 40, text)
+        self.assertIn(".ghflow/project.md", text)
+        self.assertIn("#11 OPEN u/11 (open)", text)
+        self.assertIn("total: 2, open: 1, closed: 1", text)
 
 
 class TriageParkedParentTests(unittest.TestCase):
@@ -892,6 +1108,17 @@ class TriageCitationExtractionTests(unittest.TestCase):
                 "The retry loop is at `ghflow_core/replan.py`.")
         keys = [(item["kind"], item["citation"]) for item in triage_citations(body)]
         self.assertEqual(keys, [("path", "ghflow_core/replan.py")])
+
+    def test_the_inputs_line_is_metadata_not_a_citation(self):
+        """``inputs=`` records what was read; its tokens are not evidence (#555).
+
+        The line repeats the count and a spec flag, and a pass may name the files
+        it consulted there. Those are provenance, not claims about the code.
+        """
+        body = ("model=m/x\ninputs=body comments=2 spec=no `ghflow_core/replan.py`\n\n"
+                "A finding with nothing else to resolve.\n")
+        keys = [(item["kind"], item["citation"]) for item in triage_citations(body)]
+        self.assertEqual(keys, [])
 
     def test_only_the_evidence_section_is_scanned_for_citations(self):
         body = ("### Triage assessment\n\nmodel=m/x\n\n"

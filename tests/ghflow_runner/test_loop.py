@@ -3250,6 +3250,11 @@ class OneActionDispatchTests(unittest.TestCase):
                       "wait-ci: CI is pending or unread; waiting is not executable", output)
         self.assertIn("no executable action: https://github.com/o/r/issues/2: "
                       "carries triage:needs-attention; a person must release it", output)
+        # #540: the refusal is not opaque about the release mechanism. It names
+        # the exact command that swaps the label when no release record exists.
+        self.assertIn("ghflow exec -- gh issue edit https://github.com/o/r/issues/2 "
+                      "--remove-label triage:needs-attention --add-label triage:ready",
+                      output)
         decisions = [check for check in created["monitor"].checks
                      if check["name"] == "scheduler_decision"]
         self.assertEqual(len(decisions), 2, "one monitor entry per skipped issue")
@@ -3275,6 +3280,45 @@ class OneActionDispatchTests(unittest.TestCase):
         ret, output, steps, merged, _ = self.run_main(
             [self.snapshot([self.issue(1)]), self.snapshot([])])
         self.assertEqual([step for _, step in steps], ["implement-issue"])
+        self.assertNotIn("## No-action reasons", output)
+
+    def test_a_release_record_makes_an_attention_issue_selectable(self):
+        # #540: a person's `## Release` record and the label gate disagreed; the
+        # run parked the issue anyway. The runner now honours the record, swaps
+        # the label the person used to edit by hand, and names who released it
+        # and when in the run log.
+        release = {"url": "https://github.com/o/r/issues/904#issuecomment-20",
+                   "body": runner_records.format_release(
+                       "https://github.com/o/r/issues/904#issuecomment-19",
+                       "Les authorized one more bounded cycle", "review-changes"),
+                   "author": {"login": "lmorchard"},
+                   "createdAt": "2026-12-18T06:49:00Z"}
+
+        def cli(*args, cwd=None):
+            if "view" in args and "comments" in args:
+                return {"comments": [release]}, 0
+            if "view" in args and "labels" in args:
+                return {"labels": [{"name": "triage:ready"}]}, 0
+            return {}, 0
+
+        draft = self.pr(11, draft=True, verdict=None)
+        blocked = self.snapshot([self.issue(904, status="In review",
+                                           labels=["triage:needs-attention"],
+                                           pr=draft)])
+        freed = self.snapshot([self.issue(904, status="In review", pr=draft)])
+        created = {}
+        with self.capture_monitor(created):
+            ret, output, steps, merged, _ = self.run_main(
+                [blocked, freed, self.snapshot([])], cli=cli)
+        self.assertEqual(ret, 0)
+        self.assertEqual([step for _, step in steps], ["review-changes"],
+                         "a released attention issue is selected, not parked")
+        self.assertIn("released attention park https://github.com/o/r/issues/904", output)
+        self.assertIn("by lmorchard at 2026-12-18T06:49:00Z", output)
+        checks = [check for check in created["monitor"].checks
+                  if check["name"] == "attention_release"]
+        self.assertEqual(len(checks), 1, "the release is one monitor entry")
+        self.assertEqual(checks[0]["evidence"]["author"], "lmorchard")
         self.assertNotIn("## No-action reasons", output)
 
     def test_completion_guard_stops_fresh_work_when_drafts_pile_up(self):
@@ -4891,6 +4935,98 @@ class ClearAgentErrorTests(unittest.TestCase):
         self.assertFalse(run_queue.clear_agent_error(
             self.URL, ["triage:agent-error"], cli_fn=run_cli))
         self.assertEqual(len(calls), 1)
+
+
+class AttentionReleaseTests(unittest.TestCase):
+    """A person's release record clears triage:needs-attention (#540)."""
+
+    URL = "https://github.com/o/r/issues/904"
+    STOP = "https://github.com/o/r/issues/904#issuecomment-19"
+
+    def record(self, authorization="Les authorized one more bounded cycle",
+               stopped=STOP):
+        return {"url": f"{self.URL}#issuecomment-20",
+                "body": runner_records.format_release(stopped, authorization,
+                                                      "review-changes"),
+                "author": {"login": "lmorchard"},
+                "createdAt": "2026-12-18T06:49:00Z"}
+
+    def cli(self, records=(), labels=("triage:ready",), write_code=0,
+            write_out="", view_code=0):
+        calls = []
+
+        def run_cli(*args, cwd=None):
+            calls.append(args)
+            if "view" in args and "comments" in args:
+                return {"comments": list(records)}, 0
+            if "view" in args and "labels" in args:
+                if view_code:
+                    return write_out, view_code
+                return {"labels": [{"name": name} for name in labels]}, 0
+            if "edit" in args and write_code:
+                return write_out, write_code
+            return {}, 0
+        return run_cli, calls
+
+    def snapshot(self, labels=("triage:needs-attention",)):
+        return {"issues": [{"repo": "o/r", "number": 904, "url": self.URL,
+                            "labels": list(labels)}]}
+
+    def test_a_valid_release_swaps_the_label_and_names_the_releaser(self):
+        run_cli, calls = self.cli(records=[self.record()])
+        entries, released = run_queue.release_released_attention(
+            self.snapshot(), cli_fn=run_cli)
+        self.assertTrue(released)
+        self.assertEqual(entries[0]["author"], "lmorchard")
+        self.assertEqual(entries[0]["created_at"], "2026-12-18T06:49:00Z")
+        self.assertNotIn("error", entries[0])
+        edit = next(call for call in calls if "edit" in call)
+        self.assertIn("--remove-label", edit)
+        self.assertIn("triage:needs-attention", edit)
+        self.assertIn("--add-label", edit)
+        self.assertIn("triage:ready", edit)
+
+    def test_a_malformed_release_does_not_touch_the_label(self):
+        # A release that names no stopped action and no authorization is not a
+        # release, so a half-written draft never frees the issue.
+        run_cli, calls = self.cli(records=[self.record(authorization="unknown")])
+        entries, released = run_queue.release_released_attention(
+            self.snapshot(), cli_fn=run_cli)
+        self.assertFalse(released)
+        self.assertEqual(entries, [])
+        self.assertEqual([call for call in calls if "edit" in call], [])
+
+    def test_an_issue_without_the_attention_label_is_never_read(self):
+        run_cli, calls = self.cli(records=[self.record()])
+        entries, released = run_queue.release_released_attention(
+            self.snapshot(labels=("triage:ready",)), cli_fn=run_cli)
+        self.assertFalse(released)
+        self.assertEqual(entries, [])
+        self.assertEqual(calls, [])
+
+    def test_a_failed_label_write_is_reported(self):
+        run_cli, _ = self.cli(records=[self.record()], write_code=1,
+                              write_out="HTTP 502")
+        entries, released = run_queue.release_released_attention(
+            self.snapshot(), cli_fn=run_cli)
+        self.assertFalse(released)
+        self.assertIn("exit 1", entries[0]["error"])
+
+    def test_a_readback_that_keeps_the_label_is_reported(self):
+        run_cli, _ = self.cli(records=[self.record()],
+                              labels=("triage:needs-attention",))
+        entries, released = run_queue.release_released_attention(
+            self.snapshot(), cli_fn=run_cli)
+        self.assertFalse(released)
+        self.assertIn("read-back", entries[0]["error"])
+
+    def test_a_read_failure_is_reported_and_never_releases(self):
+        def run_cli(*args, cwd=None):
+            return {"error": "HTTP 502"}, 1
+        entries, released = run_queue.release_released_attention(
+            self.snapshot(), cli_fn=run_cli)
+        self.assertFalse(released)
+        self.assertIn("issue comment read failed", entries[0]["error"])
 
 
 class StateCacheDispatchTests(unittest.TestCase):

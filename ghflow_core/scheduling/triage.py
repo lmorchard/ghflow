@@ -8,7 +8,9 @@ board read and field reader as explicit dependencies, so this module never
 imports the script entrypoint.
 """
 
+import hashlib
 import json
+import os
 import re
 from pathlib import Path
 
@@ -330,6 +332,10 @@ TRIAGE_ASSESSMENT_HEADING = re.compile(r"^#{1,6}\s*Triage assessment\s*$", re.IG
 TRIAGE_DEFINITION_HEADING = re.compile(r"^#{1,6}\s*Triage definition\s*$", re.IGNORECASE | re.MULTILINE)
 TRIAGE_MODEL_LINE = re.compile(r"^model=(\S+)\s*$", re.MULTILINE)
 TRIAGE_PROMPT_LINE = re.compile(r"^prompt=(.+?)\s*$", re.MULTILINE)
+# ``inputs=`` records what a pass read before it classified: the body, the
+# comment thread, and whether a spec-or-decision comment was found (#555). It is
+# prose on one line, so the value runs to the end of the line.
+TRIAGE_INPUTS_LINE = re.compile(r"^inputs=(.+?)\s*$", re.MULTILINE)
 TRIAGE_ATTEMPT_LABEL = re.compile(r"^triage:attempt-(\d+)$")
 
 # Ordered refinement states. `none` means no triage label at all.
@@ -387,9 +393,41 @@ def triage_comment_fields(body):
     """Extract the visible metadata lines from a triage comment body."""
     model = TRIAGE_MODEL_LINE.search(body or "")
     prompt = TRIAGE_PROMPT_LINE.search(body or "")
+    inputs = TRIAGE_INPUTS_LINE.search(body or "")
     return {
         "model": model.group(1) if model else None,
         "prompt_version": prompt.group(1) if prompt else None,
+        "inputs": inputs.group(1) if inputs else None,
+    }
+
+
+def triage_thread(comments):
+    """Summarise the comment thread a pass must read before it classifies.
+
+    The thread is an explicit input (#555): a design spec, a decision, or a plan
+    recorded in a comment supersedes a body that predates it, and a pass that
+    never fetched the comments reads the spec as an open question. This reports
+    the cheap facts that make the thread visible before any assessment runs: how
+    many comments the status query returned and which of them is newest.
+
+    Assessment comments are not input — they are the pass's own output. Counting
+    them would make a threadless issue look like it carried discussion and would
+    hide a spec that was never read, so they are excluded. The newest comment is
+    taken from the position GitHub returns (oldest first), matching
+    ``triage_park``.
+    """
+    nodes = [comment for comment in comments or [] if isinstance(comment, dict)]
+    thread = [comment for comment in nodes
+              if not TRIAGE_ASSESSMENT_HEADING.search(comment.get("body") or "")]
+    newest = thread[-1] if thread else None
+    return {
+        "total": len(nodes),
+        "non_assessment": len(thread),
+        "newest": {
+            "url": newest.get("url"),
+            "author": (newest.get("author") or {}).get("login"),
+            "created_at": newest.get("createdAt"),
+        } if newest else None,
     }
 
 
@@ -604,7 +642,7 @@ QUALIFIED_COMMIT = re.compile(r"\b[\w.-]+/[\w.-]+@([0-9a-f]{7,40})\b")
 # A prompt version such as ``ghflow-sweep-triage-2026-12-16-f6ec406`` carries a
 # seven-hex stamp that is a commit in another repository, so the line must come
 # off before any citation regex runs (#557).
-METADATA_LINE = re.compile(r"^[ \t]*(?:model|prompt)=.*$", re.IGNORECASE | re.MULTILINE)
+METADATA_LINE = re.compile(r"^[ \t]*(?:model|prompt|inputs)=.*$", re.IGNORECASE | re.MULTILINE)
 # Evidence lives under the assessment's ``**Evidence:**`` heading, which the
 # template mandates. Prose is not citation-checked
 # (references/shared/triage-state.md), so extraction is scoped to that section
@@ -821,10 +859,12 @@ def triage_status(repo, number, verify_evidence=False, gh=run_gh, git=None):
                 "created_at": assessment.get("createdAt"),
                 "author": (assessment.get("author") or {}).get("login"),
                 "stale": triage_assessment_stale(assessment, updated_at, comments),
+                "inputs_recorded": bool(TRIAGE_INPUTS_LINE.search(assessment.get("body") or "")),
                 **triage_comment_fields(assessment.get("body")),
             } if assessment else None),
             definition=({"url": definition.get("url"),
                          "created_at": definition.get("createdAt")} if definition else None),
+            comments=triage_thread(comments),
             blockers=blockers,
             children=children,
         )
@@ -840,6 +880,296 @@ def triage_status(repo, number, verify_evidence=False, gh=run_gh, git=None):
         result["errors"].append({"part": "triage_status", "error": str(error)})
         return result, 2
     result["complete"] = True
+    return result, 0
+
+
+# The deterministic issue+comments bundle (#556). The issue node query reads
+# what a triage pass would otherwise re-fetch by hand: the body with its
+# timestamps, the labels, the native edges, the child rollup, and the board
+# Status, Priority, and Size. The comments come from the paginated REST reader
+# below, not this query, so every page is slurped and validated before any file
+# is written.
+BRIEF_QUERY = """query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    issue(number: $number) {
+      number url title state body createdAt updatedAt
+      labels(first: 100) { nodes { name } }
+      blockedBy(first: 100) { nodes { number state url title } }
+      blocking(first: 100) { nodes { number state url title } }
+      subIssues(first: 100) { totalCount nodes { number state url title } }
+      projectItems(first: 50) {
+        nodes {
+          project { number owner { ... on User { login } ... on Organization { login } } }
+          status: fieldValueByName(name: "Status") { ... on ProjectV2ItemFieldSingleSelectValue { name } }
+          priority: fieldValueByName(name: "Priority") { ... on ProjectV2ItemFieldSingleSelectValue { name } }
+          size: fieldValueByName(name: "Size") { ... on ProjectV2ItemFieldSingleSelectValue { name } }
+        }
+      }
+    }
+  }
+}"""
+
+# The sidecar schema tag, so a reader can tell which shape it holds.
+BRIEF_SCHEMA = "ghflow-triage-brief/1"
+
+
+def _brief_field(node, key):
+    """Return a single-select project field's name from an issue project item."""
+    value = node.get(key)
+    return value.get("name") if isinstance(value, dict) else None
+
+
+def triage_brief_board(project_items):
+    """Normalise an issue's board membership into Status, Priority, and Size.
+
+    An issue can belong to more than one board, and GitHub's node order is not a
+    promise, so the items are sorted by project and status. The result is stable
+    across runs, which is what lets two bundles for an unchanged issue be
+    byte-identical.
+    """
+    nodes = (project_items or {}).get("nodes") or []
+    items = []
+    for node in nodes:
+        if not isinstance(node, dict):
+            continue
+        project = node.get("project") or {}
+        owner = (project.get("owner") or {}).get("login")
+        number = project.get("number")
+        name = f"{owner}/{number}" if owner and isinstance(number, int) else None
+        items.append({"project": name, "status": _brief_field(node, "status"),
+                      "priority": _brief_field(node, "priority"), "size": _brief_field(node, "size")})
+    return sorted(items, key=lambda item: (item["project"] or "", item["status"] or ""))
+
+
+def triage_brief_comments(repo, number, gh_paginated):
+    """Read every top-level comment of one issue, page by page, and validate each.
+
+    The REST endpoint returns comments oldest first, so this list is creation
+    order. Every field the bundle renders is validated, so a malformed comment
+    fails the whole read rather than producing a bundle with a blank author. The
+    same validators ``observe.read_comments`` applies to a PR comment are used
+    here, so the issue reader and the PR reader agree on what a comment is.
+
+    ``assessment`` and ``definition`` mark the pass's own prior output, so the
+    bundle cannot present an earlier assessment as reporter intent.
+    """
+    items = response_type(gh_paginated(f"repos/{repo}/issues/{number}/comments"), list,
+                          "The issue comments")
+    comments = []
+    for item in items:
+        response_type(item, dict, "A comment")
+        response_integer(item["id"], "A comment id")
+        user = item.get("user")
+        if user is not None:
+            response_type(user, dict, "A comment user")
+            response_string(user["login"], "A comment author")
+        for name in ("created_at", "html_url"):
+            response_string(item.get(name), f"A comment {name}", nullable=True)
+        response_string(item.get("body"), "A comment body", nullable=True, empty=True)
+        body = item.get("body") or ""
+        comments.append({
+            "id": item["id"],
+            "author": user.get("login") if user is not None else None,
+            "created_at": item.get("created_at"),
+            "url": item.get("html_url"),
+            "body": body,
+            "assessment": bool(TRIAGE_ASSESSMENT_HEADING.search(body)),
+            "definition": bool(TRIAGE_DEFINITION_HEADING.search(body)),
+        })
+    return comments
+
+
+def triage_brief_context(facts_reader=None):
+    """Read the base revision and project facts path the bundle must carry.
+
+    The brief is self-contained: a session should not have to fetch the base SHA
+    or find the facts file itself. A facts read that fails yields nulls rather
+    than a partial claim, and the bundle still names the issue and its thread.
+    """
+    if facts_reader is None:
+        facts_reader = facts.project_facts
+    try:
+        info, _ = facts_reader()
+    except (GhError, OSError, json.JSONDecodeError, TypeError, KeyError, ValueError) as error:
+        return {"base_sha": None, "default_branch": None, "checkout_head": None,
+                "facts_path": None, "error": str(error)}
+    checkout = info.get("checkout") or {}
+    repository = info.get("repository") or {}
+    project = info.get("project_facts") or {}
+    return {
+        "base_sha": repository.get("origin_default_head") or checkout.get("head"),
+        "default_branch": repository.get("default_branch"),
+        "checkout_head": checkout.get("head"),
+        "facts_path": project.get("path") if project.get("present") else None,
+    }
+
+
+def triage_brief_markdown(brief):
+    """Render the bundle as Markdown for the model, bodies verbatim."""
+    issue = brief["issue"]
+    context = brief["context"]
+    status = brief["status"]
+    next_step = status.get("next_step") or {}
+    lines = [
+        f"# Triage brief: {issue['repo']}#{issue['number']}",
+        "",
+        f"- Issue: {issue['url']}",
+        f"- Title: {issue['title']}",
+        f"- State: {issue['state']}",
+        f"- Created: {issue['created_at']}",
+        f"- Updated: {issue['updated_at']}",
+        f"- Labels: {', '.join(issue['labels']) if issue['labels'] else 'none'}",
+    ]
+    if context.get("base_sha"):
+        lines.append(f"- Base: origin/{context.get('default_branch') or 'default'} at {context['base_sha']}")
+    if context.get("facts_path"):
+        lines.append(f"- Project facts: {context['facts_path']}")
+    lines.append(f"- Derived stage: {status.get('stage')}; bucket: {status.get('bucket') or 'none'}")
+    lines.append(f"- Next step: eligible={str(bool(next_step.get('eligible'))).lower()} \u2014 {next_step.get('reason')}")
+
+    lines += ["", "## Board fields"]
+    if brief["board"]:
+        for item in brief["board"]:
+            lines.append(f"- {item['project']}: Status={item['status']} Priority={item['priority']} Size={item['size']}")
+    else:
+        lines.append("- none")
+
+    lines += ["", "## Blocked by"]
+    edges = brief["blocked_by"].get("blockers") or []
+    if edges:
+        open_numbers = {edge["issue"] for edge in brief["blocked_by"].get("open") or []}
+        for edge in edges:
+            state = "open" if edge["issue"] in open_numbers else "cleared"
+            lines.append(f"- #{edge['issue']} {edge['state']} {edge['url']} ({state})")
+    else:
+        lines.append("- none")
+
+    children = brief["children"]
+    lines += ["", "## Sub-issues",
+              f"- total: {children.get('total')}, open: {len(children.get('open') or [])}, "
+              f"closed: {children.get('closed_count')}"]
+
+    lines += ["", "## Body", "", issue["body"]]
+
+    comments = brief["comments"]
+    lines += ["", f"## Comments ({len(comments)})"]
+    for index, comment in enumerate(comments, start=1):
+        marker = ""
+        if comment["assessment"]:
+            marker = " \u2014 assessment"
+        elif comment["definition"]:
+            marker = " \u2014 definition"
+        lines += ["", f"### Comment {index}{marker}: {comment['author']} at {comment['created_at']}",
+                  comment["url"]]
+        if comment["assessment"]:
+            lines.append("> Marked as an assessment: prior agent output, not reporter intent.")
+        lines += ["", comment["body"]]
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def triage_brief_write(markdown_path, sidecar_path, markdown, sidecar):
+    """Write both bundle files, or neither.
+
+    Each file lands through a sibling temporary path and a rename, so a reader
+    never sees a half-written bundle. A truncated bundle is the failure this
+    whole command exists to prevent: a pass that classified from partial history
+    cannot be told from one that read the whole thread.
+    """
+    markdown_path.parent.mkdir(parents=True, exist_ok=True)
+    sidecar_path.parent.mkdir(parents=True, exist_ok=True)
+    temp_markdown = markdown_path.with_name(markdown_path.name + ".tmp")
+    temp_sidecar = sidecar_path.with_name(sidecar_path.name + ".tmp")
+    try:
+        temp_markdown.write_text(markdown, encoding="utf-8")
+        temp_sidecar.write_text(sidecar, encoding="utf-8")
+        os.replace(temp_markdown, markdown_path)
+        os.replace(temp_sidecar, sidecar_path)
+    except OSError:
+        for temp in (temp_markdown, temp_sidecar):
+            try:
+                temp.unlink()
+            except OSError:
+                pass
+        raise
+
+
+def triage_brief(repo, number, out, gh=run_gh, gh_paginated=transport.run_gh_paginated, facts_reader=None):
+    """Write one deterministic issue+comments bundle: Markdown plus a JSON sidecar.
+
+    Complete or empty, like the board read: every comment page is slurped and
+    validated, the issue node is validated, and the derived status is read
+    through ``triage_status``. Any failed part returns no files and a non-zero
+    exit naming the part, so a partial history is never presented as the whole
+    thread. An unchanged issue produces byte-identical files, so two runs can be
+    diffed and an ``inputs=`` line can cite the hash.
+    """
+    markdown_path = Path(out)
+    sidecar_path = markdown_path.with_suffix(".json")
+    result = {"issue": f"{repo}#{number}", "repo": repo, "number": number,
+              "markdown": str(markdown_path), "sidecar": str(sidecar_path),
+              "complete": False, "errors": []}
+    try:
+        if "/" not in repo:
+            raise ValueError("the issue repository must be OWNER/NAME.")
+        owner, name = repo.split("/", 1)
+        data = response_type(gh(["api", "graphql", "-f", f"query={BRIEF_QUERY}",
+                                 "-f", f"owner={owner}", "-f", f"name={name}",
+                                 "-F", f"number={number}"]), dict, "The brief response")
+        if data.get("errors"):
+            raise ValueError(f"The brief query has GraphQL errors: {data['errors']}")
+        repository = response_type(response_type(data.get("data"), dict, "The brief data").get("repository"),
+                                   dict, "The repository")
+        issue = response_type(repository.get("issue"), dict, "The issue")
+        issue_number = response_integer(issue.get("number"), "The issue number")
+        issue_url = response_string(issue.get("url"), "The issue url")
+        title = response_string(issue.get("title"), "The issue title", nullable=True)
+        state = response_string(issue.get("state"), "The issue state")
+        created_at = response_string(issue.get("createdAt"), "The issue createdAt", nullable=True)
+        updated_at = response_string(issue.get("updatedAt"), "The issue updatedAt", nullable=True)
+        body = issue.get("body") or ""
+        response_string(body, "The issue body", empty=True)
+        labels = [label.get("name") for label in (issue.get("labels") or {}).get("nodes") or []
+                  if isinstance(label, dict) and label.get("name")]
+        blocked_by = triage_blockers((issue.get("blockedBy") or {}).get("nodes"))
+        blocking = triage_blockers((issue.get("blocking") or {}).get("nodes"))
+        children = triage_children(issue.get("subIssues"))
+        board = triage_brief_board(issue.get("projectItems"))
+    except (GhError, json.JSONDecodeError, KeyError, TypeError, ValueError) as error:
+        result["errors"].append({"part": "issue", "error": str(error)})
+        return result, 2
+    try:
+        comments = triage_brief_comments(repo, issue_number, gh_paginated)
+    except (GhError, json.JSONDecodeError, KeyError, TypeError, ValueError) as error:
+        result["errors"].append({"part": "comments", "error": str(error)})
+        return result, 2
+    status_result, status_code = triage_status(repo, issue_number, gh=gh)
+    if status_code != 0 or not status_result.get("complete"):
+        result["errors"].extend(status_result.get("errors")
+                                or [{"part": "status", "error": "the derived triage status is incomplete"}])
+        return result, 2
+
+    brief = {
+        "schema": BRIEF_SCHEMA,
+        "issue": {"repo": repo, "number": issue_number, "url": issue_url, "title": title,
+                  "state": state, "created_at": created_at, "updated_at": updated_at,
+                  "body": body, "labels": labels},
+        "comments": comments,
+        "board": board,
+        "blocked_by": blocked_by,
+        "blocking": blocking,
+        "children": children,
+        "status": status_result,
+        "context": triage_brief_context(facts_reader),
+    }
+    markdown = triage_brief_markdown(brief)
+    sidecar = json.dumps(brief, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
+    try:
+        triage_brief_write(markdown_path, sidecar_path, markdown, sidecar)
+    except OSError as error:
+        result["errors"].append({"part": "write", "error": str(error)})
+        return result, 2
+    result.update(complete=True, comments=len(comments),
+                  sha256=hashlib.sha256(markdown.encode("utf-8")).hexdigest())
     return result, 0
 
 

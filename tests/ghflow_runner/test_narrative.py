@@ -392,6 +392,44 @@ class RunNotebookTests(unittest.TestCase):
         notebook.start(target="project o/12")
         self.assertTrue(notebook.available)
 
+    def test_rate_limit_suspends_posting_then_resumes(self):
+        now = [0.0]
+        fake = FakeCli(code=1, out={"available": None, "errors": [
+            {"part": "read", "error": "gh: API rate limit already exceeded for user ID 1."}]})
+        notebook = narrative.RunNotebook(fake, print_fn=lambda *a: None, clock=lambda: now[0])
+        notebook.start(target="project o/12")
+        self.assertEqual(len(fake.calls), 1)
+        self.assertTrue(notebook.available)
+        notebook.step("implement-issue", "https://github.com/o/r/issues/1", "- Started.")
+        notebook.step("review-changes", "https://github.com/o/r/issues/1", "- Reviewed.")
+        self.assertEqual(len(fake.calls), 1)
+        now[0] = narrative.NOTEBOOK_COOLDOWN_SECONDS + 1
+        notebook.step("submit-pr", "https://github.com/o/r/issues/1", "- Submitted.")
+        self.assertEqual(len(fake.calls), 2)
+
+    def test_rate_limit_does_not_mark_the_notebook_unavailable(self):
+        fake = FakeCli(code=1, out={"errors": [{"part": "read", "error": "API rate limit exceeded"}]})
+        notebook = narrative.RunNotebook(fake, print_fn=lambda *a: None, clock=lambda: 0.0)
+        notebook.start(target="project o/12")
+        self.assertTrue(notebook.available)
+        self.assertIsNone(notebook.unavailable_reason)
+
+    def test_rate_limit_suspends_after_a_raised_error(self):
+        class Raising:
+            def __init__(self):
+                self.calls = 0
+
+            def __call__(self, *args, cwd=None):
+                self.calls += 1
+                raise RuntimeError("HTTP 502 Bad Gateway")
+
+        raising = Raising()
+        notebook = narrative.RunNotebook(raising, print_fn=lambda *a: None, clock=lambda: 0.0)
+        notebook.start(target="project o/12")
+        notebook.step("implement-issue", "https://github.com/o/r/issues/1", "- Started.")
+        self.assertEqual(raising.calls, 1)
+        self.assertTrue(notebook.available)
+
     def test_merge_entry_uses_the_returned_merge_commit(self):
         fake = FakeCli()
         notebook = narrative.RunNotebook(fake, print_fn=lambda *a: None)

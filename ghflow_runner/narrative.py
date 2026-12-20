@@ -17,9 +17,16 @@ import tempfile
 import time
 from pathlib import Path
 
+from ghflow_core.transport import transient_github_error
+
 from .providers import worker
 
 DEFAULT_CATEGORY = "lab-notebook"
+# A rate-limit refusal says nothing about whether Discussions exist, so it must
+# not disable the notebook. It also must not cost one doomed call per step for
+# the rest of the run. Suspending for a window does both: the next steps skip
+# the call, and a step after the window records what happened meanwhile.
+NOTEBOOK_COOLDOWN_SECONDS = 900
 EXCERPT_CHARS = 12000
 SUMMARY_TIMEOUT_SECONDS = 240
 SUMMARY_MAX_CHARS = 4000
@@ -226,7 +233,7 @@ class RunNotebook:
     """One run's discussion thread. The first unavailable answer turns it off."""
 
     def __init__(self, cli_fn, cwd=None, category=DEFAULT_CATEGORY, title=None,
-                 enabled=True, print_fn=print):
+                 enabled=True, print_fn=print, clock=time.monotonic):
         self.cli_fn = cli_fn
         self.cwd = cwd
         self.category = category
@@ -235,13 +242,23 @@ class RunNotebook:
         self.unavailable_reason = None
         self.discussion = None
         self.print_fn = print_fn
+        self.clock = clock
+        self.suspended_until = 0.0
 
     @property
     def available(self):
         return self.enabled and self.unavailable_reason is None
 
+    def _suspended(self):
+        return self.clock() < self.suspended_until
+
+    def _suspend(self, failure):
+        self.suspended_until = self.clock() + NOTEBOOK_COOLDOWN_SECONDS
+        minutes = NOTEBOOK_COOLDOWN_SECONDS // 60
+        self.print_fn(f"[notebook] suspended {minutes}m after a transient failure: {failure}")
+
     def _post(self, body):
-        if not self.available:
+        if not self.available or self._suspended():
             return None
         tmp = Path(tempfile.mkdtemp(prefix="ghflow-notebook-"))
         try:
@@ -250,7 +267,10 @@ class RunNotebook:
             out, code = self.cli_fn("discussion", "post", "--category", self.category,
                                     "--title", self.title, "--body-file", str(path), cwd=self.cwd)
         except Exception as error:
-            self.print_fn(f"[notebook] post failed: {error}")
+            if transient_github_error(str(error)):
+                self._suspend(error)
+            else:
+                self.print_fn(f"[notebook] post failed: {error}")
             return None
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
@@ -260,7 +280,10 @@ class RunNotebook:
             self.print_fn(f"[notebook] unavailable: {self.unavailable_reason}")
             return None
         if code != 0 or not isinstance(out, dict):
-            self.print_fn(f"[notebook] post failed (exit {code}): {out}")
+            if transient_github_error(out):
+                self._suspend(out)
+            else:
+                self.print_fn(f"[notebook] post failed (exit {code}): {out}")
             return None
         if out.get("discussion"):
             self.discussion = out["discussion"]

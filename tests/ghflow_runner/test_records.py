@@ -306,6 +306,27 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(recovery["repair_attempts"], 2)
         self.assertIsNone(recovery["release"])
 
+    def test_latest_release_names_the_author_and_time(self):
+        # #540: the runner tells a released stop from one that still waits, and
+        # names who released it and when, so the release record keeps the
+        # comment author and its creation time.
+        release = {"url": RELEASE_URL,
+                   "body": runner_records.format_release(
+                       OUTCOME_URL, "Les authorized one more attempt",
+                       "repair-conflict"),
+                   "author": {"login": "lmorchard"},
+                   "createdAt": "2026-12-18T06:49:00Z"}
+        latest = runner_records.latest_release(
+            runner_records.parse_records([self.start(), release]))
+        self.assertEqual(latest["url"], RELEASE_URL)
+        self.assertEqual(latest["author"], "lmorchard")
+        self.assertEqual(latest["created_at"], "2026-12-18T06:49:00Z")
+
+    def test_latest_release_is_none_without_a_valid_release(self):
+        malformed = comment(RELEASE_URL, "## Release\n\n- Stopped action: `https://x/1`\n")
+        self.assertIsNone(runner_records.latest_release(
+            runner_records.parse_records([self.start(), malformed])))
+
     def test_release_resets_the_repair_boundary(self):
         release = comment(RELEASE_URL, runner_records.format_release(
             OUTCOME_URL, "Les authorized one more bounded repair", "repair-conflict"))
