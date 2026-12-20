@@ -35,8 +35,9 @@ from ghflow_core.park import park_delivery
 from ghflow_core.pr import pr_body, pr_comment, pr_create, pr_ready, pr_review_post
 from ghflow_core.review import review_inspect, review_verdict
 from ghflow_core.scheduling import triage
-from ghflow_core.scheduling.triage import (triage_bucket, triage_citations, triage_edit_edge, triage_list,
-                                           triage_open_children, triage_status, triage_verify_citations)
+from ghflow_core.scheduling.triage import (triage_bucket, triage_citation_scan, triage_citations,
+                                           triage_edit_edge, triage_list, triage_open_children,
+                                           triage_status, triage_verify_citations)
 from ghflow_core.pr import parse_pr
 from ghflow_core.transport import (GhError, IdentityError, git_subcommand, guard_primary_checkout, identity_env,
                                    is_git_commit_command, is_git_write_command, parse_issue,
@@ -635,6 +636,17 @@ class TriageStatusTests(unittest.TestCase):
         self.assertTrue(result["evidence"]["verified"])
         self.assertTrue(result["next_step"]["eligible"])
 
+    def test_evidence_reports_the_tokens_it_ignored(self):
+        body = ("## Triage assessment\n\nmodel=m/x\nprompt=p-f6ec406\n\n"
+                "**Evidence:**\n- commit cafe123 — present.\n"
+                "- note: the run directory runner-20261215-225230 was checked.\n")
+        gh = FakeTriageStatusGh(triage_status_issue(comments=[triage_comment(body)]))
+        result, _ = triage_status("o/r", 7, verify_evidence=True, gh=gh,
+                                  git=lambda args, cwd: "commit")
+        self.assertTrue(result["evidence"]["verified"])
+        self.assertIn({"token": "20261215", "reason": "glued into a longer token"},
+                      result["evidence"]["ignored"])
+
     def test_a_marked_absent_path_verifies_and_keeps_the_issue_eligible(self):
         body = ("## Triage assessment\n\nmodel=m/x\n\n"
                 "The gap is `evals/history.jsonl` (absent), which is gitignored.")
@@ -871,14 +883,73 @@ class TriageBucketHelpersTests(unittest.TestCase):
         self.assertIn(("path", "ghflow_core/facts.py"), keys)
 
 
+class TriageCitationExtractionTests(unittest.TestCase):
+    """#557: the extractor must tell claims from tokens that are not evidence."""
+
+    def test_model_and_prompt_lines_are_metadata_not_citations(self):
+        body = ("model=otari/deepseek-v4.1\n"
+                "prompt=ghflow-sweep-triage-2026-12-16-f6ec406\n\n"
+                "The retry loop is at `ghflow_core/replan.py`.")
+        keys = [(item["kind"], item["citation"]) for item in triage_citations(body)]
+        self.assertEqual(keys, [("path", "ghflow_core/replan.py")])
+
+    def test_only_the_evidence_section_is_scanned_for_citations(self):
+        body = ("### Triage assessment\n\nmodel=m/x\n\n"
+                "Prose mentions `ghflow_core/missing.py` and a commit deadbeef from elsewhere.\n\n"
+                "**Evidence:**\n- commit cafe123 — present.\n")
+        keys = [(item["kind"], item["citation"]) for item in triage_citations(body)]
+        self.assertEqual(keys, [("commit", "cafe123")])
+
+    def test_a_body_without_an_evidence_heading_falls_back_to_the_whole_body(self):
+        body = "No heading here: `ghflow_core/replan.py` and a commit cafe123."
+        keys = [(item["kind"], item["citation"]) for item in triage_citations(body)]
+        self.assertIn(("path", "ghflow_core/replan.py"), keys)
+        self.assertIn(("commit", "cafe123"), keys)
+
+    def test_a_date_stamp_glued_into_a_run_directory_is_not_a_commit(self):
+        scan = triage_citation_scan("The sweep ran as runner-20261215-225230.")
+        self.assertEqual(scan["citations"], [])
+        self.assertIn({"token": "20261215", "reason": "glued into a longer token"},
+                      scan["ignored"])
+
+    def test_a_mid_segment_path_suffix_is_not_a_path(self):
+        scan = triage_citation_scan(
+            "Quoted from a log: /home/x/standup-digest/scripts/test_standup_digest.py.")
+        self.assertEqual([item for item in scan["citations"] if item["kind"].startswith("path")], [])
+        self.assertTrue(any(item["reason"] == "mid-segment path" for item in scan["ignored"]))
+
+    def test_a_qualified_cross_repo_issue_is_not_a_claim_on_the_subject_repository(self):
+        scan = triage_citation_scan("Upstream: lmorchard/decafclaw #2539 and a bare #11 here.")
+        keys = [(item["kind"], item["citation"]) for item in scan["citations"]]
+        self.assertIn(("issue", "#11"), keys)
+        self.assertNotIn(("issue", "#2539"), keys)
+        self.assertIn({"token": "lmorchard/decafclaw #2539", "reason": "qualified cross-repo reference"},
+                      scan["ignored"])
+
+    def test_a_qualified_cross_repo_commit_is_not_a_claim_on_the_subject_checkout(self):
+        scan = triage_citation_scan("Quoted from another log: `lmorchard/decafclaw@39b8653`.")
+        self.assertEqual(scan["citations"], [])
+        self.assertTrue(any(item["reason"] == "qualified cross-repo reference"
+                            for item in scan["ignored"]))
+
+    def test_ignored_tokens_carry_a_reason(self):
+        scan = triage_citation_scan(
+            "model=m/x\n\nrunner-20261215-225230 and lmorchard/decafclaw #2539")
+        self.assertTrue(scan["ignored"])
+        for item in scan["ignored"]:
+            self.assertTrue(item["token"])
+            self.assertIn(item["reason"], ("metadata line", "glued into a longer token",
+                                           "mid-segment path", "qualified cross-repo reference"))
+
+
 class TriageCitationVerificationTests(unittest.TestCase):
-    def verify_in(self, directory, citations, gh=None):
+    def verify_in(self, directory, citations, gh=None, git=None):
         """Resolve citations against a temporary checkout."""
         cwd = os.getcwd()
         os.chdir(directory)
         try:
             return triage_verify_citations(citations, "o/r", gh=gh or FakeTriageStatusGh(),
-                                           git=lambda args, cwd: "commit")
+                                           git=git or (lambda args, cwd: "commit"))
         finally:
             os.chdir(cwd)
 
@@ -951,6 +1022,36 @@ class TriageCitationVerificationTests(unittest.TestCase):
             (Path(tmp) / "evals").mkdir()
             (Path(tmp) / "evals" / "history.jsonl").write_text("x\n")
             self.assertFalse(self.verify_in(tmp, citations, gh=gh)["verified"])
+
+    def assessment_with_false_tokens(self, real, extra=""):
+        """An assessment whose prose holds all five token classes from #557."""
+        return ("### Triage assessment\n\n"
+                "model=otari/deepseek-v4.1\n"
+                "prompt=ghflow-sweep-triage-2026-12-16-f6ec406\n\n"
+                "The sweep log wrote `runner-20261215-225230`, cited lmorchard/decafclaw #2539, "
+                "quoted `lmorchard/decafclaw@39b8653`, and pointed at "
+                "`standup-digest/scripts/test_standup_digest.py`.\n\n"
+                f"**Evidence:**\n- commit {real} — HEAD at assessment time.\n" + extra)
+
+    def only_real_resolves(self, real):
+        return lambda args, cwd: "commit" if args[-1] == real else None
+
+    def test_a_full_assessment_with_false_tokens_verifies_in_a_bare_checkout(self):
+        real = "5ca11ab"
+        with tempfile.TemporaryDirectory() as tmp:
+            result = self.verify_in(tmp, triage_citations(self.assessment_with_false_tokens(real)),
+                                    git=self.only_real_resolves(real))
+        self.assertTrue(result["verified"])
+        self.assertEqual([item["citation"] for item in result["citations"]], [real])
+
+    def test_a_fabricated_commit_under_the_evidence_heading_fails_verification(self):
+        real = "5ca11ab"
+        body = self.assessment_with_false_tokens(real, "- commit deadbeef — fabricated.\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            result = self.verify_in(tmp, triage_citations(body), git=self.only_real_resolves(real))
+        self.assertFalse(result["verified"])
+        failed = {item["citation"] for item in result["citations"] if not item["ok"]}
+        self.assertEqual(failed, {"deadbeef"})
 
 
 class FakeParkedBoard(FakeQueueBoard):
