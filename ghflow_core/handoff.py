@@ -6,6 +6,7 @@ files. It reads live facts through ``facts`` and issuing through ``transport``.
 Nothing here prints or parses arguments.
 """
 
+import hashlib
 import json
 import os
 from datetime import datetime, timezone
@@ -111,6 +112,15 @@ HANDOFF_SCOPE = {
                     "replan proposal to `$GHFLOW_NOTES_DIR/replan.json`. Do not edit code, commit, push, or open a "
                     "pull request. If the issue is not replannable, write nothing and name the next step. "
                     + REPLAN_SCHEMA,
+    "sweep-triage": "Reconcile the named queue against the repository, one assessment per issue. Read the bundle "
+                     "named below as the deterministic input: the issue body with its timestamps, every comment in "
+                     "creation order, the labels, the board Status, Priority, and Size, the native blocked-by edges, "
+                     "the child rollup, and the derived status with its next step. A comment that records a spec, a "
+                     "decision, or a plan supersedes the body it updates: classify against the comment and cite it "
+                     "instead of re-asking a settled question. Take one of five exits per issue: close, define and "
+                     "promote to triage:ready, record the block, split, or ask with triage:needs-attention. Never "
+                     "change Priority or Size, and never advance to triage:ready without evidence.verified. Work in "
+                     "slices of 5 to 10 issues and report per issue with the queue and slice.",
 }
 HANDOFF_WRITE_OPERATIONS = frozenset(HANDOFF_SCOPE) - {"review-changes", "decompose-issue", "replan-issue"}
 ISSUELESS_OPERATIONS = ("prepare-project-facts",)
@@ -242,15 +252,36 @@ def preamble_text(info, operation=None, limits=None, review_plan=None, notes=Non
     return "\n".join(lines)
 
 
+def bundle_reference(raw_path):
+    """Return a bundle's path, byte count, SHA-256, and sidecar path.
+
+    The hash is computed from the file's bytes, so the handoff names the exact
+    input a session must read rather than trusting a value recorded earlier. The
+    sidecar path follows the ``triage brief`` convention: the same path with a
+    ``.json`` suffix. Raises ``OSError`` when the bundle cannot be read.
+    """
+    path = Path(raw_path).expanduser()
+    data = path.read_bytes()
+    sidecar = path.with_suffix(".json")
+    return {"path": str(path), "bytes": len(data), "sha256": hashlib.sha256(data).hexdigest(),
+            "sidecar": str(sidecar) if sidecar.exists() else None}
+
+
 def write_handoff(operation, issue_url, out, decisions=None, review_plan=None, limits=None, notes=None,
                   branch=None, extra=None, facts_path=None, facts_reader=facts.project_facts, deadline=None, verdict=False,
-                  runner=False):
+                  runner=False, bundle=None):
     """Write a handoff file for one dispatch from live facts plus the coordinator's
     decisions, and return the one-line dispatch prompt that points to it."""
     if operation not in HANDOFF_SCOPE:
         return {"errors": [{"part": "operation", "error": f"Unknown operation {operation!r}."}]}, 1
     if issue_url is None and operation not in ISSUELESS_OPERATIONS:
         return {"errors": [{"part": "issue", "error": f"{operation} needs an issue URL."}]}, 1
+    reference = None
+    if bundle:
+        try:
+            reference = bundle_reference(bundle)
+        except OSError as error:
+            return {"errors": [{"part": "bundle", "error": f"The bundle could not be read: {error}"}]}, 1
     # Settings that apply across the run's handoffs are kept beside them, so that a later
     # handoff for the same issue or run does not lose the refreshed facts path or decisions.
     defaults_file = Path(out).parent / HANDOFF_DEFAULTS
@@ -342,6 +373,10 @@ def write_handoff(operation, issue_url, out, decisions=None, review_plan=None, l
         lines.append(f"Stale sources on {origin.get('ref', 'origin')}: {names or 'none reported'}.")
     if branch:
         lines.append(f"Branch: {branch}.")
+    if reference:
+        lines.append(f"Bundle: {reference['path']} sha256:{reference['sha256']} ({reference['bytes']} bytes)")
+        if reference["sidecar"]:
+            lines.append(f"Bundle sidecar: {reference['sidecar']}")
     if durable:
         lines += ["Confirmed decisions:"] + durable["lines"] + [f"Record: {durable['display']}"]
         if decisions:

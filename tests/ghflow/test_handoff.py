@@ -3,6 +3,7 @@
 import contextlib
 import io
 import json
+import hashlib
 import os
 import re
 import shlex
@@ -211,6 +212,33 @@ class HandoffTests(unittest.TestCase):
             verdict_line.startswith('Verdict: Write the body to "$GHFLOW_SESSION_DIR/verdict.md"'),
             verdict_line,
         )
+
+    def test_sweep_triage_handoff_names_the_bundle_hash_and_the_pass_contract(self):
+        tmp = Path(tempfile.mkdtemp())
+        bundle = tmp / "brief.md"
+        bundle.write_text("# Triage brief: o/r#5\n\nBody.\n", encoding="utf-8")
+        (tmp / "brief.json").write_text("{}\n", encoding="utf-8")
+        result, status = write_handoff("sweep-triage", "https://github.com/o/r/issues/5",
+                                       tmp / "sweep.md", bundle=bundle, facts_reader=self.facts)
+        self.assertEqual(status, 0, result.get("errors"))
+        text = (tmp / "sweep.md").read_text()
+        digest = hashlib.sha256(bundle.read_bytes()).hexdigest()
+        self.assertIn(f"sha256:{digest}", text)
+        self.assertIn(str(bundle), text)
+        self.assertIn(str(tmp / "brief.json"), text)
+        # The pass contract: the classification exits and the vocabulary.
+        self.assertIn("triage:ready", text)
+        self.assertIn("triage:needs-attention", text)
+        self.assertIn("evidence.verified", text)
+        self.assertIn("Never change Priority or Size", text)
+
+    def test_sweep_triage_handoff_refuses_an_unreadable_bundle(self):
+        tmp = Path(tempfile.mkdtemp())
+        result, status = write_handoff("sweep-triage", "https://github.com/o/r/issues/5",
+                                       tmp / "sweep.md", bundle=tmp / "missing.md", facts_reader=self.facts)
+        self.assertEqual(status, 1)
+        self.assertEqual(result["errors"][0]["part"], "bundle")
+        self.assertFalse((tmp / "sweep.md").exists())
 
     def test_write_handoff_with_runner_tailors_scope_and_return(self):
         tmp = Path(tempfile.mkdtemp())

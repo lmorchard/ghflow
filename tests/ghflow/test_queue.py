@@ -3,6 +3,7 @@
 import contextlib
 import io
 import json
+import hashlib
 import os
 import shlex
 import shutil
@@ -35,7 +36,7 @@ from ghflow_core.park import park_delivery
 from ghflow_core.pr import pr_body, pr_comment, pr_create, pr_ready, pr_review_post
 from ghflow_core.review import review_inspect, review_verdict
 from ghflow_core.scheduling import triage
-from ghflow_core.scheduling.triage import (triage_bucket, triage_citation_scan, triage_citations,
+from ghflow_core.scheduling.triage import (triage_brief, triage_bucket, triage_citation_scan, triage_citations,
                                            triage_edit_edge, triage_list, triage_open_children,
                                            triage_status, triage_verify_citations)
 from ghflow_core.pr import parse_pr
@@ -391,6 +392,40 @@ class FakeTriageStatusGh:
                 return self.issues[number]
             raise GhError(f"Could not resolve to an issue with the number of {number}.")
         raise AssertionError(f"unexpected call {args}")
+
+
+class FakeBriefGh:
+    """Serve the triage brief issue query and the derived status query for one issue."""
+
+    def __init__(self, issue=None, status_issue=None, error=None):
+        self.issue = issue if issue is not None else brief_issue()
+        self.status_issue = status_issue if status_issue is not None else triage_status_issue()
+        self.error = error
+        self.calls = []
+
+    def __call__(self, args):
+        self.calls.append(args)
+        if self.error:
+            raise GhError(self.error)
+        query = next((str(a) for a in args if str(a).startswith("query=")), "")
+        if "last: 50" in query:
+            return {"data": {"repository": {"issue": self.status_issue}}}
+        return {"data": {"repository": {"issue": self.issue}}}
+
+
+class FakeBriefComments:
+    """Return the issue comments, or raise as a failed page read."""
+
+    def __init__(self, comments=None, error=None):
+        self.comments = comments or []
+        self.error = error
+        self.calls = []
+
+    def __call__(self, path):
+        self.calls.append(path)
+        if self.error:
+            raise GhError(self.error)
+        return list(self.comments)
 
 
 class FakeEdgeGh:
@@ -802,6 +837,108 @@ class TriageStatusTests(unittest.TestCase):
             self.assertNotIn("edit", call[:2], f"no edit: {call}")
             self.assertNotIn("close", call[:2], f"no close: {call}")
             self.assertNotIn("delete", call[:2], f"no delete: {call}")
+
+
+class TriageBriefTests(unittest.TestCase):
+    """The deterministic issue+comments bundle (#556)."""
+
+    def brief(self, tmp, comments, issue=None, status_issue=None, gh_error=None, comment_error=None, name="brief.md"):
+        gh = FakeBriefGh(issue=issue, status_issue=status_issue, error=gh_error)
+        paginated = FakeBriefComments(comments=comments, error=comment_error)
+
+        def facts_reader():
+            return {"checkout": {"head": "a" * 40},
+                    "repository": {"default_branch": "main", "origin_default_head": "b" * 40},
+                    "project_facts": {"path": ".ghflow/project.md", "present": True}}, 0
+
+        out = Path(tmp) / name
+        result, status = triage_brief("o/r", 7, out, gh=gh, gh_paginated=paginated, facts_reader=facts_reader)
+        return result, status, out
+
+    def test_writes_the_body_and_every_comment_in_creation_order(self):
+        tmp = Path(tempfile.mkdtemp())
+        comments = [brief_comment("First note.", author="alice", created_at="2026-11-02T00:00:00Z",
+                                  url="https://github.com/o/r/issues/7#issuecomment-1", cid=1),
+                    brief_comment("Second note.", author="bob", created_at="2026-11-03T00:00:00Z",
+                                  url="https://github.com/o/r/issues/7#issuecomment-2", cid=2)]
+        result, status, out = self.brief(tmp, comments)
+        self.assertEqual(status, 0, result["errors"])
+        text = out.read_text()
+        self.assertLess(text.index("First note."), text.index("Second note."))
+        for value in ("alice", "bob", "https://github.com/o/r/issues/7#issuecomment-1",
+                      "https://github.com/o/r/issues/7#issuecomment-2",
+                      "The problem as the author first wrote it."):
+            self.assertIn(value, text)
+        # The sidecar carries the same comment data as the Markdown.
+        sidecar = json.loads((tmp / "brief.json").read_text())
+        self.assertEqual([c["body"] for c in sidecar["comments"]], ["First note.", "Second note."])
+        self.assertEqual([c["author"] for c in sidecar["comments"]], ["alice", "bob"])
+        self.assertEqual([c["url"] for c in sidecar["comments"]],
+                         ["https://github.com/o/r/issues/7#issuecomment-1",
+                          "https://github.com/o/r/issues/7#issuecomment-2"])
+
+    def test_the_spec_in_a_comment_reaches_the_bundle(self):
+        """decafclaw#2585 carried its whole spec in a comment while the body asked for a design exercise."""
+        tmp = Path(tempfile.mkdtemp())
+        spec = "Spec: one trigger, a two-detent sheet. Read this comment, not the body."
+        url = "https://github.com/o/r/issues/7#issuecomment-2585"
+        result, status, out = self.brief(tmp, [brief_comment(spec, author="lmorchard", url=url, cid=2585)])
+        self.assertEqual(status, 0, result["errors"])
+        text = out.read_text()
+        self.assertIn(spec, text)
+        self.assertIn(url, text)
+
+    def test_an_assessment_comment_is_marked_as_prior_agent_output(self):
+        """The bundle must not present its own prior output as reporter intent."""
+        tmp = Path(tempfile.mkdtemp())
+        comments = [brief_comment("Spec in a comment.", author="lmorchard", url=".../issues/7#issuecomment-1", cid=1),
+                    brief_comment("## Triage assessment\n\nmodel=m/x\n\nVerdict.", author="MokaGnome",
+                                  url=".../issues/7#issuecomment-2", cid=2)]
+        result, status, out = self.brief(tmp, comments)
+        self.assertEqual(status, 0, result["errors"])
+        sidecar = json.loads((tmp / "brief.json").read_text())
+        self.assertFalse(sidecar["comments"][0]["assessment"])
+        self.assertTrue(sidecar["comments"][1]["assessment"])
+        self.assertIn("not reporter intent", out.read_text())
+
+    def test_a_failed_page_read_writes_no_bundle_and_names_the_part(self):
+        tmp = Path(tempfile.mkdtemp())
+        result, status, out = self.brief(tmp, [], comment_error="the comments page failed")
+        self.assertEqual(status, 2)
+        self.assertEqual(result["errors"][0]["part"], "comments")
+        self.assertIn("the comments page failed", result["errors"][0]["error"])
+        self.assertFalse(out.exists())
+        self.assertFalse((tmp / "brief.json").exists())
+
+    def test_two_runs_over_an_unchanged_issue_are_byte_identical(self):
+        tmp = Path(tempfile.mkdtemp())
+        comments = [brief_comment("A note.", created_at="2026-11-02T00:00:00Z")]
+        result, status, out = self.brief(tmp, comments)
+        self.assertEqual(status, 0, result["errors"])
+        first_markdown = out.read_bytes()
+        first_sidecar = (tmp / "brief.json").read_bytes()
+        result, status, _ = self.brief(tmp, comments)
+        self.assertEqual(status, 0, result["errors"])
+        self.assertEqual(out.read_bytes(), first_markdown)
+        self.assertEqual((tmp / "brief.json").read_bytes(), first_sidecar)
+        self.assertEqual(result["sha256"], hashlib.sha256(first_markdown).hexdigest())
+
+    def test_the_bundle_carries_the_board_fields_and_the_base_revision(self):
+        tmp = Path(tempfile.mkdtemp())
+        issue = brief_issue(projectItems={"nodes": [{"project": {"number": 12, "owner": {"login": "o"}},
+                                                     "status": {"name": "Ready"}, "priority": {"name": "P1"},
+                                                     "size": {"name": "XS"}}]},
+                            blockedBy={"nodes": [{"number": 11, "state": "OPEN", "url": "u/11", "title": "Blocker"}]},
+                            subIssues={"totalCount": 2, "nodes": [{"number": 8, "state": "OPEN", "url": "u/8", "title": "c"},
+                                                                  {"number": 9, "state": "CLOSED", "url": "u/9", "title": "c"}]})
+        result, status, out = self.brief(tmp, [], issue=issue)
+        self.assertEqual(status, 0, result["errors"])
+        text = out.read_text()
+        self.assertIn("o/12: Status=Ready Priority=P1 Size=XS", text)
+        self.assertIn("origin/main at " + "b" * 40, text)
+        self.assertIn(".ghflow/project.md", text)
+        self.assertIn("#11 OPEN u/11 (open)", text)
+        self.assertIn("total: 2, open: 1, closed: 1", text)
 
 
 class TriageParkedParentTests(unittest.TestCase):
