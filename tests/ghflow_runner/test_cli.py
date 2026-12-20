@@ -536,6 +536,48 @@ class FloorDecisionTests(unittest.TestCase):
         self.assertIn("https://github.com/o/r/pull/8", parks[0][3])
         self.assertIn("review-changes", parks[0][3])
 
+    def test_main_logs_a_park_line_and_repeats_it_in_the_report(self):
+        # #627: a park is a stop, so it prints one greppable line with the
+        # issue, the step that ended, the kind and reason, and the PR. The same
+        # string appears in the final report, so every surface agrees.
+        issue_url = "https://github.com/o/r/issues/7"
+        pr_url = "https://github.com/o/r/pull/8"
+        state = {"issue": issue_url, "number": 7, "title": "Fix it", "labels": ["triage:ready"],
+                 "pr": {"url": pr_url, "head": "a" * 40, "is_draft": True}}
+        board = {"in_flight": [], "parked": [], "selection": [{"number": 7, "issue": issue_url}]}
+
+        def fake_park(issue_url, pr_url, kind, text, notes_dir, cli_fn=None, cwd=None):
+            return {"readback": True}, 0
+
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch("ghflow_runner.loop.discover_project", return_value=("o", 12)), \
+             patch("ghflow_runner.loop.acquire_run_lock"), \
+             patch("ghflow_runner.loop.check_active_runs"), \
+             patch("ghflow_runner.loop.observe_board", return_value=board), \
+             patch("ghflow_runner.loop.observe_issue", return_value=state), \
+             patch("ghflow_runner.loop.should_stop_for_floor", return_value=True), \
+             patch("ghflow_runner.loop.park_issue", side_effect=fake_park), \
+             patch("ghflow_runner.loop.run_cli", return_value=({}, 0)):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                ret = runner_cli.main(["--model", "lmstudio/test", "--review-model", "lmstudio/review",
+                                       "--once", "--no-notebook", "--no-symbol-indexing",
+                                       "--notes-dir", tmp])
+
+        output = out.getvalue()
+        self.assertEqual(ret, 0)
+        report = output[output.index("## Run summary"):]
+        live = output[:output.index("## Run summary")]
+        printed = [line for line in live.splitlines()
+                   if line.startswith("[") and "Parked " in line]
+        self.assertEqual(len(printed), 1, "a park prints exactly one line")
+        line = printed[0]
+        self.assertIn(issue_url, line)
+        self.assertIn("after review-changes", line)
+        self.assertIn("(time)", line)
+        self.assertIn(pr_url, line)
+        self.assertIn(line, report, "the final report repeats the same park line")
+
 
 class FloorReplayTests(unittest.TestCase):
     """Replay of #1421: a reviewed draft must reach ready below the floor."""
