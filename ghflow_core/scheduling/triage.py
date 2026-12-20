@@ -574,7 +574,7 @@ def triage_eligibility(stage, bucket, blockers, evidence, children=None, park=No
     return {"eligible": False, "reason": f"stage {stage} has no autonomous next step"}
 
 
-CITATION_SHA = re.compile(r"\b([0-9a-f]{7,40})\b")
+CITATION_SHA = re.compile(r"(?<![\w/@-])([0-9a-f]{7,40})(?![\w/@-])")
 # A repository path is derived from its shape, not from a list of directory
 # names (#603). The earlier allowlist named the directories of one Python
 # project, so a citation to ghflow_core/… or ghflow_runner/… was never
@@ -588,10 +588,133 @@ CITATION_SHA = re.compile(r"\b([0-9a-f]{7,40})\b")
 # letter so a model id such as otari/deepseek-v4.1 is not a path.
 CITATION_PATH = re.compile(
     r"(?<![\w./:\\-])(?:\./)?((?:[\w.-]+/)+[\w.-]+\.[A-Za-z]\w{0,4})\b")
-CITATION_ISSUE = re.compile(r"(?:^|\s)#(\d+)\b")
+# The issue pattern refuses a hash glued to the token before it, so the ``#N``
+# of ``owner/repo#N`` is never read as a local issue number.
+CITATION_ISSUE = re.compile(r"(?<![\w/#])#(\d+)\b")
 # An absent path is marked explicitly, so a claim that a file is missing stays
 # an exact token rather than an inference from prose.
 CITATION_ABSENT = re.compile(r"`? \(absent\)")
+# A reference that names another repository is prose on this repository (#557).
+# ``owner/repo#N`` and a commit reached through ``owner/repo@sha`` belong to the
+# named repository, so they are not claims that resolve against the subject
+# checkout.
+QUALIFIED_ISSUE = re.compile(r"[\w.-]+/[\w.-]+[ \t]*#(\d+)\b")
+QUALIFIED_COMMIT = re.compile(r"\b[\w.-]+/[\w.-]+@([0-9a-f]{7,40})\b")
+# The required ``model=`` and ``prompt=`` lines are metadata, not evidence.
+# A prompt version such as ``ghflow-sweep-triage-2026-12-16-f6ec406`` carries a
+# seven-hex stamp that is a commit in another repository, so the line must come
+# off before any citation regex runs (#557).
+METADATA_LINE = re.compile(r"^[ \t]*(?:model|prompt)=.*$", re.IGNORECASE | re.MULTILINE)
+# Evidence lives under the assessment's ``**Evidence:**`` heading, which the
+# template mandates. Prose is not citation-checked
+# (references/shared/triage-state.md), so extraction is scoped to that section
+# and falls back to the whole body when no heading is present (#557).
+EVIDENCE_HEADING = re.compile(
+    r"^[ \t]*(?:\*\*|__)?Evidence:?(?:\*\*|__)?[ \t]*$", re.IGNORECASE | re.MULTILINE)
+SECTION_BREAK = re.compile(r"^[ \t]*#{1,6}[ \t]+\S", re.MULTILINE)
+# A path tail that starts after a slash or dot: the shape rule never starts a
+# claim there, and reporting it shows what the boundary dropped.
+MID_SEGMENT_PATH = re.compile(
+    r"(?<=[/.])[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+\.[A-Za-z]\w{0,4}")
+
+
+def triage_evidence_region(body):
+    """Return the part of an assessment body where citations are checked.
+
+    The ``model=`` and ``prompt=`` lines come off first: they are required
+    metadata and their stamps are not evidence. Then the text after the first
+    ``**Evidence:**`` heading runs to the next Markdown section, or to the end
+    of the body. A body with no such heading is scanned whole, so legacy
+    comments and the heading-less tests keep their behavior.
+    """
+    body = METADATA_LINE.sub("", body or "")
+    heading = EVIDENCE_HEADING.search(body)
+    if not heading:
+        return body
+    start = heading.end()
+    following = SECTION_BREAK.search(body, start)
+    return body[start:following.start()] if following else body[start:]
+
+
+def triage_ignored_tokens(body, region):
+    """List the tokens the extractor skipped and the reason each was skipped.
+
+    A sweep needs to see that a token was ignored rather than silently passed,
+    so each rejected shape is named: a metadata line, a stamp glued into a
+    longer token, a path tail cut mid-segment, and a qualified cross-repository
+    reference. Only tokens on metadata lines or inside the scanned region are
+    listed; prose outside the region is not enumerated.
+    """
+    ignored, seen = [], set()
+
+    def add(token, reason):
+        key = (token, reason)
+        if token and key not in seen:
+            seen.add(key)
+            ignored.append({"token": token, "reason": reason})
+
+    for match in METADATA_LINE.finditer(body or ""):
+        add(match.group(0).strip(), "metadata line")
+    for match in re.finditer(r"[0-9a-f]{7,40}", region):
+        token = match.group(0)
+        before = region[match.start() - 1] if match.start() else ""
+        after = region[match.end()] if match.end() < len(region) else ""
+        if re.search(r"[\w/@-]", before) or re.search(r"[\w/@-]", after):
+            add(token, "qualified cross-repo reference" if before == "@"
+                else "glued into a longer token")
+    for match in QUALIFIED_COMMIT.finditer(region):
+        add(match.group(0), "qualified cross-repo reference")
+    for match in QUALIFIED_ISSUE.finditer(region):
+        add(match.group(0).strip(), "qualified cross-repo reference")
+    accepted = {item["citation"] for item in _triage_claims(region)
+                if item["kind"] in ("path", "path-absent")}
+    for match in MID_SEGMENT_PATH.finditer(region):
+        token = match.group(0)
+        if token in accepted:
+            continue
+        start = match.start()
+        while start > 0 and re.match(r"[\w./-]", region[start - 1]):
+            start -= 1
+        if region[start:match.end()] in accepted:
+            continue
+        add(token, "mid-segment path")
+    return ignored
+
+
+def _triage_claims(region):
+    """Extract the citation claims from an already-scanned region."""
+    found = []
+    for match in CITATION_SHA.finditer(region):
+        found.append({"citation": match.group(1), "kind": "commit"})
+    for match in CITATION_PATH.finditer(region):
+        kind = "path-absent" if CITATION_ABSENT.match(region, match.end()) else "path"
+        found.append({"citation": match.group(1), "kind": kind})
+    for match in CITATION_ISSUE.finditer(region):
+        found.append({"citation": f"#{match.group(1)}", "kind": "issue"})
+    qualified = {match.group(1) for match in QUALIFIED_ISSUE.finditer(region)}
+    seen, unique = set(), []
+    for item in found:
+        if item["kind"] == "issue" and item["citation"].lstrip("#") in qualified:
+            continue
+        key = (item["kind"], item["citation"])
+        if key not in seen:
+            seen.add(key)
+            unique.append(item)
+    return unique
+
+
+def triage_citation_scan(body):
+    """Return the citation claims and the tokens that were ignored.
+
+    ``citations`` is the deduplicated list of ``{"citation", "kind"}`` claims
+    that verification resolves. ``ignored`` names each token the boundary rules
+    and the metadata and section scoping rejected, with its reason, so a sweep
+    can see that a token was skipped rather than silently passing.
+    """
+    body = body or ""
+    region = triage_evidence_region(body)
+    return {"citations": _triage_claims(region),
+            "ignored": triage_ignored_tokens(body, region)}
 
 
 def triage_citations(body):
@@ -601,22 +724,7 @@ def triage_citations(body):
     resolved mechanically: a commit SHA, a repository path, an absent path, and
     an issue number. Prose claims are left to the reviewer.
     """
-    body = body or ""
-    found = []
-    for match in CITATION_SHA.finditer(body):
-        found.append({"citation": match.group(1), "kind": "commit"})
-    for match in CITATION_PATH.finditer(body):
-        kind = "path-absent" if CITATION_ABSENT.match(body, match.end()) else "path"
-        found.append({"citation": match.group(1), "kind": kind})
-    for match in CITATION_ISSUE.finditer(body):
-        found.append({"citation": f"#{match.group(1)}", "kind": "issue"})
-    seen, unique = set(), []
-    for item in found:
-        key = (item["kind"], item["citation"])
-        if key not in seen:
-            seen.add(key)
-            unique.append(item)
-    return unique
+    return triage_citation_scan(body)["citations"]
 
 
 def triage_verify_citations(citations, repo, gh=run_gh, git=None):
@@ -690,10 +798,12 @@ def triage_status(repo, number, verify_evidence=False, gh=run_gh, git=None):
 
         evidence = None
         if verify_evidence and assessment:
-            citations = triage_citations(assessment.get("body"))
-            evidence = triage_verify_citations(citations, repo, gh=gh, git=git) if citations else {
-                "verified": False, "citations": [],
-                "detail": "the assessment cites no commit, path, or issue to verify"}
+            scan = triage_citation_scan(assessment.get("body"))
+            evidence = triage_verify_citations(scan["citations"], repo, gh=gh, git=git) \
+                if scan["citations"] else {
+                    "verified": False, "citations": [],
+                    "detail": "the assessment cites no commit, path, or issue to verify"}
+            evidence["ignored"] = scan["ignored"]
 
         stage = triage_stage(bucket, assessment, definition, blocked=is_blocked)
         park = triage_park(comments) if bucket == "parked" else None

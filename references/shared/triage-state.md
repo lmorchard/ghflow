@@ -213,6 +213,8 @@ An assessment with **no** citations is not verified either. "Nothing false" is n
 
 Prose findings are not citation-checked and are not expected to be. Prose claims are where a wrong conclusion hides that no regex can catch.
 
+Verification reads citations from the `**Evidence:**` section, which the assessment template mandates, and reads the whole body only when that heading is absent, for older comments. The required `model=` and `prompt=` lines are metadata and come off first. A token the extractor skips, such as a run-directory stamp, a mid-segment path suffix, or an `owner/repo#N` reference, is reported under `ignored`, so a sweep can see that it was ignored rather than silently passed.
+
 ## The needs-attention round trip
 
 A `triage:needs-attention` issue is a promise: the autonomous pass could not
