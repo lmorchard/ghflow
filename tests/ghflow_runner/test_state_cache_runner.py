@@ -236,5 +236,92 @@ class RunnerCacheTests(unittest.TestCase):
         self.assertIn("sources", loaded)
 
 
+class RefreshChosenIssueTests(unittest.TestCase):
+    """A warm cache narrows selection only; the chosen issue is re-read (#545)."""
+
+    def decide(self, issues):
+        snapshot = make_snapshot(issues)
+        return snapshot, run_queue.scheduler.decide(snapshot)
+
+    def live(self, number=1, repo="o/r", labels=(), evidence_complete=True,
+             title=None, body="live body"):
+        url = f"https://github.com/{repo}/issues/{number}"
+        return {
+            "issue": url, "url": url, "number": number, "repo": repo,
+            "title": title or f"issue {number}", "body": body, "state": "OPEN",
+            "labels": list(labels), "blocked_by": [], "blocking": [], "pr": None,
+            "evidence_complete": evidence_complete,
+            "errors": [] if evidence_complete else [{"part": url, "error": "partial"}],
+        }
+
+    def test_live_facts_that_keep_the_choice_return_no_refusal(self):
+        snapshot, decision = self.decide([make_issue(1)])
+        self.assertEqual((decision["chosen"]["repo"], decision["chosen"]["number"]),
+                         ("o/r", 1))
+
+        updated, refreshed, reason = run_queue.refresh_chosen_issue(
+            snapshot, decision, observe_issue_fn=lambda ref, **kwargs: self.live())
+
+        self.assertIsNone(reason)
+        chosen = refreshed["chosen"]
+        self.assertEqual((chosen["repo"], chosen["number"]), ("o/r", 1))
+        # The chosen issue carries its live facts, not the cached ones.
+        self.assertEqual(updated["issues"][0]["body"], "live body")
+
+    def test_a_held_live_issue_is_a_stale_refusal(self):
+        snapshot, decision = self.decide([make_issue(1)])
+
+        _updated, _refreshed, reason = run_queue.refresh_chosen_issue(
+            snapshot, decision,
+            observe_issue_fn=lambda ref, **kwargs: self.live(labels=["triage:needs-attention"]))
+
+        self.assertTrue(reason)
+        self.assertIn("no longer makes this issue the best choice", reason)
+
+    def test_an_incomplete_live_read_is_a_stale_refusal(self):
+        snapshot, decision = self.decide([make_issue(1)])
+
+        _updated, _refreshed, reason = run_queue.refresh_chosen_issue(
+            snapshot, decision,
+            observe_issue_fn=lambda ref, **kwargs: self.live(evidence_complete=False))
+
+        self.assertTrue(reason)
+        self.assertIn("incomplete", reason)
+
+    def test_a_live_read_that_makes_another_issue_best_is_a_refusal(self):
+        # Issue 2 outranks issue 1 only once issue 1 becomes unexecutable, so the
+        # cached choice is no longer the best choice and must not be dispatched.
+        high = {**make_issue(1), "priority": "P0"}
+        low = make_issue(2)
+        snapshot, decision = self.decide([high, low])
+        self.assertEqual(decision["chosen"]["number"], 1)
+
+        def observe(ref, **kwargs):
+            return (self.live(number=1, labels=["triage:needs-attention"])
+                    if ref.endswith("/1") else self.live(number=2))
+
+        updated, refreshed, reason = run_queue.refresh_chosen_issue(
+            snapshot, decision, observe_issue_fn=observe)
+
+        self.assertTrue(reason)
+        self.assertEqual(refreshed["chosen"]["number"], 2)
+        # The other issue keeps its cached facts; only the chosen one is replaced.
+        self.assertEqual(updated["issues"][1], snapshot["issues"][1])
+
+    def test_an_unavailable_checkout_is_a_stale_refusal(self):
+        snapshot, decision = self.decide([make_issue(1)])
+
+        def no_checkout(repo):
+            raise RuntimeError("no checkout")
+
+        _updated, _refreshed, reason = run_queue.refresh_chosen_issue(
+            snapshot, decision, observe_issue_fn=lambda ref, **kwargs: self.live(),
+            checkout_for=no_checkout)
+
+        self.assertTrue(reason)
+        self.assertIn("checkout", reason)
+
+
+
 if __name__ == "__main__":
     unittest.main()
