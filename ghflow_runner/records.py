@@ -267,7 +267,7 @@ def describe_publication(events, step, worker_owned=False):
     return result
 
 
-def _parse_body(body, url=None, author=None):
+def _parse_body(body, url=None, author=None, created_at=None):
     text = (body or "").strip()
     if not text:
         return None
@@ -289,8 +289,8 @@ def _parse_body(body, url=None, author=None):
             continue
         key = " ".join(match.group(1).lower().split())
         fields[key] = match.group(2).strip()
-    return {"kind": kind, "url": url, "author": author, "body": text,
-            "fields": fields}
+    return {"kind": kind, "url": url, "author": author, "created_at": created_at,
+            "body": text, "fields": fields}
 
 
 def parse_records(comments):
@@ -303,7 +303,7 @@ def parse_records(comments):
         if isinstance(author, dict):
             author = author.get("login")
         record = _parse_body(comment.get("body"), url=comment.get("url"),
-                             author=author)
+                             author=author, created_at=comment.get("createdAt"))
         if record:
             records.append(record)
     return records
@@ -513,6 +513,17 @@ def release_index(records):
         if is_release(record):
             index = position
     return index
+
+
+def latest_release(records):
+    """Return the latest valid release record, or None.
+
+    A release record is the person's explicit authorization to resume a stopped
+    action. The runner reads it to tell a released stop from one that still
+    waits, and to name who released it and when (#540).
+    """
+    index = release_index(records)
+    return records[index] if index >= 0 else None
 
 
 def action_boundary_index(records):

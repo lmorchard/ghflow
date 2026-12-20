@@ -3,6 +3,7 @@
 import contextlib
 import io
 import json
+import hashlib
 import os
 import re
 import shlex
@@ -212,6 +213,33 @@ class HandoffTests(unittest.TestCase):
             verdict_line,
         )
 
+    def test_sweep_triage_handoff_names_the_bundle_hash_and_the_pass_contract(self):
+        tmp = Path(tempfile.mkdtemp())
+        bundle = tmp / "brief.md"
+        bundle.write_text("# Triage brief: o/r#5\n\nBody.\n", encoding="utf-8")
+        (tmp / "brief.json").write_text("{}\n", encoding="utf-8")
+        result, status = write_handoff("sweep-triage", "https://github.com/o/r/issues/5",
+                                       tmp / "sweep.md", bundle=bundle, facts_reader=self.facts)
+        self.assertEqual(status, 0, result.get("errors"))
+        text = (tmp / "sweep.md").read_text()
+        digest = hashlib.sha256(bundle.read_bytes()).hexdigest()
+        self.assertIn(f"sha256:{digest}", text)
+        self.assertIn(str(bundle), text)
+        self.assertIn(str(tmp / "brief.json"), text)
+        # The pass contract: the classification exits and the vocabulary.
+        self.assertIn("triage:ready", text)
+        self.assertIn("triage:needs-attention", text)
+        self.assertIn("evidence.verified", text)
+        self.assertIn("Never change Priority or Size", text)
+
+    def test_sweep_triage_handoff_refuses_an_unreadable_bundle(self):
+        tmp = Path(tempfile.mkdtemp())
+        result, status = write_handoff("sweep-triage", "https://github.com/o/r/issues/5",
+                                       tmp / "sweep.md", bundle=tmp / "missing.md", facts_reader=self.facts)
+        self.assertEqual(status, 1)
+        self.assertEqual(result["errors"][0]["part"], "bundle")
+        self.assertFalse((tmp / "sweep.md").exists())
+
     def test_write_handoff_with_runner_tailors_scope_and_return(self):
         tmp = Path(tempfile.mkdtemp())
         result, status = write_handoff("implement-issue", "https://github.com/o/r/issues/5",
@@ -275,6 +303,71 @@ class HandoffDeadlineTests(unittest.TestCase):
         self.assertIn("publish it to the draft PR", (tmp / "fix.md").read_text())
         write_handoff("review-changes", issue, tmp / "review.md", facts_reader=self.facts)
         self.assertNotIn("Deadline:", (tmp / "review.md").read_text())
+
+
+class HandoffDecisionRecordTests(unittest.TestCase):
+    """A durable record file renders as id-tagged summaries and names the file."""
+
+    facts = HandoffTests.facts
+
+    def repo_facts(self, root):
+        def facts(issue=None):
+            info, _ = self.facts()
+            info["checkout"]["root"] = str(root)
+            info["checkout"]["primary_root"] = str(root)
+            return info, 0
+        return facts
+
+    def write_record(self, root, number=5, **entry):
+        directory = Path(root) / ".ghflow" / "decisions"
+        directory.mkdir(parents=True)
+        data = {"id": "D-1", "date": "2026-12-13", "question": "Which port?",
+                "answer": "Use 8080", "alternatives": ["Use 80"], "evidence": [],
+                "tradeoff": "", "assumed": "One port", "decided_by": "user",
+                "status": "accepted", "supersedes": None, "superseded_by": None}
+        data.update(entry)
+        (directory / f"{number}.jsonl").write_text(json.dumps(data) + "\n")
+
+    def test_a_record_file_renders_id_tagged_summaries_and_names_the_file(self):
+        root = Path(tempfile.mkdtemp())
+        self.write_record(root)
+        tmp = Path(tempfile.mkdtemp())
+        result, status = write_handoff("implement-issue", "https://github.com/o/r/issues/5",
+                                       tmp / "handoff.md", facts_reader=self.repo_facts(root))
+        self.assertEqual(status, 0)
+        text = (tmp / "handoff.md").read_text()
+        self.assertIn("Confirmed decisions:", text)
+        self.assertIn("- D-1 (accepted, user, 2026-12-13): Which port? => Use 8080", text)
+        self.assertIn("Record: .ghflow/decisions/5.jsonl", text)
+
+    def test_prose_decisions_render_unchanged_without_a_record(self):
+        tmp = Path(tempfile.mkdtemp())
+        (tmp / "decisions.md").write_text("- Keep the message wording.\n")
+        result, status = write_handoff("implement-issue", "https://github.com/o/r/issues/5",
+                                       tmp / "handoff.md", decisions=tmp / "decisions.md",
+                                       facts_reader=self.facts)
+        self.assertEqual(status, 0)
+        lines = (tmp / "handoff.md").read_text().splitlines()
+        index = lines.index("Confirmed decisions:")
+        # No record file for this issue: the prose path renders exactly as it
+        # always has, with no record line and no findings heading.
+        self.assertEqual(lines[index + 1], "- Keep the message wording.")
+        self.assertNotIn("Record:", "\n".join(lines))
+        self.assertNotIn("Findings and context:", "\n".join(lines))
+
+    def test_a_record_file_and_prose_both_render(self):
+        root = Path(tempfile.mkdtemp())
+        self.write_record(root)
+        tmp = Path(tempfile.mkdtemp())
+        (tmp / "decisions.md").write_text("- A finding the worker must act on.\n")
+        result, status = write_handoff("implement-issue", "https://github.com/o/r/issues/5",
+                                       tmp / "handoff.md", decisions=tmp / "decisions.md",
+                                       facts_reader=self.repo_facts(root))
+        self.assertEqual(status, 0)
+        text = (tmp / "handoff.md").read_text()
+        self.assertIn("- D-1", text)
+        self.assertIn("Findings and context:", text)
+        self.assertIn("- A finding the worker must act on.", text)
 
 
 class PreambleTests(unittest.TestCase):

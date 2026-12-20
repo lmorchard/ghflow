@@ -45,7 +45,7 @@ from ghflow_core import checkouts as checkout_mod
 from ghflow_core import observe as observe_core
 from ghflow_core import replan as replan_core
 from ghflow_core.facts import strip_jsonc
-from ghflow_core.park import AGENT_ERROR_LABEL
+from ghflow_core.park import AGENT_ERROR_LABEL, ATTENTION_LABEL
 from ghflow_core.scheduling import scheduler, state_cache
 from ghflow_core.scheduling.scheduler import auto_merge_eligible, is_verdict_blocking, next_step
 from ghflow_core.transport import checkout_repo as resolve_checkout_repo
@@ -2924,6 +2924,101 @@ def clear_agent_error(issue_url, labels, cli_fn=run_cli, cwd=None):
     return True
 
 
+RELEASE_LABEL = "triage:ready"
+
+
+def released_attention_record(issue_ref, cli_fn=run_cli, cwd=None):
+    """Return the latest valid ``## Release`` record on an issue, and an error.
+
+    The runner learns a person released an exhausted-action stop by reading the
+    issue's action records. A record that does not name the stopped action and
+    the authorization is not a release (``records.is_release``), so a malformed
+    draft never releases a park.
+    """
+    records, error = runner_records.read_records(cli_fn, issue_ref, cwd=cwd)
+    if error:
+        return None, error
+    return runner_records.latest_release(records), None
+
+
+def release_attention_issue(issue_url, cli_fn=run_cli, cwd=None):
+    """Replace triage:needs-attention with triage:ready, with a read-back (#540).
+
+    The runner owns this label mechanic. A person posts a ``## Release`` record
+    and expects the issue to be selectable, but the label gate refused it until
+    the person also edited the label by hand; the record and the label
+    disagreed. Returns ``(labels, error)``.
+    """
+    out, code = cli_fn("exec", "--", "gh", "issue", "edit", str(issue_url),
+                       "--remove-label", ATTENTION_LABEL, "--add-label", RELEASE_LABEL,
+                       cwd=cwd)
+    if code != 0:
+        detail = out.get("stderr") or out.get("error") if isinstance(out, dict) else out
+        return None, f"the release label write failed (exit {code}): {detail}"
+    view, view_code = cli_fn("exec", "--", "gh", "issue", "view", str(issue_url),
+                             "--json", "labels", cwd=cwd)
+    if view_code != 0 or not isinstance(view, dict):
+        detail = view.get("stderr") or view.get("error") if isinstance(view, dict) else view
+        return None, f"the release label read-back failed (exit {view_code}): {detail}"
+    names = [label.get("name") for label in view.get("labels") or []
+             if isinstance(label, dict)]
+    if ATTENTION_LABEL in names or RELEASE_LABEL not in names:
+        return names, (f"the read-back did not show {RELEASE_LABEL} without "
+                       f"{ATTENTION_LABEL}: {names}")
+    return names, None
+
+
+def release_released_attention(snapshot, cli_fn=run_cli, cwd=None):
+    """Clear triage:needs-attention where a person posted a valid release (#540).
+
+    A release record and the label gate disagreed: the record authorized the
+    next action, but the label alone refused selection. For every issue the
+    observation carries under the label, the runner reads the records and, when
+    a valid release exists, performs the label swap. ``entries`` records who
+    released the issue and when, so the run log is not silent about it.
+    Returns ``(entries, released)``.
+    """
+    entries = []
+    released = False
+    for issue in snapshot.get("issues") or []:
+        labels = issue.get("labels") or []
+        if ATTENTION_LABEL not in labels:
+            continue
+        ref = issue.get("url") or f"{issue.get('repo')}#{issue.get('number')}"
+        release, error = released_attention_record(ref, cli_fn=cli_fn, cwd=cwd)
+        if error:
+            entries.append({"issue": ref, "error": error})
+            continue
+        if not release:
+            continue
+        entry = {"issue": ref,
+                 "author": release.get("author"),
+                 "created_at": release.get("created_at"),
+                 "record": release.get("url")}
+        names, error = release_attention_issue(ref, cli_fn=cli_fn, cwd=cwd)
+        entry["labels"] = names
+        if error:
+            entry["error"] = error
+        else:
+            released = True
+        entries.append(entry)
+    return entries, released
+
+
+def format_park_line(issue_url, step, kind, reason, pr_url=None):
+    """Render the one park line that the log and the final report share (#627).
+
+    A park is a stop, so it prints one greppable line: the issue, the step that
+    ended, the park kind and reason, and the PR when one exists. The reason is
+    collapsed to a single line so a log tail stays readable.
+    """
+    summary = " ".join(str(reason or "").split())
+    line = f"Parked {issue_url} after {step} ({kind}): {summary}"
+    if pr_url:
+        line += f" PR {pr_url}"
+    return line
+
+
 def park_issue(issue_url, pr_url, kind, text_or_reason, notes_dir, cli_fn=run_cli, cwd=None):
     """Park an issue with ghflow park, naming the PR only when one exists."""
     if kind == "time":
@@ -3509,6 +3604,10 @@ def format_run_summary(records, park_failures, notes_dir, start_time, cwd=None,
                          f"{endpoint} | {format_models(record.get('models'))} | {dirty} |")
     else:
         lines.append("No items reached an endpoint.")
+    parked_lines = [record["park_line"] for record in records if record.get("park_line")]
+    if parked_lines:
+        lines += ["", "## Parks", ""]
+        lines += parked_lines
     replans = [record for record in records if record.get("replan")]
     if replans:
         by_reason = {}
@@ -4324,6 +4423,7 @@ def run(args, raw_argv, exclude, parser):
                    hours=args.hours, notes_dir=notes_dir)
 
     last_park = {"out": None}
+    park_lines = {}
 
     def record_park(issue_url, pr_url, text, kind="blocker"):
         """Park an issue and keep a failed park visible in the run result."""
@@ -4332,6 +4432,12 @@ def run(args, raw_argv, exclude, parser):
         if code != 0:
             park_failures.append({"issue": issue_url, "reason": text, "output": out})
         else:
+            # #627: a park is a stop, so print one line at the moment it
+            # happens. The line is kept for the run summary, so the log tail
+            # and the final report show the same string.
+            line = f"[{time.strftime('%X')}] " + format_park_line(issue_url, step, kind, text, pr_url)
+            park_lines[issue_url] = line
+            print(line, flush=True)
             # #575: take the card out of In progress on every park. A parked
             # issue that keeps a selectable label (a time park or a retryable
             # agent-error) returns to Ready so the next run selects it; an
@@ -4368,6 +4474,10 @@ def run(args, raw_argv, exclude, parser):
             record["merge_commit"] = merge_commit
         if replan is not None:
             record["replan"] = replan
+        if issue in park_lines:
+            # #627: carry the exact string the log printed, so the final report
+            # repeats it instead of re-deriving a second form.
+            record["park_line"] = park_lines[issue]
         return record
 
     def remember_scope(records):
@@ -4607,6 +4717,45 @@ def run(args, raw_argv, exclude, parser):
         note_scope(snapshot)
         if kind == "queue":
             last_queue_counts = snapshot.get("board_counts")
+
+        # #540: a person's `## Release` record and the `triage:needs-attention`
+        # label gate disagreed. Before the scheduler refuses the issue, honour a
+        # valid release by performing the label swap the runner owns, and name
+        # who released it and when in the run log. Re-observe so the cleared
+        # label reaches the decision, exactly as a released blocked-by park does.
+        try:
+            attention_entries, attention_released = release_released_attention(
+                snapshot, cli_fn=run_cli, cwd=options.get("cwd"))
+        except Exception as error:  # a failed reconcile must not fail the run
+            attention_entries, attention_released = [], False
+            message = f"attention-park reconcile failed: {error}"
+            print(f"[{time.strftime('%X')}] {message}", flush=True)
+            session_monitor.add("attention_release", "selection",
+                                monitor_mod.INFO, monitor_mod.FAIL, message,
+                                {"error": str(error)})
+        for entry in attention_entries:
+            ref = entry.get("issue") or "unknown issue"
+            if entry.get("error"):
+                message = f"attention release failed for {ref}: {entry['error']}"
+                print(f"[{time.strftime('%X')}] {message}", flush=True)
+                session_monitor.add("attention_release", "selection",
+                                    monitor_mod.INFO, monitor_mod.FAIL, message,
+                                    {"issue": ref, "error": entry["error"]})
+                continue
+            author = entry.get("author") or "an unknown author"
+            when = entry.get("created_at") or "an unknown time"
+            message = (f"released attention park {ref}: a person's release record "
+                       f"{entry.get('record') or 'unknown'} by {author} at {when} "
+                       f"returns the issue to {RELEASE_LABEL}")
+            print(f"[{time.strftime('%X')}] {message}", flush=True)
+            session_monitor.add("attention_release", "selection",
+                                monitor_mod.INFO, monitor_mod.PASS, message,
+                                {"issue": ref, "author": entry.get("author"),
+                                 "created_at": entry.get("created_at")})
+        if attention_released:
+            snapshot = observe_scope(prefetched, use_cache=False)
+            final_snapshot = snapshot
+            note_scope(snapshot)
 
         decision = scheduler.decide(snapshot)
         if not decision.get("complete") and observation_rate_limited(decision):

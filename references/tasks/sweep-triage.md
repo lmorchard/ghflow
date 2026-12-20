@@ -44,7 +44,7 @@ Never re-classify an issue whose `triage status` reports a fresh assessment cove
 "$GHFLOW_CLI" triage status ISSUE_URL
 ```
 
-Read `bucket`, `stage`, `blockers`, `children`, `park`, `label_stale`, and `next_step` from it. This is the whole starting position; do not reconstruct it from labels.
+Read `bucket`, `stage`, `blockers`, `children`, `park`, `comments`, `label_stale`, and `next_step` from it. This is the whole starting position; do not reconstruct it from labels. `comments` reports the thread: total, non-assessment count, and the newest non-assessment comment, so you can see before you start whether there is anything to read.
 
 If `next_step.eligible` is false, act on its **reason**:
 
@@ -62,7 +62,14 @@ If `next_step.eligible` is false, act on its **reason**:
 
 This pass **attempts `triage:ready` for every issue**. Classification and definition are not separate stages: an agent that has read the issue against current code is the one best placed to write the scope and verification criteria, and handing that to a later pass is how an issue lands in a queue nothing guarantees will be worked.
 
-Investigate before classifying. Read the issue, then search git history and merged PRs for work that already addresses it, then read the current code at the target revision. Treat the issue text as a claim.
+Investigate before classifying. Read these inputs in order:
+
+1. **The body** — the problem as the author first wrote it.
+2. **Every comment on the issue** — read the whole thread, not the newest line. A comment may carry a spec, a decision, or a plan the body predates.
+3. **Git history and merged PRs** for work that already addresses it.
+4. **The current code** at the target revision.
+
+When a comment carries a spec, a decision, or a plan, that comment supersedes the body it updates: it is the specification, and the assessment says so and cites the comment rather than re-asking what it settled. Treat everything else in the body and older comments as a claim to check against current code.
 
 Then take one of five exits:
 
@@ -70,7 +77,7 @@ Then take one of five exits:
 2. **Define it and promote it** — write the scope, the file targets, and the verification criteria into the body, then run the gate below. This is the common case and the one to reach for.
 3. **Record the block** — the work depends on other open issues. Set native blocked-by edges with `ghflow triage block`, optionally leaving an outline naming the contract it consumes. Apply **no label**: an open edge is the blocked state. Do not guess at a specification that a blocker will invalidate, and do not clear a triage label the issue already earned — an issue that is `triage:ready` *and* blocked should keep both facts, and `triage status` reports the contradiction as `stage: blocked`.
 4. **Split it** — the issue holds several separable goals. Rules are in [Triage state](../shared/triage-state.md#splitting): the original body goes verbatim into the child that inherits it, children land `untriaged`, the parent closes as Obsolete-superseded naming the children.
-5. **Ask** — the pass cannot reach a specification or a closure, because a product, design, or tradeoff decision is genuinely the user's. Apply `triage:needs-attention` and write the question per `sweep-needs-attention`, including a recommendation where the evidence supports one.
+5. **Ask** — the pass cannot reach a specification or a closure, because a product, design, or tradeoff decision is genuinely the user's. Apply `triage:needs-attention` and write the question per `sweep-needs-attention`, including a recommendation where the evidence supports one. **This exit is invalid when a later comment already records the decision.** A question the thread has answered is not open: classify against the comment and cite it instead of asking again. An assessment that re-asks a settled question is the failure decafclaw#2585 shows, where three passes asked which of three shapes to choose after the comments had chosen one.
 
 Exits 1, 3, and 4 need no person. Exit 5 is the pass admitting a limit, and it is the only exit that spends the user's attention. Prefer exit 2 whenever the evidence actually supports a specification.
 

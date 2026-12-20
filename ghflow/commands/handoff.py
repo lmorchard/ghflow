@@ -20,6 +20,7 @@ def add_arguments(commands):
     handoff_cmd.add_argument("--limits", help="flow endpoint and limits, such as unattended, no merge, deadline")
     handoff_cmd.add_argument("--notes", metavar="PATH", help="task notes path")
     handoff_cmd.add_argument("--branch", help="branch name for the worker")
+    handoff_cmd.add_argument("--bundle", metavar="FILE", help="triage brief path the worker must read; the handoff names its SHA-256 and sidecar")
     handoff_cmd.add_argument("--facts-path", metavar="PATH", help="project facts path to name, such as a refreshed copy")
     handoff_cmd.add_argument("--extra", metavar="FILE", help="Markdown appended before the return requirements")
     handoff_cmd.add_argument("--deadline", help="time budget deadline; implementation and correction handoffs tell the worker to stop and publish at it")
@@ -41,7 +42,8 @@ def add_preamble_arguments(commands):
 def run(args, parser):
     result, status = write_handoff(args.operation, args.issue, args.out, args.decisions, args.review_plan,
                                    args.limits, args.notes, args.branch, args.extra, args.facts_path,
-                                   deadline=args.deadline, verdict=args.verdict, runner=args.runner)
+                                   deadline=args.deadline, verdict=args.verdict, runner=args.runner,
+                                   bundle=args.bundle)
     return emit(result, status)
 
 

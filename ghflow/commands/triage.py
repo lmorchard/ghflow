@@ -26,6 +26,12 @@ def add_arguments(commands):
     triage_status_cmd.add_argument("--repo", help="OWNER/NAME when giving an issue number")
     triage_status_cmd.add_argument("--verify-evidence", action="store_true",
                                    help="resolve each commit, path, and issue cited by the latest assessment")
+    triage_brief_cmd = triage_commands.add_parser(
+        "brief", help="Write one deterministic issue+comments bundle: Markdown plus a JSON sidecar.")
+    triage_brief_cmd.add_argument("issue", help="issue URL, or a number with --repo")
+    triage_brief_cmd.add_argument("--repo", help="OWNER/NAME when giving an issue number")
+    triage_brief_cmd.add_argument("--out", required=True, metavar="FILE",
+                                  help="Markdown bundle path; the JSON sidecar is the same path with a .json suffix")
     triage_block_cmd = triage_commands.add_parser(
         "block", help="Record a native blocked-by edge: ISSUE waits on BLOCKER.")
     triage_block_cmd.add_argument("issue", help="the blocked issue: URL, or a number with --repo")
@@ -55,6 +61,12 @@ def run(args, parser):
             parser.error("triage status needs --repo OWNER/NAME outside a checkout.")
         issue_repo, number = parse_issue(args.issue, repo)
         result, status = triage.triage_status(issue_repo, number, verify_evidence=args.verify_evidence)
+    elif args.triage_command == "brief":
+        repo = args.repo or checkout_repo()
+        if not repo:
+            parser.error("triage brief needs --repo OWNER/NAME outside a checkout.")
+        issue_repo, number = parse_issue(args.issue, repo)
+        result, status = triage.triage_brief(issue_repo, number, args.out)
     else:
         if not getattr(args, "category", None):
             parser.error("triage needs a subcommand: list or status.")

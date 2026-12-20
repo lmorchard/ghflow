@@ -588,6 +588,21 @@ def _refusal(issue, step, reason):
             "step": step, "reason": reason}
 
 
+def needs_attention_reason(issue):
+    """Return the no-action reason for an issue a person must release (#540).
+
+    A release record and the label gate disagreed: the record authorized the
+    next action, but the label alone refused selection and the message named no
+    way out. The reason now names the release record and the exact command that
+    swaps the label, so a person never has to guess the mechanism.
+    """
+    url = issue.get("url") or f"{issue.get('repo')}#{issue.get('number')}"
+    return ("carries triage:needs-attention; a person must release it: post a "
+            "`## Release` record that names the stopped action and the "
+            "authorization, or run `ghflow exec -- gh issue edit "
+            f"{url} --remove-label triage:needs-attention --add-label triage:ready`")
+
+
 def _candidate(issue, step, stack=None):
     action = {
         "repo": issue["repo"],
@@ -703,8 +718,7 @@ def decide(snapshot):
                                      "carries excluded label(s): " + ", ".join(present)))
             continue
         if "triage:needs-attention" in issue["labels"]:
-            refusals.append(_refusal(issue, None,
-                                     "carries triage:needs-attention; a person must release it"))
+            refusals.append(_refusal(issue, None, needs_attention_reason(issue)))
             continue
         stack, stack_refusal = _stack(issue)
         if stack_refusal:
