@@ -260,6 +260,7 @@ def action_deps():
         verification_lines=verification_lines,
         is_verdict_blocking=is_verdict_blocking,
         resolve_step_idle_timeout=resolve_step_idle_timeout,
+        resolve_context_warn=resolve_context_warn,
         issue_turn_limit=issue_turn_limit,
         unload_local_models=unload_local_models,
         prepare_session_model=prepare_session_model,
@@ -857,6 +858,112 @@ def prepare_session_model(model, http=None, env=None, config=None, home=None, sl
     if unloaded:
         reason = f"unloaded {', '.join(unloaded)}; {reason}"
     return {"status": "prepared", "reason": reason}
+
+
+def _context_number(value):
+    """Return a positive context length from a config or router field, or None."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return int(value) if value > 0 else None
+
+
+def _config_context_window(entry):
+    """Return a provider config model entry's declared context window, or None."""
+    if not isinstance(entry, dict):
+        return None
+    limit = entry.get("limit")
+    if isinstance(limit, dict):
+        window = _context_number(limit.get("context"))
+        if window:
+            return window
+    return _context_number(entry.get("context_length"))
+
+
+def _router_context_window(model, env=None, home=None, config=None, http=None,
+                           timeout=LLAMA_CPP_HTTP_TIMEOUT):
+    """Return the context length the llama.cpp router reports for a model, or None.
+
+    The router's ``/v1/models`` entry carries ``context_length`` and, on hosts
+    that report it, ``meta.llamaswap.n_ctx``: the length the model is actually
+    loaded with. This is a read of its own, not the one inside
+    ``prepare_session_model``, which returns early when ``no_model_unload`` is
+    set (#550).
+    """
+    value = str(model)
+    provider = value.split("/", 1)[0] if "/" in value else ""
+    if provider != LLAMA_CPP_PROVIDER:
+        return None
+    base_url, api_key, router_model = llama_cpp_router_settings(value, env, home, config)
+    if not base_url or not api_key:
+        return None
+    http = http or _router_http(base_url, api_key, timeout)
+    try:
+        code, payload = http("GET", "/v1/models")
+    except (OSError, ValueError):
+        return None
+    if code != 200:
+        return None
+    data = payload.get("data") if isinstance(payload, dict) else None
+    for entry in data if isinstance(data, list) else []:
+        if not isinstance(entry, dict) or str(entry.get("id")) != router_model:
+            continue
+        window = _context_number(entry.get("context_length"))
+        if window:
+            return window
+        meta = entry.get("meta")
+        llamaswap = meta.get("llamaswap") if isinstance(meta, dict) else None
+        if isinstance(llamaswap, dict):
+            return _context_number(llamaswap.get("n_ctx"))
+        return None
+    return None
+
+
+def model_context_window(model, env=None, home=None, config=None, http=None,
+                         timeout=LLAMA_CPP_HTTP_TIMEOUT):
+    """Return the session model's context window, or None when unknown.
+
+    The OpenCode provider config records ``limit.context`` for each model alias,
+    and that is the source for every provider. A ``llama.cpp`` model's live
+    router reports the length it actually loaded, which is the value to trust
+    when the endpoint answers, so it is read first and the config value is the
+    fallback (#550).
+    """
+    if not model or "/" not in str(model):
+        return None
+    value = str(model)
+    provider, alias = value.split("/", 1)
+    env = os.environ if env is None else env
+    if config is None:
+        config = _opencode_config(env, home)
+    if provider == LLAMA_CPP_PROVIDER:
+        live = _router_context_window(value, env=env, home=home, config=config,
+                                       http=http, timeout=timeout)
+        if live:
+            return live
+    block = _provider_block(config, provider)
+    models = block.get("models") if isinstance(block.get("models"), dict) else {}
+    return _config_context_window(models.get(alias))
+
+
+def resolve_context_warn(model, override=None, env=None, home=None, config=None, http=None):
+    """Return the context-warning settings for one step's model.
+
+    An explicit ``override`` wins and stays an absolute token count. Otherwise
+    the warn level is ``CONTEXT_WARN_FRACTION`` of the model's context window,
+    resolved per session because one run mixes implementation and review models.
+    With no window the fixed ``DEFAULT_CONTEXT_WARN_TOKENS`` applies. The result
+    carries the window and fraction so the session and monitor alerts can name
+    them (#550).
+    """
+    window = model_context_window(model, env=env, home=home, config=config, http=http)
+    if override is not None:
+        return {"warn_tokens": int(override), "window": window, "fraction": None}
+    if window:
+        warn = max(1, round(window * runner_session.CONTEXT_WARN_FRACTION))
+        return {"warn_tokens": warn, "window": window,
+                "fraction": runner_session.CONTEXT_WARN_FRACTION}
+    return {"warn_tokens": runner_session.DEFAULT_CONTEXT_WARN_TOKENS,
+            "window": None, "fraction": None}
 
 
 def unload_local_models(model, runner=None, which=None, home=None, **llama_cpp):

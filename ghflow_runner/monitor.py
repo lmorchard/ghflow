@@ -166,6 +166,26 @@ def _state(ok, unknown=False):
     return PASS if ok else FAIL
 
 
+def context_window_note(window, fraction):
+    """Name the model context window behind a scaled warning, or say nothing.
+
+    The monitor's context check is written in the same terms as the session's
+    own alert (#550): a warning scaled to the model names the window, and an
+    unknown window adds no note. ``fraction`` is the warn share when known.
+    """
+    try:
+        window = int(window)
+    except (TypeError, ValueError):
+        return ""
+    if window <= 0:
+        return ""
+    try:
+        share = round(float(fraction) * 100)
+    except (TypeError, ValueError):
+        return f" (model window {window})"
+    return f" ({share:g}% of the model window {window})"
+
+
 def _numbers(selection):
     """Return issue numbers from queue or parent records."""
     numbers = []
@@ -626,21 +646,23 @@ class Monitor:
 
         warn = limits.get("context_warn_tokens")
         cap = limits.get("max_context_tokens")
+        window = limits.get("context_warn_window")
         if context_tokens is None:
             self.add("session_context", "step", ALERT, UNKNOWN,
                      "The context size was not read.", evidence)
         elif cap and context_tokens >= cap:
             self.add("session_context", "step", ALERT, FAIL,
                      f"Context {context_tokens} reached the cap {cap}.",
-                     {**evidence, "warn": warn, "cap": cap})
+                     {**evidence, "warn": warn, "cap": cap, "window": window})
         elif warn and context_tokens >= warn:
             self.add("session_context", "step", ALERT, FAIL,
-                     f"Context {context_tokens} reached the warning level {warn}.",
-                     {**evidence, "warn": warn, "cap": cap})
+                     f"Context {context_tokens} reached the warning level {warn}."
+                     + context_window_note(window, limits.get("context_warn_fraction")),
+                     {**evidence, "warn": warn, "cap": cap, "window": window})
         else:
             self.add("session_context", "step", ALERT, PASS,
                      f"Context {context_tokens} is below the warning level.",
-                     {**evidence, "warn": warn, "cap": cap})
+                     {**evidence, "warn": warn, "cap": cap, "window": window})
 
         max_turns = limits.get("max_turns")
         if turns is None or not max_turns:

@@ -527,6 +527,7 @@ class RunnerDeps:
     verification_lines: object
     is_verdict_blocking: object
     resolve_step_idle_timeout: object
+    resolve_context_warn: object
     issue_turn_limit: object
     unload_local_models: object
     prepare_session_model: object
@@ -614,6 +615,20 @@ def note_session(notebook, step, issue_url, success, info, log_path, state, opti
         print(f"[{time.strftime('%X')}] Notebook step note posted ({source_desc})", flush=True)
 
 
+def apply_context_warn(step_options, model, options, deps):
+    """Set a step's context-warning threshold from its model's context window.
+
+    The base options carry only the operator's explicit ``--context-warn-tokens``
+    (or None). The step model is known here, and a run mixes implementation and
+    review models, so the window is resolved per step and the threshold, window,
+    and fraction are recorded for the session and monitor alerts (#550).
+    """
+    settings = deps.resolve_context_warn(model, options.get("context_warn_tokens"))
+    step_options["context_warn_tokens"] = settings["warn_tokens"]
+    step_options["context_warn_window"] = settings.get("window")
+    step_options["context_warn_fraction"] = settings.get("fraction")
+
+
 def _run_level_options(step, options, max_turns, selected_models, local_providers, deps):
     """Build the per-step option dict for one selected action."""
     step_options = dict(options)
@@ -636,6 +651,7 @@ def _run_level_options(step, options, max_turns, selected_models, local_provider
     step_options["step_idle_timeout"] = deps.resolve_step_idle_timeout(
         step_options.get("model"), options["step_idle_timeout"],
         options["local_step_idle_timeout"], local_providers)
+    apply_context_warn(step_options, step_options.get("model"), options, deps)
     return step_options
 
 
@@ -1637,6 +1653,7 @@ def run_action(state, step, *, issue_ref, options, deps, monitor, notebook, owne
                 step_options["step_idle_timeout"] = deps.resolve_step_idle_timeout(
                     fallback_model, options["step_idle_timeout"],
                     options["local_step_idle_timeout"], local_providers)
+                apply_context_warn(step_options, fallback_model, options, deps)
                 if fallback_model != last_model:
                     unload = deps.unload_local_models(fallback_model)
                     if unload.get("status") in ("prepared", "unloaded"):
