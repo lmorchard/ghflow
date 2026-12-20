@@ -299,6 +299,83 @@ class NextStepTableTests(unittest.TestCase):
         self.assertIsNone(runner_session.context_warning(
             131000, runner_session.DEFAULT_CONTEXT_WARN_TOKENS, False))
 
+    def test_context_warning_names_the_window_and_percentage(self):
+        """The alert must name the model limit and the warn share (#550)."""
+        text = runner_session.context_warning(314573, 314573, False,
+                                              window=524288, fraction=0.6)
+        self.assertIn("model window 524288", text)
+        self.assertIn("60%", text)
+
+        unknown = runner_session.context_warning(200000, 200000, False)
+        self.assertIn("model window unknown", unknown)
+
+    def test_resolved_context_warn_scales_with_the_model_window(self):
+        """The threshold is a fraction of the model window, not a fixed number (#550)."""
+        config = {"provider": {"otari": {"models": {
+            "big": {"limit": {"context": 524288}},
+            "small": {"limit": {"context": 32768}},
+        }}}}
+
+        big = run_queue.resolve_context_warn("otari/big", env={}, config=config)
+        self.assertEqual(big["warn_tokens"], 314573)
+        self.assertEqual(big["window"], 524288)
+        self.assertEqual(big["fraction"], 0.6)
+        self.assertIsNone(runner_session.context_warning(200000, big["warn_tokens"], False),
+                          "a 524k model must stay silent at 200k")
+        self.assertIsNotNone(runner_session.context_warning(314573, big["warn_tokens"], False))
+
+        small = run_queue.resolve_context_warn("otari/small", env={}, config=config)
+        self.assertEqual(small["warn_tokens"], 19661)
+        self.assertIsNotNone(runner_session.context_warning(20000, small["warn_tokens"], False),
+                             "a 32k model must warn before the window is exhausted")
+
+    def test_model_context_window_reads_the_opencode_config(self):
+        """The provider config's limit.context is the window for every provider."""
+        config = {"provider": {"otari": {"models": {
+            "codex": {"limit": {"context": 400000}}}}}}
+        self.assertEqual(
+            run_queue.model_context_window("otari/codex", env={}, config=config), 400000)
+        self.assertIsNone(run_queue.model_context_window("otari/missing", env={}, config=config))
+        self.assertIsNone(run_queue.model_context_window("noprovider/x", env={}, config=config))
+        self.assertIsNone(run_queue.model_context_window("", env={}, config=config))
+
+    def test_model_context_window_prefers_the_llama_cpp_router(self):
+        """The router reports the length a llama.cpp model actually loaded (#550)."""
+        config = {"provider": {"llama.cpp": {
+            "options": {"baseURL": "http://127.0.0.1:1235/v1", "apiKey": "k"},
+            "models": {"qwen4": {"id": "qwen/qwen4-35b-a3b",
+                                 "limit": {"context": 524288}}}}}}
+
+        def http(method, path, payload=None):
+            self.assertEqual((method, path), ("GET", "/v1/models"))
+            return 200, {"data": [{"id": "qwen/qwen4-35b-a3b", "context_length": 32768}]}
+
+        window = run_queue.model_context_window("llama.cpp/qwen4", env={}, config=config,
+                                                http=http)
+        self.assertEqual(window, 32768, "the live loaded length wins over the declared one")
+
+        # A llama.cpp model with no reachable router falls back to the config.
+        no_router = {"provider": {"llama.cpp": {"models": {
+            "flint": {"limit": {"context": 32768}}}}}}
+        self.assertEqual(
+            run_queue.model_context_window("llama.cpp/flint", env={}, config=no_router), 32768)
+
+    def test_unknown_window_falls_back_to_the_fixed_default(self):
+        """With no resolvable window, the warning keeps today's absolute level (#550)."""
+        settings = run_queue.resolve_context_warn("otari/unknown", env={}, config={})
+        self.assertEqual(settings["warn_tokens"], runner_session.DEFAULT_CONTEXT_WARN_TOKENS)
+        self.assertIsNone(settings["window"])
+        self.assertIsNone(settings["fraction"])
+
+    def test_explicit_context_warn_override_wins(self):
+        """An operator's --context-warn-tokens stays absolute over the window (#550)."""
+        config = {"provider": {"otari": {"models": {
+            "big": {"limit": {"context": 524288}}}}}}
+        settings = run_queue.resolve_context_warn("otari/big", 12345, env={}, config=config)
+        self.assertEqual(settings["warn_tokens"], 12345)
+        self.assertEqual(settings["window"], 524288)
+        self.assertIsNone(settings["fraction"])
+
     def test_negative_context_limits_are_rejected(self):
         with self.assertRaises(SystemExit):
             runner_cli.main(["--model", "lmstudio/test", "--review-model", "lmstudio/review", "--context-warn-tokens", "-1", "--no-notebook"])
@@ -1917,6 +1994,47 @@ class ParentSubIssueTests(unittest.TestCase):
         self.assertEqual(sessions[0][1]["step_idle_timeout"],
                          run_queue.DEFAULT_LOCAL_STEP_IDLE_TIMEOUT)
 
+    def test_context_warn_scales_to_the_model_window(self):
+        """With no --context-warn-tokens the step warns at 60% of the model window (#550)."""
+        state = {"issue": "https://github.com/o/r/issues/102", "number": 102,
+                 "title": "Child 2", "labels": ["triage:ready"], "pr": None}
+        sessions = []
+        config = {"provider": {"lmstudio": {"models": {
+            "test": {"limit": {"context": 400000}},
+            "review": {"limit": {"context": 100000}},
+        }}}}
+
+        def fake_run_session(step, issue_url, notes_dir, options, cli_fn=None, log_hook=None, **kwargs):
+            sessions.append((step, dict(options)))
+            return True, "ses_ok"
+
+        def fake_cli(*args, cwd=None):
+            if args[:2] == ("worktree", "create"):
+                return {"path": f"/tmp/wt/{args[args.index('--branch') + 1]}",
+                        "action": "created"}, 0
+            return {}, 0
+
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch("ghflow_runner.loop._opencode_config", return_value=config), \
+             patch("ghflow_runner.loop.acquire_run_lock"), \
+             patch("ghflow_runner.loop.check_active_runs"), \
+             patch("ghflow_runner.loop.observe_issue", return_value=state), \
+             patch("ghflow_runner.loop.scheduler.decide", new=decision_script("implement-issue", "DONE")), \
+             patch("ghflow_runner.session.run_session", side_effect=fake_run_session), \
+             patch("ghflow_runner.loop.publish_committed", return_value=None), \
+             patch("ghflow_runner.loop.run_cli", side_effect=fake_cli):
+            ret = runner_cli.main(["--issue", state["issue"],
+                                  "--owner", "o", "--project", "6",
+                                  "--model", "lmstudio/test",
+                                  "--review-model", "lmstudio/review",
+                                  "--no-notebook", "--no-symbol-indexing",
+                                  "--notes-dir", tmp])
+
+        self.assertEqual(ret, 0)
+        self.assertEqual(sessions[0][1]["context_warn_tokens"], 240000)
+        self.assertEqual(sessions[0][1]["context_warn_window"], 400000)
+        self.assertEqual(sessions[0][1]["context_warn_fraction"], 0.6)
+
     def test_park_record_names_the_session_failure_cause(self):
         state = {"issue": "https://github.com/o/r/issues/102", "number": 102,
                  "title": "Child 2", "labels": ["triage:ready"], "pr": None}
@@ -2300,6 +2418,71 @@ class ParentSubIssueTests(unittest.TestCase):
                     options, cli_fn=fake_cli)
             self.assertFalse(ok)
             self.assertIn("cap 100000", reason)
+
+    def test_session_alert_names_the_scaled_window(self):
+        """A run_session warning names the model window and the warn share (#550)."""
+        class FakeStdout:
+            def __init__(self, lines):
+                self.lines = iter(lines)
+
+            def __iter__(self):
+                return self
+
+            def __next__(self):
+                return next(self.lines)
+
+        class FakeProc:
+            def __init__(self, lines):
+                self.stdout = FakeStdout(lines)
+                self.returncode = 0
+
+            def poll(self):
+                return 0
+
+            def wait(self, timeout=None):
+                return 0
+
+            def terminate(self):
+                pass
+
+            def kill(self):
+                pass
+
+        line = json.dumps({
+            "type": "step_finish", "sessionID": "s1",
+            "part": {"type": "step-finish",
+                     "tokens": {"input": 500, "output": 10, "reasoning": 0,
+                                "cache": {"read": 315000, "write": 0}}}}) + "\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            notes = Path(tmp)
+            skill = notes / "skill"
+            skill.mkdir()
+            (skill / "SKILL.md").write_text("# skill\n", encoding="utf-8")
+            primary = notes / "primary"
+            primary.mkdir()
+            worktree = notes / "worktree"
+            worktree.mkdir()
+            options = {"cwd": str(primary), "session_cwd": str(worktree),
+                       "skill_dir": str(skill), "model": None, "standalone": False,
+                       "context_warn_tokens": 314573, "context_warn_window": 524288,
+                       "context_warn_fraction": 0.6, "max_context_tokens": 0}
+
+            def fake_cli(*args, cwd=None):
+                return {"dispatch_prompt": "do it"}, 0
+
+            with patch("ghflow_runner.session.git_output", return_value=""), \
+                 patch("ghflow_runner.session.subprocess.Popen", return_value=FakeProc([line])), \
+                 patch("ghflow_runner.session.subprocess.run"):
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    ok, _ = run_session(
+                        "implement-issue", "https://github.com/o/r/issues/1", notes,
+                        options, cli_fn=fake_cli)
+
+        self.assertTrue(ok)
+        text = out.getvalue()
+        self.assertIn("model window 524288", text)
+        self.assertIn("60%", text)
 
     def test_board_item_from_another_repo_routes_to_its_checkout(self):
         facts = {"repository": {"remote": "lmorchard/ghflow", "default_branch": "main"}}

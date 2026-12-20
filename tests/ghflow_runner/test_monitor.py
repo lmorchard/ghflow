@@ -254,6 +254,34 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(names["session_context"]["state"], monitor.FAIL)
         self.assertIsNone(running.stopped)
 
+    def test_context_alert_names_the_scaled_window(self):
+        """A warning scaled to the model names the window and the share (#550)."""
+        running = monitor.Monitor(".", write=False)
+        running.session_sample("implement-issue", "https://github.com/o/r/issues/1", "ses_x",
+                               alive=True, last_event_age=1, context_tokens=315000,
+                               turns=10, age=100,
+                               limits={"step_idle_timeout": 900, "session_timeout": 5400,
+                                       "max_turns": 150, "context_warn_tokens": 314573,
+                                       "context_warn_window": 524288,
+                                       "context_warn_fraction": 0.6,
+                                       "max_context_tokens": 0})
+        entry = {e["name"]: e for e in running.checks}["session_context"]
+        self.assertEqual(entry["state"], monitor.FAIL)
+        self.assertIn("524288", entry["message"])
+        self.assertIn("60%", entry["message"])
+        self.assertEqual(entry["evidence"]["window"], 524288)
+
+        fixed = monitor.Monitor(".", write=False)
+        fixed.session_sample("implement-issue", "https://github.com/o/r/issues/1", "ses_x",
+                             alive=True, last_event_age=1, context_tokens=200000,
+                             turns=10, age=100,
+                             limits={"step_idle_timeout": 900, "session_timeout": 5400,
+                                     "max_turns": 150, "context_warn_tokens": 200000,
+                                     "max_context_tokens": 0})
+        plain = {e["name"]: e for e in fixed.checks}["session_context"]
+        self.assertEqual(plain["state"], monitor.FAIL)
+        self.assertNotIn("window", plain["message"])
+
     def test_handoff_model_mismatch_is_an_alert(self):
         with tempfile.TemporaryDirectory() as tmp:
             handoff = Path(tmp) / "handoff.md"

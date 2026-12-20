@@ -145,8 +145,13 @@ def build_parser():
                         help=f"minimum idle seconds for a local-model step; takes the greater of this and --step-idle-timeout (default {DEFAULT_LOCAL_STEP_IDLE_TIMEOUT})")
     parser.add_argument("--review-turn-budget", type=int, default=None,
                         help=f"turns a review-changes session may spend without a new tool result before the runner stops it (default {monitor_mod.REVIEW_TURN_BUDGET_TURNS}; a review session has no writes, so the write-free tail rule does not apply to it)")
-    parser.add_argument("--context-warn-tokens", type=int, default=runner_session.DEFAULT_CONTEXT_WARN_TOKENS,
-                        help=f"warn when a step reaches this input and cached-prompt token count (default {runner_session.DEFAULT_CONTEXT_WARN_TOKENS})")
+    parser.add_argument("--context-warn-tokens", type=int, default=None,
+                        help="warn when a step reaches this input and cached-prompt token "
+                             "count; an explicit value is absolute and wins. When unset the "
+                             "runner warns at 60% of the session model's declared context "
+                             "window, or "
+                             f"{runner_session.DEFAULT_CONTEXT_WARN_TOKENS} tokens when the "
+                             "window is unknown")
     parser.add_argument("--max-context-tokens", type=int, default=runner_session.DEFAULT_MAX_CONTEXT_TOKENS,
                         help="stop a session at a step boundary at this input and cached-prompt token count (default 0, off)")
     parser.add_argument("--no-precompute-gates", action="store_true",
@@ -232,7 +237,8 @@ def main(argv=None):
         parser.error("--out and --log require --detach")
     if args.authorization is not None and not args.authorization.strip():
         parser.error("--authorization must not be empty")
-    if args.context_warn_tokens < 0 or args.max_context_tokens < 0:
+    if ((args.context_warn_tokens is not None and args.context_warn_tokens < 0)
+            or args.max_context_tokens < 0):
         parser.error("--context-warn-tokens and --max-context-tokens must be 0 or greater")
     if args.review_turn_budget is not None and args.review_turn_budget < 1:
         parser.error("--review-turn-budget must be 1 or greater")

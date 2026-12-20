@@ -42,8 +42,11 @@ def build_repair_command(args, issue_url):
            "--hours", str(args.hours), "--floor", str(floor),
            "--step-idle-timeout", str(args.step_idle_timeout),
            "--session-timeout", str(args.session_timeout),
-           "--context-warn-tokens", str(args.context_warn_tokens),
            "--skill-dir", str(getattr(args, "skill_dir", None) or ROOT)]
+    if getattr(args, "context_warn_tokens", None) is not None:
+        # An unset override must stay unset in the child so the repair resolves
+        # the warning level from the model window like the train itself (#550).
+        cmd += ["--context-warn-tokens", str(args.context_warn_tokens)]
     if args.owner:
         cmd += ["--owner", str(args.owner)]
     if args.project is not None:
@@ -259,7 +262,7 @@ def ns_from_queue_args(queue_args, *, repo, model, review_model, owner=None, pro
         floor=getattr(queue_args, "floor", 15),
         step_idle_timeout=getattr(queue_args, "step_idle_timeout", 1800),
         session_timeout=getattr(queue_args, "session_timeout", 5400),
-        context_warn_tokens=getattr(queue_args, "context_warn_tokens", 100000),
+        context_warn_tokens=getattr(queue_args, "context_warn_tokens", None),
         skill_dir=getattr(queue_args, "skill_dir", str(ROOT)),
         worker_cmd=worker_cmd,
         worker_descriptor=worker_descriptor,
