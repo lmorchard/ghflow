@@ -259,6 +259,28 @@ def triage_comment(body, created_at="2026-11-20T00:00:00Z", url="c/1", author="M
     return {"url": url, "body": body, "createdAt": created_at, "author": {"login": author}}
 
 
+def brief_issue(**overrides):
+    """Build a GraphQL issue node shaped like the triage brief query returns."""
+    issue = {
+        "number": 7, "url": "https://github.com/o/r/issues/7", "title": "An issue",
+        "state": "OPEN", "body": "The problem as the author first wrote it.",
+        "createdAt": "2026-11-01T00:00:00Z", "updatedAt": "2026-11-20T00:00:00Z",
+        "labels": {"nodes": [{"name": "enhancement"}]},
+        "blockedBy": {"nodes": []}, "blocking": {"nodes": []},
+        "subIssues": {"totalCount": 0, "nodes": []},
+        "projectItems": {"nodes": []},
+    }
+    issue.update(overrides)
+    return issue
+
+
+def brief_comment(body, author="someone", created_at="2026-11-02T00:00:00Z",
+                  url="https://github.com/o/r/issues/7#issuecomment-1", cid=1):
+    """Build a REST comment shaped like the issue-comments endpoint returns."""
+    return {"id": cid, "user": {"login": author}, "created_at": created_at,
+            "html_url": url, "body": body}
+
+
 def stub_status(blocked_by_numbers):
     """Return a triage_status replacement reporting the given blocked-by edges."""
     def fake(repo, number, **kwargs):
