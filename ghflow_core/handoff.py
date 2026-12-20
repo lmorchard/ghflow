@@ -11,6 +11,7 @@ import os
 from datetime import datetime, timezone
 from pathlib import Path
 
+from ghflow_core import decisions as decision_records
 from ghflow_core import facts, transport
 
 GhError = transport.GhError
@@ -309,6 +310,10 @@ def write_handoff(operation, issue_url, out, decisions=None, review_plan=None, l
     skill_dir = Path(skill.get("path") or facts.SKILL_ROOT)
     def read(path, flag):
         return assert_agent_input_path(path, flag).read_text(encoding="utf-8").strip() if path else ""
+    # The durable record lives in the subject repository, beside project.md, not
+    # in the notes tree. When it exists it renders as id-tagged summaries and
+    # names the file; the prose --decisions path stays for issues without one.
+    durable = decision_records.render(issue_url, checkout.get("primary_root") or checkout.get("root")) if issue_url else None
     facts_line = facts_path or (project.get("path") if project.get("present") else None)
     task_ref = skill_dir / 'references' / 'tasks' / (operation + '.md')
     read_inst = f"Read {task_ref}; " if runner else f"Read {skill_dir / 'SKILL.md'} and {task_ref}; "
@@ -337,7 +342,11 @@ def write_handoff(operation, issue_url, out, decisions=None, review_plan=None, l
         lines.append(f"Stale sources on {origin.get('ref', 'origin')}: {names or 'none reported'}.")
     if branch:
         lines.append(f"Branch: {branch}.")
-    if decisions:
+    if durable:
+        lines += ["Confirmed decisions:"] + durable["lines"] + [f"Record: {durable['display']}"]
+        if decisions:
+            lines += ["Findings and context:", read(decisions, "--decisions")]
+    elif decisions:
         lines += ["Confirmed decisions:", read(decisions, "--decisions")]
     if review_plan:
         lines.append(f"Review plan: {review_plan}")

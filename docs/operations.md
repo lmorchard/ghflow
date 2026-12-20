@@ -33,6 +33,16 @@ Each operation links to its task procedure.
 
 - [prepare-project-facts](../references/tasks/prepare-project-facts.md) writes or refreshes `.ghflow/project.md`, one screen of stable project facts for workers. `ghflow facts` reads the live state and reports when the file's sources changed.
 
+## Decision records
+
+A confirmed decision that must outlive a run is a record in the repository, not only prose in the task notes.
+[Decisions](../references/shared/decisions.md#keep-a-durable-record) owns the record rule.
+One file per issue lives at `.ghflow/decisions/<issue-number>.jsonl`, beside `.ghflow/project.md`, one JSON object per line.
+An accepted record is immutable.
+A changed decision appends a new record that cites `supersedes`, and the tool sets the earlier record's `superseded_by`; only that field changes.
+`ghflow decisions record` writes a record and `ghflow decisions show` reads them.
+A handoff for an issue with a record file renders the record summaries and names the file.
+
 ## Delivery coordinators
 
 - [express-issue](../references/tasks/express-issue.md) coordinates one selected issue through delivery to an agreed endpoint.
