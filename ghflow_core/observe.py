@@ -268,8 +268,10 @@ def pr_state(repo, number, gh=run_gh, gh_paginated=run_gh_paginated, bare_login=
             errors.append({"part": name, "error": str(error)})
             return None
 
-    fields = "number,url,state,isDraft,mergeable,headRefOid,headRefName,baseRefName,author,reviewRequests,statusCheckRollup"
-    required_pr_fields = ("number", "url", "state", "isDraft", "mergeable", "headRefOid", "headRefName", "baseRefName")
+    fields = ("number,url,state,isDraft,mergeable,mergeStateStatus,headRefOid,headRefName,baseRefName,"
+              "author,reviewRequests,statusCheckRollup")
+    required_pr_fields = ("number", "url", "state", "isDraft", "mergeable", "mergeStateStatus",
+                          "headRefOid", "headRefName", "baseRefName")
     try:
         pr = gh(["pr", "view", str(number), "--repo", repo, "--json", fields])
         response_type(pr, dict, "The PR response")
@@ -280,7 +282,7 @@ def pr_state(repo, number, gh=run_gh, gh_paginated=run_gh_paginated, bare_login=
         if pr["number"] == 0:
             raise ValueError("The PR number is zero.")
         response_type(pr["isDraft"], bool, "The PR draft flag")
-        for name in ("url", "state", "mergeable", "headRefOid", "headRefName", "baseRefName"):
+        for name in ("url", "state", "mergeable", "mergeStateStatus", "headRefOid", "headRefName", "baseRefName"):
             response_string(pr[name], f"The PR {name}")
         for name in ("reviewRequests", "statusCheckRollup"):
             collection = pr[name]
@@ -479,6 +481,18 @@ def pr_state(repo, number, gh=run_gh, gh_paginated=run_gh_paginated, bare_login=
                     for r in reviews
                 )
             latest_requests.append({"reviewer": reviewer, "requested_at": event["requested_at"], "answered": answered})
+    if pr["mergeable"] == "CONFLICTING" and checks is not None:
+        # GitHub starts no ``pull_request`` workflow while a PR conflicts with
+        # its base, because there is no merge commit to test. Reporting the
+        # required checks as ``missing`` is indistinguishable from checks that
+        # have not started, so name the conflict instead and keep ``checks`` as
+        # the evidence of which required check never ran. An unread check read
+        # stays ``None`` (unread) rather than a false ``none``.
+        ci = "none"
+        ci_reason = "no workflows run while the PR conflicts"
+    else:
+        ci = summarize_ci(checks, required)
+        ci_reason = None
     result = {
         "repo": repo,
         "number": pr["number"],
@@ -486,13 +500,15 @@ def pr_state(repo, number, gh=run_gh, gh_paginated=run_gh_paginated, bare_login=
         "state": pr["state"],
         "is_draft": pr["isDraft"],
         "mergeable": pr["mergeable"],
+        "merge_state_status": pr["mergeStateStatus"],
         "author": author,
         "commit_authors": commit_authors,
         "head": head,
         "head_branch": pr["headRefName"],
         "base": base,
         "base_behind_by": behind,
-        "ci": summarize_ci(checks, required),
+        "ci": ci,
+        "ci_reason": ci_reason,
         "checks": checks,
         "required_checks": required,
         "pending_review_requests": [r.get("login") or r.get("slug") or r.get("name") for r in pr.get("reviewRequests") or []],

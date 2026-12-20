@@ -161,6 +161,10 @@ def ci_cell(row):
     """Name the checks that block a green current head, or the required checks when none does."""
     if not row.get("pr"):
         return "none"
+    if row.get("mergeable") == "CONFLICTING":
+        # A conflicted head has no workflows to wait for; say so instead of
+        # showing the required checks as pending or missing.
+        return "conflicts with base"
     if row.get("ci") is None:
         return "unread"
     outstanding = [check["name"] for check in row.get("checks") or [] if check["state"] not in ("passed", "skipped")]
@@ -240,6 +244,9 @@ def queue_summary(issues, owner, project, gh=run_gh, gh_paginated=run_gh_paginat
                 row["pr"]["head"] = delivery["head"]
             row.update(ci=delivery.get("ci"), checks=delivery.get("checks"),
                        required_checks=delivery.get("required_checks"),
+                       mergeable=delivery.get("mergeable"),
+                       merge_state_status=delivery.get("merge_state_status"),
+                       ci_reason=delivery.get("ci_reason"),
                        review=observe.review_summary(delivery.get("reviews"), delivery.get("latest_review_requests"),
                                              delivery.get("pending_review_requests") or []))
             verdicts = delivery.get("review_verdicts") or []
