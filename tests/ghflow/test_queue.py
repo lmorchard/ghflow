@@ -38,7 +38,8 @@ from ghflow_core.review import review_inspect, review_verdict
 from ghflow_core.scheduling import triage
 from ghflow_core.scheduling.triage import (triage_brief, triage_bucket, triage_citation_scan, triage_citations,
                                            triage_edit_edge, triage_list, triage_open_children,
-                                           triage_status, triage_verify_citations)
+                                           triage_status, triage_verify_checkout,
+                                           triage_verify_citations)
 from ghflow_core.pr import parse_pr
 from ghflow_core.transport import (GhError, IdentityError, git_subcommand, guard_primary_checkout, identity_env,
                                    is_git_commit_command, is_git_write_command, parse_issue,
@@ -1179,6 +1180,85 @@ class TriageCitationVerificationTests(unittest.TestCase):
                                            git=git or (lambda args, cwd: "commit"))
         finally:
             os.chdir(cwd)
+
+    def test_a_root_resolves_paths_and_commits_without_changing_directory(self):
+        """#648: the checkout is a parameter, so cwd cannot redirect the check."""
+        before = os.getcwd()
+        with tempfile.TemporaryDirectory() as here, tempfile.TemporaryDirectory() as subject:
+            (Path(subject) / "docs").mkdir()
+            (Path(subject) / "docs" / "x.md").write_text("x\n")
+            seen = []
+
+            def git(args, cwd):
+                seen.append((args[0], cwd))
+                return "commit"
+
+            os.chdir(here)
+            try:
+                result = triage_verify_citations(
+                    [{"citation": "docs/x.md", "kind": "path"},
+                     {"citation": "abc123", "kind": "commit"}],
+                    "o/r", gh=FakeTriageStatusGh(), git=git, root=subject)
+            finally:
+                os.chdir(before)
+        self.assertTrue(result["verified"], result)
+        self.assertEqual(seen, [("cat-file", subject)])
+
+    def test_a_root_reports_a_path_missing_from_that_checkout_not_from_cwd(self):
+        with tempfile.TemporaryDirectory() as here, tempfile.TemporaryDirectory() as subject:
+            (Path(here) / "only_here.md").write_text("x\n")
+            result = triage_verify_citations([{"citation": "only_here.md", "kind": "path"}],
+                                             "o/r", gh=FakeTriageStatusGh(),
+                                             git=lambda args, cwd: "commit", root=subject)
+        self.assertFalse(result["verified"])
+        self.assertIn("no such path in this checkout", result["citations"][0]["detail"])
+
+    def test_a_checkout_of_another_repository_is_named_rather_than_resolved(self):
+        """The false negative pushed an agent to rewrite a true citation (#648)."""
+        with tempfile.TemporaryDirectory() as other:
+            (Path(other) / "docs").mkdir()
+            (Path(other) / "docs" / "x.md").write_text("x\n")
+
+            def git(args, cwd):
+                if args[0] == "remote":
+                    return "https://github.com/lmorchard/ghflow\n"
+                return other
+
+            result = triage_verify_checkout([{"citation": "docs/x.md", "kind": "path"}],
+                                            "lmorchard/decafclaw", gh=FakeTriageStatusGh(), git=git,
+                                            root=other)
+        self.assertFalse(result["verified"])
+        self.assertEqual(result["checkout"], "lmorchard/ghflow")
+        self.assertEqual(result["expected"], "lmorchard/decafclaw")
+        self.assertEqual(result["citations"], [])
+        self.assertIn("pass --checkout with a lmorchard/decafclaw checkout", result["detail"])
+
+    def test_a_checkout_of_the_same_repository_verifies_normally(self):
+        with tempfile.TemporaryDirectory() as root:
+            (Path(root) / "docs").mkdir()
+            (Path(root) / "docs" / "x.md").write_text("x\n")
+
+            def git(args, cwd):
+                if args[0] == "remote":
+                    return "git@github.com:LMORCHARD/DecafClaw.git\n"
+                return root
+
+            result = triage_verify_checkout([{"citation": "docs/x.md", "kind": "path"}],
+                                            "lmorchard/decafclaw", gh=FakeTriageStatusGh(), git=git,
+                                            root=root)
+        self.assertTrue(result["verified"], result)
+        self.assertEqual(result["checkout"], "LMORCHARD/DecafClaw")
+
+    def test_an_unknown_checkout_repository_still_verifies(self):
+        """Outside a GitHub checkout there is nothing to compare, so nothing is refused."""
+        with tempfile.TemporaryDirectory() as root:
+            (Path(root) / "docs").mkdir()
+            (Path(root) / "docs" / "x.md").write_text("x\n")
+            result = triage_verify_checkout([{"citation": "docs/x.md", "kind": "path"}],
+                                            "lmorchard/decafclaw", gh=FakeTriageStatusGh(),
+                                            git=lambda args, cwd: "fatal: no remotes", root=root)
+        self.assertTrue(result["verified"], result)
+        self.assertIsNone(result["checkout"])
 
     def test_absence_marker_types_the_path_as_path_absent(self):
         body = "`evals/history.jsonl` (absent) is gitignored; `src/r/a.py` exists."
