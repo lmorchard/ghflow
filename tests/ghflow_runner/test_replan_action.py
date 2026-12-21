@@ -348,6 +348,43 @@ class ReplanActionTests(unittest.TestCase):
         self.assertIn("unusable", result.failure or "")
         self.assertEqual(sessions, ["implement-issue", "replan-issue"])
 
+    def test_an_empty_proposal_parks_as_a_declined_replan_not_unusable(self):
+        """A killed session leaves the file created and empty (#653)."""
+        sessions = []
+
+        with tempfile.TemporaryDirectory() as tmp:
+            def session(step, issue, notes, options, log_hook=None, cli_fn=None):
+                sessions.append(step)
+                if step == "implement-issue":
+                    return False, "Session exceeded turn limit"
+                proposal_file(notes).write_text("", encoding="utf-8")
+                return True, "ses_decompose"
+
+            deps = self.deps(run_session=session)
+            result = self.run_step(deps, tmp)
+
+        self.assertEqual(result.outcome, "park")
+        self.assertEqual(result.park_kind, "question")
+        self.assertIn("wrote no proposal", result.failure or "")
+        self.assertNotIn("unusable", result.failure or "")
+        self.assertEqual(sessions, ["implement-issue", "replan-issue"])
+
+    def test_an_empty_proposal_keeps_a_published_draft_on_its_review_path(self):
+        """A draft that exists must not lose its review path to an empty file (#653)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            def session(step, issue, notes, options, log_hook=None, cli_fn=None):
+                if step == "implement-issue":
+                    return False, "Session exceeded turn limit"
+                proposal_file(notes).write_text("", encoding="utf-8")
+                return True, "ses_decompose"
+
+            deps = self.deps(run_session=session,
+                             publish_committed=lambda *a, **k: {"url": PR, "head": "abc123"})
+            result = self.run_step(deps, tmp)
+
+        self.assertEqual(result.outcome, "continue")
+        self.assertNotEqual(result.outcome, "park")
+
     def test_review_turn_limit_does_not_trigger_decomposition(self):
         sessions = []
         reason = "Review exceeded its turn budget (23 turns); session ses_x"

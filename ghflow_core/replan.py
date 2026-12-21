@@ -71,6 +71,16 @@ class ProposalError(ValueError):
     """A proposal that cannot be applied without guessing."""
 
 
+class NoProposal(ProposalError):
+    """No proposal was written for this action.
+
+    A session that cannot replan writes nothing, and a session killed at a
+    limit can leave its file created and empty. Both mean "no proposal", not
+    "an unusable proposal", so callers record the decline instead of parking
+    the issue for a person (#653).
+    """
+
+
 def action_identity(number, branch=None):
     """Return the token that scopes a proposal to one action.
 
@@ -115,12 +125,26 @@ def candidate_proposals(notes_dir, identity=None):
     return paths
 
 
+def _has_content(path):
+    """Return True when the file holds more than whitespace.
+
+    A session killed at a turn limit can leave the proposal file created and
+    empty. Reading that as a proposal turns the empty file into a JSON parse
+    error and parks the issue for a person (#653).
+    """
+    try:
+        return bool(path.read_text(encoding="utf-8").strip())
+    except OSError:
+        return False
+
+
 def _fresh_stat(path, started_at):
     """Return the stat of a proposal this action may apply, else None.
 
     A file that predates the action belongs to an earlier action or a killed
     run, which the scoped name alone cannot catch when the action is retried
-    (#625).
+    (#625). A file with no content is not a proposal this action can apply
+    (#653).
     """
     try:
         stat = path.stat()
@@ -129,6 +153,8 @@ def _fresh_stat(path, started_at):
     if not path.is_file():
         return None
     if started_at is not None and stat.st_mtime < started_at:
+        return None
+    if not _has_content(path):
         return None
     return stat
 
@@ -155,12 +181,12 @@ def load_proposal(notes_dir, identity=None, started_at=None):
     path = find_proposal(notes_dir, identity, started_at)
     if path is None:
         stale = next((candidate for candidate in candidate_proposals(notes_dir, identity)
-                      if candidate.is_file()), None)
+                      if candidate.is_file() and _has_content(candidate)), None)
         if stale is not None:
             raise ProposalError(
                 f"{stale.name} in {Path(notes_dir)} predates the action; it belongs "
                 "to an earlier action or a killed run")
-        raise ProposalError(f"no {PROPOSAL_NAME} in {Path(notes_dir)}")
+        raise NoProposal(f"no {PROPOSAL_NAME} in {Path(notes_dir)}")
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as error:

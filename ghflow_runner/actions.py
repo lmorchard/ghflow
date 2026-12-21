@@ -939,6 +939,22 @@ def run_action(state, step, *, issue_ref, options, deps, monitor, notebook, owne
         try:
             proposal = replan_core.load_proposal(notes_dir, proposal_identity,
                                                  started_at=started_at)
+        except replan_core.NoProposal:
+            # The session wrote nothing: it declined to replan, or a killed
+            # attempt left only an empty file. That is a recordable outcome, not
+            # an unusable proposal (#653). A draft it published keeps its review
+            # path (#626); without one the next step is a person's decision.
+            if isinstance(published, dict) and published.get("url"):
+                return finish_continue(
+                    publication="replan declined: the session wrote no proposal")
+            return finish_park(
+                "Replan session wrote no proposal",
+                park_kind="question", limit="replan",
+                evidence=f"no proposal file with content in {notes_dir}",
+                next_action=(
+                    "Decide the next step by hand, or re-run the replan with a "
+                    "discovery record and a supported reason."),
+                publication="not attempted: the replan session wrote no proposal")
         except replan_core.ProposalError as error:
             return finish_park(
                 f"Replan proposal is unusable: {error}",
