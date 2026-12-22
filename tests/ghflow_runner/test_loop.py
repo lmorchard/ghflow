@@ -3705,6 +3705,60 @@ class WaitForReadyTests(unittest.TestCase):
         self.assertEqual(run_queue.scope_exhausted_reason({"Ready": 2, "Backlog": 5}),
                          "scope exhausted (2 Ready, 5 in Backlog, none executable)")
 
+    def test_wait_stops_when_every_refusal_is_this_runs_hold(self):
+        # #660: a polled queue whose only refusals are this run's own holds
+        # cannot be released by polling, so the wait names it and stops.
+        sync = self.snapshot([self.issue(1)])
+        sync["scope"]["stopped"] = [1]
+        sleeps = []
+        clock = [1000.0]
+
+        def sleep(seconds):
+            sleeps.append(seconds)
+            clock[0] += seconds
+
+        # The deadline allows five polls, so a wait without the closed-queue
+        # bound returns "deadline" here instead of hanging.
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            outcome = run_queue.wait_for_ready(
+                lambda: sync, deadline_time=1300.0, interval=60,
+                sleep=sleep, now=lambda: clock[0],
+                closed_when=run_queue.held_only_detail, closed_limit=3)
+        self.assertEqual(outcome, "held queue")
+        self.assertEqual(len(sleeps), 3, "one sleep per closed poll")
+        text = out.getvalue()
+        self.assertIn("Held queue: 1 issue(s) held from this run", text)
+        self.assertIn("a restart is what retries them", text)
+
+    def test_wait_keeps_polling_when_a_hold_is_mixed_with_other_refusals(self):
+        # #660: only the provably closed case stops. One operator exclusion
+        # keeps the wait open, because a person can act on it.
+        sync = self.snapshot([self.issue(1), self.issue(2)])
+        sync["scope"]["stopped"] = [1]
+        sync["scope"]["exclude"] = ["#2"]
+        sleeps = []
+        clock = [1000.0]
+
+        def sleep(seconds):
+            sleeps.append(seconds)
+            clock[0] += seconds
+
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            outcome = run_queue.wait_for_ready(
+                lambda: sync, deadline_time=1300.0, interval=60,
+                sleep=sleep, now=lambda: clock[0],
+                closed_when=run_queue.held_only_detail, closed_limit=2)
+        self.assertEqual(outcome, "deadline")
+        self.assertNotIn("Held queue", out.getvalue())
+
+    def test_held_only_detail_requires_a_complete_observation(self):
+        # #660: an incomplete read proves nothing about the holds.
+        sync = self.snapshot([self.issue(1)], complete=False)
+        sync["scope"]["stopped"] = [1]
+        self.assertEqual(run_queue.held_only_detail(sync, {"complete": False,
+                                                           "chosen": None,
+                                                           "refusals": []}), "")
+
     def test_ci_wait_names_the_pending_pull_request(self):
         # #539: the CI poll line names the PR, not the board columns.
         waiting = self.issue(1)
