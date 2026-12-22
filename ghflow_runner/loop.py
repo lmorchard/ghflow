@@ -85,6 +85,11 @@ MERGE_RETRY_DELAY_SECONDS = 20
 # runner polls the board on this interval instead of exiting. The deadline and
 # a monitor stop bound the wait. A module constant so tests can patch it.
 DEFAULT_IDLE_POLL_SECONDS = 60
+# #660: how many idle polls a provably closed queue may occupy. The 2026-12-20
+# run polled 390 times, about six hours, with seven issues held from its own
+# earlier stops and 25 hours of budget left. A hold ends on a person's change
+# or a fresh process, so a wait this long only delays the restart that retries.
+DEFAULT_HELD_QUEUE_POLLS = 15
 # #545: an observation re-reads the whole board and every Ready issue, which in
 # the 2026-12-15 overnight run cost 94.6 minutes across 69 boundaries. A warm
 # state cache lets a boundary reuse the previous snapshot instead, but only to
@@ -4075,7 +4080,8 @@ def pending_ci_refs(snapshot, decision):
 
 
 def wait_for_ready(observe, *, deadline_time, monitor=None, interval=None,
-                   sleep=None, now=None, timeout=None, reason="ready"):
+                   sleep=None, now=None, timeout=None, reason="ready",
+                   closed_when=None, closed_limit=None):
     """Poll while the queue is idle and budget remains (#498, #539).
 
     ``observe`` performs one fresh observation and returns its snapshot. The
@@ -4089,7 +4095,15 @@ def wait_for_ready(observe, *, deadline_time, monitor=None, interval=None,
     and heartbeat files. ``interval``, ``sleep``, and ``now`` are injectable so
     tests drive the wait without real time; when omitted they resolve to the
     module's values at call time.
+
+    ``closed_when`` answers "is this wait provably closed", given one
+    observation's snapshot and decision, by returning a detail string or an
+    empty one (#660). A wait that stays closed for ``closed_limit`` polls
+    returns "held queue", because nothing it can poll will release those
+    issues: a hold ends on a person's change or a fresh process.
     """
+    if closed_limit is None:
+        closed_limit = DEFAULT_HELD_QUEUE_POLLS
     if interval is None:
         interval = DEFAULT_IDLE_POLL_SECONDS
     if sleep is None:
@@ -4098,6 +4112,8 @@ def wait_for_ready(observe, *, deadline_time, monitor=None, interval=None,
         now = time.time
     stop_time = deadline_time
     cap_binding = False
+    closed_polls = 0
+    closed_detail = ""
     if timeout is not None:
         cap_time = now() + timeout
         if cap_time <= deadline_time:
@@ -4123,6 +4139,17 @@ def wait_for_ready(observe, *, deadline_time, monitor=None, interval=None,
                   f"{chosen.get('repo')}#{chosen.get('number')} {chosen.get('step')}.",
                   flush=True)
             return "work"
+        if closed_when is not None and decision.get("complete"):
+            closed_detail = closed_when(snapshot, decision) or ""
+            closed_polls = closed_polls + 1 if closed_detail else 0
+            if closed_detail and closed_polls >= closed_limit:
+                print(f"[{time.strftime('%X')}] Held queue: {closed_detail} for "
+                      f"{closed_polls} poll(s); nothing this run polls can release them, so a "
+                      "restart is what retries them (#660).", flush=True)
+                return "held queue"
+        else:
+            closed_detail = ""
+            closed_polls = 0
         if monitor is not None:
             monitor.write(force=True)
         remaining = max((stop_time - now()) / 60, 0.0)
@@ -4148,6 +4175,23 @@ def wait_for_ready(observe, *, deadline_time, monitor=None, interval=None,
             detail = f"no executable action{detail}"
         print(f"[{time.strftime('%X')}] Idle wait: poll {poll}, {detail}; "
               f"{budget}; next poll in {interval}s.", flush=True)
+
+
+def held_only_detail(snapshot, decision):
+    """Name a queue whose only refusals are this run's own holds (#660).
+
+    Returns a detail string when every refusal is a hold that a poll cannot
+    release, and an empty string otherwise. An incomplete observation, an
+    operator exclusion, or any other refusal keeps the wait open.
+    """
+    refusals = decision.get("refusals") or []
+    if not decision.get("complete") or decision.get("chosen") or not refusals:
+        return ""
+    held = [refusal for refusal in refusals
+            if "held until the next run" in (refusal.get("reason") or "")]
+    if not held or len(held) != len(refusals):
+        return ""
+    return f"{len(held)} issue(s) held from this run"
 
 
 def scope_exhausted_reason(counts):
@@ -5140,10 +5184,19 @@ def run(args, raw_argv, exclude, parser):
                 # so a warm state cache cannot hide a later promotion.
                 outcome = wait_for_ready(lambda: observe_scope({}, use_cache=False),
                                          deadline_time=deadline_time,
-                                         monitor=session_monitor)
+                                         monitor=session_monitor,
+                                         closed_when=held_only_detail)
                 if outcome == "work":
                     fresh_observation = True
                     continue
+                if outcome == "held queue":
+                    # #660: a wait this run cannot release wastes the budget it
+                    # holds. Name the condition so a restart can retry the holds.
+                    session_monitor.add("held_queue", "boundary", monitor_mod.INFO,
+                                        monitor_mod.SKIP,
+                                        "Every Ready issue is held from this run; "
+                                        "stopping so a restart can retry them",
+                                        {"passes": DEFAULT_HELD_QUEUE_POLLS})
                 run_stop_reason = run_stop_reason or outcome
                 break
             print(f"[{time.strftime('%X')}] No executable action for this complete observation.",
