@@ -3470,9 +3470,10 @@ class OneActionDispatchTests(unittest.TestCase):
         self.assertIn("found work", output)
         self.assertEqual(sleeps, [60, 60], "one poll per interval, no busy loop")
 
-    def test_pending_ci_that_never_resolves_stops_at_the_cap(self):
-        # #539: a check that never completes must not hold the whole run. The
-        # wait is capped, and the stop names the cap rather than the deadline.
+    def test_pending_ci_cap_defers_and_keeps_polling_then_stops_unchanged(self):
+        # #657: the cap bounds one wait, not the run. The first expiry defers
+        # the pending merge and observes again; the same set expiring twice
+        # stops with the cap reason, so a stuck check cannot hold all night.
         pending = self.snapshot([self.issue(1, status="In review", labels=["merge:auto"],
                                             pr=self.pr(11, ci="pending"))])
         clock = [100000.0]
@@ -3483,12 +3484,40 @@ class OneActionDispatchTests(unittest.TestCase):
         with patch("ghflow_runner.loop.time.sleep", side_effect=fake_sleep), \
              patch("ghflow_runner.loop.time.time", side_effect=lambda: clock[0]):
             ret, output, steps, merged, calls = self.run_main(
-                [pending] * 3, extra_args=["--ci-wait-minutes", "2"])
+                [pending] * 6, extra_args=["--ci-wait-minutes", "2"])
         self.assertEqual(steps, [])
         self.assertEqual(merged, [])
-        self.assertIn("pending CI on https://github.com/o/r/pull/11", output)
+        self.assertIn("CI wait cap reached; deferring 1 pending merge(s)", output)
+        self.assertIn("pass 1 of 2", output)
+        self.assertIn("deferring them and stopping", output)
         self.assertIn("Stopped: ci wait cap", output)
         self.assertNotIn("Stopped: deadline", output)
+
+    def test_pending_ci_cap_does_not_lose_a_later_green_merge(self):
+        # #657: a check that finishes during the poll after the cap is merged
+        # rather than lost to an early stop.
+        pending = self.snapshot([self.issue(1, status="In review", labels=["merge:auto"],
+                                            pr=self.pr(11, ci="pending"))],
+                                board_counts={"Ready": 0, "Backlog": 0})
+        green = self.snapshot([self.issue(1, status="In review", labels=["merge:auto"],
+                                          pr=self.pr(11, ci="green"))])
+        clock = [100000.0]
+
+        def fake_sleep(seconds):
+            clock[0] += seconds
+
+        with patch("ghflow_runner.loop.time.sleep", side_effect=fake_sleep), \
+             patch("ghflow_runner.loop.time.time", side_effect=lambda: clock[0]):
+            ret, output, steps, merged, calls = self.run_main(
+                [pending, pending, green, green, self.snapshot([])],
+                extra_args=["--ci-wait-minutes", "2"])
+        self.assertEqual(ret, 0)
+        # The fake merge leaves the snapshot green, so a repeated merge of the
+        # same PR is a harness artifact; what matters is that the merge happened.
+        self.assertIn(("https://github.com/o/r/pull/11", "head11", "o/r"), merged)
+        self.assertIn("CI wait cap reached; deferring", output)
+        self.assertIn("Auto-merged https://github.com/o/r/pull/11 at m1", output)
+        self.assertNotIn("Stopped: ci wait cap", output)
 
     def test_ci_wait_skipped_when_budget_cannot_cover_a_poll_and_merge(self):
         # #539: below one poll plus the resolved item's merge, exit as before.

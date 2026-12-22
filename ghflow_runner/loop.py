@@ -106,6 +106,11 @@ DEFAULT_CI_WAIT_MINUTES = 20
 # merge train gives up to 120s of mergeability wait (ghflow_core/merge.py).
 # Below this, the run exits as it did before the wait existed.
 CI_WAIT_MINIMUM_BUDGET_SECONDS = DEFAULT_IDLE_POLL_SECONDS + 120
+# #657: how many times one wait may expire for an unchanged pending set before
+# the run defers the merges and stops. One pass bounds a slow check; a second
+# unchanged pass means the check is not coming back, so the cap reason stops
+# the run instead of polling to the deadline.
+CI_WAIT_MAX_PASSES = 2
 # #629: the completion-ratio guard. A run that keeps selecting fresh
 # implementation while completions stop turns a broken completion path into a
 # pile of unreviewed drafts. When the open draft count reaches this threshold
@@ -4121,6 +4126,14 @@ def wait_for_ready(observe, *, deadline_time, monitor=None, interval=None,
         if monitor is not None:
             monitor.write(force=True)
         remaining = max((stop_time - now()) / 60, 0.0)
+        # #657: a binding cap is not the run budget. Name both so a logged
+        # "0.0m left" cannot be mistaken for an exhausted run.
+        if cap_binding:
+            run_left = max((deadline_time - now()) / 60, 0.0)
+            budget = (f"{remaining:.1f}m of this wait, "
+                      f"{run_left:.0f}m of run budget left")
+        else:
+            budget = f"{remaining:.1f}m of budget left"
         if reason == "ci":
             refs = pending_ci_refs(snapshot, decision)
             detail = f"pending CI on {', '.join(refs) if refs else 'an unnamed ready PR'}"
@@ -4134,7 +4147,7 @@ def wait_for_ready(observe, *, deadline_time, monitor=None, interval=None,
                 detail = " (board read incomplete)"
             detail = f"no executable action{detail}"
         print(f"[{time.strftime('%X')}] Idle wait: poll {poll}, {detail}; "
-              f"{remaining:.1f}m of budget left; next poll in {interval}s.", flush=True)
+              f"{budget}; next poll in {interval}s.", flush=True)
 
 
 def scope_exhausted_reason(counts):
@@ -4655,6 +4668,11 @@ def run(args, raw_argv, exclude, parser):
     # so a warm state cache cannot hide the promoted item.
     last_queue_counts = None
     fresh_observation = False
+    # #657: how many CI wait passes expired for the same pending set. The first
+    # expiry defers instead of ending the run; an unchanged set across the
+    # passes stops with the cap reason so a stuck check cannot hold all night.
+    ci_cap_passes = 0
+    ci_cap_key = None
     # #545: whether the boundary's observation came from the warm state cache.
     # A cache hit narrows selection only; the chosen issue is re-read before
     # dispatch (see refresh_chosen_issue).
@@ -5078,12 +5096,41 @@ def run(args, raw_argv, exclude, parser):
                     and budget_left >= CI_WAIT_MINIMUM_BUDGET_SECONDS):
                 print(f"[{time.strftime('%X')}] Waiting up to {args.ci_wait_minutes}m for "
                       f"pending CI on {len(pending_ci)} item(s) (#539).", flush=True)
+                ci_key = tuple(sorted(
+                    refusal.get("url") or f"{refusal.get('repo')}#{refusal.get('number')}"
+                    for refusal in pending_ci))
+                if ci_key == ci_cap_key and ci_cap_passes >= CI_WAIT_MAX_PASSES:
+                    message = (f"Pending CI on {len(pending_ci)} item(s) unchanged after "
+                               f"{ci_cap_passes} wait cap(s); deferring them and stopping")
+                    print(f"[{time.strftime('%X')}] {message}", flush=True)
+                    session_monitor.add("ci_wait_cap", "boundary", monitor_mod.INFO,
+                                        monitor_mod.SKIP, message,
+                                        {"count": len(pending_ci), "passes": ci_cap_passes})
+                    run_stop_reason = run_stop_reason or "ci wait cap"
+                    break
                 outcome = wait_for_ready(lambda: observe_scope({}, use_cache=False),
                                          deadline_time=deadline_time,
                                          monitor=session_monitor,
                                          timeout=ci_wait_seconds, reason="ci")
                 if outcome == "work":
+                    ci_cap_passes = 0
+                    ci_cap_key = None
                     fresh_observation = True
+                    continue
+                if outcome == "ci wait cap":
+                    # #657: the cap bounds one wait, not the run. Defer the
+                    # pending merges and observe again; a check that resolves
+                    # during the next poll is merged instead of being lost.
+                    ci_cap_passes = ci_cap_passes + 1 if ci_key == ci_cap_key else 1
+                    ci_cap_key = ci_key
+                    print(f"[{time.strftime('%X')}] CI wait cap reached; deferring "
+                          f"{len(pending_ci)} pending merge(s) and continuing to poll "
+                          f"(pass {ci_cap_passes} of {CI_WAIT_MAX_PASSES}) (#657).", flush=True)
+                    session_monitor.add("ci_wait_deferred", "boundary", monitor_mod.INFO,
+                                        monitor_mod.SKIP,
+                                        f"CI wait cap reached; {len(pending_ci)} pending "
+                                        f"merge(s) deferred (pass {ci_cap_passes})",
+                                        {"count": len(pending_ci), "passes": ci_cap_passes})
                     continue
                 run_stop_reason = run_stop_reason or outcome
                 break
