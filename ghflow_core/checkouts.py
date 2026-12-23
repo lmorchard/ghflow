@@ -190,3 +190,159 @@ def resolve_checkout(repo, *, checkouts=None, checkout_root=None, controller=Non
         return _error(repo, target, f"Clone failed for {repo} at {target}: {error}")
 
     return _validate_path(repo, target, "clone", git)
+
+
+def _checkout_state(path, repo, git):
+    """Read one checkout's branch, default branch, head, and freshness.
+
+    This is a read-only report. It never switches branches, pulls, or changes a
+    working tree, because a mapped checkout may be a person's active work.
+    """
+    path = Path(path)
+
+    def read(args):
+        try:
+            return git(args, str(path)).strip()
+        except (facts.GhError, OSError, ValueError, TypeError):
+            return None
+
+    branch = read(["rev-parse", "--abbrev-ref", "HEAD"])
+    default = read(["symbolic-ref", "--short", "refs/remotes/origin/HEAD"])
+    if default and "/" in default:
+        default = default.split("/", 1)[1]
+    if not default:
+        for candidate in ("main", "master"):
+            if read(["rev-parse", "--verify", f"origin/{candidate}"]):
+                default = candidate
+                break
+    head = read(["rev-parse", "HEAD"])
+    origin_head = read(["rev-parse", "--verify", f"origin/{default}"]) if default else None
+    status_text = read(["status", "--porcelain"])
+    dirty = [line for line in (status_text or "").splitlines() if line.strip()]
+    ahead = behind = None
+    if default and head:
+        counts = read(["rev-list", "--left-right", "--count", f"HEAD...origin/{default}"])
+        parts = (counts or "").split()
+        if len(parts) == 2:
+            try:
+                ahead, behind = int(parts[0]), int(parts[1])
+            except ValueError:
+                ahead = behind = None
+
+    warnings = []
+    if default and branch != default:
+        warnings.append(f"on {branch}, not {default}")
+    if dirty:
+        warnings.append(f"{len(dirty)} uncommitted change(s)")
+    if behind:
+        warnings.append(f"behind origin/{default} by {behind}")
+    if not default:
+        warnings.append("default branch is unknown")
+    elif not origin_head:
+        warnings.append(f"origin/{default} is not present")
+
+    return {
+        "branch": branch,
+        "default_branch": default,
+        "head": head,
+        "origin_head": origin_head,
+        "ahead": ahead,
+        "behind": behind,
+        "dirty": dirty,
+        "clean": bool(branch and default and branch == default and not dirty),
+        "warnings": warnings,
+        "current": behind == 0 if behind is not None else None,
+    }
+
+
+def ensure_checkouts(repos, *, checkout_map=None, checkout_root=None, controller=None,
+                     fetch=True, dry_run=False, require_clean=False,
+                     resolve_fn=None, git=facts.run_git, run=run_gh_text):
+    """Resolve, clone, and fetch one checkout per repository a board needs.
+
+    ``repos`` is an iterable of ``OWNER/NAME`` values. Each one is resolved by
+    the same map/controller/clone order the runner uses, so a flag, the
+    ``GHFLOW_CHECKOUTS`` environment map, or a managed clone all work. A dry run
+    reports the missing repositories it would clone and changes nothing.
+
+    The command is read-only on an existing checkout: it fetches refs and
+    reports the branch, head, default branch, distance from origin, and dirty
+    state. ``require_clean`` turns an off-branch or dirty checkout into a
+    failure; the default reports it as a warning because a mapped checkout may
+    be a person's active work.
+    """
+    resolve_fn = resolve_fn or resolve_checkout
+    root = Path(checkout_root or DEFAULT_CHECKOUT_ROOT).expanduser()
+    values = [repos] if isinstance(repos, str) else list(repos or ())
+    result = {"ok": False, "dry_run": bool(dry_run), "checkout_root": str(root),
+              "checkouts": [], "counts": {"total": 0, "cloned": 0, "reused": 0,
+                                           "would_clone": 0, "failed": 0},
+              "errors": []}
+    seen = set()
+    for repo in values:
+        name = str(repo or "").strip()
+        if not name or normalize_repo(name) in seen:
+            continue
+        seen.add(normalize_repo(name))
+        item = {"repo": name, "path": None, "source": None, "status": None,
+                "ok": False, "errors": [], "warnings": []}
+        target = None
+        if "/" in name:
+            owner, repository = name.split("/", 1)
+            target = root / owner / repository
+        existed = bool(target and target.is_dir() and any(target.iterdir()))
+        try:
+            resolution = resolve_fn(name, checkouts=checkout_map or {}, checkout_root=root,
+                                    controller=controller, clone=not dry_run, git=git, run=run)
+        except (facts.GhError, OSError, ValueError, TypeError, RuntimeError) as error:
+            resolution = _error(name, target, str(error))
+        if resolution.get("errors"):
+            message = resolution["errors"][0].get("error") or "checkout resolution failed"
+            item["path"] = resolution.get("path")
+            if dry_run and target is not None and "cloning is disabled" in message:
+                item.update(status="would_clone", source="clone", path=str(target), ok=True)
+                result["counts"]["would_clone"] += 1
+            else:
+                item["errors"].append({"part": "checkout", "error": message})
+                result["counts"]["failed"] += 1
+                result["errors"].append({"part": "checkout", "repo": name, "error": message})
+            result["checkouts"].append(item)
+            continue
+
+        path = Path(resolution["path"])
+        source = resolution.get("source")
+        if dry_run:
+            status = "would_clone" if source == "clone" and not existed else "reused"
+            item.update(path=str(path), source=source, status=status, ok=True)
+            result["counts"]["would_clone" if status == "would_clone" else "reused"] += 1
+            result["checkouts"].append(item)
+            continue
+
+        status = "cloned" if source == "clone" and not existed else "reused"
+        item.update(path=str(path), source=source, status=status)
+        result["counts"]["cloned" if status == "cloned" else "reused"] += 1
+        if fetch:
+            try:
+                git(["fetch", "--prune", "origin"], str(path))
+            except (facts.GhError, OSError, ValueError, TypeError) as error:
+                item["errors"].append({"part": "fetch", "error": str(error)})
+        item.update(_checkout_state(path, name, git))
+        if item["errors"] or not item.get("default_branch") or not item.get("head") \
+                or not item.get("origin_head"):
+            item["ok"] = False
+        elif require_clean and not item.get("clean"):
+            item["errors"].append({"part": "clean", "error": "checkout is not clean on its default branch"})
+        else:
+            item["ok"] = True
+        if not item["ok"]:
+            result["counts"]["failed"] += 1
+            for error in item["errors"]:
+                result["errors"].append({"part": error["part"], "repo": name, "error": error["error"]})
+        result["checkouts"].append(item)
+
+    result["counts"]["total"] = len(result["checkouts"])
+    if not result["checkouts"]:
+        result["errors"].append({"part": "repos", "error": "No repositories were selected."})
+        return result, 1
+    result["ok"] = not result["errors"]
+    return result, 0 if result["ok"] else 3

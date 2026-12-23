@@ -91,6 +91,14 @@ Before advancing anything to `triage:ready`, run the gate:
 
 `triage:ready` requires `evidence.verified`. An unverified definition is a retry, not a state: post the comment naming each citation that failed to resolve, and leave the issue `untriaged` so the next pass picks it up. Do not apply a label for it, and do not read the failure as a question for the user.
 
+Write every outcome with `triage apply`, not by hand:
+
+```bash
+"$GHFLOW_CLI" triage apply ISSUE_URL --assessment FILE --class CLASS --checkout CHECKOUT --dry-run
+```
+
+The command checks the assessment heading, required metadata, classification line, evidence, and class-to-label mapping. It replaces the refinement label, keeps `triage:agent-error` and `triage:attempt-N`, writes a rewritten body for `obsolete-stale-contract`, and closes the issue for a closure class. A repeated, byte-identical assessment is not posted twice. Read the dry-run plan before the live write; exit 3 means it refused before writing.
+
 A parent issue in this queue is judged by [Parents are not their children](../shared/triage-state.md#parents-are-not-their-children), not by the assessments its children received. A parent with no children at all is `triage:needs-attention`, never an auto-classification: decomposing it is an interactive design session.
 
 ### `blocked` — reconcile the edges
