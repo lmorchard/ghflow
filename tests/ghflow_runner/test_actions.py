@@ -1199,8 +1199,8 @@ class PublishingStepHeadGuardTests(unittest.TestCase):
                        "head_branch": "issue-102-feat", "state": "OPEN", "is_draft": False},
                 "ci": "green", "pending_review_requests": [], "review_verdicts": []}
 
-    def _run_local(self, head_after, published=None):
-        state = self._state()
+    def _run_local(self, head_after, published=None, *, state=None):
+        state = state or self._state()
         sessions, parks, captured = [], [], []
         probes = []
 
@@ -1382,6 +1382,47 @@ class PublishingStepHeadGuardTests(unittest.TestCase):
         self.assertEqual(ret, 0)
         self.assertEqual(sessions, ["address-pr-review"])
         self.assertFalse(texts, "a moved PR head must not park")
+
+    def test_a_clean_verdict_concludes_a_noop_repair(self):
+        # #656: two sessions changed nothing on 2026-12-21 and parked the issue
+        # for the rest of the run. A repair that changes nothing while a clean
+        # verdict covers the unchanged head is finished, so the run continues.
+        state = self._state()
+        state["review_verdicts"] = [{"head": "abc1234def5678", "verdict": "clean"}]
+        ret, sessions, texts, _captured = self._run_local("abc1234def5678", state=state)
+        self.assertEqual(ret, 0)
+        self.assertEqual(sessions, ["address-pr-review"],
+                         "a concluded repair needs no second session")
+        self.assertFalse(texts, "a concluded repair must not park")
+
+    def test_a_blocking_verdict_still_parks_after_the_retry(self):
+        # #656: the guard is not suppressed wholesale. Unresolved findings keep
+        # the existing agent-error park and its no-commit reason.
+        state = self._state()
+        state["review_verdicts"] = [{"head": "abc1234def5678", "verdict": "findings"}]
+        ret, sessions, texts, _captured = self._run_local("abc1234def5678", state=state)
+        self.assertEqual(ret, 0)
+        self.assertEqual(sessions, ["address-pr-review", "address-pr-review"],
+                         "a blocking verdict still retries, then parks")
+        self.assertTrue(texts)
+        self.assertIn("address-pr-review produced no commit; PR head still abc1234", texts[0])
+
+    def test_a_repair_with_no_verdict_still_parks(self):
+        # #656: without a verdict covering the head there is no evidence the
+        # correction concluded, so the park stands.
+        ret, sessions, texts, _captured = self._run_local("abc1234def5678")
+        self.assertEqual(ret, 0)
+        self.assertEqual(sessions, ["address-pr-review", "address-pr-review"])
+        self.assertTrue(texts)
+
+    def test_a_stale_clean_verdict_does_not_conclude(self):
+        # #656: a verdict for an older head says nothing about the current one.
+        state = self._state()
+        state["review_verdicts"] = [{"head": "oldhead00", "verdict": "clean"}]
+        ret, sessions, texts, _captured = self._run_local("abc1234def5678", state=state)
+        self.assertEqual(ret, 0)
+        self.assertEqual(sessions, ["address-pr-review", "address-pr-review"])
+        self.assertTrue(texts)
 
     def test_local_publish_failure_retry_that_moves_the_head_continues(self):
         # #509: the retry session commits and pushes; the moved head ends the
