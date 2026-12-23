@@ -32,12 +32,32 @@ READ_ERRORS = (GhError, OSError, json.JSONDecodeError, TypeError, KeyError,
                ValueError, UnicodeDecodeError)
 
 
+def head_matches(expect_head, head):
+    """Name whether ``expect_head`` identifies ``head``.
+
+    A full 40-character commit id matches exactly. A shorter one is accepted as
+    an unambiguous prefix of at least seven characters, which is how git itself
+    resolves an abbreviated id and what ``pr ready`` already accepts.
+    """
+    if not isinstance(expect_head, str) or not isinstance(head, str) or not head:
+        return False
+    expect_head = expect_head.strip().lower()
+    head = head.strip().lower()
+    if expect_head == head:
+        return True
+    if len(expect_head) < 7 or len(expect_head) > 40:
+        return False
+    if any(character not in "0123456789abcdef" for character in expect_head):
+        return False
+    return head.startswith(expect_head)
+
+
 def pr_merge(repo, number, method, expect_head, *, open_pr_guard,
              gh=run_gh, gh_text=run_gh_text, confirm=confirm_write_identity,
              state_fn=None):
     """Merge a PR with a verified head and read the merged state back.
 
-    ``method`` is "merge", "squash", or "rebase". ``expect_head`` must be the
+    ``method`` is "merge", "squash", or "rebase". ``expect_head`` names the
     reviewed head; the command refuses a moved head, a draft, a closed PR, a
     non-mergeable PR, red or unread required checks, and a base that does not
     contain the head, without writing anything.
@@ -58,7 +78,7 @@ def pr_merge(repo, number, method, expect_head, *, open_pr_guard,
         result["errors"].append({"part": "pr", "error": f"The PR is {pr.get('mergeable')}; nothing was written."})
         return result, 3
     head = pr.get("headRefOid")
-    if not isinstance(head, str) or not head or head != expect_head:
+    if not head_matches(expect_head, head):
         result["errors"].append({"part": "head", "error": f"The current head {head} is not the expected {expect_head}; nothing was written."})
         return result, 3
     try:
@@ -96,7 +116,9 @@ def pr_merge(repo, number, method, expect_head, *, open_pr_guard,
         result["errors"].append({"part": "identity", "error": str(error)})
         return result, 1
     try:
-        gh_text(["pr", "merge", str(number), "--repo", repo, f"--{method}", "--match-head-commit", expect_head])
+        # Use the observed full head: git's --match-head-commit needs a complete id,
+        # while the caller may have passed an abbreviated one.
+        gh_text(["pr", "merge", str(number), "--repo", repo, f"--{method}", "--match-head-commit", head])
         result["writes"].append("merge")
     except READ_ERRORS as error:
         result["errors"].append({"part": "write", "error": str(error)})
