@@ -1,6 +1,6 @@
 # Curate the ready queue
 
-Select high-priority (`P0`/`P1`) issues from the project board's `Backlog` and advance them to `Ready`. Maintain a bounded work-in-progress (WIP) queue (typically 3 to 5 items) so implementers have a clear, prioritized pipeline without overwhelming the board. This skill does not start implementation or submit pull requests.
+Select high-priority (`P0`/`P1`) issues from the project board's `Backlog` and advance them to `Ready`. The `P0`/`P1` limit is this task's default, not a board rule: `Ready` admits any priority and `Priority` orders selection, as [Priority ranks](../shared/board-status.md#priority-ranks-the-column-admits) states. Maintain a bounded work-in-progress (WIP) queue (typically 3 to 5 items) so implementers have a clear, prioritized pipeline without overwhelming the board. This skill does not start implementation or submit pull requests.
 
 Apply [Authorization](../shared/authorization.md), [Evidence](../shared/evidence.md), [Board status](../shared/board-status.md), and [Agent identity](../shared/identity.md) throughout. The parent agent discusses candidate tasks with the user; subagents execute board transitions in the subject repository. Before changing GitHub records, apply [GitHub writes](../shared/github-writes.md).
 
@@ -15,7 +15,7 @@ Read the whole board with `/PATH/TO/ghflow/bin/ghflow-runner queue select --owne
 
 ## Select candidates from Backlog
 
-Use the selection criterion that the user states, such as size, language, verification method, or fitness for an unattended run, which [Unattended fit](#unattended-fit) defines. Apply it to `Backlog` items with priority `P0` or `P1` only; without a stated criterion, select from the same tier. Curation narrows attention to that tier and does not change priorities, as [Priority tiers](../shared/board-status.md#priority-tiers) states. Read each plausible candidate's body and comments before you rank it. Labels such as `triage:ready` and an unset Size or Priority field do not show that an issue is small or settled.
+Use the selection criterion that the user states, such as size, language, verification method, or fitness for an unattended run, which [Unattended fit](#unattended-fit) defines. Apply it to `Backlog` items with priority `P0` or `P1`; without a stated criterion, select from the same tier. Curation narrows attention to that tier and does not change priorities, as [Priority ranks](../shared/board-status.md#priority-ranks-the-column-admits) states. When the user asks for a lower priority to enter `Ready`, that is a stated criterion and overrides the default. Read each plausible candidate's body and comments before you rank it. Labels such as `triage:ready` and an unset Size or Priority field do not show that an issue is small or settled.
 
 1. Sort candidates:
    - `P0` items before `P1`.
