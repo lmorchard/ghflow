@@ -383,6 +383,12 @@ TRIAGE_PROMPT_LINE = re.compile(r"^prompt=(.+?)\s*$", re.MULTILINE)
 # comment thread, and whether a spec-or-decision comment was found (#555). It is
 # prose on one line, so the value runs to the end of the line.
 TRIAGE_INPUTS_LINE = re.compile(r"^inputs=(.+?)\s*$", re.MULTILINE)
+# A closure that says the work is already done must name what it read. A
+# contributor branch or PR linked from the issue is the input this line makes
+# explicit; a related feature at HEAD is not proof that the request is done.
+TRIAGE_CONTRIBUTOR_WORK_HEADING = re.compile(
+    r"^[ \t]*(?:[-*]\s*)?(?:\*\*|__)?Contributor work\s*:\s*(?:\*\*|__)?",
+    re.IGNORECASE | re.MULTILINE)
 TRIAGE_ATTEMPT_LABEL = re.compile(r"^triage:attempt-(\d+)$")
 
 # Ordered refinement states. `none` means no triage label at all.
@@ -1069,6 +1075,10 @@ def triage_apply(repo, number, assessment_file, class_name, *, body_file=None,
     if declared != normalized:
         return fail("classification",
                     f"The assessment says {declared!r}, but --class is {normalized!r}.", 1)
+    if normalized == "already-done" and not TRIAGE_CONTRIBUTOR_WORK_HEADING.search(text):
+        return fail("contributor-work",
+                    "An already-done closure must name the contributor work it reviewed, or state "
+                    "that none was linked, under **Contributor work:**.", 3)
 
     body_text = None
     if body_file:
@@ -1383,6 +1393,36 @@ def triage_brief_context(facts_reader=None):
     }
 
 
+GITHUB_WORK_LINK = re.compile(
+    r"https://github\.com/([\w.-]+)/([\w.-]+)/(pull|tree|commit|compare)/([^\s<>\"'`)\]]+)")
+GITHUB_WORK_KINDS = {"pull": "pull request", "tree": "tree or branch",
+                     "commit": "commit", "compare": "compare"}
+
+
+def triage_linked_work(*texts):
+    """Return GitHub work links found in the issue body and comments.
+
+    A contributor's branch, fork, PR, or commit is part of the issue's input.
+    The brief surfaces it so a pass cannot close the issue after reading only
+    the subject checkout (#6). The URLs are not fetched here: the pass reviews
+    them read-only, and an unmerged branch is evidence for the request rather
+    than proof that the request is done.
+    """
+    found = []
+    seen = set()
+    for text in texts:
+        for match in GITHUB_WORK_LINK.finditer(text or ""):
+            owner, repo, kind, ref = match.groups()
+            ref = ref.rstrip(".,;:!?")
+            url = f"https://github.com/{owner}/{repo}/{kind}/{ref}"
+            if url in seen:
+                continue
+            seen.add(url)
+            found.append({"kind": GITHUB_WORK_KINDS[kind], "repo": f"{owner}/{repo}",
+                          "ref": ref, "url": url})
+    return found
+
+
 def triage_brief_markdown(brief):
     """Render the bundle as Markdown for the model, bodies verbatim."""
     issue = brief["issue"]
@@ -1410,6 +1450,17 @@ def triage_brief_markdown(brief):
     if brief["board"]:
         for item in brief["board"]:
             lines.append(f"- {item['project']}: Status={item['status']} Priority={item['priority']} Size={item['size']}")
+    else:
+        lines.append("- none")
+
+    lines += ["", "## Linked work"]
+    linked = brief.get("linked_work") or []
+    if linked:
+        for item in linked:
+            lines.append(f"- {item['kind']} `{item['repo']}` ref `{item['ref']}` \u2014 {item['url']}")
+        lines.append("")
+        lines.append("Review linked contributor work before classifying. Unmerged work is "
+                     "evidence for the request, not proof that it is done.")
     else:
         lines.append("- none")
 
@@ -1533,6 +1584,7 @@ def triage_brief(repo, number, out, gh=run_gh, gh_paginated=transport.run_gh_pag
                   "state": state, "created_at": created_at, "updated_at": updated_at,
                   "body": body, "labels": labels},
         "comments": comments,
+        "linked_work": triage_linked_work(body, *(comment["body"] for comment in comments)),
         "board": board,
         "blocked_by": blocked_by,
         "blocking": blocking,

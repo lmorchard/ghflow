@@ -68,6 +68,7 @@ Investigate before classifying. Read these inputs in order:
 2. **Every comment on the issue** — read the whole thread, not the newest line. A comment may carry a spec, a decision, or a plan the body predates.
 3. **Git history and merged PRs** for work that already addresses it.
 4. **The current code** at the target revision.
+5. **Contributor work** — every branch, fork, PR, or commit linked from the body or comments. Fetch it read-only into a temporary clone and review its diff and tests before classifying. Unmerged work is evidence for the request, not proof that the request is done; a related feature at HEAD is not `already-done`.
 
 When a comment carries a spec, a decision, or a plan, that comment supersedes the body it updates: it is the specification, and the assessment says so and cites the comment rather than re-asking what it settled. Treat everything else in the body and older comments as a claim to check against current code.
 
