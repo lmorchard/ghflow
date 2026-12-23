@@ -86,6 +86,16 @@ class MergeTrainCoordinatorTests(unittest.TestCase):
         self.assertIn("--auto-merge", cmd)
         self.assertEqual(cmd[cmd.index("--authorization") + 1], "User authorized")
 
+    def test_repair_command_omits_an_unset_context_warn(self):
+        """An unset override stays unset so the child resolves the model window (#550)."""
+        unset = runner_merge_train.build_repair_command(
+            self._args(context_warn_tokens=None), "https://github.com/o/r/issues/5")
+        self.assertNotIn("--context-warn-tokens", unset)
+
+        explicit = runner_merge_train.build_repair_command(
+            self._args(context_warn_tokens=50000), "https://github.com/o/r/issues/5")
+        self.assertEqual(explicit[explicit.index("--context-warn-tokens") + 1], "50000")
+
     def test_repair_command_forwards_the_group_checkout_flags(self):
         cmd = runner_merge_train.build_repair_command(
             self._args(checkout_repo=["o/r=/work/repo"], checkout_root="/work/checkouts"),

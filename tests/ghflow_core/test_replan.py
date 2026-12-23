@@ -252,6 +252,49 @@ class ApplyDecompositionTests(unittest.TestCase):
             with self.assertRaisesRegex(replan.ProposalError, "predates the action"):
                 replan.load_proposal(tmp, "10-issue-10", started_at=started_at)
 
+    def test_an_empty_scoped_file_is_not_a_proposal(self):
+        """A session killed mid-write leaves the file created and empty (#653)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = replan.proposal_path(tmp, "10-issue-10")
+            path.write_text("", encoding="utf-8")
+            self.assertIsNone(replan.find_proposal(tmp, "10-issue-10"))
+            with self.assertRaises(replan.NoProposal):
+                replan.load_proposal(tmp, "10-issue-10")
+
+    def test_whitespace_only_proposal_is_not_a_proposal(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = replan.proposal_path(tmp, "10-issue-10")
+            path.write_text("  \n\t\n", encoding="utf-8")
+            self.assertIsNone(replan.find_proposal(tmp, "10-issue-10"))
+
+    def test_an_empty_scoped_file_does_not_hide_a_fresh_shared_proposal(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            replan.proposal_path(tmp, "10-issue-10").write_text("", encoding="utf-8")
+            shared = Path(tmp) / replan.PROPOSAL_NAME
+            shared.write_text(json.dumps(proposal()), encoding="utf-8")
+            self.assertEqual(replan.find_proposal(tmp, "10-issue-10"), shared)
+            self.assertEqual(len(replan.load_proposal(tmp, "10-issue-10")["children"]), 2)
+
+    def test_an_empty_old_file_is_not_reported_as_predating_the_action(self):
+        """An empty file is absent, so it must not claim a stale cause (#653)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = replan.proposal_path(tmp, "10-issue-10")
+            path.write_text("", encoding="utf-8")
+            old = time.time() - 600
+            os.utime(path, (old, old))
+            with self.assertRaises(replan.NoProposal):
+                replan.load_proposal(tmp, "10-issue-10", started_at=time.time())
+
+    def test_malformed_content_still_reports_an_unusable_proposal(self):
+        """A file with content that is not JSON is a real contradiction (#653)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = replan.proposal_path(tmp, "10-issue-10")
+            path.write_text("{not json", encoding="utf-8")
+            with self.assertRaises(replan.ProposalError) as caught:
+                replan.load_proposal(tmp, "10-issue-10")
+            self.assertNotIsInstance(caught.exception, replan.NoProposal)
+            self.assertIn("cannot read", str(caught.exception))
+
     def test_a_stale_shared_file_does_not_hide_a_fresh_scoped_proposal(self):
         with tempfile.TemporaryDirectory() as tmp:
             shared = Path(tmp) / "replan.json"

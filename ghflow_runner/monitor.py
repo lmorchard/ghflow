@@ -166,6 +166,26 @@ def _state(ok, unknown=False):
     return PASS if ok else FAIL
 
 
+def context_window_note(window, fraction):
+    """Name the model context window behind a scaled warning, or say nothing.
+
+    The monitor's context check is written in the same terms as the session's
+    own alert (#550): a warning scaled to the model names the window, and an
+    unknown window adds no note. ``fraction`` is the warn share when known.
+    """
+    try:
+        window = int(window)
+    except (TypeError, ValueError):
+        return ""
+    if window <= 0:
+        return ""
+    try:
+        share = round(float(fraction) * 100)
+    except (TypeError, ValueError):
+        return f" (model window {window})"
+    return f" ({share:g}% of the model window {window})"
+
+
 def _numbers(selection):
     """Return issue numbers from queue or parent records."""
     numbers = []
@@ -251,11 +271,14 @@ class Monitor:
     """Collect checks and write the run's monitor report."""
 
     def __init__(self, notes_dir, clock=time.time, write=True, heartbeat_path=None,
-                 pid=None):
+                 pid=None, state_path=None):
         self.notes_dir = Path(notes_dir)
         self.clock = clock
         self.heartbeat_path = Path(heartbeat_path) if heartbeat_path else None
         self.pid = pid
+        # #658: a detached run's latest.json, updated alongside the report so a
+        # killed run still explains its alert count.
+        self.state_path = Path(state_path) if state_path else None
         self.started = clock()
         self.checks = []
         self.events = []
@@ -626,21 +649,23 @@ class Monitor:
 
         warn = limits.get("context_warn_tokens")
         cap = limits.get("max_context_tokens")
+        window = limits.get("context_warn_window")
         if context_tokens is None:
             self.add("session_context", "step", ALERT, UNKNOWN,
                      "The context size was not read.", evidence)
         elif cap and context_tokens >= cap:
             self.add("session_context", "step", ALERT, FAIL,
                      f"Context {context_tokens} reached the cap {cap}.",
-                     {**evidence, "warn": warn, "cap": cap})
+                     {**evidence, "warn": warn, "cap": cap, "window": window})
         elif warn and context_tokens >= warn:
             self.add("session_context", "step", ALERT, FAIL,
-                     f"Context {context_tokens} reached the warning level {warn}.",
-                     {**evidence, "warn": warn, "cap": cap})
+                     f"Context {context_tokens} reached the warning level {warn}."
+                     + context_window_note(window, limits.get("context_warn_fraction")),
+                     {**evidence, "warn": warn, "cap": cap, "window": window})
         else:
             self.add("session_context", "step", ALERT, PASS,
                      f"Context {context_tokens} is below the warning level.",
-                     {**evidence, "warn": warn, "cap": cap})
+                     {**evidence, "warn": warn, "cap": cap, "window": window})
 
         max_turns = limits.get("max_turns")
         if turns is None or not max_turns:
@@ -1157,8 +1182,44 @@ class Monitor:
         (self.notes_dir / JSON_NAME).write_text(
             json.dumps(self.snapshot(), indent=2) + "\n", encoding="utf-8")
         (self.notes_dir / MARKDOWN_NAME).write_text(self.render_markdown(), encoding="utf-8")
+        self._write_state()
         self._last_write = now
         return str(self.notes_dir / JSON_NAME)
+
+    def alert_tally(self):
+        """Count this run's alerts by check name (#658)."""
+        tally = {}
+        for check in self.alerts():
+            name = check.get("name") or "unnamed"
+            tally[name] = tally.get(name, 0) + 1
+        return tally
+
+    def _write_state(self):
+        """Merge the alert tally into the detached run's latest.json (#658).
+
+        Written on every report so a run that dies still explains its count.
+        A missing or unreadable file is left alone: ``--out`` is optional.
+        """
+        if self.state_path is None:
+            return
+        try:
+            data = json.loads(self.state_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, ValueError):
+            return
+        if not isinstance(data, dict):
+            return
+        tally = self.alert_tally()
+        data["alerts"] = {"total": sum(tally.values()),
+                          "kinds": dict(sorted(tally.items()))}
+        tmp = self.state_path.with_name(self.state_path.name + ".tmp")
+        try:
+            tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+            os.replace(tmp, self.state_path)
+        except OSError:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
 
     def _write_heartbeat(self, now):
         if self.heartbeat_path is None:

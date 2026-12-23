@@ -96,6 +96,9 @@ class ReplanActionTests(unittest.TestCase):
             verification_lines=lambda *a, **k: [],
             is_verdict_blocking=lambda verdict: False,
             resolve_step_idle_timeout=lambda model, base, local, providers: base,
+            resolve_context_warn=lambda model, override=None: {
+                "warn_tokens": override if override is not None else 200000,
+                "window": None, "fraction": None},
             issue_turn_limit=lambda explicit=None: explicit or 150,
             unload_local_models=lambda *a, **k: {"status": "skipped"},
             prepare_session_model=lambda *a, **k: {"status": "prepared"},
@@ -344,6 +347,43 @@ class ReplanActionTests(unittest.TestCase):
         self.assertEqual(result.park_kind, "question")
         self.assertIn("unusable", result.failure or "")
         self.assertEqual(sessions, ["implement-issue", "replan-issue"])
+
+    def test_an_empty_proposal_parks_as_a_declined_replan_not_unusable(self):
+        """A killed session leaves the file created and empty (#653)."""
+        sessions = []
+
+        with tempfile.TemporaryDirectory() as tmp:
+            def session(step, issue, notes, options, log_hook=None, cli_fn=None):
+                sessions.append(step)
+                if step == "implement-issue":
+                    return False, "Session exceeded turn limit"
+                proposal_file(notes).write_text("", encoding="utf-8")
+                return True, "ses_decompose"
+
+            deps = self.deps(run_session=session)
+            result = self.run_step(deps, tmp)
+
+        self.assertEqual(result.outcome, "park")
+        self.assertEqual(result.park_kind, "question")
+        self.assertIn("wrote no proposal", result.failure or "")
+        self.assertNotIn("unusable", result.failure or "")
+        self.assertEqual(sessions, ["implement-issue", "replan-issue"])
+
+    def test_an_empty_proposal_keeps_a_published_draft_on_its_review_path(self):
+        """A draft that exists must not lose its review path to an empty file (#653)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            def session(step, issue, notes, options, log_hook=None, cli_fn=None):
+                if step == "implement-issue":
+                    return False, "Session exceeded turn limit"
+                proposal_file(notes).write_text("", encoding="utf-8")
+                return True, "ses_decompose"
+
+            deps = self.deps(run_session=session,
+                             publish_committed=lambda *a, **k: {"url": PR, "head": "abc123"})
+            result = self.run_step(deps, tmp)
+
+        self.assertEqual(result.outcome, "continue")
+        self.assertNotEqual(result.outcome, "park")
 
     def test_review_turn_limit_does_not_trigger_decomposition(self):
         sessions = []

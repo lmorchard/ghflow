@@ -765,29 +765,35 @@ def triage_citations(body):
     return triage_citation_scan(body)["citations"]
 
 
-def triage_verify_citations(citations, repo, gh=run_gh, git=None):
+def triage_verify_citations(citations, repo, gh=run_gh, git=None, root=None):
     """Check each citation resolves, without a model and without guessing.
 
     A hallucinated citation is worse than no citation: an assessment that names a
     commit which does not exist looks exactly like one that names a real commit,
     so an unverified claim passes review silently. This resolves each citation
     against the repository and reports per-item detail.
+
+    ``root`` is the checkout the citations are resolved in, and it defaults to the
+    current directory. A citation from a subject repository resolves only inside
+    that repository's checkout, so the caller passes it rather than relying on
+    where the command happens to run (#648).
     """
     git = git or facts.run_git
+    base = Path.cwd() if root is None else Path(root)
     results = []
     for item in citations:
         kind, value = item["kind"], item["citation"]
         ok, detail = False, ""
         try:
             if kind == "commit":
-                out = git(["cat-file", "-t", value], None)
+                out = git(["cat-file", "-t", value], str(base))
                 ok = (out or "").strip() == "commit"
                 detail = "commit exists" if ok else "no such commit in this checkout"
             elif kind == "path":
-                ok = Path(value).exists()
+                ok = (base / value).exists()
                 detail = "path exists" if ok else "no such path in this checkout"
             elif kind == "path-absent":
-                present = Path(value).exists()
+                present = (base / value).exists()
                 ok = not present
                 detail = "present, but cited as absent" if present else "path is absent as cited"
             elif kind == "issue":
@@ -801,7 +807,32 @@ def triage_verify_citations(citations, repo, gh=run_gh, git=None):
     return {"verified": all(item["ok"] for item in results) and bool(results), "citations": results}
 
 
-def triage_status(repo, number, verify_evidence=False, gh=run_gh, git=None):
+def triage_verify_checkout(citations, repo, gh=run_gh, git=None, root=None):
+    """Verify citations in the subject repository's checkout, or refuse to (#648).
+
+    Every citation here is a claim about one repository. Resolving it in another
+    checkout reports a true citation as missing, and the agent that trusts the
+    gate then deletes or rewrites a real citation to get past it. So when the
+    checkout belongs to a different repository, that is the finding: nothing is
+    claimed missing, and the caller is told which checkout to pass instead.
+    """
+    base = Path.cwd() if root is None else Path(root)
+    try:
+        checkout = transport.checkout_repo(base, git=git)
+    except (GhError, OSError, AttributeError, TypeError, ValueError):
+        # The probe is git subprocess calls, so it can fail for reasons that say
+        # nothing about the citations. An unknown checkout is not a refusal.
+        checkout = None
+    if checkout and checkout.lower() != repo.lower():
+        return {"verified": False, "citations": [], "checkout": checkout, "expected": repo,
+                "detail": (f"the checkout at {base} is {checkout}, not {repo}, so no citation "
+                           f"is resolved against it; pass --checkout with a {repo} checkout")}
+    result = triage_verify_citations(citations, repo, gh=gh, git=git, root=base)
+    result["checkout"] = checkout
+    return result
+
+
+def triage_status(repo, number, verify_evidence=False, gh=run_gh, git=None, root=None):
     """Derive one issue's triage state from labels, comments, and relationships.
 
     Nothing here is stored: the bucket comes from labels, the stage from the
@@ -837,10 +868,11 @@ def triage_status(repo, number, verify_evidence=False, gh=run_gh, git=None):
         evidence = None
         if verify_evidence and assessment:
             scan = triage_citation_scan(assessment.get("body"))
-            evidence = triage_verify_citations(scan["citations"], repo, gh=gh, git=git) \
-                if scan["citations"] else {
-                    "verified": False, "citations": [],
-                    "detail": "the assessment cites no commit, path, or issue to verify"}
+            if scan["citations"]:
+                evidence = triage_verify_checkout(scan["citations"], repo, gh=gh, git=git, root=root)
+            else:
+                evidence = {"verified": False, "citations": [],
+                            "detail": "the assessment cites no commit, path, or issue to verify"}
             evidence["ignored"] = scan["ignored"]
 
         stage = triage_stage(bucket, assessment, definition, blocked=is_blocked)

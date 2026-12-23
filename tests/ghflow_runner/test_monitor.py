@@ -254,6 +254,34 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(names["session_context"]["state"], monitor.FAIL)
         self.assertIsNone(running.stopped)
 
+    def test_context_alert_names_the_scaled_window(self):
+        """A warning scaled to the model names the window and the share (#550)."""
+        running = monitor.Monitor(".", write=False)
+        running.session_sample("implement-issue", "https://github.com/o/r/issues/1", "ses_x",
+                               alive=True, last_event_age=1, context_tokens=315000,
+                               turns=10, age=100,
+                               limits={"step_idle_timeout": 900, "session_timeout": 5400,
+                                       "max_turns": 150, "context_warn_tokens": 314573,
+                                       "context_warn_window": 524288,
+                                       "context_warn_fraction": 0.6,
+                                       "max_context_tokens": 0})
+        entry = {e["name"]: e for e in running.checks}["session_context"]
+        self.assertEqual(entry["state"], monitor.FAIL)
+        self.assertIn("524288", entry["message"])
+        self.assertIn("60%", entry["message"])
+        self.assertEqual(entry["evidence"]["window"], 524288)
+
+        fixed = monitor.Monitor(".", write=False)
+        fixed.session_sample("implement-issue", "https://github.com/o/r/issues/1", "ses_x",
+                             alive=True, last_event_age=1, context_tokens=200000,
+                             turns=10, age=100,
+                             limits={"step_idle_timeout": 900, "session_timeout": 5400,
+                                     "max_turns": 150, "context_warn_tokens": 200000,
+                                     "max_context_tokens": 0})
+        plain = {e["name"]: e for e in fixed.checks}["session_context"]
+        self.assertEqual(plain["state"], monitor.FAIL)
+        self.assertNotIn("window", plain["message"])
+
     def test_handoff_model_mismatch_is_an_alert(self):
         with tempfile.TemporaryDirectory() as tmp:
             handoff = Path(tmp) / "handoff.md"
@@ -802,3 +830,42 @@ class MonitorIntegrationTests(unittest.TestCase):
         self.assertTrue(session_starts)
         self.assertTrue(all(event.get("step") == "implement-issue"
                             for event in session_starts))
+
+
+class AlertTallyTests(unittest.TestCase):
+    """#658: latest.json explains the alert count without the log."""
+
+    def make_monitor(self, tmp):
+        return monitor.Monitor(tmp, clock=lambda: 1000.0,
+                               state_path=Path(tmp) / "latest.json")
+
+    def test_the_tally_lands_in_latest_json_and_keeps_other_keys(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / "latest.json"
+            state.write_text(json.dumps({"pid": 7, "stop_time": None}) + "\n",
+                             encoding="utf-8")
+            mon = self.make_monitor(tmp)
+            mon.add("checks", "step", monitor.ALERT, monitor.FAIL, "CI is red")
+            mon.add("checks", "step", monitor.ALERT, monitor.FAIL, "CI is red again")
+            mon.add("worktree", "post-step", monitor.ALERT, monitor.SKIP, "notes kept")
+            mon.write(force=True)
+            data = json.loads(state.read_text(encoding="utf-8"))
+        self.assertEqual(data["alerts"], {"total": 2, "kinds": {"checks": 2}})
+        self.assertEqual(data["pid"], 7, "other keys survive the merge")
+        self.assertIn("stop_time", data)
+
+    def test_a_missing_state_file_is_left_alone(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            mon = self.make_monitor(tmp)
+            mon.add("checks", "step", monitor.ALERT, monitor.FAIL, "CI is red")
+            mon.write(force=True)
+            self.assertFalse((Path(tmp) / "latest.json").exists(),
+                             "an absent latest.json is never created by the monitor")
+
+    def test_unreadable_state_is_not_overwritten(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / "latest.json"
+            state.write_text("not json", encoding="utf-8")
+            mon = self.make_monitor(tmp)
+            mon.write(force=True)
+            self.assertEqual(state.read_text(encoding="utf-8"), "not json")

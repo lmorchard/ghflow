@@ -87,6 +87,11 @@ MERGE_RETRY_DELAY_SECONDS = 20
 # runner polls the board on this interval instead of exiting. The deadline and
 # a monitor stop bound the wait. A module constant so tests can patch it.
 DEFAULT_IDLE_POLL_SECONDS = 60
+# #660: how many idle polls a provably closed queue may occupy. The 2026-12-20
+# run polled 390 times, about six hours, with seven issues held from its own
+# earlier stops and 25 hours of budget left. A hold ends on a person's change
+# or a fresh process, so a wait this long only delays the restart that retries.
+DEFAULT_HELD_QUEUE_POLLS = 15
 # #545: an observation re-reads the whole board and every Ready issue, which in
 # the 2026-12-15 overnight run cost 94.6 minutes across 69 boundaries. A warm
 # state cache lets a boundary reuse the previous snapshot instead, but only to
@@ -108,6 +113,11 @@ DEFAULT_CI_WAIT_MINUTES = 20
 # merge train gives up to 120s of mergeability wait (ghflow_core/merge.py).
 # Below this, the run exits as it did before the wait existed.
 CI_WAIT_MINIMUM_BUDGET_SECONDS = DEFAULT_IDLE_POLL_SECONDS + 120
+# #657: how many times one wait may expire for an unchanged pending set before
+# the run defers the merges and stops. One pass bounds a slow check; a second
+# unchanged pass means the check is not coming back, so the cap reason stops
+# the run instead of polling to the deadline.
+CI_WAIT_MAX_PASSES = 2
 # #629: the completion-ratio guard. A run that keeps selecting fresh
 # implementation while completions stop turns a broken completion path into a
 # pile of unreviewed drafts. When the open draft count reaches this threshold
@@ -262,6 +272,7 @@ def action_deps():
         verification_lines=verification_lines,
         is_verdict_blocking=is_verdict_blocking,
         resolve_step_idle_timeout=resolve_step_idle_timeout,
+        resolve_context_warn=resolve_context_warn,
         issue_turn_limit=issue_turn_limit,
         unload_local_models=unload_local_models,
         prepare_session_model=prepare_session_model,
@@ -859,6 +870,112 @@ def prepare_session_model(model, http=None, env=None, config=None, home=None, sl
     if unloaded:
         reason = f"unloaded {', '.join(unloaded)}; {reason}"
     return {"status": "prepared", "reason": reason}
+
+
+def _context_number(value):
+    """Return a positive context length from a config or router field, or None."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return int(value) if value > 0 else None
+
+
+def _config_context_window(entry):
+    """Return a provider config model entry's declared context window, or None."""
+    if not isinstance(entry, dict):
+        return None
+    limit = entry.get("limit")
+    if isinstance(limit, dict):
+        window = _context_number(limit.get("context"))
+        if window:
+            return window
+    return _context_number(entry.get("context_length"))
+
+
+def _router_context_window(model, env=None, home=None, config=None, http=None,
+                           timeout=LLAMA_CPP_HTTP_TIMEOUT):
+    """Return the context length the llama.cpp router reports for a model, or None.
+
+    The router's ``/v1/models`` entry carries ``context_length`` and, on hosts
+    that report it, ``meta.llamaswap.n_ctx``: the length the model is actually
+    loaded with. This is a read of its own, not the one inside
+    ``prepare_session_model``, which returns early when ``no_model_unload`` is
+    set (#550).
+    """
+    value = str(model)
+    provider = value.split("/", 1)[0] if "/" in value else ""
+    if provider != LLAMA_CPP_PROVIDER:
+        return None
+    base_url, api_key, router_model = llama_cpp_router_settings(value, env, home, config)
+    if not base_url or not api_key:
+        return None
+    http = http or _router_http(base_url, api_key, timeout)
+    try:
+        code, payload = http("GET", "/v1/models")
+    except (OSError, ValueError):
+        return None
+    if code != 200:
+        return None
+    data = payload.get("data") if isinstance(payload, dict) else None
+    for entry in data if isinstance(data, list) else []:
+        if not isinstance(entry, dict) or str(entry.get("id")) != router_model:
+            continue
+        window = _context_number(entry.get("context_length"))
+        if window:
+            return window
+        meta = entry.get("meta")
+        llamaswap = meta.get("llamaswap") if isinstance(meta, dict) else None
+        if isinstance(llamaswap, dict):
+            return _context_number(llamaswap.get("n_ctx"))
+        return None
+    return None
+
+
+def model_context_window(model, env=None, home=None, config=None, http=None,
+                         timeout=LLAMA_CPP_HTTP_TIMEOUT):
+    """Return the session model's context window, or None when unknown.
+
+    The OpenCode provider config records ``limit.context`` for each model alias,
+    and that is the source for every provider. A ``llama.cpp`` model's live
+    router reports the length it actually loaded, which is the value to trust
+    when the endpoint answers, so it is read first and the config value is the
+    fallback (#550).
+    """
+    if not model or "/" not in str(model):
+        return None
+    value = str(model)
+    provider, alias = value.split("/", 1)
+    env = os.environ if env is None else env
+    if config is None:
+        config = _opencode_config(env, home)
+    if provider == LLAMA_CPP_PROVIDER:
+        live = _router_context_window(value, env=env, home=home, config=config,
+                                       http=http, timeout=timeout)
+        if live:
+            return live
+    block = _provider_block(config, provider)
+    models = block.get("models") if isinstance(block.get("models"), dict) else {}
+    return _config_context_window(models.get(alias))
+
+
+def resolve_context_warn(model, override=None, env=None, home=None, config=None, http=None):
+    """Return the context-warning settings for one step's model.
+
+    An explicit ``override`` wins and stays an absolute token count. Otherwise
+    the warn level is ``CONTEXT_WARN_FRACTION`` of the model's context window,
+    resolved per session because one run mixes implementation and review models.
+    With no window the fixed ``DEFAULT_CONTEXT_WARN_TOKENS`` applies. The result
+    carries the window and fraction so the session and monitor alerts can name
+    them (#550).
+    """
+    window = model_context_window(model, env=env, home=home, config=config, http=http)
+    if override is not None:
+        return {"warn_tokens": int(override), "window": window, "fraction": None}
+    if window:
+        warn = max(1, round(window * runner_session.CONTEXT_WARN_FRACTION))
+        return {"warn_tokens": warn, "window": window,
+                "fraction": runner_session.CONTEXT_WARN_FRACTION}
+    return {"warn_tokens": runner_session.DEFAULT_CONTEXT_WARN_TOKENS,
+            "window": None, "fraction": None}
 
 
 def unload_local_models(model, runner=None, which=None, home=None, **llama_cpp):
@@ -4007,7 +4124,8 @@ def pending_ci_refs(snapshot, decision):
 
 
 def wait_for_ready(observe, *, deadline_time, monitor=None, interval=None,
-                   sleep=None, now=None, timeout=None, reason="ready"):
+                   sleep=None, now=None, timeout=None, reason="ready",
+                   closed_when=None, closed_limit=None):
     """Poll while the queue is idle and budget remains (#498, #539).
 
     ``observe`` performs one fresh observation and returns its snapshot. The
@@ -4021,7 +4139,15 @@ def wait_for_ready(observe, *, deadline_time, monitor=None, interval=None,
     and heartbeat files. ``interval``, ``sleep``, and ``now`` are injectable so
     tests drive the wait without real time; when omitted they resolve to the
     module's values at call time.
+
+    ``closed_when`` answers "is this wait provably closed", given one
+    observation's snapshot and decision, by returning a detail string or an
+    empty one (#660). A wait that stays closed for ``closed_limit`` polls
+    returns "held queue", because nothing it can poll will release those
+    issues: a hold ends on a person's change or a fresh process.
     """
+    if closed_limit is None:
+        closed_limit = DEFAULT_HELD_QUEUE_POLLS
     if interval is None:
         interval = DEFAULT_IDLE_POLL_SECONDS
     if sleep is None:
@@ -4030,6 +4156,8 @@ def wait_for_ready(observe, *, deadline_time, monitor=None, interval=None,
         now = time.time
     stop_time = deadline_time
     cap_binding = False
+    closed_polls = 0
+    closed_detail = ""
     if timeout is not None:
         cap_time = now() + timeout
         if cap_time <= deadline_time:
@@ -4055,9 +4183,28 @@ def wait_for_ready(observe, *, deadline_time, monitor=None, interval=None,
                   f"{chosen.get('repo')}#{chosen.get('number')} {chosen.get('step')}.",
                   flush=True)
             return "work"
+        if closed_when is not None and decision.get("complete"):
+            closed_detail = closed_when(snapshot, decision) or ""
+            closed_polls = closed_polls + 1 if closed_detail else 0
+            if closed_detail and closed_polls >= closed_limit:
+                print(f"[{time.strftime('%X')}] Held queue: {closed_detail} for "
+                      f"{closed_polls} poll(s); nothing this run polls can release them, so a "
+                      "restart is what retries them (#660).", flush=True)
+                return "held queue"
+        else:
+            closed_detail = ""
+            closed_polls = 0
         if monitor is not None:
             monitor.write(force=True)
         remaining = max((stop_time - now()) / 60, 0.0)
+        # #657: a binding cap is not the run budget. Name both so a logged
+        # "0.0m left" cannot be mistaken for an exhausted run.
+        if cap_binding:
+            run_left = max((deadline_time - now()) / 60, 0.0)
+            budget = (f"{remaining:.1f}m of this wait, "
+                      f"{run_left:.0f}m of run budget left")
+        else:
+            budget = f"{remaining:.1f}m of budget left"
         if reason == "ci":
             refs = pending_ci_refs(snapshot, decision)
             detail = f"pending CI on {', '.join(refs) if refs else 'an unnamed ready PR'}"
@@ -4071,7 +4218,24 @@ def wait_for_ready(observe, *, deadline_time, monitor=None, interval=None,
                 detail = " (board read incomplete)"
             detail = f"no executable action{detail}"
         print(f"[{time.strftime('%X')}] Idle wait: poll {poll}, {detail}; "
-              f"{remaining:.1f}m of budget left; next poll in {interval}s.", flush=True)
+              f"{budget}; next poll in {interval}s.", flush=True)
+
+
+def held_only_detail(snapshot, decision):
+    """Name a queue whose only refusals are this run's own holds (#660).
+
+    Returns a detail string when every refusal is a hold that a poll cannot
+    release, and an empty string otherwise. An incomplete observation, an
+    operator exclusion, or any other refusal keeps the wait open.
+    """
+    refusals = decision.get("refusals") or []
+    if not decision.get("complete") or decision.get("chosen") or not refusals:
+        return ""
+    held = [refusal for refusal in refusals
+            if "held until the next run" in (refusal.get("reason") or "")]
+    if not held or len(held) != len(refusals):
+        return ""
+    return f"{len(held)} issue(s) held from this run"
 
 
 def scope_exhausted_reason(counts):
@@ -4299,6 +4463,9 @@ def run(args, raw_argv, exclude, parser):
         notes_dir,
         heartbeat_path=heartbeat_path,
         pid=os.getpid() if heartbeat_path else None,
+        # #658: a detached run's latest.json carries the alert tally, so the
+        # summary explains alerts=N without scraping the log.
+        state_path=(Path(run_out) / "latest.json") if run_out else None,
     )
     options["monitor"] = session_monitor
     options["monitor_interval"] = args.monitor_interval
@@ -4603,6 +4770,11 @@ def run(args, raw_argv, exclude, parser):
     # so a warm state cache cannot hide the promoted item.
     last_queue_counts = None
     fresh_observation = False
+    # #657: how many CI wait passes expired for the same pending set. The first
+    # expiry defers instead of ending the run; an unchanged set across the
+    # passes stops with the cap reason so a stuck check cannot hold all night.
+    ci_cap_passes = 0
+    ci_cap_key = None
     # #545: whether the boundary's observation came from the warm state cache.
     # A cache hit narrows selection only; the chosen issue is re-read before
     # dispatch (see refresh_chosen_issue).
@@ -5026,12 +5198,41 @@ def run(args, raw_argv, exclude, parser):
                     and budget_left >= CI_WAIT_MINIMUM_BUDGET_SECONDS):
                 print(f"[{time.strftime('%X')}] Waiting up to {args.ci_wait_minutes}m for "
                       f"pending CI on {len(pending_ci)} item(s) (#539).", flush=True)
+                ci_key = tuple(sorted(
+                    refusal.get("url") or f"{refusal.get('repo')}#{refusal.get('number')}"
+                    for refusal in pending_ci))
+                if ci_key == ci_cap_key and ci_cap_passes >= CI_WAIT_MAX_PASSES:
+                    message = (f"Pending CI on {len(pending_ci)} item(s) unchanged after "
+                               f"{ci_cap_passes} wait cap(s); deferring them and stopping")
+                    print(f"[{time.strftime('%X')}] {message}", flush=True)
+                    session_monitor.add("ci_wait_cap", "boundary", monitor_mod.INFO,
+                                        monitor_mod.SKIP, message,
+                                        {"count": len(pending_ci), "passes": ci_cap_passes})
+                    run_stop_reason = run_stop_reason or "ci wait cap"
+                    break
                 outcome = wait_for_ready(lambda: observe_scope({}, use_cache=False),
                                          deadline_time=deadline_time,
                                          monitor=session_monitor,
                                          timeout=ci_wait_seconds, reason="ci")
                 if outcome == "work":
+                    ci_cap_passes = 0
+                    ci_cap_key = None
                     fresh_observation = True
+                    continue
+                if outcome == "ci wait cap":
+                    # #657: the cap bounds one wait, not the run. Defer the
+                    # pending merges and observe again; a check that resolves
+                    # during the next poll is merged instead of being lost.
+                    ci_cap_passes = ci_cap_passes + 1 if ci_key == ci_cap_key else 1
+                    ci_cap_key = ci_key
+                    print(f"[{time.strftime('%X')}] CI wait cap reached; deferring "
+                          f"{len(pending_ci)} pending merge(s) and continuing to poll "
+                          f"(pass {ci_cap_passes} of {CI_WAIT_MAX_PASSES}) (#657).", flush=True)
+                    session_monitor.add("ci_wait_deferred", "boundary", monitor_mod.INFO,
+                                        monitor_mod.SKIP,
+                                        f"CI wait cap reached; {len(pending_ci)} pending "
+                                        f"merge(s) deferred (pass {ci_cap_passes})",
+                                        {"count": len(pending_ci), "passes": ci_cap_passes})
                     continue
                 run_stop_reason = run_stop_reason or outcome
                 break
@@ -5041,10 +5242,19 @@ def run(args, raw_argv, exclude, parser):
                 # so a warm state cache cannot hide a later promotion.
                 outcome = wait_for_ready(lambda: observe_scope({}, use_cache=False),
                                          deadline_time=deadline_time,
-                                         monitor=session_monitor)
+                                         monitor=session_monitor,
+                                         closed_when=held_only_detail)
                 if outcome == "work":
                     fresh_observation = True
                     continue
+                if outcome == "held queue":
+                    # #660: a wait this run cannot release wastes the budget it
+                    # holds. Name the condition so a restart can retry the holds.
+                    session_monitor.add("held_queue", "boundary", monitor_mod.INFO,
+                                        monitor_mod.SKIP,
+                                        "Every Ready issue is held from this run; "
+                                        "stopping so a restart can retry them",
+                                        {"passes": DEFAULT_HELD_QUEUE_POLLS})
                 run_stop_reason = run_stop_reason or outcome
                 break
             print(f"[{time.strftime('%X')}] No executable action for this complete observation.",

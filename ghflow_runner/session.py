@@ -49,8 +49,17 @@ DEFAULT_STEP_IDLE_TIMEOUT = 900
 # 2025-11-27 burndown produced three alerts at 105k/131k/111k while every
 # session completed normally. A warning that always fires carries no signal, so
 # the default moved to a level that means "this prompt is genuinely large".
-# Raise with --context-warn-tokens if a deployment really does run smaller.
+# That level is now a fallback only: when the session model declares a context
+# window the runner warns at CONTEXT_WARN_FRACTION of it, so a 32k model warns
+# before exhaustion while a 524k model stays silent at 200k (#550). The fixed
+# number applies only when the window is unknown, and an explicit
+# --context-warn-tokens wins over both.
 DEFAULT_CONTEXT_WARN_TOKENS = 200000
+# The share of a model's declared context window that raises the warning. The
+# 2026-12-10 run notes show every flint (32768) review peaked at 54% and none
+# crossed 60%, so the fraction keeps the alert silent on ordinary work and
+# still fires well before the window is exhausted (#550).
+CONTEXT_WARN_FRACTION = 0.6
 DEFAULT_MAX_CONTEXT_TOKENS = 0
 SLOW_STEP_WARN_SECONDS = 120
 MAX_DEGENERATE_REASONING = 10000
@@ -154,12 +163,39 @@ def format_background_jobs(jobs, limit=3):
     return ", ".join(parts) or "unknown job"
 
 
-def context_warning(context_tokens, warn_tokens, warned, tokens=None):
-    """Describe a session that reached the context warning threshold."""
+def context_warning(context_tokens, warn_tokens, warned, tokens=None, window=None,
+                    fraction=None):
+    """Describe a session that reached the context warning threshold.
+
+    ``window`` is the session model's declared context window and ``fraction``
+    the share of it that ``warn_tokens`` represents. Naming both lets an
+    operator tell a warning scaled to the model from the fixed unknown-window
+    fallback (#550).
+    """
     if warned or not warn_tokens or context_tokens < warn_tokens:
         return None
     detail = context_breakdown(tokens) if tokens else ""
-    return (f"Session context reached {context_tokens} tokens (warn {warn_tokens}){detail}.")
+    return (f"Session context reached {context_tokens} tokens "
+            f"(warn {warn_tokens}; {context_limit_text(window, fraction)}){detail}.")
+
+
+def context_limit_text(window, fraction):
+    """Name the model window and the warn share, or report the window unknown."""
+    try:
+        window = int(window)
+    except (TypeError, ValueError):
+        window = 0
+    if window <= 0:
+        return "model window unknown"
+    if fraction:
+        return f"model window {window}, {format_fraction(fraction)}"
+    return f"model window {window}"
+
+
+def format_fraction(fraction):
+    """Render a warn fraction as a whole percentage, dropping a trailing zero."""
+    percent = round(float(fraction) * 100)
+    return f"{percent:g}%"
 
 
 def context_breakdown(tokens):
@@ -914,7 +950,11 @@ def run_session(step, issue_url, notes_dir, options, cli_fn=None, log_hook=None,
     # (#325).
     last_error = None
     slow_step_warned = False
-    context_warn_tokens = options.get("context_warn_tokens", DEFAULT_CONTEXT_WARN_TOKENS)
+    context_warn_tokens = options.get("context_warn_tokens")
+    if context_warn_tokens is None:
+        context_warn_tokens = DEFAULT_CONTEXT_WARN_TOKENS
+    context_warn_window = options.get("context_warn_window")
+    context_warn_fraction = options.get("context_warn_fraction")
     max_context_tokens = options.get("max_context_tokens", DEFAULT_MAX_CONTEXT_TOKENS)
     context_warned = False
     last_context_tokens = None
@@ -960,6 +1000,8 @@ def run_session(step, issue_url, notes_dir, options, cli_fn=None, log_hook=None,
                     "session_timeout": timeout_sec,
                     "max_turns": max_turns,
                     "context_warn_tokens": context_warn_tokens,
+                    "context_warn_window": context_warn_window,
+                    "context_warn_fraction": context_warn_fraction,
                     "max_context_tokens": max_context_tokens})
         session_monitor.write()
         print(session_monitor.status_line(), flush=True)
@@ -1101,7 +1143,9 @@ def run_session(step, issue_url, notes_dir, options, cli_fn=None, log_hook=None,
             last_context_tokens = context_tokens
             print(f"[{time.strftime('%X')}] [turn {step_num}] Step finish (in: {in_tok}, out: {out_tok} tokens, "
                   f"context: {context_tokens})", flush=True)
-            warning = context_warning(context_tokens, context_warn_tokens, context_warned, tokens)
+            warning = context_warning(context_tokens, context_warn_tokens, context_warned,
+                                      tokens, window=context_warn_window,
+                                      fraction=context_warn_fraction)
             if warning:
                 print(f"[{time.strftime('%X')}] Warning: {warning}", flush=True)
                 log_fp.write(json.dumps({"type": "runner_warning", "reason": warning,

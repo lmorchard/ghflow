@@ -26,6 +26,9 @@ def add_arguments(commands):
     triage_status_cmd.add_argument("--repo", help="OWNER/NAME when giving an issue number")
     triage_status_cmd.add_argument("--verify-evidence", action="store_true",
                                    help="resolve each commit, path, and issue cited by the latest assessment")
+    triage_status_cmd.add_argument("--checkout", metavar="PATH", default=None,
+                                   help="checkout that citations resolve in; defaults to the current directory, "
+                                        "and a checkout of another repository is reported instead of resolved")
     triage_brief_cmd = triage_commands.add_parser(
         "brief", help="Write one deterministic issue+comments bundle: Markdown plus a JSON sidecar.")
     triage_brief_cmd.add_argument("issue", help="issue URL, or a number with --repo")
@@ -60,7 +63,8 @@ def run(args, parser):
         if not repo:
             parser.error("triage status needs --repo OWNER/NAME outside a checkout.")
         issue_repo, number = parse_issue(args.issue, repo)
-        result, status = triage.triage_status(issue_repo, number, verify_evidence=args.verify_evidence)
+        result, status = triage.triage_status(issue_repo, number, verify_evidence=args.verify_evidence,
+                                              root=args.checkout)
     elif args.triage_command == "brief":
         repo = args.repo or checkout_repo()
         if not repo:

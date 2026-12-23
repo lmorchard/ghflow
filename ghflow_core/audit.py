@@ -89,21 +89,53 @@ def parse_session_log(path: Path) -> dict:
     return {"session_id": session_id, "step": step, "path": str(path), "operations": operations}
 
 
-def find_session_logs(dirs=None, last=30) -> list[Path]:
-    """Locate recent session log files across candidate log directories."""
-    candidate_dirs = []
+def default_search_dirs() -> list[Path]:
+    """Directories a bare ``audit toil`` scans (#659).
+
+    The runner writes one notes directory per run, so the state root is
+    searched for those recursively. A directory the caller names is not
+    searched here.
+    """
+    found = []
+    state_notes = Path.home() / ".local/state/ghflow/notes"
+    if state_notes.is_dir():
+        found.append(state_notes)
+    state_root = Path.home() / ".local/state/ghflow"
+    if state_root.is_dir():
+        for run_notes in sorted(state_root.glob("*/notes"), reverse=True):
+            if run_notes.is_dir():
+                found.append(run_notes)
+    for rel in (".claude/sessions", "docs/dev-sessions", ".ghflow/sessions"):
+        p = Path.cwd() / rel
+        if p.is_dir():
+            found.append(p)
+    return found
+
+
+def find_session_logs(dirs=None, last=30, *, searched=None) -> list[Path]:
+    """Locate recent session log files across candidate log directories.
+
+    ``searched`` collects the directories that were looked in, so a caller can
+    name them when the scan finds nothing (#659). A ``runner-*`` glob matches
+    the supervision files beside the session directories, so candidates are
+    filtered to directories before the newest ones are taken; sorting by name
+    alone chose ``runner-janitorial-*.log`` and read no session at all.
+    """
     if dirs:
-        candidate_dirs.extend(Path(d) for d in dirs)
+        candidate_dirs = [Path(d) for d in dirs]
     else:
-        # Default ghflow runner notes location
+        candidate_dirs = []
         state_notes = Path.home() / ".local/state/ghflow/notes"
         if state_notes.is_dir():
-            candidate_dirs.extend(sorted(state_notes.glob("runner-*"), reverse=True)[:5])
-        # Local checkout candidate locations
+            runner_dirs = [p for p in state_notes.glob("runner-*") if p.is_dir()]
+            runner_dirs.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+            candidate_dirs.extend(runner_dirs[:5])
         for rel in (".claude/sessions", "docs/dev-sessions", ".ghflow/sessions"):
             p = Path.cwd() / rel
             if p.is_dir():
                 candidate_dirs.append(p)
+    if searched is not None:
+        searched.extend(str(p) for p in candidate_dirs)
 
     all_logs = []
     for d in candidate_dirs:
@@ -210,10 +242,17 @@ def format_markdown_report(patterns: list[dict], scanned_count: int) -> str:
 
 
 def audit_toil(dirs=None, last=30, min_strikes=3, min_length=2) -> tuple[dict, int]:
-    """Execute the toil audit over located session logs."""
-    logs = find_session_logs(dirs=dirs, last=last)
+    """Execute the toil audit over located session logs.
+
+    A scan that reads no log is not a clean result: it exits 1 and names the
+    directories it searched, because "no patterns hit the threshold" and "no
+    logs were read" used to look identical (#659).
+    """
+    searched = []
+    logs = find_session_logs(dirs=dirs, last=last, searched=searched)
     if not logs:
-        return {"scanned": 0, "patterns": []}, 0
+        return {"scanned": 0, "patterns": [], "searched": searched,
+                "error": "no session logs found"}, 1
 
     sessions = [parse_session_log(p) for p in logs]
     patterns = mine_patterns(sessions, min_strikes=min_strikes, min_length=min_length)
