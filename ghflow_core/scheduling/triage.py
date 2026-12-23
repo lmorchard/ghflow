@@ -12,10 +12,13 @@ import hashlib
 import json
 import os
 import re
+import tempfile
 from pathlib import Path
 
 from ghflow_core import facts
 from ghflow_core import transport
+from ghflow_core.handoff import READ_ERRORS, assert_agent_input_path
+from ghflow_core.pr import normalized_body
 
 GhError = transport.GhError
 IdentityError = transport.IdentityError
@@ -38,6 +41,46 @@ TRIAGE_LABELS = {
 # Categories selected by label. ``blocked`` is not one: it is derived from
 # native blocked-by edges and shares the board query with ``untriaged``.
 TRIAGE_REPO_CATEGORIES = ("needs-attention", "parked", "agent-closed")
+
+# The class-to-write mapping for ``triage apply``. The class is the sweep's
+# judgement; this table is the one deterministic translation from that
+# judgement to the comment, label, body, and close the issue receives. A class
+# that requires evidence cannot be applied without a citation that resolves in
+# the subject checkout.
+TRIAGE_APPLY_CLASSES = {
+    "ready": {"label": "triage:ready", "close": None, "evidence": True, "body": False},
+    "needs-attention": {"label": "triage:needs-attention", "close": None, "evidence": False, "body": False},
+    "parked": {"label": "triage:parked", "close": None, "evidence": False, "body": False},
+    "blocked": {"label": None, "close": None, "evidence": False, "body": False, "keep_label": True},
+    "already-done": {"label": "triage:agent-closed", "close": "completed", "evidence": True, "body": False},
+    "obsolete-superseded": {"label": "triage:agent-closed", "close": "not planned", "evidence": True,
+                            "body": False},
+    "obsolete-stale-contract": {"label": "triage:ready", "close": None, "evidence": True, "body": True},
+    "unnecessary": {"label": "triage:agent-closed", "close": "not planned", "evidence": False, "body": False},
+}
+# Only these labels are swapped. ``triage:agent-error`` and ``triage:attempt-N``
+# record delivery history and must survive a refinement change. The retired
+# ``triage:blocked`` and ``triage:needs-definition`` labels are cleaned up
+# because no valid state records them any more.
+TRIAGE_SWAP_LABELS = frozenset({
+    "triage:ready", "triage:needs-attention", "triage:parked", "triage:agent-closed",
+    "triage:blocked", "triage:needs-definition",
+})
+# Normalise a class as a model may write it in prose: ``Already done``,
+# ``already_done``, ``**ready**``, and the hyphenated form all name one class.
+TRIAGE_CLASS_ALIASES = {
+    "ready": "ready",
+    "needs-attention": "needs-attention",
+    "needs-input": "needs-attention",
+    "parked": "parked",
+    "blocked": "blocked",
+    "already-done": "already-done",
+    "already-completed": "already-done",
+    "obsolete-superseded": "obsolete-superseded",
+    "obsolete-stale-contract": "obsolete-stale-contract",
+    "stale-contract": "obsolete-stale-contract",
+    "unnecessary": "unnecessary",
+}
 
 def triage_labels(content):
     """Return the label names on a board item's Issue content."""
@@ -329,7 +372,11 @@ def triage_edit_edge(action, issue_repo, number, blocker_repo, blocker_number,
 # that is the pattern this project moved away from for review verdicts, and the
 # same legibility argument applies here.
 TRIAGE_ASSESSMENT_HEADING = re.compile(r"^#{1,6}\s*Triage assessment\s*$", re.IGNORECASE | re.MULTILINE)
+TRIAGE_ASSESSMENT_START = re.compile(r"^\s*#{1,6}\s*Triage assessment\s*$", re.IGNORECASE | re.MULTILINE)
 TRIAGE_DEFINITION_HEADING = re.compile(r"^#{1,6}\s*Triage definition\s*$", re.IGNORECASE | re.MULTILINE)
+TRIAGE_CLASSIFICATION_LINE = re.compile(
+    r"^[ \t]*(?:\*\*|__)?Classification(?:\*\*|__)?[ \t]*:[ \t]*(?:\*\*|__)?[ \t]*(.+?)[ \t]*$",
+    re.IGNORECASE | re.MULTILINE)
 TRIAGE_MODEL_LINE = re.compile(r"^model=(\S+)\s*$", re.MULTILINE)
 TRIAGE_PROMPT_LINE = re.compile(r"^prompt=(.+?)\s*$", re.MULTILINE)
 # ``inputs=`` records what a pass read before it classified: the body, the
@@ -891,6 +938,8 @@ def triage_status(repo, number, verify_evidence=False, gh=run_gh, git=None, root
                 "created_at": assessment.get("createdAt"),
                 "author": (assessment.get("author") or {}).get("login"),
                 "stale": triage_assessment_stale(assessment, updated_at, comments),
+                "sha256": hashlib.sha256(
+                    normalized_body(assessment.get("body")).encode("utf-8")).hexdigest(),
                 "inputs_recorded": bool(TRIAGE_INPUTS_LINE.search(assessment.get("body") or "")),
                 **triage_comment_fields(assessment.get("body")),
             } if assessment else None),
@@ -912,6 +961,304 @@ def triage_status(repo, number, verify_evidence=False, gh=run_gh, git=None, root
         result["errors"].append({"part": "triage_status", "error": str(error)})
         return result, 2
     result["complete"] = True
+    return result, 0
+
+
+def triage_apply_class(value):
+    """Return the canonical triage class for a label or classification line."""
+    text = str(value or "").strip().strip("`*_ ")
+    key = re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")
+    return TRIAGE_CLASS_ALIASES.get(key)
+
+
+def _triage_issue_view(repo, number, fields, gh):
+    """Read one issue's requested JSON fields, validating the response shape."""
+    return response_type(gh(["issue", "view", str(number), "--repo", repo, "--json", fields]),
+                         dict, "The issue response")
+
+
+def _triage_view_labels(view):
+    """Return label names from ``gh issue view --json labels``."""
+    labels = []
+    for label in view.get("labels") or []:
+        name = label.get("name") if isinstance(label, dict) else None
+        if name:
+            labels.append(name)
+    return labels
+
+
+def _triage_read_input(raw_path, flag):
+    """Read one agent-supplied input file, or raise a readable error."""
+    path = assert_agent_input_path(raw_path, flag)
+    text = path.read_text(encoding="utf-8")
+    if not text.strip():
+        raise ValueError(f"The {flag} file is empty.")
+    return path, text
+
+
+def _triage_evidence_detail(evidence):
+    """Summarise why an evidence verification failed."""
+    if evidence.get("detail"):
+        return evidence["detail"]
+    failed = [item for item in evidence.get("citations") or [] if not item.get("ok")]
+    detail = "; ".join(f"{item.get('citation')} ({item.get('detail')})" for item in failed)
+    return detail or "no citation resolved"
+
+
+def triage_apply(repo, number, assessment_file, class_name, *, body_file=None,
+                 checkout=None, dry_run=False, allow_unverified=False,
+                 gh=run_gh, gh_text=transport.run_gh_text,
+                 confirm=confirm_write_identity, identity=None,
+                 status_fn=None, comment_fn=None, verify_fn=None, git=None):
+    """Validate and apply one triage assessment, deterministically.
+
+    The sweep decides the class and writes the assessment. This command owns the
+    mechanics that have one correct answer: the required metadata and evidence,
+    the class-to-label mapping, the single refinement label, the optional body
+    rewrite, and the closure. It refuses before writing when a citation does not
+    resolve, when a closure class has no evidence, when ``blocked`` has no open
+    edge, or when ``ready`` is requested while a blocker is open.
+
+    ``dry_run`` returns the plan and writes nothing. A repeated apply skips a
+    byte-identical assessment comment, so a resumed sweep does not duplicate its
+    own history.
+    """
+    status_fn = status_fn or triage_status
+    verify_fn = verify_fn or triage_verify_checkout
+    if comment_fn is None:
+        from ghflow_core.issue import issue_comment
+        comment_fn = issue_comment
+
+    result = {
+        "issue": f"{repo}#{number}", "repo": repo, "number": number,
+        "class": None, "dry_run": bool(dry_run),
+        "checkout": str(checkout) if checkout is not None else None,
+        "assessment": {}, "plan": {}, "writes": [], "unchanged": [],
+        "comment": None, "after": None, "errors": [],
+    }
+
+    def fail(part, message, code):
+        result["errors"].append({"part": part, "error": message})
+        return result, code
+
+    normalized = triage_apply_class(class_name)
+    if not normalized:
+        return fail("class", f"Unknown triage class {class_name!r}.", 1)
+    config = TRIAGE_APPLY_CLASSES[normalized]
+    result["class"] = normalized
+
+    try:
+        assessment_path, text = _triage_read_input(assessment_file, "--assessment")
+    except READ_ERRORS as error:
+        return fail("assessment", str(error), 1)
+    if not TRIAGE_ASSESSMENT_START.match(text):
+        return fail("assessment", "The assessment must start with a Triage assessment heading.", 1)
+    if not EVIDENCE_HEADING.search(text):
+        return fail("assessment", "The assessment needs an **Evidence:** section.", 1)
+    fields = triage_comment_fields(text)
+    missing = [name for name, value in (("model=", fields["model"]), ("prompt=", fields["prompt_version"]),
+                                        ("inputs=", fields["inputs"])) if not value]
+    if missing:
+        return fail("assessment", "The assessment is missing required metadata: " + ", ".join(missing), 1)
+    match = TRIAGE_CLASSIFICATION_LINE.search(text)
+    if not match:
+        return fail("classification", "The assessment needs a **Classification:** line.", 1)
+    declared = triage_apply_class(match.group(1).strip("`*_ "))
+    if not declared:
+        return fail("classification", f"Unknown classification {match.group(1)!r}.", 1)
+    if declared != normalized:
+        return fail("classification",
+                    f"The assessment says {declared!r}, but --class is {normalized!r}.", 1)
+
+    body_text = None
+    if body_file:
+        try:
+            _, body_text = _triage_read_input(body_file, "--body")
+        except READ_ERRORS as error:
+            return fail("body", str(error), 1)
+    elif config["body"]:
+        return fail("body", "obsolete-stale-contract requires --body with the rewritten issue body.", 1)
+
+    try:
+        status, status_code = status_fn(repo, number, gh=gh)
+    except READ_ERRORS as error:
+        return fail("status", str(error), 1)
+    if status_code != 0 or not status.get("complete"):
+        detail = "; ".join(item.get("error", "") for item in status.get("errors") or []) or "incomplete read"
+        return fail("status", f"The issue's triage state could not be read: {detail}", 3)
+
+    if (status.get("state") or "").upper() == "CLOSED":
+        if config["close"]:
+            result["plan"] = {"comment": False, "label_add": None, "label_remove": [],
+                              "body_update": False, "close": None}
+            result["unchanged"].append("already-closed")
+            result["after"] = {"state": "CLOSED", "state_reason": None}
+            return result, 0
+        return fail("state", "The issue is closed; triage apply does not reopen it.", 3)
+    if status.get("bucket") == "parked" and normalized != "parked":
+        return fail("state", "The issue is parked; an autonomous apply does not unpark it.", 3)
+
+    open_blockers = (status.get("blockers") or {}).get("open") or []
+    if normalized == "blocked" and not open_blockers:
+        return fail("blocked", "The blocked class needs an open blocked-by edge. Run triage block first.", 3)
+    if config["label"] == "triage:ready" and open_blockers:
+        numbers = ", ".join(f"#{edge.get('issue')}" for edge in open_blockers)
+        return fail("blocked", f"Cannot promote to triage:ready while blocked by {numbers}.", 3)
+
+    scan = triage_citation_scan(text)
+    evidence = {"citations": [], "ignored": scan["ignored"], "verified": False}
+    if scan["citations"]:
+        try:
+            evidence = verify_fn(scan["citations"], repo, gh=gh, git=git, root=checkout)
+        except READ_ERRORS as error:
+            evidence = {"verified": False, "citations": [], "detail": str(error),
+                        "ignored": scan["ignored"]}
+        evidence["ignored"] = scan["ignored"]
+        if not evidence.get("verified") and not (allow_unverified and not config["evidence"]):
+            return fail("evidence", f"Cited evidence does not verify: {_triage_evidence_detail(evidence)}", 3)
+    elif config["evidence"]:
+        return fail("evidence", "This class requires at least one citation in the **Evidence:** section.", 3)
+
+    body_changed = False
+    if body_file:
+        try:
+            current = _triage_issue_view(repo, number, "body", gh)
+        except READ_ERRORS as error:
+            return fail("body", str(error), 3)
+        body_changed = normalized_body(body_text) != normalized_body(current.get("body"))
+
+    new_hash = hashlib.sha256(normalized_body(text).encode("utf-8")).hexdigest()
+    latest = status.get("assessment") or {}
+    same_assessment = bool(latest.get("sha256")) and latest["sha256"] == new_hash
+    if config["body"] and not body_changed and not same_assessment:
+        return fail("body", "obsolete-stale-contract needs a body that differs from the current one; "
+                            "the body is not stale, or it was already rewritten.", 3)
+
+    current_labels = status.get("labels") or []
+    if config.get("keep_label"):
+        add_label, remove_labels = None, []
+    else:
+        target = config["label"]
+        remove_labels = sorted({label for label in current_labels
+                                if label in TRIAGE_SWAP_LABELS and label != target})
+        add_label = target if target not in current_labels else None
+
+    result["plan"] = {
+        "comment": not same_assessment,
+        "label_add": add_label,
+        "label_remove": remove_labels,
+        "body_update": body_changed,
+        "close": config["close"],
+    }
+    result["assessment"] = {
+        "path": str(assessment_path),
+        "sha256": new_hash,
+        "same_as_latest": same_assessment,
+        "verified": bool(evidence.get("verified")),
+        "citations": evidence.get("citations") or [],
+        "ignored": evidence.get("ignored") or [],
+    }
+    if evidence.get("detail"):
+        result["assessment"]["detail"] = evidence["detail"]
+    if dry_run:
+        return result, 0
+
+    needs_write = bool(not same_assessment or add_label or remove_labels or body_changed or config["close"])
+    if needs_write:
+        try:
+            confirm()
+        except IdentityError as error:
+            return fail("identity", str(error), 1)
+
+    if not same_assessment:
+        try:
+            comment_result, comment_status = comment_fn(
+                repo, number, str(assessment_path), gh=gh, gh_text=gh_text,
+                confirm=confirm, identity=identity)
+        except READ_ERRORS as error:
+            return fail("comment", str(error), 2)
+        result["comment"] = comment_result.get("comment") if isinstance(comment_result, dict) else None
+        if comment_status != 0:
+            detail = "; ".join(item.get("error", "") for item in (comment_result or {}).get("errors") or [])
+            return fail("comment", f"The assessment comment did not read back: {detail}", comment_status)
+        result["writes"].append("comment")
+    else:
+        result["unchanged"].append("assessment")
+
+    if add_label or remove_labels:
+        args = ["issue", "edit", str(number), "--repo", repo]
+        for label in remove_labels:
+            args += ["--remove-label", label]
+        if add_label:
+            args += ["--add-label", add_label]
+        try:
+            gh_text(args)
+        except READ_ERRORS as error:
+            return fail("label", str(error), 2)
+        result["writes"].append("label")
+    else:
+        result["unchanged"].append("label")
+
+    if body_changed:
+        temp_path = None
+        try:
+            with tempfile.NamedTemporaryFile("w", encoding="utf-8", suffix=".md", delete=False) as handle:
+                handle.write(body_text)
+                temp_path = handle.name
+            gh_text(["issue", "edit", str(number), "--repo", repo, "--body-file", temp_path])
+        except READ_ERRORS as error:
+            return fail("body", str(error), 2)
+        finally:
+            if temp_path:
+                try:
+                    os.unlink(temp_path)
+                except OSError:
+                    pass
+        result["writes"].append("body")
+    elif body_file:
+        result["unchanged"].append("body")
+
+    if config["close"]:
+        try:
+            gh_text(["issue", "close", str(number), "--repo", repo, "--reason", config["close"]])
+        except READ_ERRORS as error:
+            return fail("close", str(error), 2)
+        result["writes"].append("close")
+
+    try:
+        after_view = _triage_issue_view(repo, number, "labels,state,stateReason,body", gh)
+    except READ_ERRORS as error:
+        return fail("readback", str(error), 2)
+    after_labels = _triage_view_labels(after_view)
+    after_state = (after_view.get("state") or "").upper()
+    after_reason = (after_view.get("stateReason") or "").upper()
+
+    if config.get("keep_label"):
+        expected_refinement = {label for label in current_labels if label in TRIAGE_SWAP_LABELS}
+    else:
+        expected_refinement = {config["label"]}
+    after_refinement = {label for label in after_labels if label in TRIAGE_SWAP_LABELS}
+    if after_refinement != expected_refinement:
+        return fail("readback",
+                    f"Expected triage labels {sorted(expected_refinement)}, found "
+                    f"{sorted(after_refinement)}.", 2)
+
+    if config["close"]:
+        expected_reason = {"completed": "COMPLETED", "not planned": "NOT_PLANNED"}[config["close"]]
+        if after_state != "CLOSED":
+            return fail("readback", "The issue did not close.", 2)
+        if after_reason and after_reason != expected_reason:
+            return fail("readback", f"Expected state reason {expected_reason}, found {after_reason}.", 2)
+
+    if body_changed and normalized_body(after_view.get("body")) != normalized_body(body_text):
+        return fail("readback", "The issue body did not match the applied body.", 2)
+
+    result["after"] = {
+        "labels": after_labels,
+        "state": after_state or None,
+        "state_reason": after_reason or None,
+        "body_changed": body_changed,
+    }
     return result, 0
 
 

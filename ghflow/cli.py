@@ -24,15 +24,17 @@ existing discussion with no comments. It exits 3 when the notebook is
 unavailable and 2 when part of the comments could not be read. It never writes.
 issue comment exits 2 on a failed read-back.
 triage exits 2 when the board or repository issues could
-not be read in full and returns no selection then. budget exits 1 for an end mark
-without a start. preamble
+not be read in full and returns no selection then. triage apply exits 1 for
+invalid input, 3 when it refuses before writing, and 2 when a write or read-back
+fails. checkouts ensure exits 3 when any repository has no usable checkout.
+budget exits 1 for an end mark without a start. preamble
 prints plain text and exits 1 when the checkout itself could not be read.
 """
 
 import argparse
 
-from ghflow.commands import (audit, board, budget, build, decisions, discussion, facts, gate, handoff, identity,
-                             issue, park, pr, queue, quota, review, session, tags, triage, worktree)
+from ghflow.commands import (audit, board, budget, build, checkouts, decisions, discussion, facts, gate, handoff,
+                             identity, issue, park, pr, queue, quota, review, session, tags, triage, worktree)
 from ghflow.commands import exec as exec_command
 from ghflow.commands import state_cache as state_cache_command
 
@@ -54,6 +56,7 @@ def build_parser():
     park.add_arguments(commands)
     queue.add_arguments(commands)
     triage.add_arguments(commands)
+    checkouts.add_arguments(commands)
     budget.add_arguments(commands)
     quota.add_arguments(commands)
     facts.add_arguments(commands)
@@ -86,6 +89,7 @@ HANDLERS = {
     "park": park.run,
     "queue": queue.run,
     "triage": triage.run,
+    "checkouts": checkouts.run,
     "budget": budget.run,
     "quota": quota.run,
     "facts": facts.run,
