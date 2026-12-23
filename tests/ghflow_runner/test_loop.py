@@ -3218,6 +3218,72 @@ class OneActionDispatchTests(unittest.TestCase):
                                   "--observation-rate-limit-minutes", "5"])
         self.assertEqual(args.observation_rate_limit_minutes, 5)
 
+    def history_cli(self, failures):
+        """A CLI fake whose action-record reads refuse for ``failures`` calls."""
+        remaining = {"count": failures}
+
+        def cli(*args, **kwargs):
+            if "--json" in args and "comments" in args:
+                if remaining["count"] > 0:
+                    remaining["count"] -= 1
+                    return ({"stderr": "GraphQL: API rate limit already exceeded "
+                                       "for user ID 314806297."}, 1)
+                return ({"comments": []}, 0)
+            return ({}, 0)
+        return cli
+
+    def run_with_clock(self, snapshots, *, cli, horizon=None):
+        clock = [1000.0]
+
+        def sleep(seconds):
+            clock[0] += seconds
+
+        extra = [] if horizon is None else ["--history-read-retry-minutes", horizon]
+        with patch("ghflow_runner.loop.time.sleep", side_effect=sleep), \
+             patch("ghflow_runner.loop.time.time", side_effect=lambda: clock[0]):
+            return self.run_main(snapshots, extra_args=extra, cli=cli)
+
+    def test_a_rate_limited_history_read_is_retried_before_dispatch(self):
+        # #652: this refusal halted a run with 25 hours of budget left. The
+        # read is retried, and the run dispatches instead of stopping.
+        ret, output, steps, _, _ = self.run_with_clock(
+            [self.snapshot([self.issue(1)]), self.snapshot([])],
+            cli=self.history_cli(2))
+        self.assertEqual(ret, 0)
+        self.assertEqual([step for _, step in steps], ["implement-issue"])
+        self.assertNotIn("Dispatch will halt", output)
+        self.assertIn("retry 1 in 30s", output)
+        self.assertIn("retry 2 in 60s", output)
+
+    def test_a_history_read_that_outlasts_the_horizon_still_halts(self):
+        # #652: the wait is bounded, and the terminal message is unchanged.
+        ret, output, steps, _, _ = self.run_with_clock(
+            [self.snapshot([self.issue(1)])],
+            cli=self.history_cli(99), horizon="1")
+        # A deliberate stop is not a failed exit; the message carries the cause.
+        self.assertEqual(ret, 0)
+        self.assertEqual(steps, [])
+        self.assertIn("Action history still unreadable", output)
+        self.assertIn("Dispatch will halt rather than run without restart state", output)
+        self.assertIn("retry 1 in 30s", output)
+        self.assertIn("retry 2 in 60s", output)
+        self.assertNotIn("retry 3 in", output,
+                        "the one-minute horizon bounds the retries")
+
+    def test_an_unreadable_record_halts_on_the_first_read(self):
+        # #652: only a transient failure waits; a corrupt record does not.
+        def cli(*args, **kwargs):
+            if "--json" in args and "comments" in args:
+                return ({"stderr": "corrupt record: unexpected token at line 2"}, 1)
+            return ({}, 0)
+
+        ret, output, steps, _, _ = self.run_with_clock(
+            [self.snapshot([self.issue(1)])], cli=cli)
+        self.assertEqual(ret, 0)
+        self.assertEqual(steps, [])
+        self.assertNotIn("retry 1", output)
+        self.assertIn("Dispatch will halt", output)
+
     def test_a_waiting_only_scope_stops_with_no_action(self):
         waiting = self.snapshot([self.issue(1, status="In review",
                                             pr=self.pr(11, ci="pending"))])
