@@ -207,3 +207,46 @@ class SessionCommandTests(unittest.TestCase):
             code = main(["session", "debrief", str(self.tmp)])
             self.assertEqual(code, 0)
             self.assertIn("| `session-test.log` |", mock_stdout.getvalue())
+
+
+class AuditDiscoveryTests(unittest.TestCase):
+    """#659: a bare audit finds the runner's own sessions and says when it cannot."""
+
+    def test_default_discovery_skips_supervision_files_and_reads_the_newest_dir(self):
+        from ghflow_core.audit import find_session_logs
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            notes = home / ".local/state/ghflow/notes"
+            # A supervision log sorted first by name, as on the real machine.
+            (notes / "runner-janitorial-20261121-1056.log").parent.mkdir(parents=True)
+            (notes / "runner-janitorial-20261121-1056.log").write_text("x\n", encoding="utf-8")
+            for stamp, age in (("runner-20261220-000000", 1000), ("runner-20261222-000000", 5000)):
+                run = notes / stamp
+                run.mkdir()
+                (run / f"session-implement-{stamp[-15:]}.log").write_text("x\n", encoding="utf-8")
+                os.utime(run, (age, age))
+            with patch.object(Path, "home", return_value=home):
+                searched = []
+                logs = find_session_logs(dirs=None, last=5, searched=searched)
+            names = [p.parent.name for p in logs]
+            self.assertTrue(names, "the audit finds session directories, not supervision files")
+            self.assertNotIn("runner-janitorial-20261121-1056.log", names)
+            self.assertEqual(names[0], "runner-20261222-000000", "the newest directory is first")
+            self.assertTrue(searched)
+
+    def test_an_empty_scan_names_the_directories_and_exits_one(self):
+        from ghflow_core.audit import audit_toil
+        with tempfile.TemporaryDirectory() as tmp:
+            result, status = audit_toil(dirs=[tmp], last=5)
+        self.assertEqual(status, 1)
+        self.assertEqual(result["error"], "no session logs found")
+        self.assertEqual(result["searched"], [tmp])
+
+    def test_the_cli_names_the_searched_directories_on_an_empty_scan(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            stdout, stderr = io.StringIO(), io.StringIO()
+            with patch("sys.stdout", stdout), patch("sys.stderr", stderr):
+                status = main(["audit", "toil", "--dir", tmp])
+        self.assertEqual(status, 1)
+        self.assertIn("no session-*.log found", stderr.getvalue())
+        self.assertIn(tmp, stderr.getvalue())
