@@ -25,7 +25,8 @@ from . import watch as watch_view
 from ghflow_core.transport import parse_issue
 from .loop import (DEFAULT_FLOOR_MINUTES, DEFAULT_LOCAL_STEP_IDLE_TIMEOUT, LOCAL_MODEL_PROVIDERS_ENV,
                    DEFAULT_CI_WAIT_MINUTES, DEFAULT_DRAFT_GUARD_MINUTES,
-                   DEFAULT_DRAFT_GUARD_THRESHOLD, OBSERVATION_RATE_LIMIT_MINUTES, setting)
+                   DEFAULT_DRAFT_GUARD_THRESHOLD, OBSERVATION_RATE_LIMIT_MINUTES,
+                   ACTION_HISTORY_READ_RETRY_MINUTES, setting)
 from .providers import worker
 
 
@@ -105,6 +106,15 @@ def build_parser():
                              f"this many minutes (default {OBSERVATION_RATE_LIMIT_MINUTES}) "
                              "instead of ending the run after the short read retry; "
                              "a 5xx or a timeout still exhausts the short retry")
+    parser.add_argument("--history-read-retry-minutes", type=int,
+                        default=ACTION_HISTORY_READ_RETRY_MINUTES,
+                        dest="history_read_retry_minutes", metavar="MINUTES",
+                        help="when the action-history read is refused by a "
+                             "transient GitHub error, retry with backoff for up to "
+                             f"this many minutes (default "
+                             f"{ACTION_HISTORY_READ_RETRY_MINUTES}) instead of "
+                             "halting the run; an unreadable record still halts "
+                             "on the first read")
     parser.add_argument("--draft-guard-threshold", type=int,
                         default=DEFAULT_DRAFT_GUARD_THRESHOLD,
                         dest="draft_guard_threshold", metavar="COUNT",

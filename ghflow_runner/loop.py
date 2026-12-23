@@ -51,6 +51,7 @@ from ghflow_core.park import AGENT_ERROR_LABEL, ATTENTION_LABEL
 from ghflow_core.scheduling import scheduler, state_cache
 from ghflow_core.scheduling.scheduler import auto_merge_eligible, is_verdict_blocking, next_step
 from ghflow_core.transport import checkout_repo as resolve_checkout_repo
+from ghflow_core.transport import transient_github_error
 
 DEFAULT_FLOOR_MINUTES = 30
 CORRECTION_LIMIT = 2
@@ -75,6 +76,13 @@ OBSERVATION_RATE_LIMIT_DELAYS = (30, 60, 120, 240, 480, 900)
 # when the failing part names the board or project read. A 5xx or a timeout is
 # deliberately absent: it stays on the three-retry path.
 OBSERVATION_RATE_LIMIT_MARKERS = ("rate limit", "abuse detection", "too many requests")
+# #652: a rate limit on the action-history read halted a run with 25 hours of
+# budget left (2026-12-20 08:02:39). The safety rule is "never dispatch blind",
+# which a read that succeeds a minute later satisfies; it is not "give up on the
+# first refusal". The read has no retry of its own, so the wait lives here with
+# a wall-clock horizon, mirroring the observation path #624 fixed.
+ACTION_HISTORY_READ_RETRY_MINUTES = 15
+ACTION_HISTORY_READ_RETRY_DELAYS = (30, 60, 120, 240, 480, 900)
 # #518: GitHub computes mergeability asynchronously, so a merge can be
 # refused only because it reads mergeable UNKNOWN. The merge train waits
 # that state out once selected (#261); at the boundary the runner re-observes
@@ -2664,6 +2672,45 @@ def recover_action_history(issue_ref, cli_fn=run_cli, cwd=None):
     if error:
         return None, error
     return runner_records.recover(records), None
+
+
+def wait_out_history_read(read, *, horizon_minutes=None, sleep=None, now=None,
+                          delays=None):
+    """Retry an unreadable action history while the failure is transient (#652).
+
+    ``read`` performs one recovery read and returns ``(recovery, error)``.
+    Returns ``(recovery, error, reads)``: the last read and how many reads were
+    made. The wait ends when a read succeeds, when the wall-clock horizon
+    passes, or when the error is not transient, so a corrupt record still halts
+    on the first attempt. Each retry logs its attempt and delay, so an operator
+    can tell a wait from a hang. ``sleep``, ``now``, and ``delays`` are
+    injectable so a test drives the wait without real time.
+    """
+    if sleep is None:
+        sleep = time.sleep
+    if now is None:
+        now = time.time
+    if delays is None:
+        delays = ACTION_HISTORY_READ_RETRY_DELAYS
+    if horizon_minutes is None:
+        horizon_minutes = ACTION_HISTORY_READ_RETRY_MINUTES
+    start = now()
+    stop_time = start + horizon_minutes * 60
+    reads = 1
+    recovery, error = read()
+    while error and transient_github_error(error):
+        if now() >= stop_time:
+            return recovery, error, reads
+        delay = delays[min(reads - 1, len(delays) - 1)]
+        reads += 1
+        elapsed = max(now() - start, 0.0)
+        remaining = max((stop_time - now()) / 60.0, 0.0)
+        print(f"[{time.strftime('%X')}] Action history read hit a transient GitHub "
+              f"error; retry {reads - 1} in {delay}s (waited {elapsed / 60:.1f}m, "
+              f"{remaining:.1f}m of {horizon_minutes}m horizon left).", flush=True)
+        sleep(delay)
+        recovery, error = read()
+    return recovery, error, reads
 
 
 def held_stop_record_count(issue_ref, cli_fn=run_cli, cwd=None):
@@ -5307,9 +5354,14 @@ def run(args, raw_argv, exclude, parser):
         session_monitor.write(force=True)
         print(session_monitor.status_line(), flush=True)
 
-        recovery, recovery_error = recover_action_history(issue_ref, cli_fn=run_cli,
-                                                          cwd=options.get("cwd"))
+        recovery, recovery_error, history_reads = wait_out_history_read(
+            lambda: recover_action_history(issue_ref, cli_fn=run_cli,
+                                           cwd=options.get("cwd")),
+            horizon_minutes=args.history_read_retry_minutes)
         if recovery_error:
+            if history_reads > 1:
+                print(f"[{time.strftime('%X')}] Action history still unreadable for "
+                      f"{issue_ref} after {history_reads} reads.", flush=True)
             print(f"[{time.strftime('%X')}] Action history read failed for {issue_ref}: "
                   f"{recovery_error}. Dispatch will halt rather than run without restart state.",
                   flush=True)
