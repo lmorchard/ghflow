@@ -504,7 +504,7 @@ def triage_park(comments):
     }
 
 
-def triage_stage(bucket, assessment, definition, blocked=False):
+def triage_stage(bucket, assessment, definition, blocked=False, children=None):
     """Derive the refinement stage from observable issue state.
 
     The stage is never stored. It follows from the bucket, whether an assessment
@@ -516,9 +516,15 @@ def triage_stage(bucket, assessment, definition, blocked=False):
     ``blocked`` outranks the label because the relationship is the fact and the
     label is a claim. An issue with an open edge is blocked regardless of what
     triage label it carries, which is the whole reason no label records it.
+
+    A container outranks the label too (#604). An issue with children is not a
+    shelf: its state derives from the rollup, so it reports ``container`` and
+    never ``untriaged`` or ``parked``, whichever label a sweep left behind.
     """
     if blocked:
         return "blocked"
+    if isinstance(children, dict) and children.get("total", 0) > 0:
+        return "container"
     if bucket is None:
         return "untriaged"
     if bucket == "ready":
@@ -580,8 +586,12 @@ def triage_children(sub_issues):
     total = (sub_issues or {}).get("totalCount")
     if not isinstance(total, int):
         total = len(children)
+    all_closed = total > 0 and len(open_children) == 0
     return {"total": total, "open": open_children, "closed_count": total - len(open_children),
-            "all_closed": total > 0 and len(open_children) == 0}
+            "all_closed": all_closed,
+            # The one question a finished container asks: is the goal met? It is
+            # reported so a sweep sees the question rather than a label (#604).
+            "needs_goal_check": all_closed}
 
 
 def triage_label_stale(bucket, blockers, children=None):
@@ -601,8 +611,9 @@ def triage_label_stale(bucket, blockers, children=None):
     discussion or consideration, set aside for the user's review", which is a
     decision that does not expire on its own.
     """
-    if bucket == "parked" and children and children.get("total", 0) > 0:
-        return "triage:parked on a parent; a parent's state derives from its children"
+    if children and children.get("total", 0) > 0 and bucket is not None:
+        return (f"triage:{bucket} on a parent; a parent's state derives from its children, "
+                "so remove the label")
     return None
 
 
@@ -632,10 +643,18 @@ def triage_eligibility(stage, bucket, blockers, evidence, children=None, park=No
         open_numbers = ", ".join(f"#{edge['issue']}" for edge in open_edges)
         return {"eligible": False, "reason": f"blocked by open issue(s): {open_numbers}"}
     children = children or {}
+    if stage == "container":
+        # A parent needs nothing while its children carry the work, and one
+        # question once they close. Neither is a refinement state, so no label
+        # belongs on it and no sweep should assess it (#604).
+        open_count = children.get("open", 0)
+        if open_count:
+            return {"eligible": False,
+                    "reason": f"container with {open_count} open child issue(s); its state derives from them"}
+        return {"eligible": True,
+                "reason": "every child is closed; check whether the parent's goal is met, "
+                          "then close it as completed or file the remaining work"}
     if bucket == "parked":
-        if children.get("total", 0) > 0:
-            return {"eligible": True,
-                    "reason": "parked parent; a parent's state derives from its children, so remove the label"}
         if park is not None and not park.get("reason_recorded"):
             return {"eligible": False,
                     "reason": "parked with no recorded reason; report it for the user to annotate or relabel"}
@@ -922,7 +941,7 @@ def triage_status(repo, number, verify_evidence=False, gh=run_gh, git=None, root
                             "detail": "the assessment cites no commit, path, or issue to verify"}
             evidence["ignored"] = scan["ignored"]
 
-        stage = triage_stage(bucket, assessment, definition, blocked=is_blocked)
+        stage = triage_stage(bucket, assessment, definition, blocked=is_blocked, children=children)
         park = triage_park(comments) if bucket == "parked" else None
         result.update(
             url=issue.get("url"),
@@ -1097,6 +1116,15 @@ def triage_apply(repo, number, assessment_file, class_name, *, body_file=None,
         return fail("state", "The issue is closed; triage apply does not reopen it.", 3)
     if status.get("bucket") == "parked" and normalized != "parked":
         return fail("state", "The issue is parked; an autonomous apply does not unpark it.", 3)
+    if status.get("stage") == "container":
+        # A container's state is the children rollup. Writing a refinement label
+        # to it is what made sweeps flip a parent between parked and untriaged
+        # (#604), so the one label allowed is the audit result.
+        if config["label"] != "triage:agent-closed":
+            return fail("container",
+                        "An issue with sub-issues is a container; its state derives from the "
+                        "children rollup. Assess its children, or close it as completed once "
+                        "its goal is met.", 3)
 
     open_blockers = (status.get("blockers") or {}).get("open") or []
     if normalized == "blocked" and not open_blockers:
