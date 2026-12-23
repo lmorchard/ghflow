@@ -271,11 +271,14 @@ class Monitor:
     """Collect checks and write the run's monitor report."""
 
     def __init__(self, notes_dir, clock=time.time, write=True, heartbeat_path=None,
-                 pid=None):
+                 pid=None, state_path=None):
         self.notes_dir = Path(notes_dir)
         self.clock = clock
         self.heartbeat_path = Path(heartbeat_path) if heartbeat_path else None
         self.pid = pid
+        # #658: a detached run's latest.json, updated alongside the report so a
+        # killed run still explains its alert count.
+        self.state_path = Path(state_path) if state_path else None
         self.started = clock()
         self.checks = []
         self.events = []
@@ -1179,8 +1182,44 @@ class Monitor:
         (self.notes_dir / JSON_NAME).write_text(
             json.dumps(self.snapshot(), indent=2) + "\n", encoding="utf-8")
         (self.notes_dir / MARKDOWN_NAME).write_text(self.render_markdown(), encoding="utf-8")
+        self._write_state()
         self._last_write = now
         return str(self.notes_dir / JSON_NAME)
+
+    def alert_tally(self):
+        """Count this run's alerts by check name (#658)."""
+        tally = {}
+        for check in self.alerts():
+            name = check.get("name") or "unnamed"
+            tally[name] = tally.get(name, 0) + 1
+        return tally
+
+    def _write_state(self):
+        """Merge the alert tally into the detached run's latest.json (#658).
+
+        Written on every report so a run that dies still explains its count.
+        A missing or unreadable file is left alone: ``--out`` is optional.
+        """
+        if self.state_path is None:
+            return
+        try:
+            data = json.loads(self.state_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, ValueError):
+            return
+        if not isinstance(data, dict):
+            return
+        tally = self.alert_tally()
+        data["alerts"] = {"total": sum(tally.values()),
+                          "kinds": dict(sorted(tally.items()))}
+        tmp = self.state_path.with_name(self.state_path.name + ".tmp")
+        try:
+            tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+            os.replace(tmp, self.state_path)
+        except OSError:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
 
     def _write_heartbeat(self, now):
         if self.heartbeat_path is None:

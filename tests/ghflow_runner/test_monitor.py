@@ -830,3 +830,42 @@ class MonitorIntegrationTests(unittest.TestCase):
         self.assertTrue(session_starts)
         self.assertTrue(all(event.get("step") == "implement-issue"
                             for event in session_starts))
+
+
+class AlertTallyTests(unittest.TestCase):
+    """#658: latest.json explains the alert count without the log."""
+
+    def make_monitor(self, tmp):
+        return monitor.Monitor(tmp, clock=lambda: 1000.0,
+                               state_path=Path(tmp) / "latest.json")
+
+    def test_the_tally_lands_in_latest_json_and_keeps_other_keys(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / "latest.json"
+            state.write_text(json.dumps({"pid": 7, "stop_time": None}) + "\n",
+                             encoding="utf-8")
+            mon = self.make_monitor(tmp)
+            mon.add("checks", "step", monitor.ALERT, monitor.FAIL, "CI is red")
+            mon.add("checks", "step", monitor.ALERT, monitor.FAIL, "CI is red again")
+            mon.add("worktree", "post-step", monitor.ALERT, monitor.SKIP, "notes kept")
+            mon.write(force=True)
+            data = json.loads(state.read_text(encoding="utf-8"))
+        self.assertEqual(data["alerts"], {"total": 2, "kinds": {"checks": 2}})
+        self.assertEqual(data["pid"], 7, "other keys survive the merge")
+        self.assertIn("stop_time", data)
+
+    def test_a_missing_state_file_is_left_alone(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            mon = self.make_monitor(tmp)
+            mon.add("checks", "step", monitor.ALERT, monitor.FAIL, "CI is red")
+            mon.write(force=True)
+            self.assertFalse((Path(tmp) / "latest.json").exists(),
+                             "an absent latest.json is never created by the monitor")
+
+    def test_unreadable_state_is_not_overwritten(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / "latest.json"
+            state.write_text("not json", encoding="utf-8")
+            mon = self.make_monitor(tmp)
+            mon.write(force=True)
+            self.assertEqual(state.read_text(encoding="utf-8"), "not json")

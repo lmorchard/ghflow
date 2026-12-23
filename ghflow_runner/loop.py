@@ -4412,6 +4412,9 @@ def run(args, raw_argv, exclude, parser):
         notes_dir,
         heartbeat_path=heartbeat_path,
         pid=os.getpid() if heartbeat_path else None,
+        # #658: a detached run's latest.json carries the alert tally, so the
+        # summary explains alerts=N without scraping the log.
+        state_path=(Path(run_out) / "latest.json") if run_out else None,
     )
     options["monitor"] = session_monitor
     options["monitor_interval"] = args.monitor_interval
