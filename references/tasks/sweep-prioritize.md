@@ -1,6 +1,6 @@
 # Sweep and prioritize issues
 
-Evaluate open `triage:ready` issues, assign their `Priority` and `Size` fields, and stage high-priority (`P0`/`P1`) issues into the project board's `Backlog`. Re-sweep lower-priority issues when the high-priority queue runs low or circumstances warrant a rethink. This is the task that promotes an issue into the `P0`/`P1` tier; [curate-ready-queue](curate-ready-queue.md) never changes priorities, as [Priority tiers](../shared/board-status.md#priority-tiers) states. This skill does not move issues to `Ready` or begin implementation.
+Evaluate open `triage:ready` issues, assign their `Priority` and `Size` fields, and stage high-priority (`P0`/`P1`) issues into the project board's `Backlog`. Re-sweep lower-priority issues when the high-priority queue runs low or circumstances warrant a rethink. This is the task that promotes an issue into the `P0`/`P1` tier; [curate-ready-queue](curate-ready-queue.md) never changes priorities, as [Priority tiers](../shared/board-status.md#priority-ranks-the-column-admits) states. This skill does not move issues to `Ready` or begin implementation.
 
 Apply [Authorization](../shared/authorization.md), [Evidence](../shared/evidence.md), [Board status](../shared/board-status.md), and [Agent identity](../shared/identity.md) throughout. The parent agent conducts the ranking review with the user; subagents execute project board field updates in the subject repository. Before changing GitHub records, apply [GitHub writes](../shared/github-writes.md).
 
@@ -49,7 +49,7 @@ Once rankings are confirmed, dispatch a subagent to update the project board und
 2. Set the confirmed `Priority` with `"$GHFLOW_CLI" board set-field ISSUE_URL --owner OWNER --project NUMBER --field "Priority" --value "P1"`, and the confirmed `Size` the same way with `--field "Size"`, under [Other single-select fields](../shared/board-status.md#other-single-select-fields).
 3. Confirm each read-back. Do not use raw `gh project item-edit` commands. <!-- allow-bare-gh: names the forbidden command, not a run instruction -->
 
-An issue keeps its Status: a promotion to `P0` or `P1` leaves it in `Backlog` for curation, and a demotion of an issue in an active column is a separate decision under [Priority tiers](../shared/board-status.md#priority-tiers).
+An issue keeps its Status: a promotion to `P0` or `P1` leaves it in `Backlog` for curation, and a demotion of an issue in an active column is a separate decision under [Priority tiers](../shared/board-status.md#priority-ranks-the-column-admits).
 
 ## Return and hand off
 

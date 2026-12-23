@@ -10,9 +10,13 @@ Three skills move a linked issue on the project board:
 | [submit-pr](../tasks/submit-pr.md) | The PR exists and is ready for review | In review |
 | [merge-pr](../tasks/merge-pr.md) | GitHub confirms the merge | Done |
 
-## Priority tiers
+## Priority ranks; the column admits
 
-The active columns, `Ready`, `In progress`, and `In review`, hold only `P0` and `P1` issues. Lower priorities are tiers that wait for promotion: when the higher tier runs out, or when the user reprioritizes an issue. An issue below `P1` enters `Ready` only after it is promoted to `P1` or `P0`, through [sweep-prioritize](../tasks/sweep-prioritize.md) or the user's own decision. Curation does not change priorities.
+The column is the only admission gate. The runner reads `Ready`, `In progress`, and `In review` and nothing else; an issue in `Ready` is selectable at any priority.
+
+`Priority` orders selection rather than gating it: `P0` first, then `P1`, `P2`, `P3`, `P4`, then unset, and within one priority by `Size` with `XS` first. `queue select` orders the column that way, so a `P2` in `Ready` runs after the higher-ranked work is gone, not instead of it. The same command lists every such issue under `below_tier`, which a reader reads as a fact about the queue and not as a refusal.
+
+To keep a queue to `P0` and `P1` only, leave the lower priorities in `Backlog`; that is a curation choice, and [curate-ready-queue](../tasks/curate-ready-queue.md) defaults to it. Curation does not change priorities.
 
 The transition is part of that skill's task unless the user restricts GitHub or board writes. [file-issue](../tasks/file-issue.md) also sets a status when the filing request includes one, using the same procedure.
 
