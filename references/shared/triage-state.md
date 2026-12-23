@@ -169,12 +169,14 @@ Exactly one label. Replace the previous one; never accumulate.
 
 An agent may close an issue only when the assessment establishes **one of**:
 
-- **Already done** — and it cites the commit, merged PR, or test that does the work.
+- **Already done** — and it cites the commit, merged PR, or test that does the work **as requested**, not a related feature.
 - **Obsolete** — and it cites the removal, the direction change, or the primary issue it duplicates.
 - **Unnecessary** — and it says plainly why, in terms a reader can disagree with.
 - **Accepted risk** — the defect is real, unfixed, and deliberately lived with. This is a decision, not a finding, and it is the only class that closes live work by choice.
 
 The first three are conclusions an agent can reach from the code. **Accepted risk requires a human.** An agent may propose it, record it, and file it under `triage:needs-attention` — it may not close an issue on its own judgment that the cost of a fix exceeds the risk.
+
+A citation to a related feature is not evidence that the issue is done. Read the diff and tests against the issue's goal. When the body or a comment links unmerged contributor work, review it before classifying: a branch that implements the request is the implementation to accept, so the issue is a merge decision (`needs-attention`) or, once accepted, `ready` — never `already-done`. An `already-done` assessment must name the contributor work it reviewed, or state that none was linked, under **Contributor work:**; `triage apply` refuses the closure without that line. Do not open a PR on a contributor's behalf without asking, and preserve their commit authorship when you do.
 
 Accepted-risk closures must carry all of:
 

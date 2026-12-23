@@ -223,9 +223,11 @@ class TriageApplyTests(unittest.TestCase):
     def test_apply_allows_the_audit_result_on_a_container(self):
         after = {"labels": [{"name": "triage:agent-closed"}], "state": "CLOSED",
                  "stateReason": "COMPLETED", "body": ""}
+        text = with_class(ASSESSMENT, "Already done") + (
+            "\n**Contributor work:** none linked; checked the body and comments.\n")
         result, code, _, _, _, _ = self.apply(
-            text=with_class(ASSESSMENT, "Already done"),
-            class_name="already-done", status_data=status(stage="container"), views=[after])
+            text=text, class_name="already-done",
+            status_data=status(stage="container"), views=[after])
         self.assertEqual(code, 0, result["errors"])
         self.assertEqual(result["writes"], ["comment", "label", "close"])
 
@@ -256,8 +258,10 @@ class TriageApplyTests(unittest.TestCase):
     def test_already_done_closes_and_marks_agent_closed(self):
         after = {"labels": [{"name": "triage:agent-closed"}], "state": "CLOSED",
                  "stateReason": "COMPLETED", "body": ""}
+        text = with_class(ASSESSMENT, "Already done") + (
+            "\n**Contributor work:** none linked; checked the body and comments.\n")
         result, code, _, gh_text, _, _ = self.apply(
-            text=with_class(ASSESSMENT, "Already done"), class_name="already-done",
+            text=text, class_name="already-done",
             status_data=status(labels=["triage:ready"]), views=[after])
         self.assertEqual(code, 0, result["errors"])
         self.assertEqual(result["writes"], ["comment", "label", "close"])
@@ -280,6 +284,14 @@ class TriageApplyTests(unittest.TestCase):
         self.assertEqual(gh_text.calls, [])
         self.assertEqual(result["writes"], [])
         self.assertIn("assessment", result["unchanged"])
+
+    def test_already_done_without_a_contributor_work_statement_is_refused(self):
+        result, code, _, _, comment, _ = self.apply(
+            text=with_class(ASSESSMENT, "Already done"), class_name="already-done",
+            status_data=status(labels=["triage:ready"]))
+        self.assertEqual(code, 3)
+        self.assertIn("Contributor work", result["errors"][0]["error"])
+        self.assertEqual(comment.calls, [])
 
     def test_unnecessary_may_close_without_a_citation(self):
         after = {"labels": [{"name": "triage:agent-closed"}], "state": "CLOSED",

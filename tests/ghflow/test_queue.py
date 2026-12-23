@@ -889,6 +889,26 @@ class TriageBriefTests(unittest.TestCase):
         self.assertIn(spec, text)
         self.assertIn(url, text)
 
+    def test_linked_contributor_work_reaches_the_bundle(self):
+        """A branch or PR linked from the issue is an input to the pass (#6)."""
+        tmp = Path(tempfile.mkdtemp())
+        body = ("The issue body links a contributor branch: "
+                "https://github.com/keybits/linkding-ssg/tree/backup-shared")
+        comments = [brief_comment("And a PR: https://github.com/o/r/pull/9",
+                                  author="tom", url=".../issues/7#issuecomment-9", cid=9)]
+        result, status, out = self.brief(tmp, comments, issue=brief_issue(body=body))
+        self.assertEqual(status, 0, result["errors"])
+        text = out.read_text()
+        self.assertIn("## Linked work", text)
+        self.assertIn("tree or branch `keybits/linkding-ssg` ref `backup-shared`", text)
+        self.assertIn("https://github.com/keybits/linkding-ssg/tree/backup-shared", text)
+        self.assertIn("pull request `o/r` ref `9`", text)
+        self.assertIn("Unmerged work is evidence for the request", text)
+        sidecar = json.loads((tmp / "brief.json").read_text())
+        self.assertEqual([item["kind"] for item in sidecar["linked_work"]],
+                         ["tree or branch", "pull request"])
+        self.assertEqual([item["ref"] for item in sidecar["linked_work"]], ["backup-shared", "9"])
+
     def test_an_assessment_comment_is_marked_as_prior_agent_output(self):
         """The bundle must not present its own prior output as reporter intent."""
         tmp = Path(tempfile.mkdtemp())
