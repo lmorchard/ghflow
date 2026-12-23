@@ -21,6 +21,8 @@ from . import actions as runner_action
 from .actions import run_cli
 from . import prompts as runner_prompts
 from . import records as runner_records
+from . import review_queue as review_queue_mod
+from . import run_mode as run_mode_mod
 from . import session as runner_session
 from .providers import worker
 from .workspace import (
@@ -1300,6 +1302,48 @@ def auto_merge_pr(pr_url, head, repo, owner=None, project=None, authorization=No
         reason = reason or out.get("errors") or out.get("error")
     return {"merged": False, "reason": reason or f"merge-train exited {code}",
             "transient": transient_merge_failure(out, code), "result": out}
+
+
+def latest_start_record(records, step):
+    """Return the latest ``## Action started`` record for one step, or None."""
+    for record in reversed(records or []):
+        if record.get("kind") != "started":
+            continue
+        if (record.get("fields", {}).get("step") or "").strip("`") == step:
+            return record
+    return None
+
+
+def record_supervised_park(state, pr_url, head, start=None, cli_fn=run_cli, cwd=None):
+    """Record the supervised landing barrier as a completion with a retryable stop.
+
+    The record names the PR, its head, and the mode that parked it. The stop
+    carries no release requirement: a later supervised run re-parks the same
+    head idempotently, and an auto run may still merge it. Returns the write
+    error, if any.
+    """
+    pr = dict(state.get("pr") or {})
+    stop = runner_records.stop_details(
+        "supervised mode parked the merge for operator review; no merge was attempted",
+        limit="supervised landing barrier",
+        evidence=f"PR `{pr_url}` at head `{head or 'unknown'}`",
+        next_action=("Review the parked pull request in the operator review queue; "
+                     "merge it in an auto run, or close it."),
+        release_required=False)
+    text = runner_records.format_completion(
+        state.get("issue") or state.get("url"), "merge", start=start,
+        repo=state.get("repo"), pr=pr or None,
+        branch=pr.get("head_branch"), base=pr.get("base"),
+        initial_pr=pr, initial_head=head, final_pr=pr, final_head=head,
+        initial_evidence=runner_records.format_evidence(state, "merge"),
+        final_evidence=(f"supervised park: PR `{pr_url}` at head "
+                        f"`{head or 'unknown'}`; no merge was attempted"),
+        publication="not attempted: supervised mode parked the merge for operator review",
+        stop=stop)
+    _url, error = runner_records.post_required(
+        cli_fn, state.get("issue") or state.get("url"), text,
+        "supervised park checkpoint", cwd=cwd)
+    return error
 
 
 def record_merge_refusal(state, reason, cli_fn=run_cli, cwd=None):
@@ -4401,6 +4445,13 @@ def run(args, raw_argv, exclude, parser):
     visited = []
 
     run_out = os.environ.get(DETACH_ENV)
+    # #594: the supervised mode decides the landing branch. ``cli.main`` already
+    # resolved the precedence chain onto ``args.run_mode``; read one string here.
+    run_mode = getattr(args, "run_mode", None) or run_mode_mod.DEFAULT_RUN_MODE
+    # The review queue is the run's own record. A detached run writes it beside
+    # its other state; an attached run writes it in its notes directory and
+    # prints the path when it parks.
+    review_queue_dir = Path(run_out) if run_out else notes_dir
     heartbeat_path = Path(run_out) / "heartbeat.json" if run_out else None
     # #545: the state cache stays opt-in. A detached run gets its path from
     # ``launch_detached`` (see ``state_cache_default_args``), never from
@@ -4621,7 +4672,11 @@ def run(args, raw_argv, exclude, parser):
                     if record.get("repo") and record.get("number") is not None else None))
 
     endpoint_rank = {"not-started": 0, "waiting": 1, "stopped": 2, "parked": 3,
-                     "replanned": 4, "decomposed": 4, "DONE": 4, "merged": 5}
+                     "replanned": 4, "decomposed": 4, "DONE": 4, "merged": 5,
+                     # #594: a supervised park is terminal for this run, so a
+                     # later observation of the same issue cannot overwrite it
+                     # with ``waiting``.
+                     "supervised-park": 5}
 
     def record_result(issue, *, pr=None, endpoint=None, merge_commit=None, replan=None):
         """Keep one truthful result per issue; revisit updates, never duplicates."""
@@ -5482,6 +5537,62 @@ def run(args, raw_argv, exclude, parser):
             merge_head = pr.get("head")
             repo = (repo_from_github_url(pr_url) or repo_from_github_url(issue_ref)
                     or state.get("repo"))
+            if run_mode == "supervised":
+                # #594: a supervised run reaches the landing barrier and stops
+                # for a person. It never calls the merge train. The review queue
+                # is the record, and the issue leaves this run's selection so a
+                # later cycle cannot re-select the same merge.
+                queue_file = review_queue_mod.queue_path(review_queue_dir)
+                if pr_url and merge_head:
+                    entry = review_queue_mod.parked_entry(
+                        state.get("issue") or issue_ref, pr_url, merge_head)
+                    appended, queue_error = review_queue_mod.append_entry(
+                        review_queue_dir, entry)
+                    if queue_error:
+                        session_monitor.add(
+                            "record_write", "issue", monitor_mod.STOP,
+                            monitor_mod.FAIL,
+                            f"Supervised review-queue write failed: {queue_error}",
+                            {"issue": issue_ref, "pr": pr_url, "head": merge_head,
+                             "path": str(queue_file)})
+                        session_monitor.write(force=True)
+                        print(f"[{time.strftime('%X')}] HALT: supervised review-queue "
+                              f"write failed: {queue_error}", flush=True)
+                        return 1
+                    if appended:
+                        start_record = latest_start_record(
+                            (recovery or {}).get("records") or [], "merge")
+                        error = record_supervised_park(
+                            state, pr_url, merge_head,
+                            start=(start_record or {}).get("url"),
+                            cli_fn=run_cli, cwd=options.get("cwd"))
+                        if error:
+                            session_monitor.add(
+                                "record_write", "issue", monitor_mod.STOP,
+                                monitor_mod.FAIL,
+                                f"Supervised park record failed: {error}",
+                                {"issue": issue_ref, "pr": pr_url, "head": merge_head})
+                            session_monitor.write(force=True)
+                            print(f"[{time.strftime('%X')}] HALT: supervised park record "
+                                  f"failed: {error}", flush=True)
+                            return 1
+                        print(f"[{time.strftime('%X')}] Supervised park for {pr_url} "
+                              f"({merge_head[:7]}): no merge attempted; queued for review "
+                              f"at {queue_file}.", flush=True)
+                    else:
+                        print(f"[{time.strftime('%X')}] Supervised park for {pr_url} "
+                              f"({merge_head[:7]}) is already queued at {queue_file}; "
+                              "no merge attempted.", flush=True)
+                    record_result(issue_ref, pr=pr_url, endpoint="supervised-park")
+                else:
+                    print(f"[{time.strftime('%X')}] Supervised mode reached the merge step "
+                          f"for {issue_ref} with no identified PR head; no merge attempted.",
+                          flush=True)
+                    record_result(issue_ref, pr=pr_url, endpoint="supervised-park")
+                hold_issue(chosen["number"])
+                if args.once or direct_issue:
+                    break
+                continue
             if pr_url and merge_head and repo:
                 print(f"[{time.strftime('%X')}] Merging merge:auto PR {pr_url} "
                       f"({merge_head[:7]})...", flush=True)

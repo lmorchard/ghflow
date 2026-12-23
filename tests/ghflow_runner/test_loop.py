@@ -1,5 +1,6 @@
 """Controller loop unit tests (split from test_run_queue.py)."""
 
+from ghflow_runner import review_queue
 from ghflow_runner.providers import worker
 
 from tests.ghflow_runner import support as _support
@@ -7,6 +8,22 @@ from tests.ghflow_runner.support import *  # noqa: F401,F403
 
 setUpModule = _support.setUpModule
 tearDownModule = _support.tearDownModule
+
+
+@contextlib.contextmanager
+def without_ambient_run_dir():
+    """Hide the controller's own GHFLOW_QUEUE_RUN_DIR from a unit test.
+
+    A queue-runner process exports that variable to its children, so a test
+    process inherits it. A test that exercises a detached run directory must
+    state the value it expects instead of writing into the live run's state.
+    """
+    saved = os.environ.pop(run_queue.DETACH_ENV, None)
+    try:
+        yield
+    finally:
+        if saved is not None:
+            os.environ[run_queue.DETACH_ENV] = saved
 
 
 class NextStepTableTests(unittest.TestCase):
@@ -3589,6 +3606,83 @@ class OneActionDispatchTests(unittest.TestCase):
                                   "--review-model", "lmstudio/review",
                                   "--review-turn-budget", "5"])
         self.assertEqual(args.review_turn_budget, 5)
+
+    def merge_ready_delivery(self):
+        return self.issue(1, status="In review", labels=["merge:auto"], pr=self.pr(11))
+
+    def cli_recorder(self, calls):
+        def cli(*args, **kwargs):
+            calls.append(args)
+            return {}, 0
+        return cli
+
+    def test_a_supervised_run_parks_the_merge_and_writes_one_queue_entry(self):
+        # #594: supervised mode reaches the landing barrier, calls no merge, and
+        # parks the PR in the run's review queue.
+        calls = []
+        with tempfile.TemporaryDirectory() as notes, without_ambient_run_dir():
+            ret, output, _steps, merged, _calls = self.run_main(
+                [self.snapshot([self.merge_ready_delivery()]), self.snapshot([])],
+                extra_args=["--notes-dir", notes, "--run-mode", "supervised"],
+                cli=self.cli_recorder(calls))
+            self.assertEqual(ret, 0)
+            self.assertEqual(merged, [], "supervised mode must not call the merge train")
+            self.assertEqual([call for call in calls if "park" in call], [],
+                             "a supervised park writes no attention park")
+            entries, error = review_queue.read_queue(notes)
+            self.assertIsNone(error)
+            self.assertEqual(len(entries), 1)
+            entry = entries[0]
+            self.assertEqual(entry["issue"], "https://github.com/o/r/issues/1")
+            self.assertEqual(entry["pr_url"], "https://github.com/o/r/pull/11")
+            self.assertEqual(entry["head"], "head11")
+            self.assertEqual(entry["mode"], "supervised")
+            self.assertTrue(entry["parked_at"])
+            self.assertIn("supervised-park", output)
+            self.assertIn("no merge attempted", output)
+
+    def test_a_second_supervised_cycle_for_the_same_head_adds_no_duplicate(self):
+        # The queue dedupes on (pr_url, head): a second boundary for the same
+        # head appends nothing and posts no second completion record.
+        with tempfile.TemporaryDirectory() as notes, without_ambient_run_dir():
+            first_calls = []
+            ret, _output, _steps, merged, _calls = self.run_main(
+                [self.snapshot([self.merge_ready_delivery()]), self.snapshot([])],
+                extra_args=["--notes-dir", notes, "--run-mode", "supervised"],
+                cli=self.cli_recorder(first_calls))
+            self.assertEqual(ret, 0)
+            self.assertEqual(merged, [])
+            self.assertEqual(len([call for call in first_calls if "comment" in call]), 1)
+            second_calls = []
+            ret, _output, _steps, merged2, _calls = self.run_main(
+                [self.snapshot([self.merge_ready_delivery()]), self.snapshot([])],
+                extra_args=["--notes-dir", notes, "--run-mode", "supervised"],
+                cli=self.cli_recorder(second_calls))
+            self.assertEqual(ret, 0)
+            self.assertEqual(merged2, [])
+            self.assertEqual([call for call in second_calls if "comment" in call], [],
+                             "a duplicate head posts no second record")
+            self.assertEqual([call for call in second_calls if "park" in call], [])
+            entries, _error = review_queue.read_queue(notes)
+            self.assertEqual(len(entries), 1)
+
+    def test_an_auto_run_still_uses_the_merge_train(self):
+        with tempfile.TemporaryDirectory() as notes, without_ambient_run_dir():
+            ret, _output, _steps, merged, _calls = self.run_main(
+                [self.snapshot([self.merge_ready_delivery()]), self.snapshot([])],
+                extra_args=["--notes-dir", notes, "--run-mode", "auto"])
+            self.assertEqual(ret, 0)
+            self.assertEqual(merged, [("https://github.com/o/r/pull/11", "head11", "o/r")])
+            self.assertEqual(review_queue.read_queue(notes)[0], [])
+
+    def test_a_manual_run_behaves_like_auto_at_the_landing_barrier(self):
+        with tempfile.TemporaryDirectory() as notes, without_ambient_run_dir():
+            ret, _output, _steps, merged, _calls = self.run_main(
+                [self.snapshot([self.merge_ready_delivery()]), self.snapshot([])],
+                extra_args=["--notes-dir", notes, "--run-mode", "manual"])
+            self.assertEqual(ret, 0)
+            self.assertEqual(merged, [("https://github.com/o/r/pull/11", "head11", "o/r")])
+            self.assertEqual(review_queue.read_queue(notes)[0], [])
 
     def test_once_keeps_the_first_item_as_the_narrowed_scope(self):
         board = self.snapshot([self.issue(1, priority="P0")])

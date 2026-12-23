@@ -18,6 +18,7 @@ from . import loop
 from . import monitor as monitor_mod
 from . import narrative
 from . import queue_commands
+from . import run_mode as run_mode_mod
 from . import session as runner_session
 from . import orphan as orphan_view
 from . import watch as watch_view
@@ -182,6 +183,12 @@ def build_parser():
                              f"{worker.DESCRIPTOR_ENV} and the settings file's worker key")
     parser.add_argument("--auto-merge", action="store_true",
                         help="eagerly merge DONE issues carrying the merge:auto label")
+    parser.add_argument("--run-mode", choices=run_mode_mod.VALID_RUN_MODES, default=None,
+                        help="how a green, reviewed delivery lands: auto merges, "
+                             "supervised parks the pull request in the operator review "
+                             "queue instead of merging, manual only documents a run a person "
+                             f"started (default: ${run_mode_mod.RUN_MODE_ENV} or "
+                             f"{run_mode_mod.DEFAULT_RUN_MODE})")
     parser.add_argument("--observe-risk", action="store_true",
                         help="record read-only risk-policy observations for open PRs whose "
                              "linked issue has neither merge:auto nor merge:hold; it never "
@@ -230,6 +237,10 @@ def main(argv=None):
         return queue_commands.main(raw_argv)
     parser = build_parser()
     args = parser.parse_args(raw_argv)
+    try:
+        args.run_mode = run_mode_mod.resolve_run_mode(args.run_mode)
+    except run_mode_mod.RunModeError as error:
+        parser.error(str(error))
     args.worker_skill_dir = args.worker_skill_dir or setting("worker_skill_dir")
     if args.detach and not args.out:
         parser.error("--detach requires --out")

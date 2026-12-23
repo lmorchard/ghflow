@@ -36,6 +36,8 @@ from ghflow_core.scheduling import next_action, scheduler, state_cache
 from ghflow_core.transport import GhError, identity_env, parse_issue, resolve_identity
 
 from . import records as runner_records
+from . import review_queue as review_queue_mod
+from . import run_mode as run_mode_mod
 from .actions import run_cli
 
 COMMANDS = ("queue", "next")
@@ -544,6 +546,12 @@ def queue_status(out, tail=50, owner=None, project=None, select_fn=None,
         "activity": _activity(current, current_age, running, stale_after),
         "tail": tail_lines(log_path, tail) if isinstance(log_path, str) and log_path else [],
     })
+    parked, review_error = review_queue_mod.read_queue(out_path)
+    result["review_queue"] = {"path": str(review_queue_mod.queue_path(out_path)),
+                              "parked": parked}
+    if review_error:
+        result["review_queue"]["parked"] = []
+        result["errors"].append({"part": "review_queue", "error": review_error})
     if not running:
         result["outcome"] = data.get("outcome") or (
             "completed" if exit_code == 0 else "failed" if isinstance(exit_code, int) else "unknown")
@@ -694,6 +702,12 @@ def add_arguments(commands):
                           help="skip issues carrying this label; repeatable")
     next_cmd.add_argument("--auto-merge", action="store_true",
                           help="permit merge advice for DONE merge:auto issues; advice never executes")
+    next_cmd.add_argument("--run-mode", choices=run_mode_mod.VALID_RUN_MODES, default=None,
+                          help="how a green, reviewed delivery lands for this advice; "
+                               "supervised withholds merge advice so an operator reviews "
+                               "the pull request first "
+                               f"(default: ${run_mode_mod.RUN_MODE_ENV} or "
+                               f"{run_mode_mod.DEFAULT_RUN_MODE})")
     next_cmd.add_argument("--correction-limit", type=int, default=scheduler.CORRECTION_LIMIT,
                           help=f"existing correction limit for blocking review findings (default {scheduler.CORRECTION_LIMIT})")
     next_cmd.add_argument("--top", type=int, help="limit displayed ranked alternatives in text output")
@@ -754,6 +768,10 @@ def run_next(args, parser):
         parser.error("--correction-limit must be 0 or greater")
     if args.cache_max_age < 0:
         parser.error("--cache-max-age must be 0 or greater")
+    try:
+        run_mode = run_mode_mod.resolve_run_mode(args.run_mode)
+    except run_mode_mod.RunModeError as error:
+        parser.error(str(error))
     if not args.state and not args.cache and (args.owner is None or args.project is None):
         parser.error("live mode needs --owner and --project; use --state to replay a snapshot "
                      "or --cache to read a warmed cache")
@@ -763,18 +781,22 @@ def run_next(args, parser):
             exclude = {int(token.strip().lstrip("#")) for token in args.exclude.split(",") if token.strip()}
         except ValueError:
             parser.error("--exclude takes comma-separated issue numbers")
+    # #594: a supervised run parks the landing barrier for a person, so the
+    # advice must never recommend a merge even when --auto-merge is passed.
+    auto_merge = args.auto_merge and run_mode != "supervised"
     try:
         result, status = next_action.run_next(
             owner=args.owner, project=args.project, issue=args.issue,
             parents=args.parent, exclude=exclude,
             require_labels=args.require_label, exclude_labels=args.exclude_label,
-            auto_merge=args.auto_merge, correction_limit=args.correction_limit,
+            auto_merge=auto_merge, correction_limit=args.correction_limit,
             state_path=args.state, cache_path=args.cache,
             cache_max_age=args.cache_max_age,
             board_reader=board_items, field_name=field_name)
     except (next_action.SnapshotFileError, ValueError) as error:
         sys.stderr.write(f"{error}\n")
         return 4
+    result["run_mode"] = run_mode
     text_output = None if args.json else scheduler.format_decision(result, top=args.top)
     return emit(result, status, text_output)
 
