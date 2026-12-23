@@ -39,6 +39,7 @@ from ghflow_core import worktree as worktree_core
 from ghflow_core.board import board_set_status as _board_set_status
 from ghflow_core.board import board_set_status_guarded
 from ghflow_core.pr import parse_pr, pr_body, pr_create, pr_list, pr_ready
+from ghflow_core.scheduling import scheduler
 from ghflow_core.transport import (GhError, bare_gh_login, checkout_repo, guard_primary_checkout,
                                    identity_env, is_git_commit_command, parse_issue, resolve_identity,
                                    resolve_identity_or_none, run_gh)
@@ -1487,6 +1488,48 @@ def run_action(state, step, *, issue_ref, options, deps, monitor, notebook, owne
                     f"PR head still {before_head[:7]}")
         return f"{step} produced no commit; PR head still {before_head[:7]}"
 
+    def review_is_clean_at_head():
+        """True when the newest verdict covers the PR head and does not block.
+
+        A blocking native review on the same head also refuses: the verdict
+        marker and the review state must agree before "nothing to change" is
+        read as a conclusion.
+        """
+        pr = state.get("pr") or {}
+        head = pr.get("head")
+        if not head:
+            return False
+        for review in state.get("reviews") or []:
+            if review.get("state") == "CHANGES_REQUESTED" and (
+                    review.get("covers_head") or review.get("commit") == head):
+                return False
+        verdicts = state.get("review_verdicts") or []
+        entry = next((v for v in reversed(verdicts) if v.get("head") == head), None)
+        return bool(entry) and not scheduler.is_verdict_blocking(entry)
+
+    def repair_concluded():
+        """Name a no-commit repair the review no longer asks for (#656).
+
+        An ``address-pr-review`` session can legitimately change nothing: the
+        findings were satisfied by an earlier commit, or a later review
+        withdrew them. The runner cannot tell that apart from a session that
+        failed to act, so it parked the issue and lost the rest of the run for
+        it. A clean verdict covering the unchanged head is that distinction;
+        the oracle's own decision is a second check, so the guard never
+        concludes into a state that still selects a repair. Every other case
+        keeps the existing park.
+        """
+        if step != "address-pr-review" or not success:
+            return None
+        if not review_is_clean_at_head():
+            return None
+        if scheduler.next_step(state) in ("address-pr-review", "park-blocker"):
+            return None
+        head = (state.get("pr") or {}).get("head") or ""
+        return (f"address-pr-review produced no commit; the review at "
+                f"{head[:7]} is clean, so the findings were satisfied or "
+                f"withdrawn and the correction is finished")
+
     monitor.phase_start("session", issue=issue, step=step,
                         remaining_minutes=remaining_minutes)
     step_model = step_options.get("model")
@@ -1545,6 +1588,10 @@ def run_action(state, step, *, issue_ref, options, deps, monitor, notebook, owne
     publish_failure = None
     reason = left_head_reason(step, success, before_head, published_attempt)
     if reason:
+        concluded = repair_concluded()
+        if concluded:
+            print(f"[{time.strftime('%X')}] {concluded}; continuing", flush=True)
+            return finish_continue(publication=f"unchanged: {concluded}")
         # A publishing step that ended with no commits and an unchanged PR
         # head is a publish failure (#509): retry once in a fresh session
         # with a directive that names the failing check and asks for an
@@ -1638,6 +1685,10 @@ def run_action(state, step, *, issue_ref, options, deps, monitor, notebook, owne
                                publication=f"unknown: {reason}")
         reason = left_head_reason(step, success, before_head, published_attempt)
         if reason:
+            concluded = repair_concluded()
+            if concluded:
+                print(f"[{time.strftime('%X')}] {concluded}; continuing", flush=True)
+                return finish_continue(publication=f"unchanged: {concluded}")
             print(f"[{time.strftime('%X')}] {reason}", flush=True)
             return finish_park(reason,
                                limit=("unknown remote publication" if "remote-outcome-unknown" in reason
