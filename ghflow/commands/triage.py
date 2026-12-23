@@ -2,7 +2,7 @@
 
 from ghflow_core.board import board_items, field_name
 from ghflow_core.scheduling import triage
-from ghflow_core.transport import checkout_repo, parse_issue
+from ghflow_core.transport import checkout_repo, parse_issue, resolve_identity_or_none
 
 from . import emit
 
@@ -35,6 +35,23 @@ def add_arguments(commands):
     triage_brief_cmd.add_argument("--repo", help="OWNER/NAME when giving an issue number")
     triage_brief_cmd.add_argument("--out", required=True, metavar="FILE",
                                   help="Markdown bundle path; the JSON sidecar is the same path with a .json suffix")
+    triage_apply_cmd = triage_commands.add_parser(
+        "apply", help="Validate and apply one assessment: comment, label, body, and closure.")
+    triage_apply_cmd.add_argument("issue", help="issue URL, or a number with --repo")
+    triage_apply_cmd.add_argument("--repo", help="OWNER/NAME when giving an issue number")
+    triage_apply_cmd.add_argument("--assessment", required=True, metavar="FILE",
+                                  help="UTF-8 assessment comment; must start with a Triage assessment heading")
+    triage_apply_cmd.add_argument("--class", dest="class_name", required=True,
+                                  choices=sorted(triage.TRIAGE_APPLY_CLASSES),
+                                  help="the classification the assessment records")
+    triage_apply_cmd.add_argument("--body", metavar="FILE",
+                                  help="rewritten issue body; required for obsolete-stale-contract")
+    triage_apply_cmd.add_argument("--checkout", metavar="PATH",
+                                  help="checkout that citations resolve in; defaults to the current directory")
+    triage_apply_cmd.add_argument("--dry-run", action="store_true",
+                                  help="validate and print the plan without writing")
+    triage_apply_cmd.add_argument("--allow-unverified", action="store_true",
+                                  help="allow a class that does not require evidence to proceed with a failed citation")
     triage_block_cmd = triage_commands.add_parser(
         "block", help="Record a native blocked-by edge: ISSUE waits on BLOCKER.")
     triage_block_cmd.add_argument("issue", help="the blocked issue: URL, or a number with --repo")
@@ -71,9 +88,18 @@ def run(args, parser):
             parser.error("triage brief needs --repo OWNER/NAME outside a checkout.")
         issue_repo, number = parse_issue(args.issue, repo)
         result, status = triage.triage_brief(issue_repo, number, args.out)
+    elif args.triage_command == "apply":
+        repo = args.repo or checkout_repo()
+        if not repo:
+            parser.error("triage apply needs --repo OWNER/NAME outside a checkout.")
+        issue_repo, number = parse_issue(args.issue, repo)
+        result, status = triage.triage_apply(
+            issue_repo, number, args.assessment, args.class_name, body_file=args.body,
+            checkout=args.checkout, dry_run=args.dry_run, allow_unverified=args.allow_unverified,
+            identity=resolve_identity_or_none())
     else:
         if not getattr(args, "category", None):
-            parser.error("triage needs a subcommand: list or status.")
+            parser.error("triage needs a subcommand: list, status, brief, or apply.")
         if args.category in triage.TRIAGE_BOARD_CATEGORIES and (not args.owner or args.project is None):
             parser.error(f"triage list {args.category} needs --owner and --project.")
         if args.category in triage.TRIAGE_REPO_CATEGORIES and not args.repo \

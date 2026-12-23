@@ -217,6 +217,12 @@ The model area shows context, token totals, wall-clock output rate, cache hit ra
 
 `budget --log FILE` reads the clock and reports `remaining_minutes` to the recorded deadline, finished spans, open spans, and the last and longest duration of each kind. `--deadline T` records the deadline, as ISO 8601 or the launcher's `YYYY-MM-DD HH:MM ZONE`, read as local time. `--start KIND:ID` and `--end KIND:ID` mark a task, such as `review:164`. `--need review,ready` adds the sum of each kind's longest duration and `fits`, which is null when a kind is not measured yet or no deadline is recorded. It exits 1 for an end without a start.
 
+## Cross-repository checkouts
+
+`checkouts ensure --owner OWNER --project NUMBER` reads the board once, derives every repository, and resolves one checkout for each. `--repo OWNER/NAME` replaces the board selection, and `--exclude-repo OWNER/NAME` leaves a repository out. Resolution uses `--checkout-repo OWNER/REPO=PATH`, then the `GHFLOW_CHECKOUTS` JSON map, then the checkout the command runs in when its origin matches, then a full clone under `--checkout-root` or `GHFLOW_CHECKOUT_ROOT` (default `~/.local/share/ghflow/checkouts`).
+
+For each repository the command fetches `origin` and reports the branch, default branch, head, `origin/<default>`, ahead/behind counts, dirty files, and warnings. It never switches branches or pulls. `--dry-run` reports the repositories it would clone without cloning. `--require-clean` fails an off-branch or dirty checkout; without it those are warnings. Exit 3 means at least one repository has no usable checkout.
+
 ## Triage sweep queries
 
 `triage list CATEGORY` returns the deterministic issue selection for one triage sweep, so a sweep does not derive its own query each run. `CATEGORY` is `untriaged`, `blocked`, `ready`, `needs-attention`, `parked`, or `agent-closed`.
@@ -232,6 +238,12 @@ Each selection entry carries `issue`, `number`, `title`, `url`, `repo`, and `sta
 `triage status ISSUE --repo OWNER/NAME [--verify-evidence]` derives one issue's `bucket`, `stage`, `blockers`, `children`, `park`, `attempts`, `label_stale`, and `next_step` without storing anything. `stage` is `blocked` whenever an open blocked-by edge exists, whatever the label says: the relationship outranks the claim.
 
 `park` appears only while the issue carries `triage:parked`. It reports `comments`, `reason_recorded`, and the latest comment as the `reason` candidate. `reason_recorded` is false only when the issue has no comments at all: nothing then records why it was parked, and `next_step` says to report it rather than act. A parked issue with comments still needs the sweep to read them and classify the park, because the kind and revisit trigger are prose.
+
+`triage apply ISSUE --assessment FILE --class CLASS [--body FILE] [--checkout PATH] [--dry-run]` validates one assessment and writes its outcome. The file must start with a `Triage assessment` heading, carry `model=`, `prompt=`, and `inputs=` lines, name a `**Classification:**` that matches `CLASS`, and include an `**Evidence:**` section. `CLASS` is `ready`, `needs-attention`, `parked`, `blocked`, `already-done`, `obsolete-superseded`, `obsolete-stale-contract`, or `unnecessary`.
+
+The class chooses the write. `ready` and `obsolete-stale-contract` set `triage:ready`; `needs-attention` and `parked` set their labels; `blocked` changes no label and requires an open blocked-by edge; the closure classes close the issue and set `triage:agent-closed`. `obsolete-stale-contract` requires `--body` with the rewrite. The command replaces the existing refinement label and leaves `triage:agent-error` and `triage:attempt-N` in place.
+
+Citations resolve in `--checkout`, or the current directory. A class that requires evidence is refused when a citation does not resolve; `--allow-unverified` does not override that requirement. A repeated apply of a byte-identical assessment skips the comment. `--dry-run` prints the plan and writes nothing. Exit 3 means it refused before writing; exit 2 means a write or read-back failed.
 
 `triage block ISSUE BLOCKER` and `triage unblock ISSUE BLOCKER` write the native blocked-by relationship, meaning "ISSUE waits on BLOCKER". Both accept issue URLs, or numbers with `--repo` and `--blocker-repo`. They resolve node ids, confirm the write identity, call GitHub's `addBlockedBy`/`removeBlockedBy` mutations, then re-read the issue and report the resulting `after.blocked_by` and open edges. Both are idempotent: a duplicate add reports `unchanged: already_present` and removing a missing edge reports `already_absent`, each with exit 0. A self-referential block is refused. `gh issue edit` has no blocked-by flag, so this is the only supported way to set one. <!-- allow-bare-gh: names the command to deny a flag it does not have, not a run instruction -->
 
