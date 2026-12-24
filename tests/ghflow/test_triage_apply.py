@@ -210,6 +210,25 @@ class TriageApplyTests(unittest.TestCase):
         self.assertEqual(gh_text.calls, [])
         self.assertEqual(comment.calls, [])
 
+    def test_apply_refuses_a_refinement_label_on_a_container(self):
+        # #604: writing triage:ready to a parent is what made sweeps flip it
+        # between parked and untriaged. Only the audit result may be written.
+        result, code, _, gh_text, comment, _ = self.apply(
+            status_data=status(stage="container", labels=[]))
+        self.assertEqual(code, 3)
+        self.assertIn("container", result["errors"][0]["error"])
+        self.assertEqual(gh_text.calls, [])
+        self.assertEqual(comment.calls, [])
+
+    def test_apply_allows_the_audit_result_on_a_container(self):
+        after = {"labels": [{"name": "triage:agent-closed"}], "state": "CLOSED",
+                 "stateReason": "COMPLETED", "body": ""}
+        result, code, _, _, _, _ = self.apply(
+            text=with_class(ASSESSMENT, "Already done"),
+            class_name="already-done", status_data=status(stage="container"), views=[after])
+        self.assertEqual(code, 0, result["errors"])
+        self.assertEqual(result["writes"], ["comment", "label", "close"])
+
     def test_blocked_without_an_open_edge_is_refused(self):
         result, code, _, gh_text, comment, _ = self.apply(
             text=with_class(ASSESSMENT, "Blocked"), class_name="blocked")

@@ -943,34 +943,61 @@ class TriageBriefTests(unittest.TestCase):
 
 
 class TriageParkedParentTests(unittest.TestCase):
-    def test_parked_parent_with_open_children_still_has_its_label_removed(self):
+    def test_a_container_with_open_children_reports_the_rollup_not_a_label(self):
         """A parent is a container; the label is a loop-escape whether or not children closed."""
         gh = FakeTriageStatusGh(triage_status_issue(
             labels=("triage:parked",),
             sub_issues=[{"number": 8, "state": "OPEN", "url": "u/8"},
                         {"number": 9, "state": "CLOSED", "url": "u/9"}]))
         result, _ = triage_status("o/r", 7, gh=gh)
+        self.assertEqual(result["stage"], "container")
         self.assertEqual(result["children"]["total"], 2)
         self.assertEqual([c["issue"] for c in result["children"]["open"]], [8])
         self.assertFalse(result["children"]["all_closed"])
-        self.assertTrue(result["next_step"]["eligible"])
-        self.assertIn("remove the label", result["next_step"]["reason"])
+        self.assertFalse(result["children"]["needs_goal_check"])
+        self.assertFalse(result["next_step"]["eligible"])
+        self.assertIn("open child issue(s)", result["next_step"]["reason"])
         self.assertEqual(result["label_stale"],
-                         "triage:parked on a parent; a parent's state derives from its children")
+                         "triage:parked on a parent; a parent's state derives from its children, "
+                         "so remove the label")
 
-    def test_parked_parent_with_every_child_closed_also_needs_the_label_removed(self):
+    def test_a_container_with_every_child_closed_asks_the_goal_question(self):
         """Whether the children are open or closed, a parent is never a shelf."""
         gh = FakeTriageStatusGh(triage_status_issue(
             labels=("triage:parked",),
             sub_issues=[{"number": 8, "state": "CLOSED", "url": "u/8"},
                         {"number": 9, "state": "CLOSED", "url": "u/9"}]))
         result, _ = triage_status("o/r", 7, gh=gh)
+        self.assertEqual(result["stage"], "container")
         self.assertTrue(result["children"]["all_closed"])
+        self.assertTrue(result["children"]["needs_goal_check"])
         self.assertEqual(result["children"]["closed_count"], 2)
         self.assertTrue(result["next_step"]["eligible"])
-        self.assertIn("remove the label", result["next_step"]["reason"])
+        self.assertIn("goal is met", result["next_step"]["reason"])
         self.assertEqual(result["label_stale"],
-                         "triage:parked on a parent; a parent's state derives from its children")
+                         "triage:parked on a parent; a parent's state derives from its children, "
+                         "so remove the label")
+
+    def test_a_container_with_no_label_is_not_untriaged(self):
+        """The stable state #604 asks for: a parent with no label is a container, not a gap."""
+        gh = FakeTriageStatusGh(triage_status_issue(
+            labels=("bug",),
+            sub_issues=[{"number": 8, "state": "OPEN", "url": "u/8"}]))
+        result, _ = triage_status("o/r", 7, gh=gh)
+        self.assertIsNone(result["bucket"])
+        self.assertEqual(result["stage"], "container")
+        self.assertIsNone(result.get("label_stale"))
+        self.assertFalse(result["next_step"]["eligible"])
+
+    def test_a_container_carrying_any_triage_label_is_stale(self):
+        for label in ("triage:ready", "triage:needs-attention", "triage:parked"):
+            with self.subTest(label=label):
+                gh = FakeTriageStatusGh(triage_status_issue(
+                    labels=(label,),
+                    sub_issues=[{"number": 8, "state": "OPEN", "url": "u/8"}]))
+                result, _ = triage_status("o/r", 7, gh=gh)
+                self.assertEqual(result["stage"], "container")
+                self.assertIn(label.replace("triage:", "triage:") + " on a parent", result["label_stale"])
 
     def test_parked_leaf_with_no_children_is_never_stale(self):
         """A deliberate shelf is a decision; time does not undo it."""
@@ -994,12 +1021,15 @@ class TriageParkedParentTests(unittest.TestCase):
         self.assertFalse(result["next_step"]["eligible"])
         self.assertIn("#11", result["next_step"]["reason"])
 
-    def test_a_non_parked_issue_with_closed_children_is_not_flagged(self):
+    def test_a_container_label_is_stale_whatever_its_kind(self):
+        # #604: a refinement label on a container is the oscillation itself, so
+        # any kind is reported, not only triage:parked.
         gh = FakeTriageStatusGh(triage_status_issue(
             labels=("triage:needs-attention",),
             sub_issues=[{"number": 8, "state": "CLOSED", "url": "u/8"}]))
         result, _ = triage_status("o/r", 7, gh=gh)
-        self.assertIsNone(result.get("label_stale"))
+        self.assertEqual(result["stage"], "container")
+        self.assertIn("triage:needs-attention on a parent", result["label_stale"])
 
 
 class TriageParkReasonTests(unittest.TestCase):
