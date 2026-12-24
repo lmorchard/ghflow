@@ -383,6 +383,28 @@ TRIAGE_PROMPT_LINE = re.compile(r"^prompt=(.+?)\s*$", re.MULTILINE)
 # comment thread, and whether a spec-or-decision comment was found (#555). It is
 # prose on one line, so the value runs to the end of the line.
 TRIAGE_INPUTS_LINE = re.compile(r"^inputs=(.+?)\s*$", re.MULTILINE)
+# A closure that says the work is already done must name what it read. A
+# contributor branch or PR linked from the issue is the input this line makes
+# explicit; a related feature at HEAD is not proof that the request is done.
+TRIAGE_CONTRIBUTOR_WORK_HEADING = re.compile(
+    r"^[ \t]*(?:[-*]\s*)?(?:\*{1,2}|_{1,2})?Contributor work"
+    r"(?:\*{1,2}|_{1,2})?\s*:\s*(?:\*{1,2}|_{1,2})?",
+    re.IGNORECASE | re.MULTILINE)
+# A heading on its own names nothing and states nothing, so it must not satisfy
+# the rule. The statement ends at the next heading of any level.
+TRIAGE_NEXT_HEADING = re.compile(r"^[ \t]*#{1,6}\s", re.MULTILINE)
+
+
+def _triage_contributor_work(text):
+    """Return True when ``text`` states the contributor work it reviewed."""
+    match = TRIAGE_CONTRIBUTOR_WORK_HEADING.search(text)
+    if match is None:
+        return False
+    rest = text[match.end():]
+    following = TRIAGE_NEXT_HEADING.search(rest)
+    if following is not None:
+        rest = rest[:following.start()]
+    return re.search(r"\w", rest) is not None
 TRIAGE_ATTEMPT_LABEL = re.compile(r"^triage:attempt-(\d+)$")
 
 # Ordered refinement states. `none` means no triage label at all.
@@ -685,13 +707,23 @@ CITATION_SHA = re.compile(r"(?<![\w/@-])([0-9a-f]{7,40})(?![\w/@-])")
 # extracted, and an unextracted citation cannot fail: verification reported
 # success while the central evidence of an assessment went unchecked.
 #
-# Shape: at least one slash, a final alphabetic extension of up to five
+# Shape: at least one slash, a final alphabetic extension of up to sixteen
 # characters, and no URL in front. The lookbehind rejects a match that starts
 # inside a URL or a longer path, so https://github.com/o/r/pull/1 yields
 # nothing rather than github.com/o/r/pull. The extension must start with a
 # letter so a model id such as otari/deepseek-v4.1 is not a path.
 CITATION_PATH = re.compile(
-    r"(?<![\w./:\\-])(?:\./)?((?:[\w.-]+/)+[\w.-]+\.[A-Za-z]\w{0,4})\b")
+    r"(?<![\w./:\\-])(?:\./)?((?:[\w.-]+/)+[\w.-]+\.[A-Za-z]\w{0,15})\b")
+# Root-level files have no slash, so the path shape above never reaches them.
+# Named files without an extension need their own list; every other root file
+# is a dotted filename such as README.md or .env.example.
+ROOT_NAMED_FILES = ("Makefile", "Dockerfile", "LICENSE", "NOTICE", "Procfile",
+                    "Justfile", "Rakefile", "Gemfile", "Brewfile", "Vagrantfile",
+                    "Jenkinsfile", "Caddyfile")
+CITATION_ROOT_NAMED = re.compile(
+    r"(?<![\w./:\\-])(" + "|".join(ROOT_NAMED_FILES) + r")\b")
+CITATION_ROOT_PATH = re.compile(
+    r"(?<![\w./:\\-])(\.?[\w-]{2,}(?:\.[A-Za-z][\w-]{0,15})+)\b")
 # The issue pattern refuses a hash glued to the token before it, so the ``#N``
 # of ``owner/repo#N`` is never read as a local issue number.
 CITATION_ISSUE = re.compile(r"(?<![\w/#])#(\d+)\b")
@@ -719,7 +751,7 @@ SECTION_BREAK = re.compile(r"^[ \t]*#{1,6}[ \t]+\S", re.MULTILINE)
 # A path tail that starts after a slash or dot: the shape rule never starts a
 # claim there, and reporting it shows what the boundary dropped.
 MID_SEGMENT_PATH = re.compile(
-    r"(?<=[/.])[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+\.[A-Za-z]\w{0,4}")
+    r"(?<=[/.])[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+\.[A-Za-z]\w{0,15}")
 
 
 def triage_evidence_region(body):
@@ -791,6 +823,12 @@ def _triage_claims(region):
     for match in CITATION_SHA.finditer(region):
         found.append({"citation": match.group(1), "kind": "commit"})
     for match in CITATION_PATH.finditer(region):
+        kind = "path-absent" if CITATION_ABSENT.match(region, match.end()) else "path"
+        found.append({"citation": match.group(1), "kind": kind})
+    for match in CITATION_ROOT_NAMED.finditer(region):
+        kind = "path-absent" if CITATION_ABSENT.match(region, match.end()) else "path"
+        found.append({"citation": match.group(1), "kind": kind})
+    for match in CITATION_ROOT_PATH.finditer(region):
         kind = "path-absent" if CITATION_ABSENT.match(region, match.end()) else "path"
         found.append({"citation": match.group(1), "kind": kind})
     for match in CITATION_ISSUE.finditer(region):
@@ -1088,6 +1126,10 @@ def triage_apply(repo, number, assessment_file, class_name, *, body_file=None,
     if declared != normalized:
         return fail("classification",
                     f"The assessment says {declared!r}, but --class is {normalized!r}.", 1)
+    if normalized == "already-done" and not _triage_contributor_work(text):
+        return fail("contributor-work",
+                    "An already-done closure must name the contributor work it reviewed, or state "
+                    "that none was linked, under **Contributor work:**.", 3)
 
     body_text = None
     if body_file:
@@ -1411,6 +1453,36 @@ def triage_brief_context(facts_reader=None):
     }
 
 
+GITHUB_WORK_LINK = re.compile(
+    r"https://github\.com/([\w.-]+)/([\w.-]+)/(pull|tree|commit|compare)/([^\s<>\"'`)\]]+)")
+GITHUB_WORK_KINDS = {"pull": "pull request", "tree": "tree or branch",
+                     "commit": "commit", "compare": "compare"}
+
+
+def triage_linked_work(*texts):
+    """Return GitHub work links found in the issue body and comments.
+
+    A contributor's branch, fork, PR, or commit is part of the issue's input.
+    The brief surfaces it so a pass cannot close the issue after reading only
+    the subject checkout (#6). The URLs are not fetched here: the pass reviews
+    them read-only, and an unmerged branch is evidence for the request rather
+    than proof that the request is done.
+    """
+    found = []
+    seen = set()
+    for text in texts:
+        for match in GITHUB_WORK_LINK.finditer(text or ""):
+            owner, repo, kind, ref = match.groups()
+            ref = ref.rstrip(".,;:!?")
+            url = f"https://github.com/{owner}/{repo}/{kind}/{ref}"
+            if url in seen:
+                continue
+            seen.add(url)
+            found.append({"kind": GITHUB_WORK_KINDS[kind], "repo": f"{owner}/{repo}",
+                          "ref": ref, "url": url})
+    return found
+
+
 def triage_brief_markdown(brief):
     """Render the bundle as Markdown for the model, bodies verbatim."""
     issue = brief["issue"]
@@ -1438,6 +1510,17 @@ def triage_brief_markdown(brief):
     if brief["board"]:
         for item in brief["board"]:
             lines.append(f"- {item['project']}: Status={item['status']} Priority={item['priority']} Size={item['size']}")
+    else:
+        lines.append("- none")
+
+    lines += ["", "## Linked work"]
+    linked = brief.get("linked_work") or []
+    if linked:
+        for item in linked:
+            lines.append(f"- {item['kind']} `{item['repo']}` ref `{item['ref']}` \u2014 {item['url']}")
+        lines.append("")
+        lines.append("Review linked contributor work before classifying. Unmerged work is "
+                     "evidence for the request, not proof that it is done.")
     else:
         lines.append("- none")
 
@@ -1561,6 +1644,7 @@ def triage_brief(repo, number, out, gh=run_gh, gh_paginated=transport.run_gh_pag
                   "state": state, "created_at": created_at, "updated_at": updated_at,
                   "body": body, "labels": labels},
         "comments": comments,
+        "linked_work": triage_linked_work(body, *(comment["body"] for comment in comments)),
         "board": board,
         "blocked_by": blocked_by,
         "blocking": blocking,
