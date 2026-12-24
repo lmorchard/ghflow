@@ -1158,6 +1158,41 @@ class TriageBucketHelpersTests(unittest.TestCase):
         keys = [(item["kind"], item["citation"]) for item in triage_citations(body)]
         self.assertEqual(keys, [("path", "go-cli-builder/assets/templates/init.go.template")])
 
+    def test_root_level_files_are_citations(self):
+        # A path shape with at least one slash never reached Makefile,
+        # README.md, or .env.example, so their claims were never verified.
+        body = ("**Evidence:**\n"
+                "- `Makefile` defines the target.\n"
+                "- `README.md` documents it.\n"
+                "- `.env.example` carries the rates.\n")
+        keys = [(item["kind"], item["citation"]) for item in triage_citations(body)]
+        self.assertIn(("path", "Makefile"), keys)
+        self.assertIn(("path", "README.md"), keys)
+        self.assertIn(("path", ".env.example"), keys)
+
+    def test_a_version_number_is_not_a_root_file(self):
+        body = "**Evidence:**\n- model otari/deepseek-v4.1 and version v4.1\n"
+        paths = [item["citation"] for item in triage_citations(body)
+                 if item["kind"].startswith("path")]
+        self.assertEqual(paths, [])
+
+    def test_abbreviations_are_not_root_files(self):
+        # A one-character stem before a dot is prose, not a filename: i.e. and
+        # e.g. would otherwise be claimed as paths and fail verification.
+        body = ("**Evidence:**\n"
+                "- The gates agree, i.e. the same targets run.\n"
+                "- Prefer boring tools, e.g. the shipped defaults.\n")
+        paths = [item["citation"] for item in triage_citations(body)
+                 if item["kind"].startswith("path")]
+        self.assertEqual(paths, [])
+
+    def test_a_root_file_still_needs_two_characters(self):
+        # The abbreviation rule must not cost a real short root file.
+        body = "**Evidence:**\n- `ab.txt` holds the sample rows.\n"
+        paths = [item["citation"] for item in triage_citations(body)
+                 if item["kind"].startswith("path")]
+        self.assertEqual(paths, ["ab.txt"])
+
 
 class TriageCitationExtractionTests(unittest.TestCase):
     """#557: the extractor must tell claims from tokens that are not evidence."""

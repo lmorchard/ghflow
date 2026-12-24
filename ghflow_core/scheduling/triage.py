@@ -698,6 +698,16 @@ CITATION_SHA = re.compile(r"(?<![\w/@-])([0-9a-f]{7,40})(?![\w/@-])")
 # letter so a model id such as otari/deepseek-v4.1 is not a path.
 CITATION_PATH = re.compile(
     r"(?<![\w./:\\-])(?:\./)?((?:[\w.-]+/)+[\w.-]+\.[A-Za-z]\w{0,15})\b")
+# Root-level files have no slash, so the path shape above never reaches them.
+# Named files without an extension need their own list; every other root file
+# is a dotted filename such as README.md or .env.example.
+ROOT_NAMED_FILES = ("Makefile", "Dockerfile", "LICENSE", "NOTICE", "Procfile",
+                    "Justfile", "Rakefile", "Gemfile", "Brewfile", "Vagrantfile",
+                    "Jenkinsfile", "Caddyfile")
+CITATION_ROOT_NAMED = re.compile(
+    r"(?<![\w./:\\-])(" + "|".join(ROOT_NAMED_FILES) + r")\b")
+CITATION_ROOT_PATH = re.compile(
+    r"(?<![\w./:\\-])(\.?[\w-]{2,}(?:\.[A-Za-z][\w-]{0,15})+)\b")
 # The issue pattern refuses a hash glued to the token before it, so the ``#N``
 # of ``owner/repo#N`` is never read as a local issue number.
 CITATION_ISSUE = re.compile(r"(?<![\w/#])#(\d+)\b")
@@ -797,6 +807,12 @@ def _triage_claims(region):
     for match in CITATION_SHA.finditer(region):
         found.append({"citation": match.group(1), "kind": "commit"})
     for match in CITATION_PATH.finditer(region):
+        kind = "path-absent" if CITATION_ABSENT.match(region, match.end()) else "path"
+        found.append({"citation": match.group(1), "kind": kind})
+    for match in CITATION_ROOT_NAMED.finditer(region):
+        kind = "path-absent" if CITATION_ABSENT.match(region, match.end()) else "path"
+        found.append({"citation": match.group(1), "kind": kind})
+    for match in CITATION_ROOT_PATH.finditer(region):
         kind = "path-absent" if CITATION_ABSENT.match(region, match.end()) else "path"
         found.append({"citation": match.group(1), "kind": kind})
     for match in CITATION_ISSUE.finditer(region):
