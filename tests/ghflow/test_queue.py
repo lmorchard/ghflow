@@ -1149,6 +1149,15 @@ class TriageBucketHelpersTests(unittest.TestCase):
         keys = [(item["kind"], item["citation"]) for item in triage_citations(body)]
         self.assertIn(("path", "ghflow_core/facts.py"), keys)
 
+    def test_a_template_extension_is_part_of_the_path(self):
+        # Templates use a longer extension than the original five-character
+        # shape allowed, so the extractor truncated `init.go.template` to
+        # `init.go` and the verifier refused a real citation.
+        body = ("**Evidence:**\n"
+                "- `go-cli-builder/assets/templates/init.go.template` has the marker.\n")
+        keys = [(item["kind"], item["citation"]) for item in triage_citations(body)]
+        self.assertEqual(keys, [("path", "go-cli-builder/assets/templates/init.go.template")])
+
 
 class TriageCitationExtractionTests(unittest.TestCase):
     """#557: the extractor must tell claims from tokens that are not evidence."""

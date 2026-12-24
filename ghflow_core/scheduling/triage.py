@@ -691,13 +691,13 @@ CITATION_SHA = re.compile(r"(?<![\w/@-])([0-9a-f]{7,40})(?![\w/@-])")
 # extracted, and an unextracted citation cannot fail: verification reported
 # success while the central evidence of an assessment went unchecked.
 #
-# Shape: at least one slash, a final alphabetic extension of up to five
+# Shape: at least one slash, a final alphabetic extension of up to sixteen
 # characters, and no URL in front. The lookbehind rejects a match that starts
 # inside a URL or a longer path, so https://github.com/o/r/pull/1 yields
 # nothing rather than github.com/o/r/pull. The extension must start with a
 # letter so a model id such as otari/deepseek-v4.1 is not a path.
 CITATION_PATH = re.compile(
-    r"(?<![\w./:\\-])(?:\./)?((?:[\w.-]+/)+[\w.-]+\.[A-Za-z]\w{0,4})\b")
+    r"(?<![\w./:\\-])(?:\./)?((?:[\w.-]+/)+[\w.-]+\.[A-Za-z]\w{0,15})\b")
 # The issue pattern refuses a hash glued to the token before it, so the ``#N``
 # of ``owner/repo#N`` is never read as a local issue number.
 CITATION_ISSUE = re.compile(r"(?<![\w/#])#(\d+)\b")
@@ -725,7 +725,7 @@ SECTION_BREAK = re.compile(r"^[ \t]*#{1,6}[ \t]+\S", re.MULTILINE)
 # A path tail that starts after a slash or dot: the shape rule never starts a
 # claim there, and reporting it shows what the boundary dropped.
 MID_SEGMENT_PATH = re.compile(
-    r"(?<=[/.])[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+\.[A-Za-z]\w{0,4}")
+    r"(?<=[/.])[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+\.[A-Za-z]\w{0,15}")
 
 
 def triage_evidence_region(body):
