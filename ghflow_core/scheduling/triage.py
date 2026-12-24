@@ -387,8 +387,24 @@ TRIAGE_INPUTS_LINE = re.compile(r"^inputs=(.+?)\s*$", re.MULTILINE)
 # contributor branch or PR linked from the issue is the input this line makes
 # explicit; a related feature at HEAD is not proof that the request is done.
 TRIAGE_CONTRIBUTOR_WORK_HEADING = re.compile(
-    r"^[ \t]*(?:[-*]\s*)?(?:\*\*|__)?Contributor work\s*:\s*(?:\*\*|__)?",
+    r"^[ \t]*(?:[-*]\s*)?(?:\*{1,2}|_{1,2})?Contributor work"
+    r"(?:\*{1,2}|_{1,2})?\s*:\s*(?:\*{1,2}|_{1,2})?",
     re.IGNORECASE | re.MULTILINE)
+# A heading on its own names nothing and states nothing, so it must not satisfy
+# the rule. The statement ends at the next heading of any level.
+TRIAGE_NEXT_HEADING = re.compile(r"^[ \t]*#{1,6}\s", re.MULTILINE)
+
+
+def _triage_contributor_work(text):
+    """Return True when ``text`` states the contributor work it reviewed."""
+    match = TRIAGE_CONTRIBUTOR_WORK_HEADING.search(text)
+    if match is None:
+        return False
+    rest = text[match.end():]
+    following = TRIAGE_NEXT_HEADING.search(rest)
+    if following is not None:
+        rest = rest[:following.start()]
+    return re.search(r"\w", rest) is not None
 TRIAGE_ATTEMPT_LABEL = re.compile(r"^triage:attempt-(\d+)$")
 
 # Ordered refinement states. `none` means no triage label at all.
@@ -1110,7 +1126,7 @@ def triage_apply(repo, number, assessment_file, class_name, *, body_file=None,
     if declared != normalized:
         return fail("classification",
                     f"The assessment says {declared!r}, but --class is {normalized!r}.", 1)
-    if normalized == "already-done" and not TRIAGE_CONTRIBUTOR_WORK_HEADING.search(text):
+    if normalized == "already-done" and not _triage_contributor_work(text):
         return fail("contributor-work",
                     "An already-done closure must name the contributor work it reviewed, or state "
                     "that none was linked, under **Contributor work:**.", 3)

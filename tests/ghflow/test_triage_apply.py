@@ -293,6 +293,36 @@ class TriageApplyTests(unittest.TestCase):
         self.assertIn("Contributor work", result["errors"][0]["error"])
         self.assertEqual(comment.calls, [])
 
+    def test_an_empty_contributor_work_heading_is_refused(self):
+        # A bare heading satisfies the presence check without naming anything,
+        # which is the failure the rule exists to prevent.
+        result, code, _, _, comment, _ = self.apply(
+            text=with_class(ASSESSMENT, "Already done") + "\n**Contributor work:**\n",
+            class_name="already-done", status_data=status(labels=["triage:ready"]))
+        self.assertEqual(code, 3)
+        self.assertEqual(result["errors"][0]["part"], "contributor-work")
+        self.assertEqual(comment.calls, [])
+
+    def test_a_heading_followed_by_another_heading_is_refused(self):
+        result, code, _, _, comment, _ = self.apply(
+            text=(with_class(ASSESSMENT, "Already done")
+                  + "\n**Contributor work:**\n\n### Evidence\n- foo.py\n"),
+            class_name="already-done", status_data=status(labels=["triage:ready"]))
+        self.assertEqual(code, 3)
+        self.assertEqual(result["errors"][0]["part"], "contributor-work")
+        self.assertEqual(comment.calls, [])
+
+    def test_a_bulleted_contributor_work_line_is_accepted(self):
+        # The list form puts the closing marker before the colon.
+        after = {"labels": [{"name": "triage:agent-closed"}], "state": "CLOSED",
+                 "stateReason": "COMPLETED", "body": ""}
+        result, code, _, _, _, _ = self.apply(
+            text=(with_class(ASSESSMENT, "Already done")
+                  + "\n- **Contributor work**: keybits/linkding-ssg branch backup-shared reviewed\n"),
+            class_name="already-done", status_data=status(labels=["triage:ready"]),
+            views=[after])
+        self.assertEqual(code, 0, result["errors"])
+
     def test_unnecessary_may_close_without_a_citation(self):
         after = {"labels": [{"name": "triage:agent-closed"}], "state": "CLOSED",
                  "stateReason": "NOT_PLANNED", "body": ""}
