@@ -99,21 +99,29 @@ def is_write(args):
     return False
 
 
-def pace_write(args, interval_ms=None, state_path=None, clock=time.monotonic, sleep=time.sleep):
+def pace_write(args, interval_ms=None, state_path=None, clock=time.time, sleep=time.sleep):
     """Delay a write so that ghflow's own writes stay under the request-rate limit.
 
     Each ``ghflow`` call is a separate process, so the gate is a small file read and
     written under an exclusive lock: the first write is immediate and each later one
     waits out the remainder of the interval. Returns the seconds waited.
+
+    The stored value is wall-clock time, because another process reads it: a
+    monotonic reading is only comparable within one clock domain, and a value from a
+    different one once produced a computed gap of about four and a half days, which
+    every later writer then slept out while holding the lock (#673). The gap is
+    therefore clamped to one interval, and the wait happens after the lock is
+    released so one sleeper cannot stall the others.
     """
     if not is_write(args):
         return 0.0
     interval = int(os.environ.get(PACE_ENV, PACE_DEFAULT_MS)) if interval_ms is None else int(interval_ms)
     if interval <= 0:
         return 0.0
+    window = interval / 1000.0
     path = Path(state_path or os.environ.get(PACE_STATE_ENV, "~/.local/state/ghflow/write-pace")).expanduser()
     path.parent.mkdir(parents=True, exist_ok=True)
-    waited = 0.0
+    gap = 0.0
     with path.open("a+", encoding="utf-8") as handle:
         fcntl.flock(handle, fcntl.LOCK_EX)
         try:
@@ -123,16 +131,20 @@ def pace_write(args, interval_ms=None, state_path=None, clock=time.monotonic, sl
                 last = float(text) if text else 0.0
             except ValueError:
                 last = 0.0
-            gap = interval / 1000.0 - (clock() - last)
-            if last and gap > 0:
-                sleep(gap)
-                waited = gap
+            now = clock()
+            if last:
+                # Clamped so a stale, foreign, or corrupt value cannot become a long
+                # sleep; a value ahead of this clock means "no wait", not "wait it out".
+                gap = min(max(last + window - now, 0.0), window)
+            # Reserve this slot before releasing the lock, then wait outside it.
             handle.seek(0)
             handle.truncate()
-            handle.write(f"{clock():.6f}")
+            handle.write(f"{now + gap:.6f}")
         finally:
             fcntl.flock(handle, fcntl.LOCK_UN)
-    return waited
+    if gap > 0:
+        sleep(gap)
+    return gap
 
 
 def run_gh(args):
