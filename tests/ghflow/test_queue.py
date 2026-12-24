@@ -1168,7 +1168,15 @@ class TriageBucketHelpersTests(unittest.TestCase):
         keys = [(item["kind"], item["citation"]) for item in triage_citations(body)]
         self.assertIn(("path", "Makefile"), keys)
         self.assertIn(("path", "README.md"), keys)
+        self.assertNotIn(("path", "README"), keys)
         self.assertIn(("path", ".env.example"), keys)
+
+    def test_a_bare_prose_name_is_not_a_root_file(self):
+        # "the README says" is prose; only dotted README.md is a file.
+        body = "**Evidence:**\n- The README says the same.\n"
+        paths = [item["citation"] for item in triage_citations(body)
+                 if item["kind"].startswith("path")]
+        self.assertEqual(paths, [])
 
     def test_a_version_number_is_not_a_root_file(self):
         body = "**Evidence:**\n- model otari/deepseek-v4.1 and version v4.1\n"
@@ -1192,6 +1200,21 @@ class TriageBucketHelpersTests(unittest.TestCase):
         paths = [item["citation"] for item in triage_citations(body)
                  if item["kind"].startswith("path")]
         self.assertEqual(paths, ["ab.txt"])
+
+    def test_a_dotted_symbol_is_not_a_root_file(self):
+        # `ItemFilter.Seen` is a Go field, not a file; the uppercase suffix
+        # made the first root-file shape treat it as a path.
+        body = "**Evidence:**\n- `ItemFilter.Seen` is a Go field, not a file.\n"
+        paths = [item["citation"] for item in triage_citations(body)
+                 if item["kind"].startswith("path")]
+        self.assertEqual(paths, [])
+
+    def test_a_dotted_config_key_is_not_a_root_file(self):
+        # `render.sites` is a config key; only known file extensions count.
+        body = "**Evidence:**\n- `render.sites` holds the per-site overrides.\n"
+        paths = [item["citation"] for item in triage_citations(body)
+                 if item["kind"].startswith("path")]
+        self.assertEqual(paths, [])
 
 
 class TriageCitationExtractionTests(unittest.TestCase):
