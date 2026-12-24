@@ -1640,7 +1640,7 @@ def triage_list(category, repo=None, owner=None, project=None, *,
 TRIAGE_PRUNE_LABELS = tuple(sorted(TRIAGE_SWAP_LABELS | {"triage:agent-error"}))
 
 
-def triage_prune(repos, *, apply=False, gh=run_gh):
+def triage_prune(repos, *, apply=False, gh=run_gh, gh_text=transport.run_gh_text):
     """Remove triage labels from closed issues, repo by repo.
 
     Reads closed issues carrying each prunable label, reports what it would
@@ -1676,7 +1676,10 @@ def triage_prune(repos, *, apply=False, gh=run_gh):
         for label in entry["labels"]:
             args += ["--remove-label", label]
         try:
-            gh(args)
+            # `gh issue edit` prints the issue URL, not JSON, so it goes through the
+            # text call. Using the JSON call here failed every write with
+            # `Expecting value: line 1 column 1 (char 0)` and never pruned anything.
+            gh_text(args)
         except READ_ERRORS as error:
             result["errors"].append({"part": "write", "error": f"{entry['issue']}: {error}"})
             continue
