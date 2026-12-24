@@ -1605,3 +1605,69 @@ def triage_list(category, repo=None, owner=None, project=None, *,
         return result, 2
     result["complete"] = True
     return result, 0
+
+
+# Labels a closed issue should not keep. ``triage:attempt-N`` is deliberately
+# out: it records delivery history, and no query filters closed issues by it.
+TRIAGE_PRUNE_LABELS = tuple(sorted(TRIAGE_SWAP_LABELS | {"triage:agent-error"}))
+
+
+def triage_prune(repos, *, apply=False, gh=run_gh):
+    """Remove triage labels from closed issues, repo by repo.
+
+    Reads closed issues carrying each prunable label, reports what it would
+    strip without ``apply``, and removes those labels with it. Only labels found
+    in this read are removed, so an issue is never edited for a label it lacks,
+    and a second run finds nothing. Open issues are never touched.
+    """
+    result = {"repos": list(repos), "labels": list(TRIAGE_PRUNE_LABELS),
+              "dry_run": not apply, "issues": [], "writes": [], "errors": []}
+    if not repos:
+        result["errors"].append({"part": "repo", "error": "No repository was given."})
+        return result, 1
+    found = {}
+    try:
+        for repo in repos:
+            for label in TRIAGE_PRUNE_LABELS:
+                issues, _pages = triage_issues_by_label(repo, label, "CLOSED", gh)
+                for issue in issues:
+                    entry = found.setdefault((repo, issue["number"]), {"url": issue["url"], "labels": []})
+                    if label not in entry["labels"]:
+                        entry["labels"].append(label)
+    except (GhError, json.JSONDecodeError, TypeError, ValueError) as error:
+        result["errors"].append({"part": "read", "error": str(error)})
+        return result, 2
+    for (repo, number), entry in sorted(found.items()):
+        result["issues"].append({"issue": f"{repo}#{number}", "url": entry["url"],
+                                 "repo": repo, "number": number,
+                                 "labels": sorted(entry["labels"])})
+    if not apply:
+        return result, 0
+    for entry in result["issues"]:
+        args = ["issue", "edit", str(entry["number"]), "--repo", entry["repo"]]
+        for label in entry["labels"]:
+            args += ["--remove-label", label]
+        try:
+            gh(args)
+        except READ_ERRORS as error:
+            result["errors"].append({"part": "write", "error": f"{entry['issue']}: {error}"})
+            continue
+        result["writes"].append({"issue": entry["issue"], "labels": entry["labels"]})
+    if result["errors"]:
+        return result, 1
+    # Read back: a write that reported success but left a label is not a strip.
+    try:
+        for entry in result["issues"]:
+            view = _triage_issue_view(entry["repo"], entry["number"], "state,labels", gh)
+            after = set(_triage_view_labels(view))
+            remaining = sorted(after & set(entry["labels"]))
+            if remaining:
+                result["errors"].append({"part": "readback",
+                                         "error": f"{entry['issue']} still carries {', '.join(remaining)}"})
+            if str(view.get("state") or "").upper() != "CLOSED":
+                result["errors"].append({"part": "readback",
+                                         "error": f"{entry['issue']} is not CLOSED; open issues are out of scope"})
+    except (GhError, json.JSONDecodeError, TypeError, ValueError) as error:
+        result["errors"].append({"part": "readback", "error": str(error)})
+        return result, 2
+    return result, (1 if result["errors"] else 0)
