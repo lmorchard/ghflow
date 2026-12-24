@@ -1039,6 +1039,31 @@ class PrWriteCommandTests(unittest.TestCase):
         self.assertEqual((status, fake.writes), (3, []))
         self.assertIn("head", result["errors"][0]["part"])
 
+    def test_merge_accepts_an_abbreviated_head_like_pr_ready(self):
+        # #666: `pr ready` accepted a 7-character prefix while `pr merge` demanded
+        # all 40, so a caller had to know which command wanted what.
+        fake = FakeReviewGitHub()
+        result, status = self.merge(fake, expect_head="a" * 7)
+        self.assertEqual(status, 0, result["errors"])
+        self.assertEqual(result["writes"], ["merge"])
+        self.assertIn("a" * 40, fake.writes[0], "git must receive the full head, not the prefix")
+
+    def test_merge_refuses_a_prefix_that_identifies_no_head(self):
+        fake = FakeReviewGitHub(head="b" * 40)
+        result, status = self.merge(fake, expect_head="a" * 7)
+        self.assertEqual((status, fake.writes), (3, []))
+
+    def test_merge_refuses_a_prefix_shorter_than_seven_characters(self):
+        fake = FakeReviewGitHub()
+        result, status = self.merge(fake, expect_head="a" * 6)
+        self.assertEqual((status, fake.writes), (3, []))
+        self.assertIn("head", result["errors"][0]["part"])
+
+    def test_merge_refuses_a_non_hex_label_as_a_head(self):
+        fake = FakeReviewGitHub()
+        result, status = self.merge(fake, expect_head="HEAD~1")
+        self.assertEqual((status, fake.writes), (3, []))
+
     def test_merge_refuses_a_draft_and_a_non_mergeable_pr(self):
         for fake in (FakeReviewGitHub(is_draft=True), FakeReviewGitHub(mergeable="DIRTY")):
             with self.subTest(fake=fake):

@@ -64,6 +64,16 @@ def add_arguments(commands):
     triage_unblock_cmd.add_argument("blocker", help="the blocking issue: URL, or a number with --blocker-repo")
     triage_unblock_cmd.add_argument("--repo", help="OWNER/NAME for the blocked issue when giving a number")
     triage_unblock_cmd.add_argument("--blocker-repo", help="OWNER/NAME for the blocker when giving a number")
+    triage_prune_cmd = triage_commands.add_parser(
+        "prune", help="Remove triage labels that a closed issue no longer needs.")
+    triage_prune_cmd.add_argument("--repo", action="append", default=[], metavar="OWNER/NAME",
+                                  help="OWNER/NAME to prune; repeatable")
+    triage_prune_cmd.add_argument("--all-board-repos", action="store_true",
+                                  help="derive the repositories from one board read")
+    triage_prune_cmd.add_argument("--owner", help="project owner login for --all-board-repos")
+    triage_prune_cmd.add_argument("--project", type=int, help="project number for --all-board-repos")
+    triage_prune_cmd.add_argument("--apply", action="store_true",
+                                  help="remove the labels; without it the command reports and writes nothing")
 
 def run(args, parser):
     if args.triage_command in ("block", "unblock"):
@@ -88,6 +98,16 @@ def run(args, parser):
             parser.error("triage brief needs --repo OWNER/NAME outside a checkout.")
         issue_repo, number = parse_issue(args.issue, repo)
         result, status = triage.triage_brief(issue_repo, number, args.out)
+    elif args.triage_command == "prune":
+        repos = list(args.repo)
+        if args.all_board_repos:
+            if not args.owner or args.project is None:
+                parser.error("triage prune --all-board-repos needs --owner and --project.")
+            _, items, _pages = board_items(args.owner, args.project)
+            repos = triage.triage_board_repos(items)
+        if not repos:
+            parser.error("triage prune needs --repo OWNER/NAME, or --all-board-repos with --owner and --project.")
+        result, status = triage.triage_prune(repos, apply=args.apply)
     elif args.triage_command == "apply":
         repo = args.repo or checkout_repo()
         if not repo:
