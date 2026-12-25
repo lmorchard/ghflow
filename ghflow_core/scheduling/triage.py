@@ -828,6 +828,12 @@ def triage_ignored_tokens(body, region):
     return ignored
 
 
+def _triage_code_quoted(region, match):
+    """True when a match sits inside an inline code span."""
+    return (match.start() > 0 and region[match.start() - 1] == "`"
+            and match.end() < len(region) and region[match.end()] == "`")
+
+
 def _triage_claims(region):
     """Extract the citation claims from an already-scanned region."""
     found = []
@@ -836,10 +842,16 @@ def _triage_claims(region):
     for match in CITATION_PATH.finditer(region):
         kind = "path-absent" if CITATION_ABSENT.match(region, match.end()) else "path"
         found.append({"citation": match.group(1), "kind": kind})
+    # Root-level names are common in prose ("the build writes index.html"), so
+    # only a code span counts as a citation. Slash paths stay visible anywhere.
     for match in CITATION_ROOT_NAMED.finditer(region):
+        if not _triage_code_quoted(region, match):
+            continue
         kind = "path-absent" if CITATION_ABSENT.match(region, match.end()) else "path"
         found.append({"citation": match.group(1), "kind": kind})
     for match in CITATION_ROOT_PATH.finditer(region):
+        if not _triage_code_quoted(region, match):
+            continue
         kind = "path-absent" if CITATION_ABSENT.match(region, match.end()) else "path"
         found.append({"citation": match.group(1), "kind": kind})
     for match in CITATION_ISSUE.finditer(region):

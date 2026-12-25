@@ -1178,6 +1178,15 @@ class TriageBucketHelpersTests(unittest.TestCase):
                  if item["kind"].startswith("path")]
         self.assertEqual(paths, [])
 
+    def test_a_root_file_in_prose_is_not_a_citation(self):
+        # Generated artifacts are named in prose; a code span is the signal.
+        body = ("**Evidence:**\n"
+                "- Build() writes index.html and sitemap.xml, and `pkg/build/builder.go` "
+                "holds the writer.\n")
+        paths = [item["citation"] for item in triage_citations(body)
+                 if item["kind"].startswith("path")]
+        self.assertEqual(paths, ["pkg/build/builder.go"])
+
     def test_a_version_number_is_not_a_root_file(self):
         body = "**Evidence:**\n- model otari/deepseek-v4.1 and version v4.1\n"
         paths = [item["citation"] for item in triage_citations(body)
