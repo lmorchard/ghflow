@@ -721,9 +721,20 @@ ROOT_NAMED_FILES = ("Makefile", "Dockerfile", "LICENSE", "NOTICE", "Procfile",
                     "Justfile", "Rakefile", "Gemfile", "Brewfile", "Vagrantfile",
                     "Jenkinsfile", "Caddyfile")
 CITATION_ROOT_NAMED = re.compile(
-    r"(?<![\w./:\\-])(" + "|".join(ROOT_NAMED_FILES) + r")\b")
+    r"(?<![\w./:\\-])(" + "|".join(ROOT_NAMED_FILES) + r")\b(?!\.[A-Za-z])")
+# Root-level dotted names must end in a known file extension. That keeps a
+# config key such as render.sites and a symbol such as ItemFilter.Seen from
+# being read as files while README.md, .env.example, and similar paths verify.
+ROOT_FILE_EXTENSIONS = (
+    "md", "markdown", "toml", "yaml", "yml", "json", "jsonl", "xml", "txt",
+    "lock", "mod", "sum", "cfg", "conf", "ini", "env", "example", "sh",
+    "bash", "zsh", "py", "go", "rs", "js", "ts", "tsx", "jsx", "css", "html",
+    "htm", "sql", "proto", "gradle", "properties", "mk", "csv", "tsv", "svg",
+    "png", "jpg", "jpeg", "webp", "gif", "ico", "pem", "service", "plist",
+    "gitignore", "dockerignore", "editorconfig")
 CITATION_ROOT_PATH = re.compile(
-    r"(?<![\w./:\\-])(\.?[\w-]{2,}(?:\.[A-Za-z][\w-]{0,15})+)\b")
+    r"(?<![\w./:\\-])(\.?[\w-]{2,}(?:\.[\w-]+)*\.(?:"
+    + "|".join(ROOT_FILE_EXTENSIONS) + r"))\b")
 # The issue pattern refuses a hash glued to the token before it, so the ``#N``
 # of ``owner/repo#N`` is never read as a local issue number.
 CITATION_ISSUE = re.compile(r"(?<![\w/#])#(\d+)\b")
