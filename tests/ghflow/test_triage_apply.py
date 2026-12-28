@@ -43,6 +43,12 @@ def with_class(text, name):
     return re.sub(r"\*\*Classification:\*\*.*", f"**Classification:** {name}", text)
 
 
+def done(text):
+    """An already-done assessment, which must name the contributor work it reviewed."""
+    return with_class(text, "Already done") + (
+        "\n**Contributor work:** none linked; checked the body and comments.\n")
+
+
 def status(**overrides):
     data = {
         "issue": "o/r#7", "repo": "o/r", "number": 7, "complete": True,
@@ -149,6 +155,9 @@ class TriageApplyTests(unittest.TestCase):
             "status_fn": status_fn, "comment_fn": comment, "verify_fn": verified,
             "gh": gh, "gh_text": gh_text, "confirm": lambda: None,
             "pulls_fn": PullsFn(pulls),
+            # These tests cover the comment, label, body, and closure mechanics, so
+            # they opt out of the board move. BoardMoveTests drives the default.
+            "no_board": True,
         }
         arguments.update(overrides)
         result, code = triage_apply("o/r", 7, self.assessment, class_name, **arguments)
@@ -163,6 +172,7 @@ class TriageApplyTests(unittest.TestCase):
         self.assertEqual(result["plan"], {
             "comment": True, "label_add": "triage:ready",
             "label_remove": ["triage:needs-attention"], "body_update": False, "close": None,
+            "board": None,
         })
         self.assertEqual(gh_text.calls, [])
         self.assertEqual(comment.calls, [])
@@ -426,3 +436,173 @@ class TriageApplyTests(unittest.TestCase):
         self.assertEqual(result["writes"], ["comment", "label", "body"])
         self.assertTrue(any("--body-file" in call for call in gh_text.calls))
         self.assertTrue(result["after"]["body_changed"])
+
+
+class BoardFn:
+    """Record each board write and answer with the action the test names."""
+
+    def __init__(self, action="moved", before="Backlog", after=None, status=0):
+        self.action = action
+        self.before = before
+        self.after = after
+        self.status = status
+        self.calls = []
+
+    def __call__(self, repo, number, owner, project, status_name, **kwargs):
+        self.calls.append({"repo": repo, "number": number, "owner": owner, "project": project,
+                           "status": status_name, **kwargs})
+        return {"action": self.action, "before": self.before, "after": self.after or status_name}, self.status
+
+
+class BoardMoveTests(unittest.TestCase):
+    """triage apply owns the column its label implies (#675).
+
+    A label without its matching column leaves the issue unselectable, because the
+    runner selects by column, not by label.
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.assessment = self.root / "assessment.md"
+        (self.root / "facts").mkdir()
+        self.facts = self.root / "facts" / "project.md"
+        self.facts.write_text(
+            "- **Board**: GitHub project board owner `lmorchard`, project number `12`, "
+            "columns `Backlog`, `Ready`.\n", encoding="utf-8")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def apply(self, class_name="ready", text=ASSESSMENT, board=None, views=(), status_data=None,
+              **overrides):
+        self.assessment.write_text(text, encoding="utf-8")
+        board = board or BoardFn()
+        label = triage.TRIAGE_APPLY_CLASSES[class_name]["label"]
+        after = {"labels": [{"name": label}], "state": "OPEN", "stateReason": None, "body": ""}
+        arguments = {
+            "status_fn": StatusFn(status_data or status(labels=["triage:parked"])),
+            "comment_fn": Comment(), "verify_fn": verified, "gh": GhView(list(views) or [after]),
+            "gh_text": GhText(), "confirm": lambda: None, "pulls_fn": PullsFn(),
+            "board_fn": board, "facts_path": self.facts,
+        }
+        arguments.update(overrides)
+        result, code = triage_apply("o/r", 7, self.assessment, class_name, **arguments)
+        return result, code, board
+
+    def test_ready_moves_the_card_to_ready(self):
+        result, code, board = self.apply()
+        self.assertEqual(code, 0, result["errors"])
+        self.assertEqual(len(board.calls), 1)
+        self.assertEqual(board.calls[0]["status"], "Ready")
+        self.assertEqual(board.calls[0]["owner"], "lmorchard")
+        self.assertEqual(board.calls[0]["project"], 12)
+        self.assertIn("board", result["writes"])
+        self.assertEqual(result["board"]["target"], "Ready")
+        self.assertEqual(result["board"]["action"], "moved")
+
+    def test_parked_moves_the_card_to_backlog_and_may_go_backward(self):
+        result, code, board = self.apply(
+            class_name="parked", text=with_class(ASSESSMENT, "Parked"),
+            status_data=status(labels=["triage:needs-attention"]))
+        self.assertEqual(code, 0, result["errors"])
+        self.assertEqual(board.calls[0]["status"], "Backlog")
+        # Parking an In progress issue is the point of #575, so the class's
+        # decision overrides the column order.
+        self.assertTrue(board.calls[0]["allow_backward"])
+
+    def test_a_ready_class_keeps_the_board_backward_guard(self):
+        # A stray `ready` must not demote an In review card, so only a Backlog
+        # class may override the column order.
+        result, code, board = self.apply()
+        self.assertEqual(code, 0, result["errors"])
+        self.assertFalse(board.calls[0]["allow_backward"])
+
+    def test_a_refused_ready_demotion_writes_nothing(self):
+        board = BoardFn(action="refused", before="In review", status=3)
+        result, code, _ = self.apply(board=board)
+        self.assertEqual(code, 3)
+        self.assertEqual(result["errors"][0]["part"], "board")
+        # The refusal comes before the label, so the board is the only write tried
+        # and exit 3 still means "refused before writing".
+        self.assertEqual(result["writes"], [])
+        self.assertIsNone(result["comment"])
+
+    def test_closure_class_leaves_the_card_alone(self):
+        result, code, board = self.apply(
+            class_name="already-done", text=done(ASSESSMENT),
+            status_data=status(labels=["triage:ready"]),
+            views=[{"labels": [{"name": "triage:agent-closed"}], "state": "CLOSED",
+                    "stateReason": "COMPLETED", "body": ""}])
+        self.assertEqual(code, 0, result["errors"])
+        self.assertEqual(board.calls, [])
+        self.assertIsNone(result["plan"]["board"])
+        self.assertNotIn("board", result["writes"])
+
+    def test_dry_run_shows_the_board_move_and_writes_nothing(self):
+        result, code, board = self.apply(dry_run=True)
+        self.assertEqual(code, 0, result["errors"])
+        self.assertEqual(result["plan"]["board"], "Ready")
+        self.assertEqual(board.calls, [])
+
+    def test_no_board_leaves_the_column_to_the_caller(self):
+        result, code, board = self.apply(no_board=True)
+        self.assertEqual(code, 0, result["errors"])
+        self.assertEqual(board.calls, [])
+        self.assertIsNone(result["plan"]["board"])
+
+    def test_an_already_correct_card_reports_unchanged(self):
+        board = BoardFn(action="unchanged", before="Ready")
+        result, code, _ = self.apply(board=board)
+        self.assertEqual(code, 0, result["errors"])
+        self.assertIn("board", result["unchanged"])
+        self.assertNotIn("board", result["writes"])
+        self.assertEqual(result["board"]["action"], "unchanged")
+
+    def test_a_refused_move_fails_the_apply(self):
+        board = BoardFn(action="refused", before="In review", status=3)
+        result, code, _ = self.apply(board=board)
+        self.assertEqual(code, 3)
+        self.assertEqual(result["errors"][0]["part"], "board")
+
+    def test_a_closed_issue_never_moves_a_card(self):
+        result, code, board = self.apply(
+            class_name="already-done", text=done(ASSESSMENT),
+            status_data=status(labels=["triage:ready"], state="CLOSED"))
+        self.assertEqual(code, 0, result["errors"])
+        self.assertIn("already-closed", result["unchanged"])
+        self.assertEqual(board.calls, [])
+
+    def test_a_project_with_no_recorded_board_refuses_before_writing(self):
+        self.facts.unlink()
+        result, code, board = self.apply()
+        self.assertEqual(code, 3)
+        self.assertEqual(result["errors"][0]["part"], "board")
+        self.assertIn("--no-board", result["errors"][0]["error"])
+        self.assertEqual(board.calls, [])
+
+    def test_explicit_flags_win_over_the_facts_line(self):
+        result, code, board = self.apply(owner="someone", project=99)
+        self.assertEqual(code, 0, result["errors"])
+        self.assertEqual((board.calls[0]["owner"], board.calls[0]["project"]), ("someone", 99))
+
+    def test_half_the_flags_is_an_error(self):
+        result, code, board = self.apply(owner="someone")
+        self.assertEqual(code, 1)
+        self.assertEqual(result["errors"][0]["part"], "board")
+        self.assertEqual(board.calls, [])
+
+
+class ColumnTests(unittest.TestCase):
+    def test_the_column_follows_the_label(self):
+        for name, expected in (("ready", "Ready"), ("obsolete-stale-contract", "Ready"),
+                               ("parked", "Backlog"), ("needs-attention", "Backlog"),
+                               ("blocked", "Backlog")):
+            with self.subTest(name=name):
+                self.assertEqual(triage.triage_apply_column(triage.TRIAGE_APPLY_CLASSES[name]),
+                                 expected)
+
+    def test_a_closure_class_has_no_column(self):
+        for name in ("already-done", "obsolete-superseded", "unnecessary"):
+            with self.subTest(name=name):
+                self.assertIsNone(triage.triage_apply_column(triage.TRIAGE_APPLY_CLASSES[name]))

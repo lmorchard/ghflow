@@ -28,8 +28,8 @@ from ghflow_core.facts import (audit_issue, cited_paths, parse_facts_sources, pa
 from ghflow_core.gate import run_gate
 from ghflow_core.handoff import (InputPathError, PREAMBLE_TOKEN_BUDGET, READ_ERRORS, assert_agent_input_path,
                                  estimate_tokens, notes_root, preamble_text, write_handoff)
-from ghflow_core.merge import (merge_block_reason, merge_hold_reason, pr_merge, pr_merge_batch, pr_merge_train,
-                               review_covers_head)
+from ghflow_core.merge import (merge_block_reason, merge_hold_reason, pr_body_closings, pr_merge,
+                               pr_merge_batch, pr_merge_train, review_covers_head)
 from ghflow_core.observe import (ci_failure_evidence, parse_review_verdicts, pr_changed_files,
                                  pr_state, review_summary, verify_commit)
 from ghflow_core.park import park_delivery
@@ -943,7 +943,8 @@ class PrWriteCommandTests(unittest.TestCase):
         return pr_comment("o/r", 7, self.body, gh=fake.gh, gh_text=fake.gh_text,
                           confirm=lambda: None, identity=self.identity)
 
-    def merge(self, fake, method="squash", expect_head="a" * 40, observed=None, state_fn=None):
+    def merge(self, fake, method="squash", expect_head="a" * 40, observed=None, state_fn=None,
+              **kwargs):
         if state_fn is None:
             data = {"head": "a" * 40, "ci": "green", "base_behind_by": 0, "errors": []}
             if observed is not None:
@@ -953,7 +954,7 @@ class PrWriteCommandTests(unittest.TestCase):
                 return data, 0
         return pr_merge("o/r", 7, method, expect_head, gh=fake.gh, gh_text=fake.gh_text,
                         confirm=lambda: None, open_pr_guard=_open_pr_guard,
-                        state_fn=state_fn)
+                        state_fn=state_fn, **kwargs)
 
     def test_review_post_submits_from_file_and_reads_back(self):
         fake = FakeReviewGitHub()
@@ -1032,6 +1033,62 @@ class PrWriteCommandTests(unittest.TestCase):
         self.assertEqual(result["closes_issues"], [])
         self.assertEqual(result["warnings"][0]["part"], "linkage")
         self.assertIn("stays open", result["warnings"][0]["error"])
+
+    def test_pr_body_closings_reads_each_keyword_form(self):
+        body = ("Fixes #3, #4\n"
+                "resolves: #5\n"
+                "This closes the loop but names nothing.\n"
+                "CLOSED #6\n"
+                "See #99 for context.\n")
+        self.assertEqual(pr_body_closings(body), [3, 4, 5, 6])
+        self.assertEqual(pr_body_closings(""), [])
+        self.assertEqual(pr_body_closings(None), [])
+
+    def test_merge_does_not_warn_when_a_stated_closing_resolves_after_the_write(self):
+        # #681: the field lags the merge write, so one read reported nothing for a
+        # PR whose body said `Closes #7`, and the warning told the operator to
+        # close an issue GitHub was already closing.
+        fake = FakeReviewGitHub(body="Did the thing.\n\nCloses #7\n",
+                                closes_sequence=[[], [{"number": 7}]])
+        result, status = self.merge(fake, sleep=lambda _: None)
+        self.assertEqual(status, 0, result["errors"])
+        self.assertEqual(result["closes_issues"], [7])
+        self.assertNotIn("warnings", result)
+        self.assertNotIn("linkage_pending", result)
+
+    def test_merge_reports_linkage_pending_when_the_field_never_resolves(self):
+        fake = FakeReviewGitHub(body="Did the thing.\n\nCloses #2839\n", closes=[])
+        result, status = self.merge(fake, sleep=lambda _: None)
+        self.assertEqual(status, 0, result["errors"])
+        self.assertEqual(result["linkage_pending"], [2839])
+        message = result["warnings"][0]["error"]
+        self.assertNotIn("stays open", message)
+        self.assertNotIn("close the issue by hand", message)
+        self.assertIn("#2839", message)
+
+    def test_merge_still_warns_when_the_body_states_no_closing(self):
+        fake = FakeReviewGitHub(body="Did the thing, no reference.\n", closes=[])
+        result, status = self.merge(fake, sleep=lambda _: None)
+        self.assertEqual(status, 0, result["errors"])
+        self.assertNotIn("linkage_pending", result)
+        self.assertIn("stays open", result["warnings"][0]["error"])
+
+    def test_merge_polls_only_when_the_body_states_a_closing(self):
+        reads = []
+
+        class Counting(FakeReviewGitHub):
+            def gh(self, args):
+                if "closingIssuesReferences" in args[-1]:
+                    reads.append(args)
+                return super().gh(args)
+
+        silent = Counting(body="no reference here\n", closes=[])
+        self.merge(silent, sleep=lambda _: None)
+        self.assertEqual(len(reads), 1)
+        reads.clear()
+        stated = Counting(body="Closes #7\n", closes=[])
+        self.merge(stated, sleep=lambda _: None, linkage_attempts=3)
+        self.assertEqual(len(reads), 3)
 
     def test_merge_refuses_a_moved_head_without_writes(self):
         fake = FakeReviewGitHub(head="b" * 40)
@@ -2740,10 +2797,15 @@ class FakeReviewGitHub:
     """A fake gh for the PR write commands: reads return fixtures, writes record."""
 
     def __init__(self, state="OPEN", is_draft=False, head="a" * 40, mergeable="MERGEABLE",
-                 reviews=None, comments=None, merged=None, closes=None):
+                 reviews=None, comments=None, merged=None, closes=None, body="",
+                 closes_sequence=None):
         self.state, self.is_draft, self.head = state, is_draft, head
         self.mergeable, self.reviews, self.comments = mergeable, list(reviews or []), list(comments or [])
         self.closes = [{"number": 7}] if closes is None else list(closes)
+        self.body = body
+        # Each closingIssuesReferences read takes the next entry, so a test can
+        # model the field resolving after the merge write (#681).
+        self.closes_sequence = list(closes_sequence) if closes_sequence is not None else None
         self.merged = merged if merged is not None else {"state": "MERGED", "mergedAt": "2026-11-05T19:25:47Z",
                                                          "mergeCommit": {"oid": "f" * 40}}
         self.writes = []
@@ -2751,9 +2813,12 @@ class FakeReviewGitHub:
     def gh(self, args):
         if args[:2] == ["pr", "view"]:
             keys = args[args.index("--json") + 1].split(",")
+            if "closingIssuesReferences" in keys and self.closes_sequence is not None:
+                self.closes = (self.closes_sequence.pop(0) if len(self.closes_sequence) > 1
+                               else self.closes_sequence[0])
             fields = {"state": self.state, "isDraft": self.is_draft, "headRefOid": self.head,
                       "mergeable": self.mergeable, "mergedAt": self.merged["mergedAt"],
-                      "mergeCommit": self.merged["mergeCommit"],
+                      "mergeCommit": self.merged["mergeCommit"], "body": self.body,
                       "closingIssuesReferences": self.closes}
             out = {key: fields[key] for key in keys if key in fields}
             if "reviews" in keys:
