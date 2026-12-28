@@ -98,6 +98,8 @@ Write every outcome with `triage apply`, not by hand:
 "$GHFLOW_CLI" triage apply ISSUE_URL --assessment FILE --class CLASS --checkout CHECKOUT --dry-run
 ```
 
+The apply moves the issue's board card to match the class, because the runner selects by column and not by label: `ready` goes to `Ready`, the holding classes to `Backlog`, and a closure class leaves the card alone. The board comes from `--owner` with `--project`, or from the `Board` line in `.ghflow/project.md`. When the project records no board, the apply refuses before writing and names the flags, so pass `--owner`/`--project` or `--no-board` rather than retrying the same command.
+
 The command checks the assessment heading, required metadata, classification line, evidence, and class-to-label mapping. It replaces the refinement label, keeps `triage:agent-error` and `triage:attempt-N`, writes a rewritten body for `obsolete-stale-contract`, and closes the issue for a closure class. A repeated, byte-identical assessment is not posted twice. Read the dry-run plan before the live write; exit 3 means it refused before writing.
 
 A parent issue in this queue is judged by [Parents are not their children](../shared/triage-state.md#parents-are-not-their-children), not by the assessments its children received. A parent with no children at all is `triage:needs-attention`, never an auto-classification: decomposing it is an interactive design session.

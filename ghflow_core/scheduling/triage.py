@@ -1072,6 +1072,46 @@ def triage_apply_class(value):
     return TRIAGE_CLASS_ALIASES.get(key)
 
 
+# The board line in ``.ghflow/project.md`` names the board this project uses:
+# ``- **Board**: GitHub project board owner `lmorchard`, project number `12` ...``.
+TRIAGE_BOARD_FACTS_LINE = re.compile(r"owner `([^`]+)`,\s*project number `(\d+)`")
+
+
+def triage_apply_column(config):
+    """Return the board column a class settles in, or None to leave the card alone.
+
+    The column follows the class's label, because a label that disagrees with the
+    column is the defect this closes (#575, #623, #675). A class whose exit is a
+    closure returns None: the closure ends the issue's life, so moving its card
+    afterwards is noise, and a closed issue's apply short-circuits before here.
+    """
+    if config.get("close"):
+        return None
+    return "Ready" if config.get("label") == "triage:ready" else "Backlog"
+
+
+def triage_board_target(owner, project, path=None):
+    """Return ``(owner, project)`` for a board move, from the flags or the facts line.
+
+    Both flags or neither. With neither, the recorded board is read from
+    ``.ghflow/project.md``; a project whose facts name no board gets None so the
+    caller can refuse, rather than guessing a column on a board it cannot see.
+    """
+    if owner and project is not None:
+        return owner, int(project)
+    if owner or project is not None:
+        raise ValueError("Board flags take both --owner and --project, or neither.")
+    facts_path = Path(path) if path is not None else facts.PROJECT_FACTS_PATH
+    try:
+        text = facts_path.read_text(encoding="utf-8")
+    except OSError:
+        return None
+    match = TRIAGE_BOARD_FACTS_LINE.search(text)
+    if not match:
+        return None
+    return match.group(1), int(match.group(2))
+
+
 def _triage_issue_view(repo, number, fields, gh):
     """Read one issue's requested JSON fields, validating the response shape."""
     return response_type(gh(["issue", "view", str(number), "--repo", repo, "--json", fields]),
@@ -1111,19 +1151,26 @@ def triage_apply(repo, number, assessment_file, class_name, *, body_file=None,
                  gh=run_gh, gh_text=transport.run_gh_text,
                  confirm=confirm_write_identity, identity=None,
                  status_fn=None, comment_fn=None, verify_fn=None, git=None,
-                 pulls_fn=None):
+                 pulls_fn=None, owner=None, project=None, no_board=False,
+                 board_fn=None, facts_path=None):
     """Validate and apply one triage assessment, deterministically.
 
     The sweep decides the class and writes the assessment. This command owns the
     mechanics that have one correct answer: the required metadata and evidence,
     the class-to-label mapping, the single refinement label, the optional body
-    rewrite, and the closure. It refuses before writing when a citation does not
-    resolve, when a closure class has no evidence, when ``blocked`` has no open
-    edge, or when ``ready`` is requested while a blocker is open.
+    rewrite, the closure, and the matching board column. It refuses before
+    writing when a citation does not resolve, when a closure class has no
+    evidence, when ``blocked`` has no open edge, or when ``ready`` is requested
+    while a blocker is open.
 
     ``dry_run`` returns the plan and writes nothing. A repeated apply skips a
     byte-identical assessment comment, so a resumed sweep does not duplicate its
     own history.
+
+    The board move exists because the runner selects by column, not by label, so
+    a label without its matching column leaves the issue unselectable (#675). The
+    column follows the class label; ``--no-board`` (``no_board``) leaves it to a
+    caller that manages columns itself.
     """
     status_fn = status_fn or triage_status
     verify_fn = verify_fn or triage_verify_checkout
@@ -1131,13 +1178,16 @@ def triage_apply(repo, number, assessment_file, class_name, *, body_file=None,
     if comment_fn is None:
         from ghflow_core.issue import issue_comment
         comment_fn = issue_comment
+    if board_fn is None:
+        from ghflow_core.board import board_set_status
+        board_fn = board_set_status
 
     result = {
         "issue": f"{repo}#{number}", "repo": repo, "number": number,
         "class": None, "dry_run": bool(dry_run),
         "checkout": str(checkout) if checkout is not None else None,
         "assessment": {}, "plan": {}, "writes": [], "unchanged": [],
-        "comment": None, "after": None, "errors": [],
+        "comment": None, "after": None, "board": None, "errors": [],
     }
 
     def fail(part, message, code):
@@ -1210,13 +1260,28 @@ def triage_apply(repo, number, assessment_file, class_name, *, body_file=None,
     if (status.get("state") or "").upper() == "CLOSED":
         if config["close"]:
             result["plan"] = {"comment": False, "label_add": None, "label_remove": [],
-                              "body_update": False, "close": None}
+                              "body_update": False, "close": None, "board": None}
             result["unchanged"].append("already-closed")
             result["after"] = {"state": "CLOSED", "state_reason": None}
             return result, 0
         return fail("state", "The issue is closed; triage apply does not reopen it.", 3)
     if status.get("bucket") == "parked" and normalized != "parked":
         return fail("state", "The issue is parked; an autonomous apply does not unpark it.", 3)
+    # Resolve the board before any write, so a project with no recorded board
+    # refuses instead of labelling an issue it cannot make selectable (#675).
+    column = triage_apply_column(config)
+    board_where = None
+    if column and not no_board:
+        try:
+            board_where = triage_board_target(owner, project, facts_path)
+        except ValueError as error:
+            return fail("board", str(error), 1)
+        if board_where is None:
+            return fail("board",
+                        "The class sets a column, but no board is recorded in .ghflow/project.md. "
+                        "Pass --owner and --project, or --no-board to manage the column yourself.", 3)
+    result["board"] = ({"project": f"{board_where[0]}/{board_where[1]}", "target": column}
+                       if board_where else None)
     if status.get("stage") == "container":
         # A container's state is the children rollup. Writing a refinement label
         # to it is what made sweeps flip a parent between parked and untriaged
@@ -1278,6 +1343,7 @@ def triage_apply(repo, number, assessment_file, class_name, *, body_file=None,
         "label_remove": remove_labels,
         "body_update": body_changed,
         "close": config["close"],
+        "board": column if board_where else None,
     }
     result["assessment"] = {
         "path": str(assessment_path),
@@ -1292,12 +1358,41 @@ def triage_apply(repo, number, assessment_file, class_name, *, body_file=None,
     if dry_run:
         return result, 0
 
-    needs_write = bool(not same_assessment or add_label or remove_labels or body_changed or config["close"])
+    needs_write = bool(not same_assessment or add_label or remove_labels or body_changed
+                       or config["close"] or board_where)
     if needs_write:
         try:
             confirm()
         except IdentityError as error:
             return fail("identity", str(error), 1)
+
+    if board_where:
+        # The board move runs before the other writes and before anything else is
+        # said to have happened, so a refusal leaves the issue untouched and exit
+        # 3 keeps meaning "refused before writing".
+        #
+        # Backward is permitted for a Backlog class because the class is the
+        # authority on the state it records: parking an In progress issue is what
+        # #575 was about. A Ready class keeps the board's own guard, so a stray
+        # `ready` cannot demote an In review card without a person looking.
+        moved, move_status = board_fn(repo, number, board_where[0], board_where[1], column,
+                                     allow_backward=column == "Backlog", gh=gh)
+        action = (moved or {}).get("action")
+        result["board"] = {
+            "project": f"{board_where[0]}/{board_where[1]}",
+            "target": column,
+            "action": action,
+            "before": (moved or {}).get("before"),
+            "after": (moved or {}).get("after"),
+        }
+        if action == "unchanged":
+            result["unchanged"].append("board")
+        elif action in ("refused", "stale-refused") or move_status != 0:
+            errors = "; ".join(item.get("error", "") for item in (moved or {}).get("errors") or [])
+            detail = errors or (moved or {}).get("reason") or "the board refused the move"
+            return fail("board", f"The card was not moved to {column}: {detail}", move_status or 3)
+        else:
+            result["writes"].append("board")
 
     if not same_assessment:
         try:

@@ -52,6 +52,10 @@ def add_arguments(commands):
                                   help="validate and print the plan without writing")
     triage_apply_cmd.add_argument("--allow-unverified", action="store_true",
                                   help="allow a class that does not require evidence to proceed with a failed citation")
+    triage_apply_cmd.add_argument("--owner", help="project owner login; defaults to the board recorded in .ghflow/project.md")
+    triage_apply_cmd.add_argument("--project", type=int, help="project number; give it with --owner or not at all")
+    triage_apply_cmd.add_argument("--no-board", action="store_true",
+                                  help="apply the comment, label, and body while leaving the board column to the caller")
     triage_block_cmd = triage_commands.add_parser(
         "block", help="Record a native blocked-by edge: ISSUE waits on BLOCKER.")
     triage_block_cmd.add_argument("issue", help="the blocked issue: URL, or a number with --repo")
@@ -116,7 +120,8 @@ def run(args, parser):
         result, status = triage.triage_apply(
             issue_repo, number, args.assessment, args.class_name, body_file=args.body,
             checkout=args.checkout, dry_run=args.dry_run, allow_unverified=args.allow_unverified,
-            identity=resolve_identity_or_none())
+            identity=resolve_identity_or_none(), owner=args.owner, project=args.project,
+            no_board=args.no_board)
     else:
         if not getattr(args, "category", None):
             parser.error("triage needs a subcommand: list, status, brief, or apply.")

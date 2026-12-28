@@ -52,9 +52,35 @@ def head_matches(expect_head, head):
     return head.startswith(expect_head)
 
 
+# A PR body states its closings with a keyword: "Closes #12", "Fixes #3, #4".
+# The tail after the keyword is scanned for references, so a sentence such as
+# "this closes the loop" states nothing.
+CLOSING_KEYWORD = re.compile(
+    r"\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\b\s*:?\s+([^\n]*)", re.IGNORECASE)
+CLOSING_NUMBER = re.compile(r"(?<![\w#/])#(\d+)\b")
+
+# ``closingIssuesReferences`` lags the merge write by about a second, so one read
+# immediately after the merge reports an empty list for a PR that closes an issue
+# (#681). Poll briefly before concluding that nothing is linked.
+LINKAGE_POLL_ATTEMPTS = 5
+LINKAGE_POLL_INTERVAL = 1.0
+
+
+def pr_body_closings(body):
+    """Return the issue numbers a PR body states it closes, in body order."""
+    numbers = []
+    for tail in CLOSING_KEYWORD.findall(body or ""):
+        for number in CLOSING_NUMBER.findall(tail):
+            value = int(number)
+            if value not in numbers:
+                numbers.append(value)
+    return numbers
+
+
 def pr_merge(repo, number, method, expect_head, *, open_pr_guard,
              gh=run_gh, gh_text=run_gh_text, confirm=confirm_write_identity,
-             state_fn=None):
+             state_fn=None, sleep=time.sleep, linkage_attempts=LINKAGE_POLL_ATTEMPTS,
+             linkage_interval=LINKAGE_POLL_INTERVAL):
     """Merge a PR with a verified head and read the merged state back.
 
     ``method`` is "merge", "squash", or "rebase". ``expect_head`` names the
@@ -123,8 +149,10 @@ def pr_merge(repo, number, method, expect_head, *, open_pr_guard,
     except READ_ERRORS as error:
         result["errors"].append({"part": "write", "error": str(error)})
         return result, 1
+    body = None
     try:
-        data = response_type(gh(["pr", "view", str(number), "--repo", repo, "--json", "state,mergedAt,mergeCommit"]), dict, "The PR response")
+        data = response_type(gh(["pr", "view", str(number), "--repo", repo, "--json", "state,mergedAt,mergeCommit,body"]), dict, "The PR response")
+        body = data.get("body")
         merged = data.get("state") == "MERGED" and bool(data.get("mergedAt")) and bool((data.get("mergeCommit") or {}).get("oid"))
         result["merge_commit"] = (data.get("mergeCommit") or {}).get("oid") if isinstance(data.get("mergeCommit"), dict) else None
         result["merged_at"] = data.get("mergedAt")
@@ -137,15 +165,38 @@ def pr_merge(repo, number, method, expect_head, *, open_pr_guard,
     # A merged PR that closes no issue leaves the issue open, so the issue looks
     # like work still waiting and the board never moves (#593, #608). Report it
     # here, after the merge, where a person or the runner can act on it.
+    #
+    # The API field lags the merge write, so a single read reports nothing for a
+    # PR that does close an issue (#681). Resolve the expectation first: the body
+    # states the intent immediately, and a short poll covers the lag. Only warn
+    # when the body states no closing reference and the list stays empty.
+    stated = pr_body_closings(body)
+    # Only wait when the body names a closing: with no stated reference there is
+    # no expectation for the API to catch up to, so one read is the whole answer.
+    attempts = max(1, linkage_attempts) if stated else 1
     try:
-        linked = response_type(gh(["pr", "view", str(number), "--repo", repo,
-                                   "--json", "closingIssuesReferences"]), dict, "The PR response")
-        refs = linked.get("closingIssuesReferences")
-        if isinstance(refs, dict):
-            refs = refs.get("nodes") or []
-        numbers = [ref.get("number") for ref in (refs or []) if isinstance(ref, dict)]
+        numbers = []
+        for attempt in range(attempts):
+            linked = response_type(gh(["pr", "view", str(number), "--repo", repo,
+                                       "--json", "closingIssuesReferences"]), dict, "The PR response")
+            refs = linked.get("closingIssuesReferences")
+            if isinstance(refs, dict):
+                refs = refs.get("nodes") or []
+            numbers = [ref.get("number") for ref in (refs or []) if isinstance(ref, dict)]
+            if numbers or attempt == linkage_attempts - 1:
+                break
+            if linkage_interval:
+                sleep(linkage_interval)
         result["closes_issues"] = numbers
-        if not numbers:
+        if not numbers and stated:
+            # The body names references the API has not resolved. That is a lag,
+            # not a defect: the runner re-reads the issue at the next
+            # reconciliation, so this must not read as "close it by hand".
+            result["linkage_pending"] = stated
+            result.setdefault("warnings", []).append({"part": "linkage", "error": (
+                f"The PR body closes {', '.join(f'#{n}' for n in stated)}, and the API has not "
+                "resolved the linkage yet. No action is needed; confirm the close on the next read.")})
+        elif not numbers:
             result["warnings"] = [{"part": "linkage", "error": (
                 "The PR closes no issue, so its issue stays open. Add a "
                 "`Closes #N` line to the PR body and close the issue by hand.")}]
