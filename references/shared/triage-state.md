@@ -178,6 +178,8 @@ The first three are conclusions an agent can reach from the code. **Accepted ris
 
 A citation to a related feature is not evidence that the issue is done. Read the diff and tests against the issue's goal. When the body or a comment links unmerged contributor work, review it before classifying: a branch that implements the request is the implementation to accept, so the issue is a merge decision (`needs-attention`) or, once accepted, `ready` — never `already-done`. An `already-done` assessment must name the contributor work it reviewed, or state that none was linked, under **Contributor work:**; `triage apply` refuses the closure without that line. Do not open a PR on a contributor's behalf without asking, and preserve their commit authorship when you do.
 
+A pull request that names the issue counts as linked work even when nobody quotes it in a comment. The brief lists them under **Pull requests referencing this issue**, read from the issue timeline. When one is open, the brief says so, and `triage apply` refuses `ready`, `already-done`, and `obsolete-superseded` until the assessment states what each pull request does and what it leaves, under **Pull requests reviewed:**. Two issues were reimplemented while an open pull request already covered them (`linkding-ssg#6`, `fossilizer#65`), which is the cost this line pays against.
+
 Accepted-risk closures must carry all of:
 
 - **What was verified** — the defect reproduces at HEAD, with the same evidence discipline as any other assessment. An accepted risk is still a confirmed risk.

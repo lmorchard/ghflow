@@ -415,18 +415,30 @@ class FakeBriefGh:
 
 
 class FakeBriefComments:
-    """Return the issue comments, or raise as a failed page read."""
+    """Return the issue comments or timeline events, or raise as a failed read."""
 
-    def __init__(self, comments=None, error=None):
+    def __init__(self, comments=None, error=None, timeline=None):
         self.comments = comments or []
         self.error = error
+        self.timeline = timeline or []
         self.calls = []
 
     def __call__(self, path):
         self.calls.append(path)
         if self.error:
             raise GhError(self.error)
+        if str(path).endswith("/timeline"):
+            return list(self.timeline)
         return list(self.comments)
+
+
+def cross_referenced_pull(number, author="contributor", state="open", title="the same fix"):
+    """Return one cross-referenced timeline event pointing at a pull request."""
+    return {"event": "cross-referenced",
+            "source": {"issue": {"number": number, "title": title, "state": state,
+                                 "html_url": f"https://github.com/o/r/pull/{number}",
+                                 "user": {"login": author},
+                                 "pull_request": {"url": f"https://api.github.com/repos/o/r/pulls/{number}"}}}}
 
 
 class FakeEdgeGh:
@@ -843,9 +855,10 @@ class TriageStatusTests(unittest.TestCase):
 class TriageBriefTests(unittest.TestCase):
     """The deterministic issue+comments bundle (#556)."""
 
-    def brief(self, tmp, comments, issue=None, status_issue=None, gh_error=None, comment_error=None, name="brief.md"):
+    def brief(self, tmp, comments, issue=None, status_issue=None, gh_error=None, comment_error=None,
+              name="brief.md", timeline=None):
         gh = FakeBriefGh(issue=issue, status_issue=status_issue, error=gh_error)
-        paginated = FakeBriefComments(comments=comments, error=comment_error)
+        paginated = FakeBriefComments(comments=comments, error=comment_error, timeline=timeline)
 
         def facts_reader():
             return {"checkout": {"head": "a" * 40},
@@ -908,6 +921,45 @@ class TriageBriefTests(unittest.TestCase):
         self.assertEqual([item["kind"] for item in sidecar["linked_work"]],
                          ["tree or branch", "pull request"])
         self.assertEqual([item["ref"] for item in sidecar["linked_work"]], ["backup-shared", "9"])
+
+    def test_an_open_referencing_pull_request_reaches_the_bundle(self):
+        """A pull request that names the issue never needs a comment to be found (#65)."""
+        tmp = Path(tempfile.mkdtemp())
+        timeline = [cross_referenced_pull(77, author="shahlal07"),
+                    cross_referenced_pull(79, author="MokaGnome", state="closed")]
+        result, status, out = self.brief(tmp, [], timeline=timeline)
+        self.assertEqual(status, 0, result["errors"])
+        text = out.read_text()
+        sidecar = json.loads((tmp / "brief.json").read_text())
+        self.assertEqual([(pull["number"], pull["state"]) for pull in sidecar["pulls"]],
+                         [(77, "OPEN"), (79, "CLOSED")])
+        self.assertIn("## Pull requests referencing this issue", text)
+        self.assertIn("#77 open by shahlal07", text)
+        self.assertIn("An open pull request already covers this issue.", text)
+
+    def test_no_referencing_pull_request_says_none_and_omits_the_warning(self):
+        tmp = Path(tempfile.mkdtemp())
+        result, status, out = self.brief(tmp, [])
+        self.assertEqual(status, 0, result["errors"])
+        text = out.read_text()
+        self.assertIn("## Pull requests referencing this issue\n- none", text)
+        self.assertNotIn("An open pull request already covers this issue.", text)
+
+    def test_a_failed_timeline_read_fails_the_bundle(self):
+        tmp = Path(tempfile.mkdtemp())
+
+        def paginated(path):
+            if str(path).endswith("/timeline"):
+                raise GhError("timeline unavailable")
+            return []
+
+        result, status = triage_brief("o/r", 7, Path(tmp) / "b.md", gh=FakeBriefGh(),
+                                      gh_paginated=paginated, facts_reader=lambda: ({}, 0))
+        self.assertEqual(status, 2)
+        self.assertEqual(result["errors"][0]["part"], "pulls")
+        self.assertEqual(result["errors"][0]["error"], "timeline unavailable")
+        self.assertFalse(Path(tmp, "b.md").exists())
+        self.assertFalse(Path(tmp, "b.json").exists())
 
     def test_an_assessment_comment_is_marked_as_prior_agent_output(self):
         """The bundle must not present its own prior output as reporter intent."""
