@@ -405,6 +405,27 @@ def _triage_contributor_work(text):
     if following is not None:
         rest = rest[:following.start()]
     return re.search(r"\w", rest) is not None
+# An open pull request that references the issue is already doing the
+# implementation. A class that sends the issue back to delivery, or closes it,
+# must say what that pull request does before it is written (#6, #65).
+TRIAGE_PULLS_REVIEWED_HEADING = re.compile(
+    r"^[ \t]*(?:[-*]\s*)?(?:\*{1,2}|_{1,2})?Pull requests reviewed"
+    r"(?:\*{1,2}|_{1,2})?\s*:\s*(?:\*{1,2}|_{1,2})?",
+    re.IGNORECASE | re.MULTILINE)
+TRIAGE_PULLS_GATED_CLASSES = frozenset({"ready", "already-done", "obsolete-superseded"})
+
+
+def _triage_pulls_reviewed(text):
+    """Return True when ``text`` states what the referencing pull requests do."""
+    match = TRIAGE_PULLS_REVIEWED_HEADING.search(text)
+    if match is None:
+        return False
+    rest = text[match.end():]
+    for boundary in (TRIAGE_NEXT_HEADING, EVIDENCE_HEADING):
+        following = boundary.search(rest)
+        if following is not None:
+            rest = rest[:following.start()]
+    return re.search(r"\w", rest) is not None
 TRIAGE_ATTEMPT_LABEL = re.compile(r"^triage:attempt-(\d+)$")
 
 # Ordered refinement states. `none` means no triage label at all.
@@ -1089,7 +1110,8 @@ def triage_apply(repo, number, assessment_file, class_name, *, body_file=None,
                  checkout=None, dry_run=False, allow_unverified=False,
                  gh=run_gh, gh_text=transport.run_gh_text,
                  confirm=confirm_write_identity, identity=None,
-                 status_fn=None, comment_fn=None, verify_fn=None, git=None):
+                 status_fn=None, comment_fn=None, verify_fn=None, git=None,
+                 pulls_fn=None):
     """Validate and apply one triage assessment, deterministically.
 
     The sweep decides the class and writes the assessment. This command owns the
@@ -1105,6 +1127,7 @@ def triage_apply(repo, number, assessment_file, class_name, *, body_file=None,
     """
     status_fn = status_fn or triage_status
     verify_fn = verify_fn or triage_verify_checkout
+    pulls_fn = pulls_fn or triage_linked_pulls
     if comment_fn is None:
         from ghflow_core.issue import issue_comment
         comment_fn = issue_comment
@@ -1153,6 +1176,19 @@ def triage_apply(repo, number, assessment_file, class_name, *, body_file=None,
         return fail("contributor-work",
                     "An already-done closure must name the contributor work it reviewed, or state "
                     "that none was linked, under **Contributor work:**.", 3)
+    if normalized in TRIAGE_PULLS_GATED_CLASSES:
+        try:
+            referenced = pulls_fn(repo, number)
+        except (GhError, json.JSONDecodeError, KeyError, TypeError, ValueError) as error:
+            return fail("pulls", f"The issue's timeline could not be read: {error}", 3)
+        open_pulls = [pull for pull in referenced or [] if str(pull.get("state")).upper() == "OPEN"]
+        if open_pulls and not _triage_pulls_reviewed(text):
+            listed = ", ".join(f"#{pull['number']} by {pull.get('author') or 'unknown'}"
+                               for pull in open_pulls)
+            return fail("pulls",
+                        f"{listed} references this issue and is open. State what each pull request "
+                        "does and what it leaves under **Pull requests reviewed:**, or choose a "
+                        "class that does not reimplement the work.", 3)
 
     body_text = None
     if body_file:
@@ -1382,7 +1418,7 @@ BRIEF_QUERY = """query($owner: String!, $name: String!, $number: Int!) {
 }"""
 
 # The sidecar schema tag, so a reader can tell which shape it holds.
-BRIEF_SCHEMA = "ghflow-triage-brief/1"
+BRIEF_SCHEMA = "ghflow-triage-brief/2"
 
 
 def _brief_field(node, key):
@@ -1506,6 +1542,46 @@ def triage_linked_work(*texts):
     return found
 
 
+def triage_linked_pulls(repo, number, gh_paginated=transport.run_gh_paginated):
+    """Return pull requests the issue's timeline says reference it.
+
+    Body and comment links miss the most expensive case: a contributor opens a
+    pull request that names the issue, and nobody repeats the link in a comment.
+    GitHub records that as a ``cross-referenced`` timeline event, so read the
+    timeline instead of trusting prose. Two issues were implemented while an
+    open pull request already covered them (linkding-ssg#6, fossilizer#65),
+    because the brief only saw links written into the thread.
+    """
+    events = response_type(gh_paginated(f"repos/{repo}/issues/{number}/timeline"), list,
+                           "The issue timeline events")
+    found = []
+    seen = set()
+    for event in events:
+        if not isinstance(event, dict) or event.get("event") != "cross-referenced":
+            continue
+        source = event.get("source")
+        if not isinstance(source, dict):
+            raise ValueError("A cross-referenced timeline event has no source.")
+        source_issue = source.get("issue")
+        if not isinstance(source_issue, dict) or not isinstance(source_issue.get("pull_request"), dict):
+            continue
+        pull_number = source_issue.get("number")
+        if not isinstance(pull_number, int):
+            raise ValueError("A cross-referenced pull request has no number.")
+        if pull_number in seen:
+            continue
+        seen.add(pull_number)
+        user = source_issue.get("user")
+        found.append({
+            "number": pull_number,
+            "title": source_issue.get("title") or "",
+            "state": str(source_issue.get("state") or "").upper(),
+            "author": (user or {}).get("login") if isinstance(user, dict) else None,
+            "url": source_issue.get("html_url") or f"https://github.com/{repo}/pull/{pull_number}",
+        })
+    return found
+
+
 def triage_brief_markdown(brief):
     """Render the bundle as Markdown for the model, bodies verbatim."""
     issue = brief["issue"]
@@ -1533,6 +1609,20 @@ def triage_brief_markdown(brief):
     if brief["board"]:
         for item in brief["board"]:
             lines.append(f"- {item['project']}: Status={item['status']} Priority={item['priority']} Size={item['size']}")
+    else:
+        lines.append("- none")
+
+    lines += ["", "## Pull requests referencing this issue"]
+    pulls = brief.get("pulls") or []
+    if pulls:
+        for pull in pulls:
+            author = pull.get("author") or "unknown"
+            lines.append(f"- #{pull['number']} {pull['state'].lower()} by {author} \u2014 {pull['title']} \u2014 {pull['url']}")
+        if any(pull["state"] == "OPEN" for pull in pulls):
+            lines.append("")
+            lines.append("An open pull request already covers this issue. Review its diff before "
+                         "classifying: do not mark it ready to implement again, and do not close it "
+                         "as done without naming what that pull request does and what it leaves.")
     else:
         lines.append("- none")
 
@@ -1655,6 +1745,11 @@ def triage_brief(repo, number, out, gh=run_gh, gh_paginated=transport.run_gh_pag
     except (GhError, json.JSONDecodeError, KeyError, TypeError, ValueError) as error:
         result["errors"].append({"part": "comments", "error": str(error)})
         return result, 2
+    try:
+        pulls = triage_linked_pulls(repo, issue_number, gh_paginated)
+    except (GhError, json.JSONDecodeError, KeyError, TypeError, ValueError) as error:
+        result["errors"].append({"part": "pulls", "error": str(error)})
+        return result, 2
     status_result, status_code = triage_status(repo, issue_number, gh=gh)
     if status_code != 0 or not status_result.get("complete"):
         result["errors"].extend(status_result.get("errors")
@@ -1668,6 +1763,7 @@ def triage_brief(repo, number, out, gh=run_gh, gh_paginated=transport.run_gh_pag
                   "body": body, "labels": labels},
         "comments": comments,
         "linked_work": triage_linked_work(body, *(comment["body"] for comment in comments)),
+        "pulls": pulls,
         "board": board,
         "blocked_by": blocked_by,
         "blocking": blocking,

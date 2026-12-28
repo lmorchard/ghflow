@@ -97,6 +97,24 @@ class GhText:
         return ""
 
 
+class PullsFn:
+    def __init__(self, pulls=None, error=None):
+        self.pulls = pulls or []
+        self.error = error
+        self.calls = []
+
+    def __call__(self, repo, number):
+        self.calls.append((repo, number))
+        if self.error is not None:
+            raise self.error
+        return self.pulls
+
+
+def open_pull(number=77, author="contributor"):
+    return {"number": number, "title": "the same fix", "state": "OPEN",
+            "author": author, "url": f"https://github.com/o/r/pull/{number}"}
+
+
 class Comment:
     def __init__(self):
         self.calls = []
@@ -120,7 +138,8 @@ class TriageApplyTests(unittest.TestCase):
         path.write_text(text, encoding="utf-8")
         return path
 
-    def apply(self, text=ASSESSMENT, class_name="ready", status_data=None, views=(), **overrides):
+    def apply(self, text=ASSESSMENT, class_name="ready", status_data=None, views=(), pulls=None,
+              **overrides):
         self.assessment.write_text(text, encoding="utf-8")
         gh = GhView(list(views))
         gh_text = GhText()
@@ -129,6 +148,7 @@ class TriageApplyTests(unittest.TestCase):
         arguments = {
             "status_fn": status_fn, "comment_fn": comment, "verify_fn": verified,
             "gh": gh, "gh_text": gh_text, "confirm": lambda: None,
+            "pulls_fn": PullsFn(pulls),
         }
         arguments.update(overrides)
         result, code = triage_apply("o/r", 7, self.assessment, class_name, **arguments)
@@ -207,6 +227,46 @@ class TriageApplyTests(unittest.TestCase):
             status_data=status(labels=["triage:parked"], bucket="parked"))
         self.assertEqual(code, 3)
         self.assertIn("does not unpark", result["errors"][0]["error"])
+
+    def test_ready_is_refused_while_a_pull_request_references_the_issue(self):
+        result, code, _, gh_text, comment, _ = self.apply(pulls=[open_pull()])
+        self.assertEqual(code, 3)
+        self.assertEqual(result["errors"][0]["part"], "pulls")
+        self.assertIn("#77", result["errors"][0]["error"])
+        self.assertEqual(gh_text.calls, [])
+        self.assertEqual(comment.calls, [])
+
+    def test_ready_is_allowed_once_the_pull_request_is_named(self):
+        text = ASSESSMENT.replace(
+            "**Evidence:**",
+            "**Pull requests reviewed:** #77 opens the same fix and leaves the migration.\n\n**Evidence:**")
+        after = {"labels": [{"name": "triage:ready"}], "state": "OPEN",
+                 "stateReason": None, "body": ""}
+        result, code, _, _, comment, _ = self.apply(text=text, pulls=[open_pull()], views=[after])
+        self.assertEqual(code, 0, result["errors"])
+        self.assertEqual(len(comment.calls), 1)
+
+    def test_a_heading_with_nothing_under_it_does_not_satisfy_the_gate(self):
+        text = ASSESSMENT.replace("**Evidence:**", "**Pull requests reviewed:**\n\n**Evidence:**")
+        result, code, _, _, comment, _ = self.apply(text=text, pulls=[open_pull()])
+        self.assertEqual(code, 3)
+        self.assertIn("Pull requests reviewed", result["errors"][0]["error"])
+        self.assertEqual(comment.calls, [])
+
+    def test_closed_pull_requests_do_not_gate_ready(self):
+        pull = dict(open_pull(), state="CLOSED")
+        after = {"labels": [{"name": "triage:ready"}], "state": "OPEN",
+                 "stateReason": None, "body": ""}
+        result, code, _, _, _, _ = self.apply(pulls=[pull], views=[after])
+        self.assertEqual(code, 0, result["errors"])
+
+    def test_an_unreadable_timeline_refuses_before_writing(self):
+        result, code, _, gh_text, comment, _ = self.apply(
+            pulls_fn=PullsFn(error=ValueError("timeline unavailable")))
+        self.assertEqual(code, 3)
+        self.assertEqual(result["errors"][0]["part"], "pulls")
+        self.assertIn("timeline unavailable", result["errors"][0]["error"])
+        self.assertEqual(comment.calls, [])
         self.assertEqual(gh_text.calls, [])
         self.assertEqual(comment.calls, [])
 
