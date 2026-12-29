@@ -701,6 +701,75 @@ class RunnerActionTests(unittest.TestCase):
         self.assertEqual(result.outcome, "stop")
         self.assertIn("is not running", result.failure)
 
+    def test_a_live_marker_refuses_to_spawn_a_duplicate_worker(self):
+        # #678: contact was lost, but a step marker says a worker may still be
+        # running, so a retry must not spawn a second one.
+        calls = []
+
+        def session(step, issue, notes, options, log_hook=None, cli_fn=None):
+            calls.append(step)
+            return (False, "ssh: connect to host worker port 22: Connection refused")
+
+        deps = self.deps(run_session=session,
+                         model_not_running=run_queue.model_not_running,
+                         worker_unreachable_reason=run_queue.worker_unreachable_reason,
+                         recover_lost_worker=lambda info, notes, step, issue: {
+                             "action": "refuse", "state": "live",
+                             "reason": "a live-session marker for this step is still present",
+                             "evidence": "marker session-abc.live"})
+        with tempfile.TemporaryDirectory() as tmp:
+            mon = monitor.Monitor(Path(tmp), write=False)
+            result = self.run_step(deps, mon)
+
+        self.assertEqual(result.outcome, "stop")
+        self.assertIn("refusing to spawn a duplicate", result.failure)
+        self.assertEqual(len(calls), 1, "no second session may start")
+
+    def test_a_lost_worker_with_nothing_running_retries_once(self):
+        # #678: contact was lost and inspection found nothing running, so the
+        # ordinary once-only retry stands.
+        runs = [(False, "ssh: connect to host worker port 22: Connection refused")] * 2
+
+        def session(step, issue, notes, options, log_hook=None, cli_fn=None):
+            return runs.pop(0)
+
+        deps = self.deps(run_session=session,
+                         model_not_running=run_queue.model_not_running,
+                         worker_unreachable_reason=run_queue.worker_unreachable_reason,
+                         recover_lost_worker=lambda info, notes, step, issue: {
+                             "action": "retry", "state": "unverifiable",
+                             "reason": "contact was lost without evidence the worker ended",
+                             "evidence": "connection refused"})
+        with tempfile.TemporaryDirectory() as tmp:
+            mon = monitor.Monitor(Path(tmp), write=False)
+            result = self.run_step(deps, mon)
+
+        self.assertEqual(result.outcome, "stop")
+        self.assertEqual(runs, [], "both sessions ran, bounded at one retry")
+
+    def test_a_confirmed_exit_retries_then_stops(self):
+        runs = [(False, "Worker exited with status 137")] * 2
+
+        def session(step, issue, notes, options, log_hook=None, cli_fn=None):
+            return runs.pop(0)
+
+        deps = self.deps(run_session=session,
+                         model_not_running=run_queue.model_not_running,
+                         worker_unreachable_reason=run_queue.worker_unreachable_reason,
+                         recover_lost_worker=lambda info, notes, step, issue: {
+                             "action": "retry", "state": "exited",
+                             "reason": "the worker is gone (worker exited with status)",
+                             "evidence": "worker exited with status"})
+        with tempfile.TemporaryDirectory() as tmp:
+            mon = monitor.Monitor(Path(tmp), write=False)
+            result = self.run_step(deps, mon)
+
+        # The retry ran and the second identical failure parks under the
+        # ordinary no-published-change rule; what matters is that it was
+        # bounded at one retry and did not continue.
+        self.assertNotEqual(result.outcome, "continue")
+        self.assertEqual(runs, [], "both sessions ran, bounded at one retry")
+
     def test_unreadable_remote_publish_is_named_and_not_observed(self):
         observed = []
 
