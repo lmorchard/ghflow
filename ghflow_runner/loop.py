@@ -297,6 +297,7 @@ def action_deps():
         parked_pr_url=parked_pr_url,
         format_session_failure=format_session_failure,
         worker_unreachable_reason=worker_unreachable_reason,
+        recover_lost_worker=recover_lost_worker,
         execute_submit_pr=execute_submit_pr,
         guard_touching_paths=guard_touching_paths,
         published_pr_state=published_pr_state,
@@ -2340,6 +2341,36 @@ def worker_unreachable_reason(info):
         if signature.lower() in lowered:
             return signature
     return None
+
+
+def recover_lost_worker(info, notes_dir, step, issue, *, marker_fn=None, alive_fn=None):
+    """Classify a lost worker and say whether a retry may spawn one (#678).
+
+    Returns ``{"action": "refuse"|"retry", "state", "reason", "evidence"}``.
+    A live-session marker for this step whose runner is still alive means a
+    worker for this step may still be running, so a retry is refused. Anything
+    else — a confirmed exit, or lost contact with nothing running — may retry,
+    and the caller keeps its ordinary once-only retry bound.
+    """
+    from . import liveness as liveness_mod
+    from . import orphan as orphan_mod
+
+    alive = liveness_mod.pid_alive if alive_fn is None else alive_fn
+    marker = None
+    try:
+        listing = (orphan_mod.markers if marker_fn is None else marker_fn)
+        root = orphan_mod.root_for_notes(notes_dir)
+        for payload in listing(root):
+            if payload.get("step") == step and payload.get("issue") == issue:
+                if alive(payload.get("runner_pid")):
+                    marker = payload
+                    break
+    except (OSError, TypeError, ValueError):
+        marker = None
+    verdict = liveness_mod.classify_liveness(info, alive=False, marker=marker)
+    plan = liveness_mod.recovery_plan(verdict, inspected=True)
+    return {"action": plan, "state": verdict["state"], "reason": verdict["reason"],
+            "evidence": verdict["evidence"]}
 
 
 def format_worker_unreachable_halt(count, limit, reason, issues):

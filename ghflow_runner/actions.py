@@ -545,6 +545,7 @@ class RunnerDeps:
     parked_pr_url: object
     format_session_failure: object
     worker_unreachable_reason: object
+    recover_lost_worker: object
     execute_submit_pr: object
     guard_touching_paths: object
     published_pr_state: object
@@ -1633,10 +1634,26 @@ def run_action(state, step, *, issue_ref, options, deps, monitor, notebook, owne
             else:
                 lost_worker = deps.worker_unreachable_reason(info)
         if lost_worker:
-            # The worker itself is gone. Retrying a dead container wastes
-            # the budget and would park an issue that was never worked, so
-            # stop the run instead (#391).
-            return finish_stop(lost_worker)
+            # #678: contact was lost, which says nothing about the worker.
+            # Classify liveness before acting: a live session marker means a
+            # worker for this step may still be running, so refuse to spawn a
+            # duplicate; otherwise the retry is safe and keeps its ordinary
+            # once-only bound.
+            recover = getattr(deps, "recover_lost_worker", None)
+            if recover is None:
+                # A caller that has not adopted the liveness classifier keeps
+                # the old conservative behaviour: stop the run.
+                return finish_stop(lost_worker)
+            recovery = recover(info, notes_dir, step, state["issue"])
+            if recovery.get("action") == "refuse":
+                print(f"[{time.strftime('%X')}] Refusing to spawn a replacement worker: "
+                      f"{recovery.get('reason')}", flush=True)
+                return finish_stop(
+                    f"Worker state unverifiable ({recovery.get('evidence')}); refusing to "
+                    f"spawn a duplicate {step} worker for {state['issue']}")
+            print(f"[{time.strftime('%X')}] Worker unreachable ({recovery.get('reason')}); "
+                  f"no worker is running for this step, retrying once", flush=True)
+            lost_worker = None
         if not success:
             print(f"[{time.strftime('%X')}] Session failed, retrying once in fresh session...")
             prior_actions = deps.recent_session_actions(captured.get("log"))

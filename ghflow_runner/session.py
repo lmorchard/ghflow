@@ -27,6 +27,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
+from . import liveness as liveness_mod
 from . import monitor as monitor_mod
 from . import orphan as orphan_mod
 from .providers import worker
@@ -696,20 +697,26 @@ def format_leftover_process(child):
 CURRENT_FILENAME = "current.json"
 
 
-def current_path(options):
-    """Return the live-session record path, or None when no run directory is known.
+def run_dir_for(options):
+    """Return the run directory, or None when no run directory is known.
 
-    The record lives in the run directory beside ``latest.json`` and
-    ``heartbeat.json``. The run directory comes from the monitor that already
-    writes the heartbeat, so a session does not open a second connection. An
-    interactive run with no monitor writes nothing (#574).
+    Shared by the live-session record and the launch record: both live beside
+    ``latest.json``, and the run directory comes from the monitor that already
+    writes the heartbeat, so a session does not open a second connection (#574,
+    #678).
     """
     run_dir = options.get("run_dir")
     if not run_dir:
         heartbeat = getattr(options.get("monitor"), "heartbeat_path", None)
         if heartbeat:
             run_dir = Path(heartbeat).parent
-    return Path(run_dir) / CURRENT_FILENAME if run_dir else None
+    return Path(run_dir) if run_dir else None
+
+
+def current_path(options):
+    """Return the live-session record path, or None when no run directory is known."""
+    run_dir = run_dir_for(options)
+    return run_dir / CURRENT_FILENAME if run_dir else None
 
 
 def write_current(path, issue, action, session_id, turn, started_at, now=None):
@@ -751,6 +758,96 @@ def clear_current(path):
         pass
 
 
+LAUNCH_FILENAME = "launch.json"
+
+
+def launch_key(step, issue_url):
+    """Return the operation key for one worker launch (#678).
+
+    A retried launch for the same step and issue reuses the key, so the second
+    call resolves to the first record instead of spawning a second worker. The
+    issue number is enough to distinguish steps within a run, and keeps the key
+    stable across a retry that rebuilds every option.
+    """
+    number = str(issue_url or "").rstrip("/").rsplit("/", 1)[-1] or "none"
+    return f"{step}:{number}"
+
+
+def launch_path(run_dir):
+    """Return the launch-record path inside a run directory, or None."""
+    return Path(run_dir) / LAUNCH_FILENAME if run_dir else None
+
+
+def read_launch(path):
+    """Return the recorded launch as a dict, or None when absent or unreadable."""
+    if path is None:
+        return None
+    try:
+        payload = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
+def write_launch(path, key, *, pid, started):
+    """Record the worker launch for one operation key.
+
+    Written before the worker is awaited so a dropped launch reply leaves a
+    record a retry can find. A failed write is ignored: the record is
+    protection against a duplicate spawn, not a control that must succeed.
+    """
+    if path is None:
+        return
+    try:
+        number = int(pid)
+    except (TypeError, ValueError):
+        # A transport fake or an already-reaped child has no pid. A record we
+        # cannot tie to a process must not block a retry, so record nothing.
+        return
+    record = {"schema": "ghflow-launch/1", "key": key, "pid": number,
+              "host": socket_name(), "started": started}
+    path = Path(path)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+def clear_launch(path):
+    """Remove the launch record after the worker has ended."""
+    if path is None:
+        return
+    try:
+        Path(path).unlink()
+    except OSError:
+        pass
+
+
+def socket_name():
+    """Return this host's name, so a launch record from elsewhere is not trusted."""
+    import socket
+
+    return socket.gethostname()
+
+
+def is_duplicate_launch(recorded, key, *, host=None, alive=None):
+    """Return True when a recorded launch still owns a live worker (#678).
+
+    A record from another host is ignored: its pid means nothing here. An
+    unreadable pid, or a dead one, does not block a retry.
+    """
+    if not isinstance(recorded, dict) or recorded.get("key") != key:
+        return False
+    here = socket_name() if host is None else host
+    if (recorded.get("host") or here) != here:
+        return False
+    check = liveness_mod.pid_alive if alive is None else alive
+    return bool(check(recorded.get("pid")))
+
+
 def install_termination_handlers():
     """Reap worker process groups when the runner is asked to stop.
 
@@ -784,6 +881,16 @@ def run_session(step, issue_url, notes_dir, options, cli_fn=None, log_hook=None,
         raise RuntimeError("runner_session.run_session needs the runner's helpers; pass deps")
     if cli_fn is None:
         cli_fn = deps.cli_fn
+    key = launch_key(step, issue_url)
+    launch_file = launch_path(run_dir_for(options))
+    recorded = read_launch(launch_file)
+    if is_duplicate_launch(recorded, key):
+        # #678: a launch for this step is recorded and its worker is still
+        # running. The session's contact was lost, not its process, so starting
+        # another would duplicate work nothing can reconcile.
+        return False, (f"Refusing to start a duplicate worker: launch {key} recorded pid "
+                       f"{recorded.get('pid')} is still running; the worker's state is "
+                       f"unverifiable, so retry only after it exits")
     stamp = time.strftime("%Y%m%d-%H%M%S")
     handoff_file = notes_dir / f"handoff-{step}-{stamp}.md"
     args = ["handoff", step, *([issue_url] if issue_url else []), "--out", str(handoff_file), "--runner"]
@@ -941,6 +1048,11 @@ def run_session(step, issue_url, notes_dir, options, cli_fn=None, log_hook=None,
     timeout_sec = options.get("session_timeout", DEFAULT_SESSION_TIMEOUT)
     step_idle_timeout = options.get("step_idle_timeout", DEFAULT_STEP_IDLE_TIMEOUT)
     start_ts = time.time()
+    # #678: record the launch once the process exists, so a dropped launch
+    # reply leaves a record a retry finds instead of spawning a second worker.
+    # It is cleared when the worker is reaped below. The session's own start
+    # timestamp is reused so this adds no clock reading of its own.
+    write_launch(launch_file, key, pid=getattr(proc, "pid", None), started=start_ts)
     last_event_ts = time.time()
     abort_reason = None
     # A terminal session error that is not a runner limit. OpenCode cancels the
@@ -1374,6 +1486,7 @@ def run_session(step, issue_url, notes_dir, options, cli_fn=None, log_hook=None,
                                     session_log, observation=observation)
         session_monitor.write(force=True)
         print(session_monitor.status_line(), flush=True)
+    clear_launch(launch_file)
     if abort_reason:
         return False, abort_reason
     if not success:
