@@ -71,7 +71,10 @@ def rules(*contexts):
     return [{"type": "required_status_checks", "parameters": {"required_status_checks": [{"context": c} for c in contexts]}}]
 
 
-def fake(pr_data, rules_data=None, reviews=(), comments=(), timeline=(), fail=(), behind_by=0, issue_comments=(), commits=()):
+def fake(pr_data, rules_data=None, reviews=(), comments=(), timeline=(), fail=(), behind_by=0, issue_comments=(),
+         commits=(), jobs=()):
+    """Fake gh readers. ``jobs`` is (name, status) pairs for one unfinished run."""
+
     def gh(args):
         if args[0] == "pr":
             if "pr" in fail:
@@ -81,6 +84,14 @@ def fake(pr_data, rules_data=None, reviews=(), comments=(), timeline=(), fail=()
             if "compare" in fail:
                 raise GhError("HTTP 404")
             return {"behind_by": behind_by, "ahead_by": 1}
+        if "actions/runs?" in args[1]:
+            if "jobs" in fail:
+                raise GhError("HTTP 502")
+            return {"workflow_runs": [{"id": 42, "status": "in_progress"}] if jobs else []}
+        if "/jobs" in args[1]:
+            if "jobs" in fail:
+                raise GhError("HTTP 502")
+            return {"jobs": [{"name": name, "status": status} for name, status in jobs]}
         raise AssertionError(f"Unexpected gh call: {args}")
 
     def gh_paginated(path):
