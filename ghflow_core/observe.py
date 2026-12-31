@@ -51,6 +51,37 @@ def check_state(item):
     return item.get("name"), CHECK_RUN_STATES.get(item.get("conclusion"), "unknown")
 
 
+# A workflow job that has not finished. GitHub creates no check run for a
+# ``needs:``-gated job until its dependencies finish, so a required check can be
+# absent from the rollup while its job is queued or running. These states are
+# what distinguishes "waiting" from "never ran".
+CI_JOB_ACTIVE = ("queued", "in_progress", "waiting", "pending", "requested")
+
+
+def ci_waiting_jobs(repo, head, gh=run_gh, max_runs=20):
+    """Names of jobs in the head's unfinished workflow runs, or None if unread.
+
+    Read only when a required check is absent from the rollup, because the
+    absent check is what the states here explain. ``head`` must be the full
+    40-character sha: the ``head_sha=`` filter matches nothing for a short one,
+    which reads exactly like "no workflow ran".
+    """
+    if not repo or not head:
+        return None
+    runs = response_type(gh(["api", f"repos/{repo}/actions/runs?head_sha={head}&per_page={max_runs}"]), dict,
+                         "The workflow runs")
+    names = []
+    for run in runs.get("workflow_runs") or []:
+        if not isinstance(run, dict) or run.get("status") == "completed":
+            continue
+        data = response_type(gh(["api", f"repos/{repo}/actions/runs/{run['id']}/jobs?per_page=100"]), dict,
+                             "The workflow jobs")
+        for job in data.get("jobs") or []:
+            if isinstance(job, dict) and job.get("status") in CI_JOB_ACTIVE and job.get("name"):
+                names.append(job["name"])
+    return sorted(set(names))
+
+
 def summarize_ci(checks, required):
     """Summarize observed check states and whether required-check discovery succeeded."""
     if checks is None:
@@ -258,6 +289,51 @@ def parse_review_verdicts(reviews, head=None):
     return verdicts
 
 
+# A verdict stated in prose. The house convention writes "Verdict: clean" as a
+# plain line in a review body or an issue comment, which no review object's
+# state carries.
+COMMENT_VERDICT = re.compile(
+    r"^[ \t]*(?:#{1,6}[ \t]*)?Verdict[ \t]*:[ \t]*(clean|findings|blocked)\b",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+
+def parse_comment_verdicts(reviews, comments, head=None):
+    """Verdicts stated in prose, with where each was found and whether it names the head.
+
+    A review object's ``commit_id`` is the only field that attests which head a
+    verdict covers, so these entries never change ``review_summary``'s state and
+    never count as an approval. They make the disagreement visible: a reviewer
+    who followed the house convention shows up here instead of nowhere.
+    """
+    found = []
+
+    def add(source, body, author, created_at, url, commit=None, covers_head=None):
+        match = COMMENT_VERDICT.search(body or "")
+        if not match:
+            return
+        found.append({
+            "source": source,
+            "author": author,
+            "verdict": match.group(1).lower(),
+            "commit": commit,
+            "covers_head": covers_head,
+            "names_head": bool(head) and head in (body or ""),
+            "created_at": created_at,
+            "url": url,
+        })
+
+    for review in reviews or []:
+        if isinstance(review, dict):
+            add("review", review.get("body"), review.get("author"), review.get("submitted_at"),
+                review.get("url"), review.get("commit"), review.get("covers_head"))
+    for comment in comments or []:
+        if isinstance(comment, dict):
+            add("comment", comment.get("body"), comment.get("author"), comment.get("created_at"),
+                comment.get("url"))
+    return found
+
+
 def pr_state(repo, number, gh=run_gh, gh_paginated=run_gh_paginated, bare_login=None, identity=None):
     errors = []
 
@@ -377,6 +453,24 @@ def pr_state(repo, number, gh=run_gh, gh_paginated=run_gh_paginated, bare_login=
     for name in required or []:
         if not any(c["name"] == name for c in checks):
             checks.append({"name": name, "state": "missing", "required": True})
+    # A required check absent while its ``needs:`` are unfinished is waiting,
+    # not missing. Read the head's unfinished jobs to tell the two apart, and
+    # name the jobs, because the required check itself is what has no run.
+    absent = [entry for entry in checks if entry["state"] == "missing" and entry["required"]]
+    waiting_jobs = None
+    if absent and pr["mergeable"] != "CONFLICTING":
+        # Best effort: this read refines ``missing`` into ``pending``. A failed
+        # read leaves the conservative ``missing`` rather than turning a merge
+        # decision into an error, because the stacked-PR refusal needs that
+        # state and a rate limit must not block every PR.
+        try:
+            waiting_jobs = ci_waiting_jobs(repo, head, gh)
+        except (GhError, json.JSONDecodeError, TypeError, KeyError, ValueError):
+            waiting_jobs = None
+    if waiting_jobs:
+        for entry in absent:
+            entry["state"] = "pending"
+            entry["waiting_on"] = waiting_jobs
 
     def read_reviews():
         reviews = response_type(gh_paginated(f"repos/{repo}/pulls/{number}/reviews"), list, "The reviews")
@@ -509,6 +603,7 @@ def pr_state(repo, number, gh=run_gh, gh_paginated=run_gh_paginated, bare_login=
         "base_behind_by": behind,
         "ci": ci,
         "ci_reason": ci_reason,
+        "ci_waiting_on": waiting_jobs,
         "checks": checks,
         "required_checks": required,
         "pending_review_requests": [r.get("login") or r.get("slug") or r.get("name") for r in pr.get("reviewRequests") or []],
@@ -518,6 +613,7 @@ def pr_state(repo, number, gh=run_gh, gh_paginated=run_gh_paginated, bare_login=
         "comments": comments,
         "review_summary": review_summary(reviews, latest_requests, [r.get("login") or r.get("slug") or r.get("name") for r in pr.get("reviewRequests") or []]),
         "review_verdicts": parse_review_verdicts(reviews),
+        "comment_verdicts": parse_comment_verdicts(reviews, comments, head),
         "errors": errors,
     }
     if bare_login is not None:

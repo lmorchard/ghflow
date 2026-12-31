@@ -158,6 +158,106 @@ class CiTests(unittest.TestCase):
                 self.assertIn("HTTP 403", result["errors"][0]["error"])
 
 
+class GatedRequiredCheckTests(unittest.TestCase):
+    """A required check absent because its ``needs:`` are unfinished is waiting."""
+
+    def test_unfinished_jobs_report_pending_and_name_them(self):
+        result, status = pr_state(
+            "o/r", 7,
+            **fake(pr(), rules_data=rules("test", "lint-and-test"),
+                   jobs=(("pytest-shard-3", "in_progress"), ("lint-and-test", "queued"))))
+        self.assertEqual(status, 0)
+        self.assertEqual(result["ci"], "pending")
+        self.assertEqual(result["ci_waiting_on"], ["lint-and-test", "pytest-shard-3"])
+        entry = [c for c in result["checks"] if c["name"] == "lint-and-test"][0]
+        self.assertEqual(entry["state"], "pending")
+        self.assertEqual(entry["waiting_on"], ["lint-and-test", "pytest-shard-3"])
+        self.assertNotIn("missing", [c["state"] for c in result["checks"]])
+
+    def test_no_unfinished_run_still_reports_missing(self):
+        result, _ = pr_state("o/r", 7, **fake(pr(), rules_data=rules("test", "lint-and-test")))
+        self.assertEqual(result["ci"], "missing")
+        # Read succeeded and nothing is waiting; None would mean the read never ran.
+        self.assertEqual(result["ci_waiting_on"], [])
+        self.assertIn({"name": "lint-and-test", "state": "missing", "required": True}, result["checks"])
+
+    def test_unreadable_job_read_keeps_the_conservative_missing(self):
+        result, status = pr_state(
+            "o/r", 7,
+            **fake(pr(), rules_data=rules("test", "lint-and-test"), fail=("jobs",)))
+        # A failed refinement must not fail pr-state; missing stays, unread.
+        self.assertEqual(status, 0)
+        self.assertEqual(result["ci"], "missing")
+        self.assertIsNone(result["ci_waiting_on"])
+        self.assertEqual(result["errors"], [])
+
+    def test_conflicting_pr_does_not_read_jobs(self):
+        result, _ = pr_state(
+            "o/r", 7,
+            **fake(pr(mergeable="CONFLICTING", mergeStateStatus="DIRTY"),
+                   rules_data=rules("test", "lint-and-test"),
+                   fail=("jobs",)))
+        self.assertEqual(result["ci"], "none")
+        self.assertEqual(result["ci_reason"], "no workflows run while the PR conflicts")
+        self.assertEqual([e for e in result["errors"] if e["part"] == "ci_waiting_jobs"], [])
+
+
+class CommentVerdictTests(unittest.TestCase):
+    """A verdict stated in prose is reported where it was found, never as approval."""
+
+    def test_commented_review_body_is_reported_and_does_not_approve(self):
+        reviews = [review(1, "Rev", HEAD, "2026-01-01T00:00:00Z",
+                          state="COMMENTED", body=f"Verdict: clean at {HEAD}\n\nAll good.")]
+        result, _ = pr_state("o/r", 7, **fake(pr(), reviews=reviews))
+        self.assertEqual(result["review_summary"]["state"], "commented")
+        found = result["comment_verdicts"]
+        self.assertEqual(len(found), 1)
+        self.assertEqual(found[0]["source"], "review")
+        self.assertEqual(found[0]["verdict"], "clean")
+        self.assertTrue(found[0]["names_head"])
+        self.assertTrue(found[0]["covers_head"])
+
+    def test_issue_comment_verdict_is_reported_with_its_url(self):
+        issue_comments = [{"id": 9, "user": {"login": "Rev"}, "created_at": "2026-01-01T00:00:00Z",
+                           "html_url": "https://example/comment/9", "body": f"Verdict: clean at {HEAD}"}]
+        result, _ = pr_state("o/r", 7, **fake(pr(), issue_comments=issue_comments))
+        self.assertEqual(result["review_summary"]["state"], "none")
+        self.assertEqual(result["comment_verdicts"], [{
+            "source": "comment", "author": "Rev", "verdict": "clean", "commit": None,
+            "covers_head": None, "names_head": True, "created_at": "2026-01-01T00:00:00Z",
+            "url": "https://example/comment/9",
+        }])
+
+    def test_findings_verdict_is_reported_as_findings(self):
+        reviews = [review(1, "Rev", HEAD, "2026-01-01T00:00:00Z", body="## Verdict: findings")]
+        result, _ = pr_state("o/r", 7, **fake(pr(), reviews=reviews))
+        self.assertEqual(result["comment_verdicts"][0]["verdict"], "findings")
+
+    def test_prose_without_a_verdict_line_is_ignored(self):
+        issue_comments = [{"id": 9, "user": {"login": "Rev"}, "created_at": "2026-01-01T00:00:00Z",
+                           "html_url": "u", "body": "I looked; verdict unclear to me."}]
+        result, _ = pr_state("o/r", 7, **fake(pr(), issue_comments=issue_comments))
+        self.assertEqual(result["comment_verdicts"], [])
+
+
+class OperatorGuidanceTests(unittest.TestCase):
+    """The reading rules #684 found the hard way are stated where they are needed (#684)."""
+
+    ROOT = Path(__file__).resolve().parents[2]
+
+    def test_merge_guidance_states_the_full_sha_requirement(self):
+        text = (self.ROOT / "references/tasks/merge-pr.md").read_text()
+        self.assertIn("head_sha=SHORT", text)
+        self.assertIn("full 40-character sha", text)
+        self.assertIn("ci_waiting_on", text)
+        self.assertIn("comment_verdicts", text)
+
+    def test_write_guidance_states_the_lease_ref_requirement(self):
+        text = (self.ROOT / "references/shared/github-writes.md").read_text()
+        self.assertIn("--force-with-lease=refs/heads/BRANCH:OLD_SHA", text)
+        self.assertIn("stale info", text)
+
+
 class CiFailureEvidenceTests(unittest.TestCase):
     """Best-effort CI failure evidence a retry directive carries (#494)."""
 

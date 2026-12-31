@@ -16,6 +16,10 @@ Read hosted CI for the current head with `pr-state`, described in [CLI results](
 
 If CI is pending, wait with a tool that lets you report progress. If CI fails, return the failure for repair, or continue through separately authorized follow-up with [address-pr-review](address-pr-review.md).
 
+`ci` is `pending` when a required check is absent only because its `needs:` jobs have not finished. `pr-state` then names those jobs in `ci_waiting_on`; wait for them. `ci` is `missing` only when no unfinished job accounts for the absent check. Read a comment-shaped verdict from `comment_verdicts`, which names where the verdict was found: it is informational, and only a review object's own commit makes a verdict cover the head.
+
+Query workflow runs with the full 40-character sha. `gh api "repos/OWNER/NAME/actions/runs?head_sha=SHORT"` matches nothing, which reads exactly like "CI never ran". Use the head from `pr-state`.
+
 If the repository has no CI, report that the green-CI condition cannot be met. Do not waive it. Changing this policy is a user decision.
 
 Green CI counts only when the head contains the current tip of the base branch: `base_behind_by` in `pr-state` must be 0. Each PR can pass alone and still fail after another PR merges. If the head is behind, update the branch with `ghflow exec -- gh api -X PUT repos/OWNER/NAME/pulls/NUMBER/update-branch -f expected_head_sha=HEAD`, wait for CI on the new head, and assess again. <!-- allow-bare-gh: the branch update needs the host login's token scope, so it is deliberate --> `gh pr update-branch` needs the `repo` token scope, which the agent identity does not have. If the update has conflicts, return the PR for repair. Do not merge a head that is behind its base, even with green CI.
