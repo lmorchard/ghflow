@@ -1722,13 +1722,17 @@ class QueueSummaryTests(unittest.TestCase):
         self.assertEqual(result["rows"][0]["review"]["state"], "incomplete")
         self.assertIn("o/r#1 reviews", [error["part"] for error in result["errors"]])
 
-    def test_unread_required_checks_mark_ci_incomplete(self):
+    def test_unread_required_checks_report_a_pass_but_stay_an_error(self):
+        # #687 reversed the summary rule: an unreadable required-check list with
+        # a real pass is a pass, because a private repository without GitHub Pro
+        # cannot read branch rules at all. The unread list is still an error on
+        # the row, so an operator can see the evidence is partial.
         issues = {"1": summary_issue(prs=[{"url": "pr/10", "number": 10, "state": "OPEN", "isDraft": False, "headRefOid": HEAD}])}
         deliveries = {10: {"pr": pr(number=10, url="pr/10")}}
         gh, gh_paginated = summary_gh(issues, deliveries, fail={"rules"})
         result, status = queue_summary([("o/r", 1)], "o", 6, gh=gh, gh_paginated=gh_paginated)
         self.assertEqual(status, 2)
-        self.assertEqual(result["rows"][0]["ci"], "incomplete")
+        self.assertEqual(result["rows"][0]["ci"], "green")
         self.assertEqual(result["rows"][0]["review"]["state"], "none")
         self.assertIn("o/r#1 required_checks", [error["part"] for error in result["errors"]])
 

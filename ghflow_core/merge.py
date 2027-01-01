@@ -115,11 +115,23 @@ def pr_merge(repo, number, method, expect_head, *, open_pr_guard,
     if not isinstance(observed, dict):
         result["errors"].append({"part": "pr-state", "error": "The PR state could not be read; nothing was written."})
         return result, 2
-    if state_status != 0 or observed.get("errors"):
-        detail = "; ".join(str(entry.get("error")) for entry in observed.get("errors") or []
-                           if isinstance(entry, dict))
+    # An unreadable required-check list is tolerated, because the merge does not
+    # depend on it: the checks that ran are reported individually and summarized,
+    # and branch protection only refines that evidence. A private repository
+    # without GitHub Pro answers 403 for branch rules while every real check is
+    # readable, and refusing there forced an identity switch on every PR. Every
+    # other unread part stays fatal, as does an unread required list that left
+    # the summary without a pass.
+    tolerated = {"required_checks"}
+    fatal = [entry for entry in observed.get("errors") or []
+             if not (isinstance(entry, dict) and entry.get("part") in tolerated)]
+    if fatal:
+        detail = "; ".join(str(entry.get("error")) for entry in fatal)
         result["errors"].append({"part": "pr-state",
                                  "error": f"The PR state could not be read{': ' + detail if detail else ''}; nothing was written."})
+        return result, 2
+    if state_status not in (0, 2):
+        result["errors"].append({"part": "pr-state", "error": "The PR state could not be read; nothing was written."})
         return result, 2
     missing = [name for name in ("head", "ci", "base_behind_by") if name not in observed]
     if missing:
@@ -130,8 +142,18 @@ def pr_merge(repo, number, method, expect_head, *, open_pr_guard,
         return result, 3
     ci = observed.get("ci")
     if ci != "green":
-        result["errors"].append({"part": "ci", "error": f"The required checks are {ci or 'unread'}, not green; nothing was written."})
+        unread = observed.get("required_checks_unreadable")
+        result["errors"].append({"part": "ci", "error": (
+            f"The required checks are {ci or 'unread'}, not green; nothing was written."
+            + (" The required-check list itself could not be read, so there is no pass to "
+               "measure against it." if unread else ""))})
         return result, 3
+    if observed.get("required_checks_unreadable"):
+        # Say so rather than merge silently: the pass was measured against the
+        # checks that reported, not against a required list.
+        result.setdefault("warnings", []).append({"part": "required_checks", "error": (
+            "The required-check list could not be read, so this merge relies on every "
+            "reported check being green.")})
     behind = observed.get("base_behind_by")
     if behind != 0:
         result["errors"].append({"part": "base", "error": f"The head is behind the base by {behind!r}, not 0; nothing was written."})

@@ -123,12 +123,26 @@ class CiTests(unittest.TestCase):
         self.assertIsNone(result["checks"][0]["required"])
         self.assertEqual(status, 2)
 
-    def test_unreadable_rules_do_not_report_green_for_only_passing_or_empty_checks(self):
+    def test_unreadable_rules_are_named_apart_from_an_empty_list(self):
+        # ``required_checks is None`` means unread here, but a caller should not
+        # have to infer that from the field's nullness.
+        unread, _ = pr_state("o/r", 7, **fake(pr(), fail={"rules"}))
+        self.assertTrue(unread["required_checks_unreadable"])
+        read, _ = pr_state("o/r", 7, **fake(pr()))
+        self.assertFalse(read["required_checks_unreadable"])
+        self.assertEqual(read["required_checks"], ["test"])
+
+    def test_unreadable_rules_report_a_pass_but_never_from_no_evidence(self):
+        # Reversed deliberately by #687: a private repository without GitHub Pro
+        # answers 403 for branch rules on every PR, and the old "incomplete" made
+        # both merge and verdict refuse work whose checks had all passed. A pass
+        # is now reported when checks actually reported and all passed; with no
+        # reported check there is no evidence either way and it stays incomplete.
         cases = (
             (
                 "passed",
                 [{"__typename": "CheckRun", "name": "test", "status": "COMPLETED", "conclusion": "SUCCESS"}],
-                "incomplete",
+                "green",
                 [{"name": "test", "state": "passed", "required": None}],
             ),
             (
@@ -1269,6 +1283,43 @@ class PrWriteCommandTests(unittest.TestCase):
         result, status = self.merge(fake, observed={"head": "b" * 40})
         self.assertEqual((status, fake.writes, result["errors"][0]["part"]), (3, [], "head"))
 
+    def test_merge_proceeds_when_only_the_required_check_list_is_unreadable(self):
+        # #687: a private repository without GitHub Pro answers 403 for branch
+        # rules on every PR. The checks that ran are all green, so the merge is
+        # safe; it says so instead of refusing.
+        def state_fn(repo, number):
+            return ({"head": "a" * 40, "ci": "green", "base_behind_by": 0,
+                     "required_checks_unreadable": True,
+                     "errors": [{"part": "required_checks", "error": "HTTP 403"}]}, 2)
+
+        fake = FakeReviewGitHub()
+        result, status = self.merge(fake, state_fn=state_fn)
+        self.assertEqual(status, 0, result["errors"])
+        self.assertEqual(fake.writes, [["pr", "merge", "7", "--repo", "o/r", "--squash",
+                                        "--match-head-commit", "a" * 40]])
+        self.assertEqual(result["warnings"], [{"part": "required_checks", "error": (
+            "The required-check list could not be read, so this merge relies on every "
+            "reported check being green.")}])
+
+    def test_merge_does_not_warn_when_the_required_list_was_read(self):
+        fake = FakeReviewGitHub()
+        result, status = self.merge(fake, observed={"required_checks_unreadable": False})
+        self.assertEqual(status, 0, result["errors"])
+        self.assertNotIn("warnings", result)
+
+    def test_merge_refuses_an_unread_required_list_with_no_pass(self):
+        # Tolerated *and* not green stays a refusal, and the message separates
+        # "no pass" from "cannot compare against a required list".
+        def state_fn(repo, number):
+            return ({"head": "a" * 40, "ci": "incomplete", "base_behind_by": 0,
+                     "required_checks_unreadable": True,
+                     "errors": [{"part": "required_checks", "error": "HTTP 403"}]}, 2)
+
+        fake = FakeReviewGitHub()
+        result, status = self.merge(fake, state_fn=state_fn)
+        self.assertEqual((status, fake.writes, result["errors"][0]["part"]), (3, [], "ci"))
+        self.assertIn("no pass to measure against", result["errors"][0]["error"])
+
 
 class PrMergeBatchTests(unittest.TestCase):
     HEAD = "a" * 40
@@ -1643,11 +1694,13 @@ class PrStateSubprocessTests(unittest.TestCase):
         self.assertEqual(out["errors"][0]["part"], "required_checks")
 
     def test_pr_state_summarizes_checks_when_rules_are_unread(self):
+        # Reversed deliberately by #687; see the same table in the in-process
+        # tests. An unread list plus a real pass is a pass.
         cases = (
             (
                 "passed",
                 [{"__typename": "CheckRun", "name": "test", "status": "COMPLETED", "conclusion": "SUCCESS"}],
-                "incomplete",
+                "green",
                 [{"name": "test", "state": "passed", "required": None}],
             ),
             (

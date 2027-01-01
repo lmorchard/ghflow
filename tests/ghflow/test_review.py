@@ -220,6 +220,33 @@ class ReviewVerdictTests(unittest.TestCase):
         self.assertEqual(res["verdict"], "clean")
         self.assertIn("## Verdict: clean", seen["body"])
 
+    def test_proceeds_on_the_head_when_another_part_was_unreadable(self):
+        """#687: a verdict needs the head, not the required-check list.
+
+        A private repository without GitHub Pro answers 403 for branch rules, so
+        ``pr_state`` returns status 2 with the head intact. Refusing there
+        reported "failed to retrieve PR head" for a PR whose head was read.
+        """
+        unreadable = ({"head": "abcd123", "required_checks": None,
+                       "required_checks_unreadable": True,
+                       "errors": [{"part": "required_checks", "error": "HTTP 403: Upgrade to GitHub Pro"}]}, 2)
+        with patch("ghflow_core.observe.pr_state", return_value=unreadable), \
+             patch("ghflow_core.pr.pr_review_post",
+                   side_effect=lambda repo, number, state, path, identity=None: self._review_result(path)):
+            res, code = review_verdict("o/r", 5, "clean", body="LGTM")
+        self.assertEqual(code, 0, res)
+        self.assertEqual(res["head"], "abcd123")
+        self.assertEqual(res["unreadable_parts"], ["required_checks"])
+
+    def test_still_refuses_when_the_head_itself_was_not_read(self):
+        unavailable = ({"head": None, "errors": [{"part": "pr", "error": "no network"}]}, 1)
+        with patch("ghflow_core.observe.pr_state", return_value=unavailable):
+            res, code = review_verdict("o/r", 5, "clean", body="LGTM")
+        self.assertEqual(code, 1)
+        self.assertIn("Failed to retrieve PR head", res["error"])
+        # The reason travels with the refusal instead of being discarded.
+        self.assertIn("no network", res["error"])
+
     def test_a_failing_review_post_is_reported(self):
         with patch("ghflow_core.observe.pr_state", return_value=({"head": "abcd123"}, 0)), \
              patch("ghflow_core.pr.pr_review_post",

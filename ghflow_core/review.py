@@ -113,10 +113,20 @@ def review_verdict(repo, number, verdict, body=None, body_file=None, identity=No
     head.
     """
     pr_info, code = observe.pr_state(repo, number)
-    if code != 0 or not pr_info.get("head"):
-        return {"error": f"Failed to retrieve PR head for {repo}#{number}"}, 1
-
-    head = pr_info["head"]
+    # A verdict needs the head and nothing else. A nonzero status means some
+    # part of the record was unreadable, and on a private repository without
+    # GitHub Pro that part is the required-check list, which no verdict uses.
+    # Proceed when the head was read and record the unreadable parts as
+    # evidence, rather than reporting "failed to retrieve head" for a record
+    # whose head is right here.
+    head = pr_info.get("head") if isinstance(pr_info, dict) else None
+    if not head:
+        detail = "; ".join(str(entry.get("error")) for entry in (pr_info or {}).get("errors") or []
+                           if isinstance(entry, dict))
+        return {"error": (f"Failed to retrieve PR head for {repo}#{number}"
+                          + (f": {detail}" if detail else "")), "unreadable_parts": detail or None}, 1
+    unreadable = [entry.get("part") for entry in pr_info.get("errors") or []
+                  if isinstance(entry, dict) and entry.get("part")]
     content = ""
     if body_file:
         try:
@@ -220,4 +230,8 @@ def review_verdict(repo, number, verdict, body=None, body_file=None, identity=No
         "verdict": verdict,
         "review_url": review_res.get("url"),
         "review": review_res,
+        # Parts of the PR record that were unreadable when the head was read.
+        # A verdict does not depend on them, so their absence is evidence about
+        # the record rather than a reason to refuse.
+        "unreadable_parts": unreadable,
     }, 0
