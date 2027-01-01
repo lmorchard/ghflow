@@ -94,7 +94,13 @@ def summarize_ci(checks, required):
     if "pending" in states:
         return "pending"
     if required is None:
-        return "incomplete"
+        # The branch rules could not be read, so which checks are required is
+        # unknown. A private repository without GitHub Pro answers 403 for
+        # ``rules/branches`` while every real check is readable, so a pass here
+        # is a real pass against the checks that ran: report it, and let the
+        # caller name the unreadable list next to it. With nothing reported
+        # there is no evidence either way, and the conservative answer stands.
+        return "green" if checks and states <= {"passed", "skipped"} else "incomplete"
     if not checks:
         return "none"
     return "green"
@@ -606,6 +612,11 @@ def pr_state(repo, number, gh=run_gh, gh_paginated=run_gh_paginated, bare_login=
         "ci_waiting_on": waiting_jobs,
         "checks": checks,
         "required_checks": required,
+        # Named separately from ``required_checks`` so a caller can tell "this
+        # repository requires no checks" (an empty list) from "the list could
+        # not be read" (None here, with an error recorded below). Only the
+        # second is a reason to relax a check that depends on that list.
+        "required_checks_unreadable": required is None,
         "pending_review_requests": [r.get("login") or r.get("slug") or r.get("name") for r in pr.get("reviewRequests") or []],
         "latest_review_requests": latest_requests,
         "review_request_events": request_events,
