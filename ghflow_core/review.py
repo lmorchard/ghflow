@@ -121,10 +121,12 @@ def review_verdict(repo, number, verdict, body=None, body_file=None, identity=No
     # whose head is right here.
     head = pr_info.get("head") if isinstance(pr_info, dict) else None
     if not head:
-        detail = "; ".join(str(entry.get("error")) for entry in (pr_info or {}).get("errors") or []
-                           if isinstance(entry, dict))
+        errors = [entry for entry in (pr_info or {}).get("errors") or [] if isinstance(entry, dict)]
+        detail = "; ".join(str(entry.get("error")) for entry in errors)
         return {"error": (f"Failed to retrieve PR head for {repo}#{number}"
-                          + (f": {detail}" if detail else "")), "unreadable_parts": detail or None}, 1
+                          + (f": {detail}" if detail else "")),
+                # Same shape as the success path: a list of part names.
+                "unreadable_parts": [entry.get("part") for entry in errors if entry.get("part")]}, 1
     unreadable = [entry.get("part") for entry in pr_info.get("errors") or []
                   if isinstance(entry, dict) and entry.get("part")]
     content = ""

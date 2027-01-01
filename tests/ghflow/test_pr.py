@@ -1301,6 +1301,23 @@ class PrWriteCommandTests(unittest.TestCase):
             "The required-check list could not be read, so this merge relies on every "
             "reported check being green.")}])
 
+    def test_merge_keeps_the_required_check_warning_alongside_a_linkage_warning(self):
+        """The regression the review found: an assignment dropped one warning.
+
+        A PR that closes no issue also warned the operator about an unreadable
+        required list, and the linkage warning replaced it.
+        """
+        def state_fn(repo, number):
+            return ({"head": "a" * 40, "ci": "green", "base_behind_by": 0,
+                     "required_checks_unreadable": True,
+                     "errors": [{"part": "required_checks", "error": "HTTP 403"}]}, 2)
+
+        fake = FakeReviewGitHub(closes=[])
+        result, status = self.merge(fake, state_fn=state_fn)
+        self.assertEqual(status, 0, result["errors"])
+        parts = [warning["part"] for warning in result["warnings"]]
+        self.assertEqual(parts, ["required_checks", "linkage"])
+
     def test_merge_does_not_warn_when_the_required_list_was_read(self):
         fake = FakeReviewGitHub()
         result, status = self.merge(fake, observed={"required_checks_unreadable": False})

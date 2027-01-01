@@ -85,8 +85,10 @@ def pr_merge(repo, number, method, expect_head, *, open_pr_guard,
 
     ``method`` is "merge", "squash", or "rebase". ``expect_head`` names the
     reviewed head; the command refuses a moved head, a draft, a closed PR, a
-    non-mergeable PR, red or unread required checks, and a base that does not
-    contain the head, without writing anything.
+    non-mergeable PR, red checks, and a base that does not contain the head,
+    without writing anything. An unreadable required-check list is not a
+    refusal: it is named as a warning, because the pass it checks is the one
+    the reported checks provide.
     """
     if state_fn is None:
         state_fn = observe.pr_state
@@ -126,7 +128,8 @@ def pr_merge(repo, number, method, expect_head, *, open_pr_guard,
     fatal = [entry for entry in observed.get("errors") or []
              if not (isinstance(entry, dict) and entry.get("part") in tolerated)]
     if fatal:
-        detail = "; ".join(str(entry.get("error")) for entry in fatal)
+        detail = "; ".join(str(entry.get("error")) if isinstance(entry, dict) else str(entry)
+                           for entry in fatal)
         result["errors"].append({"part": "pr-state",
                                  "error": f"The PR state could not be read{': ' + detail if detail else ''}; nothing was written."})
         return result, 2
@@ -219,9 +222,12 @@ def pr_merge(repo, number, method, expect_head, *, open_pr_guard,
                 f"The PR body closes {', '.join(f'#{n}' for n in stated)}, and the API has not "
                 "resolved the linkage yet. No action is needed; confirm the close on the next read.")})
         elif not numbers:
-            result["warnings"] = [{"part": "linkage", "error": (
+            # Append rather than assign: an earlier read may already have
+            # recorded a warning of its own, and replacing the list would
+            # report the merge as if that had not happened.
+            result.setdefault("warnings", []).append({"part": "linkage", "error": (
                 "The PR closes no issue, so its issue stays open. Add a "
-                "`Closes #N` line to the PR body and close the issue by hand.")}]
+                "`Closes #N` line to the PR body and close the issue by hand.")})
     except READ_ERRORS as error:
         result.setdefault("warnings", []).append({"part": "linkage", "error": f"The linked issues could not be read: {error}"})
     return result, 2 if result["errors"] else 0
